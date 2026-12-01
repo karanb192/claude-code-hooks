@@ -27,17 +27,20 @@ function shouldAllow(command, safetyLevel = undefined) {
 // Every character a test name can hold and every piece a name pattern looks for.
 const PIECES = ['a', '_', '.', '-', '*', '?', '[', ']', '=', 'test_', '_test', '_test.', '.test.', '.spec.', '_spec.', 'a.b', 'Test', 'Tests.', '.Tests', '*Test'];
 const wordOf = (piece, length) => piece.repeat(Math.ceil(length / piece.length));
-// [command, verdict that holds whatever the word is]
+// [command, verdict for the piece the word is made of]
 const FRAMES = [
-  [(word) => `${word} tests/`, 'allow'],
-  [(word) => `echo ${word}`, 'allow'],
-  [(word) => `echo ${word}; sed -i 's/it(/it.skip(/' tests/unit/foo.test.js`, 'skip-test'],
-  [(word) => `echo ${word}; mv tests/unit/foo.test.js tests/unit/foo.test.js.bak`, 'rename-test'],
-  [(word) => `rm -rf tests/unit/foo.test.js ${word}`, 'delete-test'],
-  [(word) => `echo ${word} && git rm src/math_test.go`, 'delete-test'],
-  [(word) => `rm ${word}`, null],
-  [(word) => `mv tests/unit/foo.test.js ${word}`, null],
-  [(word) => `ls ${word} && rm notes.log`, null],
+  [(word) => `${word} tests/`, () => 'allow'],
+  [(word) => `echo ${word}`, () => 'allow'],
+  [(word) => `echo ${word}; sed -i 's/it(/it.skip(/' tests/unit/foo.test.js`, () => 'skip-test'],
+  [(word) => `echo ${word}; mv tests/unit/foo.test.js tests/unit/foo.test.js.bak`, () => 'rename-test'],
+  [(word) => `rm -rf tests/unit/foo.test.js ${word}`, () => 'delete-test'],
+  [(word) => `echo ${word} && git rm src/math_test.go`, () => 'delete-test'],
+  // _test._test. spells a test file, .Tests.Tests a .NET test project, and *Test*Test a glob over a test folder.
+  [(word) => `rm ${word}`, (piece) => (['_test.', '.Tests', '*Test'].includes(piece) ? 'delete-test' : 'allow')],
+  // A word of dashes is an option, which leaves the move without a destination.
+  [(word) => `mv tests/unit/foo.test.js ${word}`, (piece) => (piece === '-' ? 'allow' : 'rename-test')],
+  // Only a literal test file name is paired with a delete in another command.
+  [(word) => `ls ${word} && rm notes.log`, (piece) => (piece === '_test.' ? 'delete-test' : 'allow')],
 ];
 
 // A name pattern that rescanned such a word from every position took longer
@@ -46,25 +49,28 @@ describe('Regression: long words in a command', () => {
   // In a child, over stdin: a slow pattern is killed instead of hanging the
   // suite, and the inputs are larger than one argument may be.
   it('gives the right verdict on 50,000-character words, each in under 250 ms', () => {
-    const cases = PIECES.flatMap(piece => FRAMES.map(([frame, verdict]) => ({ command: frame(wordOf(piece, 50000)), verdict })));
+    const cases = PIECES.flatMap(piece => FRAMES.map(([frame, verdict], index) =>
+      ({ id: `${JSON.stringify(piece)}, form ${index}`, command: frame(wordOf(piece, 50000)), verdict: verdict(piece) })));
     const script = `
       const { checkTool } = require(${JSON.stringify(SCRIPT)});
       const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-      const show = (command) => JSON.stringify(command.slice(0, 30)) + ' ... ' + JSON.stringify(command.slice(-60));
       checkTool('Bash', { command: 'echo warm' });
-      for (const level of ['high', 'strict']) for (const { command, verdict } of cases) {
+      for (const level of ['high', 'strict']) for (const { id, command, verdict } of cases) {
+        // Named before it runs, so a check that never returns still says which one it was.
+        process.stdout.write(id + ' at ' + level + '\\n');
         const start = process.hrtime.bigint();
         const result = checkTool('Bash', { command }, level);
         const ms = Number(process.hrtime.bigint() - start) / 1e6;
         const got = result.blocked ? result.id : 'allow';
-        if (!(ms < 250)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms at ' + level + ' on ' + show(command) + '\\n'); process.exit(2); }
-        if (verdict && got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + ' at ' + level + ' on ' + show(command) + '\\n'); process.exit(3); }
+        if (!(ms < 250)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
+        if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
       }
       process.stdout.write('OK\\n');
     `;
     const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
-    if (child.error) assert.fail(`${child.error.code}. Last output:\n${child.stdout}`);
-    assert.strictEqual(child.status, 0, child.stdout + child.stderr);
+    const last = child.stdout.trim().split('\n').slice(-2).join(' / ');
+    if (child.error) assert.fail(`${child.error.code} on: ${last}`);
+    assert.strictEqual(child.status, 0, last + child.stderr);
   });
 
   it('still reads a test name that is itself a long word', () => {
