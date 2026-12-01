@@ -37,10 +37,13 @@ const FRAMES = [
   [(run) => `echo a${run}b`, 'allow'],
   [(run) => `mv notes.txt${run}notes.bak`, 'allow'],
   [(run) => `mv a.test.js b.test.js${run}# renamed, still a test`, 'allow'],
-  // cp reads its operands with the same pattern as mv.
+  // cp reads its operands with the same pattern as mv. The edited source is a path that cannot exist, so no file on disk decides these.
   // A carriage return before the line end belongs to cp's last operand, which is then not the test file.
-  [(run) => `sed 's/it(/it.skip(/' tests/unit/foo.test.js > /tmp/out.js; cp /tmp/out.js tests/unit/foo.test.js${run}2>/dev/null`, (name) => (name === 'CRLF lines' ? 'allow' : 'skip-test')],
-  [(run) => `sed 's/it(/it.skip(/' tests/unit/foo.test.js > /tmp/out.js; cp /tmp/out.js notes.txt${run}# not a test`, 'allow'],
+  [(run) => `sed 's/it(/it.skip(/' /no/such/folder/widget.js > /tmp/out.js; cp /tmp/out.js tests/unit/foo.test.js${run}2>/dev/null`, (name) => (name === 'CRLF lines' ? 'allow' : 'skip-test')],
+  [(run) => `sed 's/it(/it.skip(/' /no/such/folder/widget.js > /tmp/out.js; cp /tmp/out.js notes.txt${run}# not a test`, 'allow'],
+  // A run with nothing after it: the search for a comment, redirect or pipe finds none.
+  [(run) => `sed 's/it(/it.skip(/' /no/such/folder/widget.js > /tmp/out.js; cp /tmp/out.js tests/unit/foo.test.js${run}`, (name) => (name === 'CRLF lines' ? 'allow' : 'skip-test')],
+  [(run) => `sed 's/it(/it.skip(/' /no/such/folder/widget.js > /tmp/out.js; cp /tmp/out.js notes.txt${run}`, 'allow'],
 ];
 
 // The patterns that read a move started again at every space or newline of a
@@ -86,7 +89,7 @@ describe('Regression: long runs of spaces and newlines', () => {
     assert.strictEqual(verdictOf('mv tests/unit/foo.test.js kept.test.js   | tee /tmp/log'), 'allow');
     assert.strictEqual(verdictOf('mv tests/unit/foo.test.js kept.test.js \t >/tmp/log'), 'allow');
     assert.strictEqual(verdictOf('mv tests/unit/foo.test.js /tmp/log#1'), 'delete-test');
-    const edited = "sed 's/it(/it.skip(/' tests/unit/foo.test.js > /tmp/out.js";
+    const edited = "sed 's/it(/it.skip(/' /no/such/folder/widget.js > /tmp/out.js";
     assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js tests/unit/foo.test.js  2>/dev/null`), 'skip-test');
     assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js tests/unit/foo.test.js \t | cat`), 'skip-test');
     assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js tests/unit/foo.test.js   # put back`), 'skip-test');
