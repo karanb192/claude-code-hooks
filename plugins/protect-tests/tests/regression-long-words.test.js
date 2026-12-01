@@ -13,13 +13,14 @@ const path = require('node:path');
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
 
-function shouldBlock(command, expectedId, safetyLevel = undefined) {
+// The level is named, so an exported HOOK_SAFETY_LEVEL does not change what these expect.
+function shouldBlock(command, expectedId, safetyLevel = 'high') {
   const result = checkTool('Bash', { command }, safetyLevel);
   assert.strictEqual(result.blocked, true, `Expected BLOCKED but was ALLOWED: ${command.slice(0, 120)}`);
   assert.strictEqual(result.id, expectedId, `Expected id '${expectedId}' but got '${result.id}': ${command.slice(0, 120)}`);
 }
 
-function shouldAllow(command, safetyLevel = undefined) {
+function shouldAllow(command, safetyLevel = 'high') {
   const result = checkTool('Bash', { command }, safetyLevel);
   assert.strictEqual(result.blocked, false, `Expected ALLOWED but was BLOCKED by '${result.id}': ${command.slice(0, 120)}`);
 }
@@ -68,7 +69,7 @@ describe('Regression: long words in a command', () => {
       process.stdout.write('OK\\n');
     `;
     const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
-    const last = child.stdout.trim().split('\n').slice(-2).join(' / ');
+    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
     if (child.error) assert.fail(`${child.error.code} on: ${last}`);
     assert.strictEqual(child.status, 0, last + child.stderr);
   });
