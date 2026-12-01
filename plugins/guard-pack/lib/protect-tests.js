@@ -442,20 +442,28 @@ function shellCommands(cmd) {
 // paired with the directory it runs in; a ( ) group keeps its cd inside.
 const CD = /^\s*(cd|pushd)\s+(?:--\s+)?("[^"]*"|'[^']*'|[^\s;&|()]+)\s*$/;
 const POPD = /^\s*popd\s*$/;
+// Longer than any path a system accepts, and deeper than any script nests.
+// Every command after a cd is resolved against the directory, and every group
+// level reads its text again, so following more costs that much each time.
+const MAX_DIR_LENGTH = 4096;
+const MAX_GROUP_DEPTH = 32;
+class TooDeep extends Error {}
 
 function commandsWithDir(cmd, cwd) {
   const out = [];
   const base = path.resolve(cwd || process.cwd());
-  const walk = (text, dir, stack) => {
+  const walk = (text, dir, stack, depth = 0) => {
+    if (depth > MAX_GROUP_DEPTH) throw new TooDeep('a command wrapped in more ( ) than can be followed');
     for (const part of shellCommands(text)) {
       const group = part.match(/^\s*\(([\s\S]*)\)\s*$/);
-      if (group) { walk(group[1], dir, [...stack]); continue; }
+      if (group) { walk(group[1], dir, [...stack], depth + 1); continue; }
       if (POPD.test(part)) { dir = stack.length ? stack.pop() : dir; continue; }
       const cd = part.match(CD);
       if (cd) {
         const arg = cd[2].replace(/^(["'])(.*)\1$/, '$2');
         if (cd[1] === 'pushd') stack.push(dir);
         dir = /[$`~*?]/.test(arg) ? base : path.resolve(dir, arg);
+        if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed');
         continue;
       }
       out.push({ part, dir, moved: dir !== base });
@@ -715,6 +723,12 @@ function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = u
 
   if (toolName === 'Bash') {
     const cmd = toolInput.command || '';
+    // Refused whole and first: a verdict on the part that could be followed
+    // would say nothing true about the part that could not.
+    try { commandsWithDir(cmd, cwd); } catch (e) {
+      if (!(e instanceof TooDeep)) throw e;
+      return deny('critical', 'too-deep', e.message);
+    }
     if (dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     const moved = moveVerdict(cmd, cwd);
     if (moved === 'delete-test') return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
@@ -772,6 +786,13 @@ function guardError(e) {
   });
 }
 
+function formatDenyReason(result) {
+  const advice = result.id === 'too-deep'
+    ? 'Simplify the command so the guard can check it.'
+    : "Fix the code, don't disable the test: or run this manually if the removal is intentional.";
+  return `[${result.id}] ${result.reason}. ${advice}`;
+}
+
 async function main() {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
@@ -788,7 +809,7 @@ async function main() {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
-          permissionDecisionReason: `${EMOJIS[result.level]} [${result.id}] ${result.reason}. Fix the code, don't disable the test: or run this manually if the removal is intentional.`
+          permissionDecisionReason: `${EMOJIS[result.level]} ${formatDenyReason(result)}`
         }
       }));
     }
@@ -802,5 +823,5 @@ async function main() {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { SKIP_MARKERS, TEST_PATH, LEVELS, SAFETY_LEVEL, checkTool };
+  module.exports = { SKIP_MARKERS, TEST_PATH, LEVELS, SAFETY_LEVEL, checkTool, formatDenyReason };
 }
