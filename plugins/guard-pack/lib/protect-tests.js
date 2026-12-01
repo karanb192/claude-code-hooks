@@ -235,14 +235,29 @@ function log(data) {
   } catch {}
 }
 
+// Keeps the answers for the text asked about last: a command that writes one
+// text to many files asks the same thing once per file.
+function forLastText(compute) {
+  let last;
+  let answers;
+  return (key, text) => {
+    if (text !== last) { last = text; answers = new Map(); }
+    if (!answers.has(key)) answers.set(key, compute(key, text));
+    return answers.get(key);
+  };
+}
+
+const countMarker = (marker, text) => (text.match(new RegExp(marker.source, marker.flags + 'g')) || []).length;
+const markerCount = forLastText(countMarker);
+
 // Counts, not presence: a file that already has one it.skip( must still trip
 // when a second one is added.
 function addedMarker(oldStr, newStr) {
   const before = oldStr || '';
   const after = newStr || '';
   for (const m of SKIP_MARKERS) {
-    const g = new RegExp(m.source, m.flags + 'g');
-    if ((after.match(g) || []).length > (before.match(g) || []).length) return true;
+    const count = markerCount(m, after);
+    if (count && count > countMarker(m, before)) return true;
   }
   return false;
 }
@@ -602,10 +617,16 @@ function shellAddsMarker(cmd, cwd) {
       if (scriptAddsMarker(part)) return true;
     }
     const output = simpleRedirectOutput(part, dir);
+    // Every target gets the same text, so it is built once and a target named twice is judged once.
+    let written;
+    const judged = new Set();
     for (const { file, append } of writeTargets(part)) {
-      if (!isTestFile(file, dir, output ?? unesc(part)) && !TEST_PATH.test(path.resolve(dir, file).replace(/\\/g, '/'))) continue;
+      if (judged.has(append + file)) continue;
+      judged.add(append + file);
+      written ??= output ?? unesc(part);
+      if (!isTestFile(file, dir, written) && !TEST_PATH.test(path.resolve(dir, file).replace(/\\/g, '/'))) continue;
       const existing = append ? '' : readExisting(file, dir);
-      if (existing !== null && addedMarker(existing, output ?? unesc(part))) return true;
+      if (existing !== null && addedMarker(existing, written)) return true;
     }
   }
   // A script that adds a marker, with its own output put over a test file:
@@ -633,6 +654,8 @@ function shellAddsMarker(cmd, cwd) {
   return false;
 }
 
+const definesTest = forLastText((definition, text) => definition.test(text));
+
 // The file is read only when its path does not already say test and the
 // change itself has no test definition in it.
 function isTestFile(filePath, cwd, ...texts) {
@@ -640,7 +663,7 @@ function isTestFile(filePath, cwd, ...texts) {
   const ext = path.extname(filePath).slice(1).toLowerCase();
   const definition = Object.hasOwn(TEST_DEFINITION, ext) ? TEST_DEFINITION[ext] : null;
   if (!definition) return false;
-  if (texts.some(t => typeof t === 'string' && definition.test(t))) return true;
+  if (texts.some(t => typeof t === 'string' && definesTest(definition, t))) return true;
   const existing = readExisting(filePath, cwd);
   return existing !== null && definition.test(existing);
 }
