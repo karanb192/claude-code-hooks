@@ -66,11 +66,17 @@ const TEST_PATH = new RegExp(
 // The same, but as it would appear as a token inside a shell command. A glob
 // stands where the name would be (rm *.test.js, rm test_*.py).
 // Case-insensitive: on a default macOS or Windows volume, Tests/ is tests/.
-const TEST_TOKEN =
-  /(test_[\w.*?[\]-]+\.\w+|[\w.*?[\]-]+_test\.\w+|[\w.*?[\]-]+\.(test|spec)\.\w+|[\w.*?[\]-]+_spec\.rb|(^|[\s'"/])(tests?|__tests__|specs?)\/)/i;
+// Only presence is asked, so one name character before a marker stands for the
+// name and test_ is searched once per word. A `+` there rescans a long word
+// from every position and takes the check past the hook timeout.
+const testTokenPattern = (name) => new RegExp(
+  `((?<!${name})(?:(?!test_)${name})*test_${name}+\\.\\w|${name}_test\\.\\w|${name}\\.(test|spec)\\.\\w|${name}_spec\\.rb|(^|[\\s'"/])(tests?|__tests__|specs?)\\/)`, 'i');
+const TEST_TOKEN = testTokenPattern('[\\w.*?[\\]-]');
 // JUnit / NUnit class names and .NET test projects. Case-sensitive, so
-// Latest.java or contests.cs is not a test.
-const CLASS_TEST_TOKEN = /(?:^|[\s'"/=*])(?:[\w*?-]*Tests?|Test[\w*?-]*)\.(?:java|kt|cs)(?![\w.])|[\w-]+\.Tests?(?=[\s'"/;&|)]|$)/;
+// Latest.java or contests.cs is not a test. A `*` both opens a name and sits
+// inside one, so each name stops at the next `*` that can open one. Otherwise
+// a run of them is rescanned from every `*`.
+const CLASS_TEST_TOKEN = /(?:^|[\s'"/=*])(?:[\w?-]*Tests?|Test(?:(?!\*Test)[\w*?-])*)\.(?:java|kt|cs)(?![\w.])|[\w-]\.Tests?(?=[\s'"/;&|)]|$)/;
 const testToken = (cmd) => TEST_TOKEN.test(cmd) || CLASS_TEST_TOKEN.test(cmd);
 // A literal test file name anywhere in the command keeps the long-standing
 // whole-command pairing with a delete or rename verb. A glob or class name
@@ -78,8 +84,7 @@ const testToken = (cmd) => TEST_TOKEN.test(cmd) || CLASS_TEST_TOKEN.test(cmd);
 // is not a delete of tests, unless a loop, xargs or a substitution can feed
 // the glob's matches to the verb.
 const FEEDS_ITEMS = /\bfor\s+\w+\s+in\b|\b(?:while|until)\s|\bxargs\b|\$\(|`/;
-const LITERAL_TEST_TOKEN =
-  /(test_[\w.-]+\.\w+|[\w.-]+_test\.\w+|[\w.-]+\.(test|spec)\.\w+|[\w.-]+_spec\.rb|(^|[\s'"/])(tests?|__tests__|specs?)\/)/i;
+const LITERAL_TEST_TOKEN = testTokenPattern('[\\w.-]');
 // Judged per shell word: a word with a glob character is not a literal name,
 // even when part of it reads like one (*.unit.test.js).
 const literalTestWord = (cmd) => (cmd.match(/"[^"]*"|'[^']*'|[^\s;&|()<>]+/g) || [])
