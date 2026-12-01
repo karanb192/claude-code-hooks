@@ -113,17 +113,22 @@ const DISABLED_DEST = /(\.bak|\.old|\.orig|\.disabled|\.skip|\.ignore|\.tmp|~)([
 // command; a pipe stays inside it, so find ... | xargs rm is one command.
 const TEST_DIR_ARG = '(?:^|[\\s\'"/{,*?])(?:tests?|__tests__|specs?)(?=[\\s\'"/)*?},]|$)';
 const DEL_CMD = '(?:(?:env|sudo|command|nice|nohup)\\s+(?:-\\S+\\s+)*)?(?:["\']?(?:[^\\s"\'|;&]*\\/)?(?:rm|unlink|shred|trash)["\']?(?![\\w.-])|\\bgit\\s+rm\\b)';
-const BARE_DIR_DELETE = new RegExp('(?:\\b(?:rm|unlink|shred|trash)\\b|\\bgit\\s+rm\\b)[^|]*' + TEST_DIR_ARG, 'i');
+// The scan after a verb stops where the same verb starts again: that start
+// reads the rest, so a command that repeats the verb is read once, not once
+// per repeat. FIND_DELETE and IN_PLACE below do the same.
+const DELETE_WORD = '(?:\\b(?:rm|unlink|shred|trash)\\b|\\bgit\\s+rm\\b)';
+const BARE_DIR_DELETE = new RegExp(DELETE_WORD + '(?:(?!' + DELETE_WORD + ')[^|])*?' + TEST_DIR_ARG, 'i');
 const TEST_NAME_GLOB = new RegExp(TEST_DIR_ARG + '|test_|_test\\.|\\.(?:test|spec)\\.|_spec\\.rb', 'i');
 const testNameGlob = (seg) => TEST_NAME_GLOB.test(seg) || CLASS_TEST_TOKEN.test(seg);
-const FIND_DELETE = new RegExp('\\bfind\\b.*(?:\\s-delete\\b|\\s-exec(?:dir)?\\s+' + DEL_CMD + ')');
+const FIND_DELETE = new RegExp('\\bfind\\b(?:(?!\\bfind\\b).)*?(?:\\s-delete\\b|\\s-exec(?:dir)?\\s+' + DEL_CMD + ')');
 // xargs flags that take a value (-n 1, -I {}, -P 4) consume the next word.
 const XARGS_DELETE = new RegExp('\\|\\s*xargs\\b(?:\\s+(?:-[0prtxo]+|-[adEIJLnPRSsil]\\s*[^\\s|;&]+|--[\\w-]+(?:=\\S+)?))*\\s+' + DEL_CMD);
 // The destination is mv's last operand; a temp path earlier is a source.
 const DISCARD_DEST = /\s["']?(?:\/tmp|\/var\/tmp|\/private\/tmp|\/(?:private\/)?var\/folders|\/dev\/null|\$\{?TMPDIR(?::-[^}\s]*)?\}?|(?:~|\$\{?HOME\}?)\/\.Trash)(?:\/[^\s"']*)?["']?\s*$/;
 
-// mv's operands end where a comment, redirect or pipe begins.
-const MV_TAIL = /\s+(?:#|\d*[<>]|\|)[\s\S]*$/;
+// mv's operands end where a comment, redirect or pipe begins. The lookbehind
+// starts the match at the head of a run of spaces only, so a long run is read once.
+const MV_TAIL = /(?<!\s)\s+(?:#|\d*[<>]|\|)[\s\S]*$/;
 
 function dropsTestSuite(cmd) {
   return cmd.replace(/\\\r?\n/g, '').split(/[;&\n]+|\|\|/).some(seg =>
@@ -136,8 +141,9 @@ function dropsTestSuite(cmd) {
 // such as a.test.js{,.bak} expands, and the call ends at ; | & ) or a
 // newline whatever follows the name. Only a command in command position
 // counts (after a separator, a group opener or a wrapper), so a mention
-// such as `echo mv a b` is text.
-const MOVE = /(?:^|[;&|(\n{])\s*(?:(?:sudo|doas|env|command|nohup|nice|time|exec)\s+(?:-\S+\s+)*)*(git\s+mv|mv)\s+([^;&|\n)]*)/g;
+// such as `echo mv a b` is text. A newline opens a command only as the last
+// one of its run, so a long run of them is read once.
+const MOVE = /(?:(?:^|[;&|({])\s*|\n[^\S\n]*)(?:(?:sudo|doas|env|command|nohup|nice|time|exec)\s+(?:-\S+\s+)*)*(git\s+mv|mv)\s+([^;&|\n)]*)/g;
 const TEST_NAME = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.\w+|[^/]+\.(?:test|spec)\.\w+|[^/]+_spec\.rb)$|(?:^|\/)(?:[^/]*Tests?|Test[^/]*)\.(?:java|kt|cs)$/;
 const TEST_DIR_NAME = /(?:^|\/)(?:tests?|__tests__|specs?)$/i;
 const DISABLED_NAME = /(?:\.(?:bak|backup|old|orig|disabled|off|skip|skipped|ignore|ignored|tmp)|~)$/i;
@@ -257,7 +263,7 @@ function readExisting(filePath, cwd) {
 
 // sed -i / perl -pi / ruby -pi edit files in place; their s/// replacement is
 // what lands in the file, so only the replacement side is compared.
-const IN_PLACE = /\b(sed\b[^|;&]*\s(-[a-zA-Z]*i|--in-place)|(perl|ruby)\b[^|;&]*\s-[a-zA-Z0-9]*i|g?awk\b[^|;&]*\s-i\s*inplace\b)/;
+const IN_PLACE = /\b(sed\b(?:(?!\bsed\b)[^|;&])*?\s(-[a-zA-Z]*i|--in-place)|(perl|ruby)\b(?:(?!\b(?:perl|ruby)\b)[^|;&])*?\s-[a-zA-Z0-9]*i|g?awk\b(?:(?!\bg?awk\b)[^|;&])*?\s-i\s*inplace\b)/;
 // A stream editor whose output can be redirected or moved over a test file.
 const STREAM_EDITOR = /(?:^|[\s;&|(])(?:sed|gsed|perl|ruby|g?awk)\s/;
 // [^\\] keeps the two alternatives disjoint: when both took a backslash, a run
