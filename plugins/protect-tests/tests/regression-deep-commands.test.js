@@ -61,7 +61,7 @@ describe('Regression: commands too deep to follow', () => {
       process.stdout.write('OK\\n');
     `;
     const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
-    const last = child.stdout.trim().split('\n').slice(-2).join(' / ');
+    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
     if (child.error) assert.fail(`${child.error.code} on: ${last}`);
     assert.strictEqual(child.status, 0, last + child.stderr);
   });
