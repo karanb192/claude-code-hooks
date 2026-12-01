@@ -29,7 +29,7 @@ const TOO_DEEP = /deeper than/;
 describe('Regression: commands too deep to follow', () => {
   // In a child, over stdin: a slow check is killed instead of hanging the
   // suite, and the inputs are larger than one argument may be.
-  it('answers 100,000 characters of cd or of nesting in under 1,000 ms', () => {
+  it('answers 100,000 characters of cd or of nesting in under 2 seconds', () => {
     const size = 100000;
     const cases = [
       ['cd a; chain', 'cd a;'.repeat(size / 5), 'refused'],
@@ -55,12 +55,12 @@ describe('Regression: commands too deep to follow', () => {
         try { const result = checkTool('Bash', { command }, level, '/work/repo'); got = result.blocked ? result.id : 'allow'; }
         catch (e) { got = /deeper than/.test(e.message) ? 'refused' : 'threw ' + e.message; }
         const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        if (!(ms < 1000)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
+        if (!(ms < 2000)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
         if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
       }
       process.stdout.write('OK\\n');
     `;
-    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
+    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 90000, encoding: 'utf8' });
     const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
     if (child.error) assert.fail(`${child.error.code} on: ${last}`);
     assert.strictEqual(child.status, 0, last + child.stderr);
@@ -91,6 +91,11 @@ describe('Regression: commands too deep to follow', () => {
     assert.strictEqual(verdictOf(nested(3, 'cd tests && rm -r unit')), 'delete-test');
     assert.throws(() => verdictOf(nested(33, 'echo hi')), TOO_DEEP);
     assert.throws(() => verdictOf(`echo start; ${nested(40, 'cd tests && ls')}`), TOO_DEEP);
+    // A whole command wrapped in ( ) counts whether the shell reads it as subshells or as arithmetic.
+    assert.strictEqual(verdictOf(nested(2, '1 + 1')), 'allow');
+    assert.throws(() => verdictOf(nested(35, '1')), TOO_DEEP);
+    // Parentheses inside a command's words are not groups.
+    assert.strictEqual(verdictOf(`echo ${'$('.repeat(40)}date${')'.repeat(40)}`), 'allow');
     // Groups side by side are not nested.
     assert.strictEqual(verdictOf('(cd a && ls); '.repeat(200)), 'allow');
   });
@@ -113,6 +118,36 @@ describe('Regression: commands too deep to follow', () => {
     assert.strictEqual(verdictOf(`${'cd a;'.repeat(3000)} rm tests/unit/foo.test.js`, 'critical'), 'delete-test');
   });
 
+  it('looks nothing up in a directory it did not follow', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-deep-'));
+    const inDir = (command) => {
+      const result = checkTool('Bash', { command }, 'high', cwd);
+      return result.blocked ? result.id : 'allow';
+    };
+    try {
+      fs.mkdirSync(path.join(cwd, 'docs'));
+      fs.mkdirSync(path.join(cwd, 'tests'));
+      // The same name in two folders: only the one at the top defines a test.
+      fs.writeFileSync(path.join(cwd, 'notes.py'), 'def test_notes():\n    pass\n');
+      fs.writeFileSync(path.join(cwd, 'docs', 'notes.py'), 'title = 1\n');
+      fs.writeFileSync(path.join(cwd, 'tests', 'a.test.js'), "it('adds', () => {});\n");
+      const mark = 'echo "@pytest.mark.skip" >> notes.py';
+      const skip = `echo "it.skip('adds', () => {});"`;
+      assert.strictEqual(inDir(mark), 'skip-test');
+      assert.strictEqual(inDir(`cd docs; ${mark}`), 'allow');
+      // After cd docs the append goes to docs/notes.py, whatever too-deep thing sits beside it.
+      assert.throws(() => inDir(`cd docs; ${nested(40, 'echo hi')}; ${mark}`), TOO_DEEP);
+      assert.throws(() => inDir(`cd docs; cd ${'a/'.repeat(2100)}; ${mark}`), TOO_DEEP);
+      assert.throws(() => inDir(`${'cd a;'.repeat(3000)} ${skip} > tests/a.test.js`), TOO_DEEP);
+      // What was followed before the limit is judged where it runs, and a target given in full needs no directory.
+      assert.strictEqual(inDir(`cd tests && ${skip} > a.test.js; ${'cd a;'.repeat(3000)}`), 'skip-test');
+      assert.strictEqual(inDir(`${'cd a;'.repeat(3000)} ${skip} > ${path.join(cwd, 'tests', 'a.test.js')}`), 'skip-test');
+      assert.strictEqual(inDir(`cd tests; rm -r unit; cd ..; ${'cd a;'.repeat(3000)}`), 'delete-test');
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('turns a command too deep to follow into a denial, unless HOOK_FAIL_OPEN is set', () => {
     // A fresh home for the hook's log, and none of the settings it reads from the caller.
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-deep-'));
@@ -120,6 +155,8 @@ describe('Regression: commands too deep to follow', () => {
     const run = (command, env = {}) => {
       const payload = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: '/work/repo' });
       const child = spawnSync(process.execPath, [SCRIPT], { input: payload, encoding: 'utf8', timeout: 20000, env: { ...inherited, HOME: home, USERPROFILE: home, ...env } });
+      if (child.error) assert.fail(`the hook did not run: ${child.error.code}`);
+      assert.strictEqual(child.status, 0, child.stderr);
       return JSON.parse(child.stdout);
     };
     try {

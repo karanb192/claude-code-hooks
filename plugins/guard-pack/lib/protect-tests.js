@@ -425,14 +425,19 @@ const MAX_GROUP_DEPTH = 32;
 class TooDeep extends Error {}
 const POPD = /^\s*popd\s*$/;
 
+// Each command with the directory it runs in. Past a limit the directory is
+// null from there on (and a deeper group is kept whole, unfollowed), and
+// `tooDeep` on the result says why: nothing is then looked up against a guess.
 function commandsWithDir(cmd, cwd) {
   const out = [];
+  out.tooDeep = null;
   const base = path.resolve(cwd || process.cwd());
-  const walk = (text, dir, stack, depth = 0) => {
-    if (depth > MAX_GROUP_DEPTH) throw new TooDeep('the command nests groups deeper than a script does');
+  const walk = (text, dir, stack, depth) => {
     for (const part of shellCommands(text)) {
       const group = part.match(/^\s*\(([\s\S]*)\)\s*$/);
-      if (group) { walk(group[1], dir, [...stack], depth + 1); continue; }
+      if (group && depth < MAX_GROUP_DEPTH) { walk(group[1], dir, [...stack], depth + 1); continue; }
+      if (group) out.tooDeep = new TooDeep('the command nests groups deeper than a script does');
+      if (group || dir === null) { out.push({ part, dir: null, moved: false }); continue; }
       if (POPD.test(part)) { dir = stack.length ? stack.pop() : dir; continue; }
       const cd = part.match(CD);
       if (cd) {
@@ -441,13 +446,16 @@ function commandsWithDir(cmd, cwd) {
         // A plain name is appended as it is: resolving the whole path again at every cd is what made a chain slow.
         const plain = /^[\w-]+$/.test(arg);
         dir = /[$`~*?]/.test(arg) ? base : plain ? (dir.endsWith(path.sep) ? dir : dir + path.sep) + arg : path.resolve(dir, arg);
-        if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('the command changes into a directory deeper than a path can be');
+        if (dir.length > MAX_DIR_LENGTH) {
+          out.tooDeep = new TooDeep('the command changes into a directory deeper than a path can be');
+          dir = null;
+        }
         continue;
       }
       out.push({ part, dir, moved: dir !== base });
     }
   };
-  walk(cmd, base, []);
+  walk(cmd, base, [], 0);
   return out;
 }
 
@@ -481,10 +489,13 @@ function operandPaths(part, dir, editor = false) {
 const GENERATED = /(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|coverage|\.cache|tmp|temp|dist|build|out)(?:\/|$)|\.(?:pyc|pyo|log|tmp)$/;
 
 function deletesInTestDir(cmd, cwd) {
-  return commandsWithDir(cmd, cwd).some(({ part, dir, moved }) => {
+  const commands = commandsWithDir(cmd, cwd);
+  if (commands.some(({ part, dir, moved }) => {
     if (!moved || !DELETE_VERB.test(part)) return false;
     return operandPaths(part, dir).some(({ word, abs }) => TEST_PATH.test(abs) && !GENERATED.test(word));
-  });
+  })) return true;
+  if (commands.tooDeep) throw commands.tooDeep;
+  return false;
 }
 
 // Infer only small literal sed/perl substitutions or grep filters. Unsupported
@@ -588,22 +599,15 @@ function copiesOntoTest(part) {
   return typeof dest === 'string' && TEST_PATH.test(dest);
 }
 
-function shellAddsMarker(cmd, cwd, tooDeep = null) {
+function shellAddsMarker(cmd, cwd) {
   // sed and perl write \n in a replacement as a newline.
   const unesc = (s) => s.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1');
   const parts = shellCommands(cmd);
-  // Too deep to follow, as found here or by an earlier check: every check below still runs before that is reported.
-  let located;
-  try { if (tooDeep) throw tooDeep; located = commandsWithDir(cmd, cwd); } catch (e) {
-    if (!(e instanceof TooDeep)) throw e;
-    tooDeep = e;
-    // Not followed, so each command is read in the starting directory: an edit that names its test file is still found.
-    const base = path.resolve(cwd || process.cwd());
-    located = parts.map(part => ({ part, dir: base, moved: false }));
-  }
+  const located = commandsWithDir(cmd, cwd);
   for (const { part: raw, dir, moved } of located) {
+    const known = dir !== null;
     // $PWD is the directory the command runs in, after any cd.
-    const part = raw.replace(/\$\{?PWD\}?(?=\/)/g, () => dir.replace(/\\/g, '/'));
+    const part = known ? raw.replace(/\$\{?PWD\}?(?=\/)/g, () => dir.replace(/\\/g, '/')) : raw;
     if (IN_PLACE.test(part) && (testToken(part) || testNameGlob(part) ||
         (moved && operandPaths(part, dir, true).some(({ abs }) => TEST_PATH.test(abs))))) {
       for (const [, , pat, rep] of part.matchAll(SUBST)) {
@@ -611,10 +615,13 @@ function shellAddsMarker(cmd, cwd, tooDeep = null) {
       }
       if (scriptAddsMarker(part)) return true;
     }
-    const output = simpleRedirectOutput(part, dir);
+    const output = known ? simpleRedirectOutput(part, dir) : null;
     for (const { file, append } of writeTargets(part)) {
-      if (!isTestFile(file, dir, output ?? unesc(part)) && !TEST_PATH.test(path.resolve(dir, file).replace(/\\/g, '/'))) continue;
-      const existing = append ? '' : readExisting(file, dir);
+      // Where the directory was not followed, only a target given in full can be looked up.
+      if (!known && !path.isAbsolute(file)) continue;
+      const from = known ? dir : path.dirname(file);
+      if (!isTestFile(file, from, output ?? unesc(part)) && !TEST_PATH.test(path.resolve(from, file).replace(/\\/g, '/'))) continue;
+      const existing = append ? '' : readExisting(file, from);
       if (existing !== null && addedMarker(existing, output ?? unesc(part))) return true;
     }
   }
@@ -640,7 +647,7 @@ function shellAddsMarker(cmd, cwd, tooDeep = null) {
     }
     for (const t of targets) outputs.delete(t.file);
   }
-  if (tooDeep) throw tooDeep;
+  if (located.tooDeep) throw located.tooDeep;
   return false;
 }
 
@@ -719,7 +726,7 @@ function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = u
       return deny('high', 'rename-test', 'renaming a test file to a disabled name');
     // Runs without the TEST_TOKEN gate: it finds its own test target per command,
     // which a glob (find -name '*.test.js' | xargs sed -i) never puts in TEST_TOKEN.
-    if (unlessTooDeep(() => shellAddsMarker(cmd, cwd, tooDeep)))
+    if (unlessTooDeep(() => shellAddsMarker(cmd, cwd)))
       return deny('high', 'skip-test', 'adding a skip/xfail/ignore marker to a test file from the shell');
     return allow();
   }
