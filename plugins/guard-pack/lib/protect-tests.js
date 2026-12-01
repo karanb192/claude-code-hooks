@@ -438,7 +438,9 @@ function commandsWithDir(cmd, cwd) {
       if (cd) {
         const arg = cd[2].replace(/^(["'])(.*)\1$/, '$2');
         if (cd[1] === 'pushd') stack.push(dir);
-        dir = /[$`~*?]/.test(arg) ? base : path.resolve(dir, arg);
+        // A plain name is appended as it is: resolving the whole path again at every cd is what made a chain slow.
+        const plain = /^[\w-]+$/.test(arg);
+        dir = /[$`~*?]/.test(arg) ? base : plain ? (dir.endsWith(path.sep) ? dir : dir + path.sep) + arg : path.resolve(dir, arg);
         if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('the command changes into a directory deeper than a path can be');
         continue;
       }
@@ -586,14 +588,13 @@ function copiesOntoTest(part) {
   return typeof dest === 'string' && TEST_PATH.test(dest);
 }
 
-function shellAddsMarker(cmd, cwd) {
+function shellAddsMarker(cmd, cwd, tooDeep = null) {
   // sed and perl write \n in a replacement as a newline.
   const unesc = (s) => s.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1');
   const parts = shellCommands(cmd);
-  // Too deep to follow: every check below still runs before that is reported.
-  let tooDeep = null;
+  // Too deep to follow, as found here or by an earlier check: every check below still runs before that is reported.
   let located;
-  try { located = commandsWithDir(cmd, cwd); } catch (e) {
+  try { if (tooDeep) throw tooDeep; located = commandsWithDir(cmd, cwd); } catch (e) {
     if (!(e instanceof TooDeep)) throw e;
     tooDeep = e;
     // Not followed, so each command is read in the starting directory: an edit that names its test file is still found.
@@ -718,7 +719,7 @@ function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = u
       return deny('high', 'rename-test', 'renaming a test file to a disabled name');
     // Runs without the TEST_TOKEN gate: it finds its own test target per command,
     // which a glob (find -name '*.test.js' | xargs sed -i) never puts in TEST_TOKEN.
-    if (unlessTooDeep(() => shellAddsMarker(cmd, cwd)))
+    if (unlessTooDeep(() => shellAddsMarker(cmd, cwd, tooDeep)))
       return deny('high', 'skip-test', 'adding a skip/xfail/ignore marker to a test file from the shell');
     return allow();
   }

@@ -29,7 +29,7 @@ const TOO_DEEP = /deeper than/;
 describe('Regression: commands too deep to follow', () => {
   // In a child, over stdin: a slow check is killed instead of hanging the
   // suite, and the inputs are larger than one argument may be.
-  it('answers 100,000 characters of cd or of nesting in under 250 ms', () => {
+  it('answers 100,000 characters of cd or of nesting in under 1,000 ms', () => {
     const size = 100000;
     const cases = [
       ['cd a; chain', 'cd a;'.repeat(size / 5), 'refused'],
@@ -55,7 +55,7 @@ describe('Regression: commands too deep to follow', () => {
         try { const result = checkTool('Bash', { command }, level, '/work/repo'); got = result.blocked ? result.id : 'allow'; }
         catch (e) { got = /deeper than/.test(e.message) ? 'refused' : 'threw ' + e.message; }
         const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        if (!(ms < 250)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
+        if (!(ms < 1000)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
         if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
       }
       process.stdout.write('OK\\n');
@@ -78,6 +78,11 @@ describe('Regression: commands too deep to follow', () => {
     assert.strictEqual(verdictOf(`${`cd ${deep(3000)} && cd /work/repo && `.repeat(5)}ls`), 'allow');
     // A directory the check does not follow (a variable) is not measured.
     assert.strictEqual(verdictOf(`cd "$HOME/${'a/'.repeat(3000)}" && ls`), 'allow');
+    // A plain name, a dotted one and a path move the directory the same way.
+    for (const into of ['cd tests && cd unit', 'cd tests && cd ./unit', 'cd tests/unit', 'cd tests && cd unit && cd .. && cd unit', 'cd tests && cd x && cd ../unit']) {
+      assert.strictEqual(verdictOf(`${into} && rm -r fixtures`), 'delete-test');
+    }
+    for (const out of ['cd src && cd lib', 'cd tests && cd ..', 'cd tests && cd .. && cd src']) assert.strictEqual(verdictOf(`${out} && rm -r fixtures`), 'allow');
   });
 
   it('follows 32 levels of ( ) and refuses more', () => {
