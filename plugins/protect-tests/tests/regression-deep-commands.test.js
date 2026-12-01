@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+/**
+ * Regression tests for protect-tests.js: commands too deep to follow
+ *
+ * Run: node --test plugins/protect-tests/tests/regression-deep-commands.test.js
+ */
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+
+const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
+const { checkTool } = require(SCRIPT);
+
+const verdictOf = (command, level = undefined) => {
+  const result = checkTool('Bash', { command }, level, '/work/repo');
+  return result.blocked ? result.id : 'allow';
+};
+const nested = (levels, inner) => '('.repeat(levels) + inner + ')'.repeat(levels);
+const TOO_DEEP = /deeper than/;
+
+// Each cd lengthened the directory every later command is resolved against,
+// and each ( ) level read its text again, so a long chain of either took
+// longer than the hook timeout to answer.
+describe('Regression: commands too deep to follow', () => {
+  // In a child, over stdin: a slow check is killed instead of hanging the
+  // suite, and the inputs are larger than one argument may be.
+  it('answers 100,000 characters of cd or of nesting in under 250 ms', () => {
+    const size = 100000;
+    const cases = [
+      ['cd a; chain', 'cd a;'.repeat(size / 5), 'refused'],
+      ['cd a && chain', 'cd a && '.repeat(size / 8) + 'ls', 'refused'],
+      ['pushd chain', 'pushd a; '.repeat(size / 9), 'refused'],
+      ['cd then a command, repeated', 'cd a; rm x; '.repeat(size / 12), 'refused'],
+      ['one cd into a long path', `cd ${'a/'.repeat(size / 2)}; ls`, 'refused'],
+      ['nested groups', nested(size / 2, 'x'), 'refused'],
+      ['nested groups, spaced', '( '.repeat(size / 4) + 'rm x' + ' )'.repeat(size / 4), 'refused'],
+      ['nested groups around a test delete', nested(size / 2, 'rm -rf tests/unit/foo.test.js'), 'delete-test'],
+      ['cd up and down', 'cd a; cd ..; '.repeat(size / 13) + 'ls', 'allow'],
+      ['groups side by side', '(cd a && ls); '.repeat(size / 14), 'allow'],
+      ['cd up and down, then a test delete', 'cd a; cd ..; '.repeat(size / 13) + 'cd tests && rm -r unit', 'delete-test'],
+    ].map(([id, command, verdict]) => ({ id, command, verdict }));
+    const script = `
+      const { checkTool } = require(${JSON.stringify(SCRIPT)});
+      const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+      checkTool('Bash', { command: 'echo warm' });
+      for (const level of ['high', 'strict']) for (const { id, command, verdict } of cases) {
+        process.stdout.write(id + ' at ' + level + '\\n');
+        const start = process.hrtime.bigint();
+        let got;
+        try { const result = checkTool('Bash', { command }, level, '/work/repo'); got = result.blocked ? result.id : 'allow'; }
+        catch (e) { got = /deeper than/.test(e.message) ? 'refused' : 'threw ' + e.message; }
+        const ms = Number(process.hrtime.bigint() - start) / 1e6;
+        if (!(ms < 250)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
+        if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
+      }
+      process.stdout.write('OK\\n');
+    `;
+    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
+    const last = child.stdout.trim().split('\n').slice(-2).join(' / ');
+    if (child.error) assert.fail(`${child.error.code} on: ${last}`);
+    assert.strictEqual(child.status, 0, last + child.stderr);
+  });
+
+  it('follows a directory up to 4,096 characters and refuses a longer one', () => {
+    const deep = (length) => 'a/'.repeat((length - '/work/repo/'.length) / 2);
+    assert.strictEqual(verdictOf(`cd ${deep(4000)} && ls`), 'allow');
+    assert.strictEqual(verdictOf(`cd ${deep(4000)} && rm notes.log`), 'allow');
+    assert.strictEqual(verdictOf(`cd tests/${deep(3900)} && rm -r unit`), 'delete-test');
+    assert.throws(() => verdictOf(`cd ${deep(4200)} && ls`), TOO_DEEP);
+    assert.throws(() => verdictOf(`cd ${deep(4000)} && cd ${'b/'.repeat(100)} && ls`), TOO_DEEP);
+    assert.throws(() => verdictOf(`cd /${'a'.repeat(5000)}; ls`), TOO_DEEP);
+    // A cd that comes back never gets long.
+    assert.strictEqual(verdictOf(`${`cd ${deep(3000)} && cd /work/repo && `.repeat(5)}ls`), 'allow');
+    // A directory the check does not follow (a variable) is not measured.
+    assert.strictEqual(verdictOf(`cd "$HOME/${'a/'.repeat(3000)}" && ls`), 'allow');
+  });
+
+  it('follows 32 levels of ( ) and refuses more', () => {
+    assert.strictEqual(verdictOf(nested(32, 'echo hi')), 'allow');
+    assert.strictEqual(verdictOf(nested(32, 'cd tests && rm -r unit')), 'delete-test');
+    assert.strictEqual(verdictOf(nested(3, 'cd tests && rm -r unit')), 'delete-test');
+    assert.throws(() => verdictOf(nested(33, 'echo hi')), TOO_DEEP);
+    assert.throws(() => verdictOf(`echo start; ${nested(40, 'cd tests && ls')}`), TOO_DEEP);
+    // Groups side by side are not nested.
+    assert.strictEqual(verdictOf('(cd a && ls); '.repeat(200)), 'allow');
+  });
+
+  it('turns a command too deep to follow into a denial, unless HOOK_FAIL_OPEN is set', () => {
+    const run = (command, env = {}) => {
+      const payload = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: '/work/repo' });
+      const child = spawnSync(process.execPath, [SCRIPT], { input: payload, encoding: 'utf8', timeout: 20000, env: { ...process.env, HOME: path.join(__dirname, 'no-such-home'), HOOK_FAIL_OPEN: '', ...env } });
+      return JSON.parse(child.stdout);
+    };
+    for (const command of ['cd a;'.repeat(3000), nested(40, 'echo hi')]) {
+      const denied = run(command).hookSpecificOutput;
+      assert.strictEqual(denied.permissionDecision, 'deny');
+      assert.match(denied.permissionDecisionReason, /\[guard-error\].*deeper than/);
+      assert.deepStrictEqual(run(command, { HOOK_FAIL_OPEN: 'true' }), {});
+    }
+  });
+});
