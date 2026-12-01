@@ -90,6 +90,24 @@ describe('Regression: commands too deep to follow', () => {
     assert.strictEqual(verdictOf('(cd a && ls); '.repeat(200)), 'allow');
   });
 
+  it('still refuses under its own name what it finds without following the command', () => {
+    const SKIP = "'s/it(/it.skip(/' tests/unit/foo.test.js";
+    for (const deep of ['cd a;'.repeat(3000), `${nested(40, 'echo hi')}; `]) {
+      assert.strictEqual(verdictOf(`${deep} mv tests/unit/foo.test.js tests/unit/foo.test.js.bak`), 'rename-test');
+      assert.strictEqual(verdictOf(`${deep} mv tests/unit/foo.test.js /tmp/gone.js`), 'delete-test');
+      assert.strictEqual(verdictOf(`${deep} rm tests/unit/foo.test.js`), 'delete-test');
+      assert.strictEqual(verdictOf(`${deep} sed -i ${SKIP}`), 'skip-test');
+      assert.strictEqual(verdictOf(`${deep} sed 's/it(/it.skip(/' x.js > tests/unit/foo.test.js`), 'skip-test');
+      assert.throws(() => verdictOf(`${deep} ls`), TOO_DEEP);
+    }
+    assert.strictEqual(verdictOf(nested(40, `sed -i ${SKIP}`)), 'skip-test');
+    // Below the level that refuses a rename or a skip, the command is still too deep to allow.
+    assert.strictEqual(verdictOf('mv tests/unit/foo.test.js tests/unit/foo.test.js.bak', 'critical'), 'allow');
+    assert.throws(() => verdictOf(`${'cd a;'.repeat(3000)} mv tests/unit/foo.test.js tests/unit/foo.test.js.bak`, 'critical'), TOO_DEEP);
+    assert.throws(() => verdictOf(`${'cd a;'.repeat(3000)} sed -i ${SKIP}`, 'critical'), TOO_DEEP);
+    assert.strictEqual(verdictOf(`${'cd a;'.repeat(3000)} rm tests/unit/foo.test.js`, 'critical'), 'delete-test');
+  });
+
   it('turns a command too deep to follow into a denial, unless HOOK_FAIL_OPEN is set', () => {
     // A fresh home for the hook's log, and none of the settings it reads from the caller.
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-deep-'));
@@ -105,6 +123,10 @@ describe('Regression: commands too deep to follow', () => {
         assert.strictEqual(denied.permissionDecision, 'deny');
         assert.match(denied.permissionDecisionReason, /\[guard-error\].*deeper than/);
         assert.deepStrictEqual(run(command, { HOOK_FAIL_OPEN: 'true' }), {});
+        // Letting failures through does not let through what another check refuses.
+        const renamed = run(`${command}; mv tests/unit/foo.test.js tests/unit/foo.test.js.bak`, { HOOK_FAIL_OPEN: 'true' }).hookSpecificOutput;
+        assert.strictEqual(renamed.permissionDecision, 'deny');
+        assert.match(renamed.permissionDecisionReason, /\[rename-test\]/);
       }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });

@@ -422,13 +422,14 @@ const CD = /^\s*(cd|pushd)\s+(?:--\s+)?("[^"]*"|'[^']*'|[^\s;&|()]+)\s*$/;
 // level reads its text again, so following more costs that much each time.
 const MAX_DIR_LENGTH = 4096;
 const MAX_GROUP_DEPTH = 32;
+class TooDeep extends Error {}
 const POPD = /^\s*popd\s*$/;
 
 function commandsWithDir(cmd, cwd) {
   const out = [];
   const base = path.resolve(cwd || process.cwd());
   const walk = (text, dir, stack, depth = 0) => {
-    if (depth > MAX_GROUP_DEPTH) throw new Error('the command nests groups deeper than a script does');
+    if (depth > MAX_GROUP_DEPTH) throw new TooDeep('the command nests groups deeper than a script does');
     for (const part of shellCommands(text)) {
       const group = part.match(/^\s*\(([\s\S]*)\)\s*$/);
       if (group) { walk(group[1], dir, [...stack], depth + 1); continue; }
@@ -438,7 +439,7 @@ function commandsWithDir(cmd, cwd) {
         const arg = cd[2].replace(/^(["'])(.*)\1$/, '$2');
         if (cd[1] === 'pushd') stack.push(dir);
         dir = /[$`~*?]/.test(arg) ? base : path.resolve(dir, arg);
-        if (dir.length > MAX_DIR_LENGTH) throw new Error('the command changes into a directory deeper than a path can be');
+        if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('the command changes into a directory deeper than a path can be');
         continue;
       }
       out.push({ part, dir, moved: dir !== base });
@@ -589,7 +590,17 @@ function shellAddsMarker(cmd, cwd) {
   // sed and perl write \n in a replacement as a newline.
   const unesc = (s) => s.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1');
   const parts = shellCommands(cmd);
-  for (const { part: raw, dir, moved } of commandsWithDir(cmd, cwd)) {
+  // Too deep to follow: every check below still runs before that is reported.
+  let tooDeep = null;
+  let located;
+  try { located = commandsWithDir(cmd, cwd); } catch (e) {
+    if (!(e instanceof TooDeep)) throw e;
+    tooDeep = e;
+    // Not followed, so each command is read in the starting directory: an edit that names its test file is still found.
+    const base = path.resolve(cwd || process.cwd());
+    located = parts.map(part => ({ part, dir: base, moved: false }));
+  }
+  for (const { part: raw, dir, moved } of located) {
     // $PWD is the directory the command runs in, after any cd.
     const part = raw.replace(/\$\{?PWD\}?(?=\/)/g, () => dir.replace(/\\/g, '/'));
     if (IN_PLACE.test(part) && (testToken(part) || testNameGlob(part) ||
@@ -628,6 +639,7 @@ function shellAddsMarker(cmd, cwd) {
     }
     for (const t of targets) outputs.delete(t.file);
   }
+  if (tooDeep) throw tooDeep;
   return false;
 }
 
@@ -684,13 +696,19 @@ function editAddsMarker(edits, filePath, cwd) {
 // resolves relative paths; it defaults to the process's working directory.
 function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const threshold = LEVELS[safetyLevel] || 2;
-  const allow = () => ({ blocked: false });
+  // A shell command too deep to follow is refused unless another check
+  // refuses it under its own name first, so no allow is given once this is set.
+  let tooDeep = null;
+  const unlessTooDeep = (check) => {
+    try { return check(); } catch (e) { if (!(e instanceof TooDeep)) throw e; tooDeep = e; return false; }
+  };
+  const allow = () => { if (tooDeep) throw tooDeep; return { blocked: false }; };
   const deny = (level, id, reason) =>
     LEVELS[level] <= threshold ? { blocked: true, id, level, reason } : allow();
 
   if (toolName === 'Bash') {
     const cmd = toolInput.command || '';
-    if (dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+    if (dropsTestSuite(cmd) || unlessTooDeep(() => deletesInTestDir(cmd, cwd))) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     const moved = moveVerdict(cmd, cwd);
     if (moved === 'delete-test') return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     // At the critical level a rename is allowed, but the delete checks below must still run.
@@ -700,7 +718,7 @@ function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = u
       return deny('high', 'rename-test', 'renaming a test file to a disabled name');
     // Runs without the TEST_TOKEN gate: it finds its own test target per command,
     // which a glob (find -name '*.test.js' | xargs sed -i) never puts in TEST_TOKEN.
-    if (shellAddsMarker(cmd, cwd))
+    if (unlessTooDeep(() => shellAddsMarker(cmd, cwd)))
       return deny('high', 'skip-test', 'adding a skip/xfail/ignore marker to a test file from the shell');
     return allow();
   }
