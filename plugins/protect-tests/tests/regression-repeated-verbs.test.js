@@ -13,12 +13,13 @@ const path = require('node:path');
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
 
-function verdictOf(command, safetyLevel = undefined) {
+// The level is named, so an exported HOOK_SAFETY_LEVEL does not change what these expect.
+function verdictOf(command, safetyLevel = 'high') {
   const result = checkTool('Bash', { command }, safetyLevel);
   return result.blocked ? result.id : 'allow';
 }
 
-const DELETES = ['rm ', 'git rm ', 'unlink '];
+const DELETES = ['rm ', 'git rm ', 'unlink ', 'shred ', 'trash '];
 const EDITORS = ['sed ', 'perl ', 'ruby '];
 const VERBS = [...DELETES, 'find ', ...EDITORS, 'awk ', 'gawk '];
 const repeated = (verb, length) => verb.repeat(Math.ceil(length / verb.length));
