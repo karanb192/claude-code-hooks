@@ -57,6 +57,9 @@ describe('Regression: a command that writes to many files', () => {
     fs.writeFileSync(path.join(cwd, 'tests/test_math.py'), 'def test_adds():\n    pass\n');
     fs.writeFileSync(path.join(cwd, 'src/checks.py'), 'def test_inline():\n    pass\n');
     fs.writeFileSync(path.join(cwd, 'notes.txt'), 'notes\n');
+    fs.writeFileSync(path.join(cwd, 'tests/skipped.test.js'), "it.skip('later', () => {});\n");
+    fs.writeFileSync(path.join(cwd, 'src/Plain.java'), 'class Plain {}\n');
+    fs.writeFileSync(path.join(cwd, 'src/Plain.cs'), 'class Plain {}\n');
   });
   after(() => fs.rmSync(cwd, { recursive: true, force: true }));
 
@@ -88,7 +91,7 @@ describe('Regression: a command that writes to many files', () => {
       process.stdout.write('OK\\n');
     `;
     const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify({ cwd, cases }), timeout: 60000, encoding: 'utf8' });
-    const last = child.stdout.trim().split('\n').slice(-2).join(' / ');
+    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
     if (child.error) assert.fail(`${child.error.code} on: ${last}`);
     assert.strictEqual(child.status, 0, last + child.stderr);
   });
@@ -108,6 +111,23 @@ describe('Regression: a command that writes to many files', () => {
     // Appending and overwriting the same file are two questions: an append is judged without the file's text.
     assert.strictEqual(verdictOf(`echo ${SKIP_JS} >> tests/a.test.js > /dev/null`), 'skip-test');
     assert.strictEqual(verdictOf("echo \"it('adds', () => {});\" > tests/a.test.js >> tests/a.test.js"), 'allow');
+    // One skip over a file that has one adds none; the same skip appended adds one. Only the mode differs.
+    assert.strictEqual(verdictOf(`echo ${SKIP_JS} > tests/skipped.test.js`), 'allow');
+    assert.strictEqual(verdictOf(`echo ${SKIP_JS} > tests/skipped.test.js >> tests/skipped.test.js`), 'skip-test');
+    assert.strictEqual(verdictOf(`echo ${SKIP_JS} >> tests/skipped.test.js > tests/skipped.test.js`), 'skip-test');
+  });
+
+  it('asks each language its own question about the same text', () => {
+    // The text defines a Java test and no C# one, so only the .java target becomes a test file.
+    const java = 'echo "@Test @Disabled void adds() {}"';
+    assert.strictEqual(verdictOf(`${java} | tee src/Plain.cs`), 'allow');
+    assert.strictEqual(verdictOf(`${java} | tee src/Plain.java`), 'skip-test');
+    assert.strictEqual(verdictOf(`${java} | tee src/Plain.cs src/Plain.java`), 'skip-test');
+    assert.strictEqual(verdictOf(`${java} | tee src/Plain.java src/Plain.cs`), 'skip-test');
+    const csharp = 'echo "[Fact] [Ignore] public void Adds() {}"';
+    assert.strictEqual(verdictOf(`${csharp} | tee src/Plain.java`), 'allow');
+    assert.strictEqual(verdictOf(`${csharp} | tee src/Plain.java src/Plain.cs`), 'skip-test');
+    assert.strictEqual(verdictOf(`${csharp} | tee src/Plain.cs src/Plain.java`), 'skip-test');
   });
 
   it('does not carry an answer from one command to the next', () => {
