@@ -8,12 +8,15 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
 
-const verdictOf = (command, level = undefined) => {
+// The level is named, so an exported HOOK_SAFETY_LEVEL does not change what these expect.
+const verdictOf = (command, level = 'high') => {
   const result = checkTool('Bash', { command }, level, '/work/repo');
   return result.blocked ? result.id : 'allow';
 };
@@ -88,16 +91,23 @@ describe('Regression: commands too deep to follow', () => {
   });
 
   it('turns a command too deep to follow into a denial, unless HOOK_FAIL_OPEN is set', () => {
+    // A fresh home for the hook's log, and none of the settings it reads from the caller.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-deep-'));
+    const { HOOK_SAFETY_LEVEL, HOOK_FAIL_OPEN, ...inherited } = process.env;
     const run = (command, env = {}) => {
       const payload = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: '/work/repo' });
-      const child = spawnSync(process.execPath, [SCRIPT], { input: payload, encoding: 'utf8', timeout: 20000, env: { ...process.env, HOME: path.join(__dirname, 'no-such-home'), HOOK_FAIL_OPEN: '', ...env } });
+      const child = spawnSync(process.execPath, [SCRIPT], { input: payload, encoding: 'utf8', timeout: 20000, env: { ...inherited, HOME: home, USERPROFILE: home, ...env } });
       return JSON.parse(child.stdout);
     };
-    for (const command of ['cd a;'.repeat(3000), nested(40, 'echo hi')]) {
-      const denied = run(command).hookSpecificOutput;
-      assert.strictEqual(denied.permissionDecision, 'deny');
-      assert.match(denied.permissionDecisionReason, /\[guard-error\].*deeper than/);
-      assert.deepStrictEqual(run(command, { HOOK_FAIL_OPEN: 'true' }), {});
+    try {
+      for (const command of ['cd a;'.repeat(3000), nested(40, 'echo hi')]) {
+        const denied = run(command).hookSpecificOutput;
+        assert.strictEqual(denied.permissionDecision, 'deny');
+        assert.match(denied.permissionDecisionReason, /\[guard-error\].*deeper than/);
+        assert.deepStrictEqual(run(command, { HOOK_FAIL_OPEN: 'true' }), {});
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
     }
   });
 });
