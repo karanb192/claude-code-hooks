@@ -113,10 +113,14 @@ const DISABLED_DEST = /(\.bak|\.old|\.orig|\.disabled|\.skip|\.ignore|\.tmp|~)([
 // command; a pipe stays inside it, so find ... | xargs rm is one command.
 const TEST_DIR_ARG = '(?:^|[\\s\'"/{,*?])(?:tests?|__tests__|specs?)(?=[\\s\'"/)*?},]|$)';
 const DEL_CMD = '(?:(?:env|sudo|command|nice|nohup)\\s+(?:-\\S+\\s+)*)?(?:["\']?(?:[^\\s"\'|;&]*\\/)?(?:rm|unlink|shred|trash)["\']?(?![\\w.-])|\\bgit\\s+rm\\b)';
-const BARE_DIR_DELETE = new RegExp('(?:\\b(?:rm|unlink|shred|trash)\\b|\\bgit\\s+rm\\b)[^|]*' + TEST_DIR_ARG, 'i');
+// The scan after a verb stops where the same verb starts again: that start
+// reads the rest, so a command that repeats the verb is read once, not once
+// per repeat. FIND_DELETE and IN_PLACE below do the same.
+const DELETE_WORD = '(?:\\b(?:rm|unlink|shred|trash)\\b|\\bgit\\s+rm\\b)';
+const BARE_DIR_DELETE = new RegExp(DELETE_WORD + '(?:(?!' + DELETE_WORD + ')[^|])*?' + TEST_DIR_ARG, 'i');
 const TEST_NAME_GLOB = new RegExp(TEST_DIR_ARG + '|test_|_test\\.|\\.(?:test|spec)\\.|_spec\\.rb', 'i');
 const testNameGlob = (seg) => TEST_NAME_GLOB.test(seg) || CLASS_TEST_TOKEN.test(seg);
-const FIND_DELETE = new RegExp('\\bfind\\b.*(?:\\s-delete\\b|\\s-exec(?:dir)?\\s+' + DEL_CMD + ')');
+const FIND_DELETE = new RegExp('\\bfind\\b(?:(?!\\bfind\\b).)*?(?:\\s-delete\\b|\\s-exec(?:dir)?\\s+' + DEL_CMD + ')');
 // xargs flags that take a value (-n 1, -I {}, -P 4) consume the next word.
 const XARGS_DELETE = new RegExp('\\|\\s*xargs\\b(?:\\s+(?:-[0prtxo]+|-[adEIJLnPRSsil]\\s*[^\\s|;&]+|--[\\w-]+(?:=\\S+)?))*\\s+' + DEL_CMD);
 // The destination is mv's last operand; a temp path earlier is a source.
@@ -256,7 +260,7 @@ function readExisting(filePath, cwd) {
 
 // sed -i / perl -pi / ruby -pi edit files in place; their s/// replacement is
 // what lands in the file, so only the replacement side is compared.
-const IN_PLACE = /\b(sed\b[^|;&]*\s(-[a-zA-Z]*i|--in-place)|(perl|ruby)\b[^|;&]*\s-[a-zA-Z0-9]*i|g?awk\b[^|;&]*\s-i\s*inplace\b)/;
+const IN_PLACE = /\b(sed\b(?:(?!\bsed\b)[^|;&])*?\s(-[a-zA-Z]*i|--in-place)|(perl|ruby)\b(?:(?!\b(?:perl|ruby)\b)[^|;&])*?\s-[a-zA-Z0-9]*i|g?awk\b(?:(?!\bg?awk\b)[^|;&])*?\s-i\s*inplace\b)/;
 // A stream editor whose output can be redirected or moved over a test file.
 const STREAM_EDITOR = /(?:^|[\s;&|(])(?:sed|gsed|perl|ruby|g?awk)\s/;
 // [^\\] keeps the two alternatives disjoint: when both took a backslash, a run
