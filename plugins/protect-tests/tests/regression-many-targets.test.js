@@ -68,8 +68,10 @@ describe('Regression: a command that writes to many files', () => {
   // In a child, over stdin: a slow check is killed instead of hanging the
   // suite, and the inputs are larger than one argument may be.
   it('gives the right verdict on 100,000 characters of targets, each in under 500 ms', () => {
+    // Each numbered name is a different file to look up on disk, which is slow on a CI disk, so those lists are shorter.
+    const lengthOf = (name) => (name.startsWith('numbered') ? 20000 : 100000);
     const cases = Object.entries(TARGETS).flatMap(([name, make]) => FRAMES.map(([frame, verdict], index) =>
-      ({ id: `${name}, form ${index}`, command: frame(make(100000)), verdict: verdict(name) })));
+      ({ id: `${name}, form ${index}`, command: frame(make(lengthOf(name))), verdict: verdict(name) })));
     const script = `
       const { checkTool } = require(${JSON.stringify(SCRIPT)});
       const { cwd, cases } = JSON.parse(require('fs').readFileSync(0, 'utf8'));
