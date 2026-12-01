@@ -207,7 +207,10 @@ const SKIP_MARKERS = [
   /\.\s*skipTest\s*\(|\braise\s+(?:unittest\.)?SkipTest\b/,
   /@Disabled\w*/,                                          // JUnit 5, including @DisabledIf...
   /@Ignore\b/,                                             // JUnit 4
-  /@Test\s*\([^)]*\benabled\s*=\s*false\b/,              // TestNG
+  // TestNG. This and the xUnit marker stop their scan where the next
+  // annotation opens, then take the rest of the bracket, so text that opens
+  // many annotations is read once and still counts one per bracket.
+  /@Test\s*\((?:(?!@Test\s*\()[^)])*?\benabled\s*=\s*false\b[^)]*/,
   /\b(?:it|test|describe|context|suite|specify)(?:\s*\.\s*(?:concurrent|sequential|each|only|fails|failing))*\s*\.\s*(?:skip|skipIf|todo)\b/, // jest / mocha / vitest
   /\bthis\s*\.\s*skip\s*\(/,                              // mocha, inside a test
   /\bx(?:it|describe|test|context|specify)\b\s*[('"`]/,     // xit( / RSpec xit 'name'
@@ -215,7 +218,7 @@ const SKIP_MARKERS = [
   /\b[tb]\s*\.\s*Skip(?:f|Now)?\s*\(/,                      // Go
   /#\[\s*ignore\b/,                                          // Rust, bare or with a reason
   /[[,]\s*Ignore\s*[\](]/,                                  // NUnit / MSTest, bare or with a reason
-  /\[\s*(?:Fact|Theory)\s*\([^)\]]*\bSkip\s*=/,              // xUnit
+  /\[\s*(?:Fact|Theory)\s*\((?:(?!\[\s*(?:Fact|Theory)\s*\()[^)\]])*?\bSkip\s*=[^)\]]*/, // xUnit
 ];
 
 function log(data) {
