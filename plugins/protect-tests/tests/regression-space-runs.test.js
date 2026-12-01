@@ -13,14 +13,16 @@ const path = require('node:path');
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
 
-function verdictOf(command, safetyLevel = undefined) {
+// The level is named, so an exported HOOK_SAFETY_LEVEL does not change what these expect.
+function verdictOf(command, safetyLevel = 'high') {
   const result = checkTool('Bash', { command }, safetyLevel);
   return result.blocked ? result.id : 'allow';
 }
 
 const RUNS = { spaces: ' ', tabs: '\t', newlines: '\n', 'spaces and tabs': ' \t', 'CRLF lines': '\r\n' };
 const runOf = (piece, length) => piece.repeat(Math.ceil(length / piece.length));
-// [command, verdict]: the verdict is the same for every kind of run.
+const verdictFor = (verdict, name) => (typeof verdict === 'function' ? verdict(name) : verdict);
+// [command, verdict]: the same for every kind of run unless it is a function of the run's name.
 const FRAMES = [
   [(run) => `${run}mv tests/unit/foo.test.js tests/unit/foo.test.js.bak`, 'rename-test'],
   [(run) => `mv tests/unit/foo.test.js tests/unit/foo.test.js.bak${run}`, 'rename-test'],
@@ -35,6 +37,10 @@ const FRAMES = [
   [(run) => `echo a${run}b`, 'allow'],
   [(run) => `mv notes.txt${run}notes.bak`, 'allow'],
   [(run) => `mv a.test.js b.test.js${run}# renamed, still a test`, 'allow'],
+  // cp reads its operands with the same pattern as mv.
+  // A carriage return before the line end belongs to cp's last operand, which is then not the test file.
+  [(run) => `sed 's/it(/it.skip(/' tests/unit/foo.test.js > /tmp/out.js; cp /tmp/out.js tests/unit/foo.test.js${run}2>/dev/null`, (name) => (name === 'CRLF lines' ? 'allow' : 'skip-test')],
+  [(run) => `sed 's/it(/it.skip(/' tests/unit/foo.test.js > /tmp/out.js; cp /tmp/out.js notes.txt${run}# not a test`, 'allow'],
 ];
 
 // The patterns that read a move started again at every space or newline of a
@@ -44,7 +50,7 @@ describe('Regression: long runs of spaces and newlines', () => {
   // suite, and the inputs are larger than one argument may be.
   it('gives the right verdict around a 50,000-character run, each in under 500 ms', () => {
     const cases = Object.entries(RUNS).flatMap(([name, piece]) =>
-      FRAMES.map(([frame, verdict], index) => ({ id: `${name}, form ${index}`, command: frame(runOf(piece, 50000)), verdict })));
+      FRAMES.map(([frame, verdict], index) => ({ id: `${name}, form ${index}`, command: frame(runOf(piece, 50000)), verdict: verdictFor(verdict, name) })));
     const script = `
       const { checkTool } = require(${JSON.stringify(SCRIPT)});
       const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -70,7 +76,7 @@ describe('Regression: long runs of spaces and newlines', () => {
     for (const [name, piece] of Object.entries(RUNS)) for (const length of [1, 2, 3, 40]) for (const [frame, verdict] of FRAMES) {
       const command = frame(runOf(piece, length * piece.length));
       // One space or tab between words is the plain command; a single newline splits it.
-      assert.strictEqual(verdictOf(command), verdict, `${name} x${length}: ${JSON.stringify(command)}`);
+      assert.strictEqual(verdictOf(command), verdictFor(verdict, name), `${name} x${length}: ${JSON.stringify(command)}`);
     }
   });
 
@@ -80,6 +86,11 @@ describe('Regression: long runs of spaces and newlines', () => {
     assert.strictEqual(verdictOf('mv tests/unit/foo.test.js kept.test.js   | tee /tmp/log'), 'allow');
     assert.strictEqual(verdictOf('mv tests/unit/foo.test.js kept.test.js \t >/tmp/log'), 'allow');
     assert.strictEqual(verdictOf('mv tests/unit/foo.test.js /tmp/log#1'), 'delete-test');
+    const edited = "sed 's/it(/it.skip(/' tests/unit/foo.test.js > /tmp/out.js";
+    assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js tests/unit/foo.test.js  2>/dev/null`), 'skip-test');
+    assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js tests/unit/foo.test.js \t | cat`), 'skip-test');
+    assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js tests/unit/foo.test.js   # put back`), 'skip-test');
+    assert.strictEqual(verdictOf(`${edited}; cp /tmp/out.js notes.txt  2>/dev/null`), 'allow');
   });
 
   it('still reads a move on its own line, after blank lines or a wrapper', () => {
