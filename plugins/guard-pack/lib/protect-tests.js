@@ -126,8 +126,9 @@ const XARGS_DELETE = new RegExp('\\|\\s*xargs\\b(?:\\s+(?:-[0prtxo]+|-[adEIJLnPR
 // The destination is mv's last operand; a temp path earlier is a source.
 const DISCARD_DEST = /\s["']?(?:\/tmp|\/var\/tmp|\/private\/tmp|\/(?:private\/)?var\/folders|\/dev\/null|\$\{?TMPDIR(?::-[^}\s]*)?\}?|(?:~|\$\{?HOME\}?)\/\.Trash)(?:\/[^\s"']*)?["']?\s*$/;
 
-// mv's operands end where a comment, redirect or pipe begins.
-const MV_TAIL = /\s+(?:#|\d*[<>]|\|)[\s\S]*$/;
+// mv's operands end where a comment, redirect or pipe begins. The lookbehind
+// starts the match at the head of a run of spaces only, so a long run is read once.
+const MV_TAIL = /(?<!\s)\s+(?:#|\d*[<>]|\|)[\s\S]*$/;
 
 function dropsTestSuite(cmd) {
   return cmd.replace(/\\\r?\n/g, '').split(/[;&\n]+|\|\|/).some(seg =>
@@ -140,8 +141,9 @@ function dropsTestSuite(cmd) {
 // such as a.test.js{,.bak} expands, and the call ends at ; | & ) or a
 // newline whatever follows the name. Only a command in command position
 // counts (after a separator, a group opener or a wrapper), so a mention
-// such as `echo mv a b` is text.
-const MOVE = /(?:^|[;&|(\n{])\s*(?:(?:sudo|doas|env|command|nohup|nice|time|exec)\s+(?:-\S+\s+)*)*(git\s+mv|mv)\s+([^;&|\n)]*)/g;
+// such as `echo mv a b` is text. A newline opens a command only as the last
+// one of its run, so a long run of them is read once.
+const MOVE = /(?:(?:^|[;&|({])\s*|\n[^\S\n]*)(?:(?:sudo|doas|env|command|nohup|nice|time|exec)\s+(?:-\S+\s+)*)*(git\s+mv|mv)\s+([^;&|\n)]*)/g;
 const TEST_NAME = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.\w+|[^/]+\.(?:test|spec)\.\w+|[^/]+_spec\.rb)$|(?:^|\/)(?:[^/]*Tests?|Test[^/]*)\.(?:java|kt|cs)$/;
 const TEST_DIR_NAME = /(?:^|\/)(?:tests?|__tests__|specs?)$/i;
 const DISABLED_NAME = /(?:\.(?:bak|backup|old|orig|disabled|off|skip|skipped|ignore|ignored|tmp)|~)$/i;
