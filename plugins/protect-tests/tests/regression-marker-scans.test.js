@@ -108,7 +108,7 @@ describe('Regression: text that opens many annotations', () => {
     fs.writeFileSync(path.join(cwd, 'src/BarTests.cs'), 'public class BarTests {\n  [Fact(Skip = "later")]\n  public void A() {}\n  [Fact]\n  public void B() {}\n}\n');
     assert.strictEqual(verdictOf(['Edit', { file_path: 'src/BarTest.java', old_string: '  @Test\n', new_string: '  @Test(enabled = false)\n' }], 'high'), 'skip-test');
     assert.strictEqual(verdictOf(['Edit', { file_path: 'src/BarTests.cs', old_string: '  [Fact]\n', new_string: '  [Fact(Skip = "too")]\n' }], 'high'), 'skip-test');
-    // Moving the one disabled test, or adding to its brackets, adds none.
+    // Adding to the brackets of the one disabled test adds none.
     assert.strictEqual(verdictOf(['Edit', { file_path: 'src/BarTest.java', old_string: '@Test(enabled = false)', new_string: '@Test(groups = "slow", enabled = false)' }], 'high'), 'allow');
     assert.strictEqual(verdictOf(['Edit', { file_path: 'src/BarTests.cs', old_string: '[Fact(Skip = "later")]', new_string: '[Fact(DisplayName = "a", Skip = "later")]' }], 'high'), 'allow');
   });
