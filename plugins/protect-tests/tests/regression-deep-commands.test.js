@@ -116,9 +116,9 @@ describe('Regression: commands too deep to follow', () => {
     // A fresh home for the hook's log, and none of the settings it reads from the caller.
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-deep-'));
     const { HOOK_SAFETY_LEVEL, HOOK_FAIL_OPEN, ...inherited } = process.env;
-    const run = (command, env = {}) => {
+    const run = (command, env = {}, script = SCRIPT) => {
       const payload = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: '/work/repo' });
-      const child = spawnSync(process.execPath, [SCRIPT], { input: payload, encoding: 'utf8', timeout: 20000, env: { ...inherited, HOME: home, USERPROFILE: home, ...env } });
+      const child = spawnSync(process.execPath, [script], { input: payload, encoding: 'utf8', timeout: 20000, env: { ...inherited, HOME: home, USERPROFILE: home, ...env } });
       if (child.error) assert.fail(`the hook did not run: ${child.error.code}`);
       assert.strictEqual(child.status, 0, child.stderr);
       return JSON.parse(child.stdout);
@@ -130,9 +130,14 @@ describe('Regression: commands too deep to follow', () => {
           const denied = run(command, env).hookSpecificOutput;
           assert.strictEqual(denied.permissionDecision, 'deny');
           assert.match(denied.permissionDecisionReason, /\[too-deep\]/);
+          assert.match(denied.permissionDecisionReason, /Simplify the command/);
         }
       }
       assert.deepStrictEqual(run('cd a && ls'), {});
+      const pack = path.join(__dirname, '..', '..', 'guard-pack', 'guard-pack.js');
+      const bundled = run(nested(40, 'echo hi'), {}, pack).hookSpecificOutput;
+      assert.strictEqual(bundled.permissionDecision, 'deny');
+      assert.match(bundled.permissionDecisionReason, /\[too-deep\].*Simplify the command/);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

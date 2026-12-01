@@ -75,7 +75,7 @@ const GUARDS = [
       if (!r.blocked) return null;
       return {
         id: r.id, level: r.level, ask: false,
-        reason: `[${r.id}] ${r.reason}. Fix the code, don't disable the test: or run this manually if the removal is intentional.`,
+        reason: mod.formatDenyReason(r),
       };
     },
   },
