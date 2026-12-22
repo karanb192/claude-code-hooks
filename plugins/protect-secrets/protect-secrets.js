@@ -252,7 +252,11 @@ const BASH_PATTERNS = [
   { level: 'critical', id: 'cat-aws-creds',      regex: /\b(cat|less|head|tail|more)\s+[^|;]*\.aws\/credentials/i,         reason: 'Reading AWS credentials' },
 
   // HIGH - Environment exposure
-  { level: 'high', id: 'env-dump',               regex: /\bprintenv\b|(?:^|[;&|(]\s*)(?:env|set|export|declare\s+-x)\s*(?:$|[;&|)])/, reason: 'Environment dump may expose secrets' },
+  // Matched as a command, not as text anywhere in the line: quoted arguments and
+  // command operands (grep -E 'a|export|b', grep printenv notes.md) are not dumps.
+  // The anchored regex is a direct-command fast path; dumpsEnvironment parses the
+  // rest (chains, substitutions, wrappers, code frames).
+  { level: 'high', id: 'env-dump',               regex: /^\s*(?:printenv|env|set|export|declare\s+-x)\s*(?:$|[;&|)])/, reason: 'Environment dump may expose secrets' },
   // The keyword anywhere in a letters-only name, or a whole-segment SECRET_VAR (S3_SECRET_KEY, DB_PASS, GH_PAT).
   { level: 'high', id: 'echo-secret-var',        regex: new RegExp('\\becho\\b[^;|&]*(?:\\$\\{?[A-Za-z_]*(?:SECRET|KEY|TOKEN|PASSWORD|PASSW|CREDENTIAL|API_KEY|AUTH|PRIVATE)[A-Za-z_]*\\}?|' + SECRET_VAR + ')', 'i'), spaced: true, reason: 'Echoing secret variable' },
   { level: 'high', id: 'printf-secret-var',      regex: new RegExp('\\bprintf\\b[^;|&]*(?:\\$\\{?[A-Za-z_]*(?:SECRET|KEY|TOKEN|PASSWORD|PASSW|CREDENTIAL|API_KEY|AUTH|PRIVATE)[A-Za-z_]*\\}?|' + SECRET_VAR + ')', 'i'), spaced: true, reason: 'Printing secret variable' },
@@ -1834,8 +1838,11 @@ function commandDumpsEnvironment(cmd) {
       const takesValue = DUMP_WRAPPERS[wrapper];
       for (k++; k < words.length && /^-./.test(words[k].value); k++) {
         if (words[k].value === '--') { k++; break; }
-        // command -v and -V look the name up without running it.
-        if (wrapper === 'command' && /^-[A-Za-z]*[vV]/.test(words[k].value)) return false;
+        // command -v and -V look the name up without running it. printenv stays
+        // refused by name even when looked up, preserving the existing rule.
+        if (wrapper === 'command' && /^-[A-Za-z]*[vV]/.test(words[k].value)) {
+          return words.slice(k + 1).some(o => !o.dynamic && base(o.value) === 'printenv');
+        }
         if (takesValue && takesValue.test(words[k].value)) k++;
       }
       if (wrapper === 'timeout') k++;
@@ -1844,12 +1851,17 @@ function commandDumpsEnvironment(cmd) {
     if (!w || w.dynamic) return false;
     const name = base(w.value);
     const ops = words.slice(k + 1).map(o => o.value);
+    if (name === 'printenv') return true;
     if (name === 'env') {
       let j = 0;
       for (; j < ops.length && /^-/.test(ops[j]); j++) {
         if (/^(?:-S|--split-string)/.test(ops[j])) return false;
         // An emptied environment, help or version text prints none of the caller's variables.
-        if (/^(?:-[0v]*i[0iv]*|-|--ignore-environment|--help|--version)$/.test(ops[j])) return false;
+        // An explicit printenv after -i is still refused by name, as the old raw-text rule did.
+        if (/^(?:-[0v]*i[0iv]*|-|--ignore-environment)$/.test(ops[j])) {
+          return ops.slice(j + 1).some(o => /(?:^|\/)printenv$/.test(o));
+        }
+        if (/^(?:--help|--version)$/.test(ops[j])) return false;
         if (ENV_VALUE_OPT.test(ops[j])) j++;
       }
       while (j < ops.length && /^[A-Za-z_]\w*=/.test(ops[j])) j++;
