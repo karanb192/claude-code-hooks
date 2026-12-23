@@ -272,6 +272,11 @@ function tierOf(u) {
   return null;
 }
 
+/** The cache-write rate of a price at a lifetime, or null with no price. */
+function writeRateOf(pr, ttl) {
+  return pr ? (ttl === '5m' ? pr.write5m : pr.write1h) : null;
+}
+
 /** Cache state now, from the newest usage block. */
 function stateFrom(u, nowMs) {
   if (!u) return null;
@@ -283,17 +288,18 @@ function stateFrom(u, nowMs) {
     // the guard has nothing to say.
     const c = u.compacted;
     const pr = priceFor(u.model, c.postTokens);
+    const writeRate = writeRateOf(pr, ttl);
     return {
       compacted: c, ttl, ageSec: Math.max(0, (nowMs - c.ts) / 1000), leftSec: 0, lapsedSec: 0, lapsed: false,
       ctx: c.postTokens, model: u.model, family: pr ? pr.family : null,
-      rewriteUsd: pr && c.postTokens ? c.postTokens * pr.write1h / 1e6 : null,
-      warmUsd: null, writeRate: pr ? pr.write1h : null,
+      rewriteUsd: writeRate != null && c.postTokens ? c.postTokens * writeRate / 1e6 : null,
+      warmUsd: null, writeRate,
     };
   }
   const ageSec = Math.max(0, (nowMs - u.ts) / 1000);
   const leftSec = TTL_SEC[ttl] - ageSec;
   const pr = priceFor(u.model, u.ctx);
-  const writeRate = pr ? (ttl === '5m' ? pr.write5m : pr.write1h) : null;
+  const writeRate = writeRateOf(pr, ttl);
   return {
     ttl, ageSec, leftSec, lapsedSec: Math.max(0, -leftSec), lapsed: leftSec <= 0, ctx: u.ctx, model: u.model, family: pr ? pr.family : null,
     rewriteUsd: writeRate == null ? null : u.ctx * writeRate / 1e6,
@@ -321,7 +327,7 @@ function statusLine(payload, nowMs) {
     const ttl = pc.ttl || '1h';
     const tokens = Number(pc.recache_tokens_if_cold) || 0;
     const pr = priceFor(modelId, tokens);
-    const rate = pr ? (ttl === '5m' ? pr.write5m : pr.write1h) : null;
+    const rate = writeRateOf(pr, ttl);
     const cold = rate == null ? null : tokens * rate / 1e6;
     const leftSec = Number(pc.expires_at) - nowMs / 1000;
     const warm = pc.warm !== false && leftSec > 0;
@@ -333,7 +339,7 @@ function statusLine(payload, nowMs) {
   const u = readLastUsage(payload && payload.transcript_path);
   const st = stateFrom(u, nowMs);
   if (!st) return 'cache ?';
-  if (st.compacted) return `cache reset by ${compactName(st.compacted)}` + (st.ctx ? ` · ${fmtTok(st.ctx)} carried · next msg writes ≥ ${fmtUsd(st.rewriteUsd)}` : ' · next msg writes the summary fresh');
+  if (st.compacted) return `cache reset by ${compactName(st.compacted)}` + (st.ctx ? ` · ${fmtTok(st.ctx)} carried · next msg writes ${st.rewriteUsd == null ? 'them fresh, price n/a' : `≥ ${fmtUsd(st.rewriteUsd)}`}` : ' · next msg writes the summary fresh');
   if (!st.lapsed) return `cache ${fmtDur(st.leftSec)} left · ${fmtTok(st.ctx)} · cold costs ${fmtUsd(st.rewriteUsd)}`;
   return `cache LAPSED ${fmtDur(st.lapsedSec)} ago · next msg re-writes ${fmtTok(st.ctx)} = ${fmtUsd(st.rewriteUsd)}`;
 }

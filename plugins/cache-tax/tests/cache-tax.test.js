@@ -672,6 +672,33 @@ describe('compaction', () => {
     assert.match(card, /cold cost   at least \$0\.34/);
     assert.doesNotMatch(card, /COLD, lapsed/);
   });
+  it('prices the carried tokens at the five-minute rate on a five-minute cache', () => {
+    const now = Date.now();
+    for (const [trigger, name] of [['manual', '/compact'], ['auto', 'auto-compact']]) {
+      const p = writeTranscript(tmp, [{ ts: now - 180000, model: 'claude-opus-5-6', write: 2000, read: 97998, tier: '5m' }, compactLine({ ts: now - 60000, post: 100000, trigger })]);
+      assert.strictEqual(statusLine({ transcript_path: p }, now), `cache reset by ${name} · 100k carried · next msg writes ≥ $0.50`);
+      assert.match(renderCard(p, now), /cold cost   at least \$0\.50/);
+      assert.strictEqual(stateFrom(readLastUsage(p), now).writeRate, 5);
+    }
+  });
+  it('takes the lifetime from CACHE_TAX_TTL when the last request before the compaction wrote nothing', () => {
+    const now = Date.now();
+    const p = writeTranscript(tmp, [{ ts: now - 180000, model: 'claude-opus-5-6', read: 99998 }, compactLine({ ts: now - 60000, post: 100000 })]);
+    assert.match(run({ transcript_path: p }, { CACHE_TAX_TTL: '5m' }, ['--statusline']).out, /next msg writes ≥ \$0\.50$/);
+    assert.match(run({ transcript_path: p }, {}, ['--statusline']).out, /next msg writes ≥ \$0\.80$/);
+  });
+  it('picks the price tier by the carried tokens, not the context they replaced', () => {
+    const now = Date.now();
+    for (const [post, rate] of [[100000, 0.125], [100001, 0.625]]) {
+      const p = writeTranscript(tmp, [{ ts: now - 180000, model: 'claude-haiku-5-5', write: 1000, read: 399000, tier: '5m' }, compactLine({ ts: now - 60000, post })]);
+      assert.strictEqual(stateFrom(readLastUsage(p), now).writeRate, rate, String(post));
+    }
+  });
+  it('gives no floor for a model with no price', () => {
+    const now = Date.now();
+    const p = writeTranscript(tmp, [{ ts: now - 180000, model: 'claude-opus-99', write: 2000, read: 97998 }, compactLine({ ts: now - 60000, post: 100000 })]);
+    assert.strictEqual(statusLine({ transcript_path: p }, now), 'cache reset by /compact · 100k carried · next msg writes them fresh, price n/a');
+  });
   it('a boundary with no usage before it still renders', () => {
     const now = Date.now();
     const p = writeTranscript(tmp, [compactLine({ ts: now - 60000, post: 0 })]);
