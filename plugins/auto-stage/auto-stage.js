@@ -58,7 +58,7 @@ function stageFile(filePath) {
     // No shell: the path is passed as an argv element, so quotes, $(), and
     // backticks in a filename cannot break out. `--` stops a leading dash
     // from being read as a git option.
-    execFileSync('git', ['add', '--', filePath], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['--literal-pathspecs', 'add', '--', filePath], { cwd: dir, stdio: 'pipe' });
     return { success: true };
   } catch (e) {
     return { success: false, error: e.message };
