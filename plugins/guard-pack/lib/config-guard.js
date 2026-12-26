@@ -137,7 +137,7 @@ const BASH_TOKENS = [
 // All case-insensitive: on the case-insensitive filesystems macOS and Windows
 // default to, `RM` and `SED` resolve to the same binaries.
 const DELETE_VERB    = /(\brm\b|\bunlink\b|\bshred\b|\btrash\b|\bgit\s+rm\b|\bfind\b[^|;&]*\s-delete\b)/i;
-const MOVE_COPY_VERB = /\b(mv|cp|rsync|install|ln|ditto)\b/i;
+const MOVE_COPY_VERB = /\b(mv|cp|rsync|ln|ditto)\b/i;
 // Tools that take the file to write as an argument: downloaders with an
 // output flag, sponge and touch (creating counts). patch, tar and unzip
 // depend on their mode and members, so patchWrites, tarWrites and
@@ -1021,6 +1021,103 @@ function gitCommandTexts(seg) {
     .map((k) => seg.slice(words[k].start));
 }
 
+const INSTALL_LEAD = /^(?:then|do|else|elif|!|\{)$/;
+const INSTALL_BIN = /^g?install$/i;
+const SHELL_RUNNERS = /^(?:sh|bash|zsh|dash|ksh|ash|mksh|fish)$/i;
+
+// True when a command actually invokes install(1) / ginstall(1), including
+// through wrappers (sudo, env, xargs, command, ...), command substitutions,
+// find -exec/-execdir, eval, or sh/bash -c. Search terms (grep install),
+// filenames (pre-install.sh), and subcommands of other tools (npm install)
+// return false.
+function hasInstallCommand(cmd, depth = 0) {
+  if (!/\bg?install\b/i.test(cmd) || depth > 4) return false;
+  const segments = [];
+  let cur = '', quote = '';
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (quote) {
+      if (quote === '"' && c === '\\') { cur += c + (cmd[i + 1] || ''); i++; continue; }
+      if (quote === '"' && c === '$' && cmd[i + 1] === '(') {
+        let d = 1, j = i + 2;
+        while (j < cmd.length && d > 0) {
+          if (cmd[j] === '\\') { j += 2; continue; }
+          if (cmd[j] === '(') d++;
+          else if (cmd[j] === ')') d--;
+          j++;
+        }
+        if (hasInstallCommand(cmd.slice(i + 2, j - (d === 0 ? 1 : 0)), depth + 1)) return true;
+        cur += cmd.slice(i, j);
+        i = j - 1;
+        continue;
+      }
+      if (quote === '"' && c === '`') {
+        let j = i + 1;
+        while (j < cmd.length && cmd[j] !== '`') {
+          if (cmd[j] === '\\') j++;
+          j++;
+        }
+        if (hasInstallCommand(cmd.slice(i + 1, j), depth + 1)) return true;
+        cur += cmd.slice(i, j + 1);
+        i = j;
+        continue;
+      }
+      if (c === quote) quote = '';
+      cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '\\') { cur += c + (cmd[i + 1] || ''); i++; continue; }
+    if (c === '$' && cmd[i + 1] === '(') { segments.push(cur); cur = ''; i++; continue; }
+    if (/[;&|\n()`]/.test(c) && !(c === '&' && (cmd[i - 1] === '>' || cmd[i + 1] === '>'))) {
+      segments.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += c;
+  }
+  segments.push(cur);
+
+  for (const rawSeg of segments) {
+    const seg = rawSeg.replace(/\\\r?\n/g, ' ').trim();
+    if (!seg || !/\bg?install\b/i.test(seg)) continue;
+    const words = rawWords(seg);
+    let lead = 0;
+    while (lead < words.length && INSTALL_LEAD.test(words[lead].value)) lead++;
+    const starts = [...new Set(commandStarts(words, lead))];
+    for (const k of starts) {
+      if (k >= words.length) continue;
+      const name = path.posix.basename(words[k].value).toLowerCase();
+      if (INSTALL_BIN.test(name)) return true;
+      if (name === 'find') {
+        for (let j = k + 1; j < words.length; j++) {
+          if (words[j].value === '-exec' || words[j].value === '-execdir') {
+            const subStarts = commandStarts(words, j + 1);
+            if (subStarts.some((s) => s < words.length && INSTALL_BIN.test(path.posix.basename(words[s].value)))) {
+              return true;
+            }
+          }
+        }
+      }
+      if (name === 'eval') {
+        const script = words.slice(k + 1).map((w) => w.value).join(' ');
+        if (hasInstallCommand(script, depth + 1)) return true;
+      }
+      if (SHELL_RUNNERS.test(name)) {
+        for (let j = k + 1; j < words.length; j++) {
+          const w = words[j].value;
+          if (w === '--' || !w.startsWith('-')) break;
+          if (/^-[a-zA-Z]*c$/.test(w) && j + 1 < words.length) {
+            if (hasInstallCommand(words[j + 1].value, depth + 1)) return true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function gitOutputs(cmd) {
   const out = [];
   for (const seg of unquotedSegments(cmd.replace(/\\\r?\n/g, ' '))) for (const rest of gitCommandTexts(seg.trim())) {
@@ -1366,7 +1463,7 @@ function checkCommandText(rawCmd, safetyLevel, cwd, dirMoves = true) {
       return { blocked: true, id: t.id, level: t.level, reason: `in-place edit of protected config: ${t.reason}` };
     if (DELETE_VERB.test(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `deleting protected config: ${t.reason}` };
-    if (MOVE_COPY_VERB.test(cmd))
+    if (MOVE_COPY_VERB.test(cmd) || hasInstallCommand(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `moving/copying/linking a protected config path: ${t.reason}` };
     if (WRITE_VERB.test(cmd) || patchWrites(cmd) || tarWrites(cmd, t.regex) || unzipWrites(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `writing to protected config: ${t.reason}` };
