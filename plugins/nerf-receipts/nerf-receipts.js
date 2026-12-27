@@ -39,9 +39,9 @@
  *
  * Persists a JSONL ledger under ~/.claude/nerf-receipts/ (zero deps, no SQLite).
  * In-flight per-session state is an append-only JSONL event log (safe under
- * concurrent PostToolUse hooks: no read-modify-write races). Only counts and
- * edited file paths are persisted; tool inputs/commands/transcript text never
- * are, so secrets in commands cannot land in the ledger.
+ * concurrent PostToolUse hooks: no read-modify-write races). Only counts, tool
+ * call ids and edited file paths are persisted; tool inputs/commands/transcript
+ * text never are, so secrets in commands cannot land in the ledger.
  * Logs meaningful events to ~/.claude/hooks-logs/<YYYY-MM-DD>.jsonl
  *
  * Setup in .claude/settings.json:
@@ -92,28 +92,25 @@ function log(data) {
 // Pure helpers (unit-tested)
 // ─────────────────────────────────────────────────────────────────────────────
 
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
 /**
- * Detect whether a PostToolUse tool_response represents a failure.
- * Claude Code marks failures a few different ways depending on the tool; be
- * defensive and treat any of the common failure shapes as a failure.
+ * Whether a PostToolUse result reports a failure. A call that fails arrives as
+ * PostToolUseFailure, so this only covers built-in tools that return a refusal
+ * as a normal result: `success: false` (SendMessage, TaskUpdate) or an `error`
+ * string (NotebookEdit, Workflow). Free text is never read: output may mention
+ * errors and still be a success. Nor is an MCP result: a server reports failure
+ * with isError, which Claude Code turns into PostToolUseFailure, and any other
+ * field is the tool's own data.
  */
-function isToolFailure(toolResponse) {
-  if (toolResponse == null) return false;
-  if (typeof toolResponse === 'string') {
-    return /\berror\b|\bfailed\b|exception|traceback|not found|permission denied/i.test(toolResponse);
-  }
-  if (typeof toolResponse !== 'object') return false;
-  if (toolResponse.success === false) return true;
+function isToolFailure(toolResponse, toolName) {
+  if (!toolResponse || typeof toolResponse !== 'object') return false;
   if (toolResponse.is_error === true || toolResponse.isError === true) return true;
-  if (toolResponse.error) return true;
-  if (typeof toolResponse.exit_code === 'number' && toolResponse.exit_code !== 0) return true;
-  if (typeof toolResponse.status === 'number' && toolResponse.status !== 0) return true;
-  // Bash-style: stderr present and no meaningful stdout
-  if (toolResponse.stderr && !toolResponse.stdout &&
-      /\berror\b|\bfailed\b|command not found|permission denied/i.test(String(toolResponse.stderr))) {
-    return true;
-  }
-  return false;
+  if (String(toolName || '').startsWith('mcp__')) return false;
+  if (toolResponse.success === false) return true;
+  if (typeof toolResponse.error === 'string' && toolResponse.error.trim()) return true;
+  return SHELL_TOOLS.has(toolName) &&
+    typeof toolResponse.exit_code === 'number' && toolResponse.exit_code !== 0;
 }
 
 /**
@@ -153,18 +150,25 @@ function applyFoldedTool(state, failed, target) {
  * Returns the same state object (mutated) for convenience.
  */
 function applyToolEvent(state, toolName, toolInput, toolResponse) {
-  return applyFoldedTool(state, isToolFailure(toolResponse), editTargetPath(toolName, toolInput));
+  return applyFoldedTool(state, isToolFailure(toolResponse, toolName), editTargetPath(toolName, toolInput));
 }
 
 /**
  * Fold an append-only event log (see appendStateEvent) into a session state.
+ * Hooks from managed settings can get PostToolUse for a failed call as well as
+ * PostToolUseFailure, so events sharing a tool_use_id are one call, failed if
+ * either says so.
  */
 function foldState(events) {
   const state = { toolCalls: 0, toolFailures: 0, fileEdits: {}, stopEvents: 0 };
+  const failedIds = new Set((events || []).filter((ev) => ev && ev.id && ev.failed).map((ev) => ev.id));
+  const seenIds = new Set();
   for (const ev of events || []) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.t === 'tool') {
-      applyFoldedTool(state, !!ev.failed, typeof ev.target === 'string' && ev.target ? ev.target : null);
+      if (ev.id && seenIds.has(ev.id)) continue;
+      if (ev.id) seenIds.add(ev.id);
+      applyFoldedTool(state, !!ev.failed || failedIds.has(ev.id), typeof ev.target === 'string' && ev.target ? ev.target : null);
     } else if (ev.t === 'stop') {
       state.stopEvents += 1;
     } else if (ev.t === 'meta') {
@@ -505,7 +509,7 @@ function statePath(sessionId) {
  * Append one event to the per-session in-flight log. Append-only JSONL: safe
  * under concurrent hook invocations (parallel tool calls), unlike a
  * read-modify-write state blob which would drop events.
- * Events: {t:'tool', failed, target} | {t:'stop'} | {t:'meta', model?, cc_version?}
+ * Events: {t:'tool', id, failed, target} | {t:'stop'} | {t:'meta', model?, cc_version?}
  */
 function appendStateEvent(sessionId, event) {
   try {
@@ -557,11 +561,11 @@ function readLedger() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function handlePostToolUse(data, forceFailed = false) {
-  const failed = forceFailed || isToolFailure(data.tool_response);
+  const failed = forceFailed || isToolFailure(data.tool_response, data.tool_name);
   const target = editTargetPath(data.tool_name, data.tool_input);
-  // Only the failure bit + edit target path are persisted: never tool
+  // Only the call id, failure bit + edit target path are persisted: never tool
   // inputs/commands (which can contain secrets).
-  appendStateEvent(data.session_id, { t: 'tool', failed, target });
+  appendStateEvent(data.session_id, { t: 'tool', id: data.tool_use_id, failed, target });
   return '{}';
 }
 

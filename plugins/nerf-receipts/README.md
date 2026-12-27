@@ -17,14 +17,21 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipt
 
 | Event | Runs | What happens |
 | ----- | ---- | ------------ |
-| `PostToolUse` | async (zero added latency) | Counts every tool call; records failures and same-file edit churn |
-| `PostToolUseFailure` | async (zero added latency) | Counts tool-call failures and edit churn |
+| `PostToolUse` | async (zero added latency) | Counts every tool call and same-file edit churn; see below for the results that count as failures |
+| `PostToolUseFailure` | async (zero added latency) | Counts the call as failed, and its edit churn |
 | `Stop` | async (zero added latency) | Counts turn-end events |
 | `SubagentStop` | async (zero added latency) | Counts subagent turn-end events |
 | `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger |
 | `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. That text goes to the model, not to your screen: run `/nerf-receipts:receipts` to see the card |
 
 `/nerf-receipts:receipts` renders the model-quality trend card on demand (failure rate, edit churn, tokens/task by model version, each with a sparkline).
+
+### What counts as a failed tool call
+
+- Every `PostToolUseFailure` event. Claude Code sends it when a tool throws (a non-zero Bash exit, a file that does not exist) and when an MCP tool returns an error result.
+- A `PostToolUse` result in which a built-in tool itself reports a refusal: `success: false` (`SendMessage`, `TaskUpdate`), an `error` string (`NotebookEdit`, `Workflow`), an `is_error` flag, or a non-zero `exit_code` from a shell tool.
+
+The wording of a result is never read, so output such as "0 failed, no error found" is a success. Neither are the fields of an MCP tool's own data: `{"status": 500}` from an MCP tool that ran fine is a success. A call Claude Code rejects before running it (an `Edit` whose old string is not in the file, a denied permission) sends neither event, so it is not counted at all.
 
 ## Configuration
 
@@ -38,7 +45,7 @@ State is stored as a JSONL ledger under `~/.claude/nerf-receipts/` (per-session 
 
 ## Data & privacy
 
-Only counts and edited file paths are recorded: tool inputs, commands, and transcript text are never persisted, so secrets in commands cannot land in the ledger. The script makes no network calls (it requires only `fs`, `path`, and `os`); everything stays on your local machine.
+Only counts, tool call ids and edited file paths are recorded: tool inputs, commands, and transcript text are never persisted, so secrets in commands cannot land in the ledger. The script makes no network calls (it requires only `fs`, `path`, and `os`); everything stays on your local machine.
 
 ## Uninstall
 

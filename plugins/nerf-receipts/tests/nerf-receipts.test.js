@@ -92,23 +92,65 @@ describe('Unit: isToolFailure()', () => {
     assert.strictEqual(isToolFailure(null), false);
     assert.strictEqual(isToolFailure(undefined), false);
   });
-  it('detects success:false', () => assert.strictEqual(isToolFailure({ success: false }), true));
+  it('never reads the text of a string result', () => {
+    for (const text of [
+      '{"checks":12,"summary":"All checks passed, no error found"}',
+      'Error: file not found',
+      'Traceback (most recent call last)',
+      'all tests passed',
+    ]) {
+      assert.strictEqual(isToolFailure(text, 'mcp__checks__run'), false, text);
+      assert.strictEqual(isToolFailure(text, 'Bash'), false, text);
+    }
+  });
+  it('never reads the text of stdout or stderr', () => {
+    assert.strictEqual(isToolFailure({ exit_code: 0, stdout: '', stderr: 'no error found' }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ stdout: '', stderr: 'bash: foo: command not found' }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ stdout: 'done', stderr: 'note' }, 'Bash'), false);
+  });
+  it('treats a numeric status as data, not as an exit code', () => {
+    assert.strictEqual(isToolFailure({ success: true, status: 200 }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ status: 200, json: '{}' }, 'RemoteTrigger'), false);
+    assert.strictEqual(isToolFailure({ code: 404, codeText: 'Not Found', result: '' }, 'WebFetch'), false);
+  });
+  it('leaves an MCP tool\'s own fields alone', () => {
+    const data = { success: false, error: 'last deploy failed', status: 500, exit_code: 2 };
+    assert.strictEqual(isToolFailure(data, 'mcp__deploys__last'), false);
+    assert.strictEqual(isToolFailure([{ type: 'text', text: '0 failed, permission denied: none' }], 'mcp__deploys__last'), false);
+  });
+  it('detects success:false from a built-in tool', () => {
+    // SendMessage result captured from Claude Code 2.1.358, delivered as PostToolUse.
+    assert.strictEqual(isToolFailure({
+      success: false,
+      message: "No agent named 'nobody' is reachable.",
+      display: "Not sent: no agent named 'nobody' is reachable.",
+    }, 'SendMessage'), true);
+    assert.strictEqual(isToolFailure({ success: false, taskId: '9', updatedFields: [], error: 'Task not found' }, 'TaskUpdate'), true);
+  });
+  it('detects an error string from a built-in tool', () => {
+    assert.strictEqual(isToolFailure({ status: 'async_launched', taskId: 't', error: 'SyntaxError' }, 'Workflow'), true);
+    assert.strictEqual(isToolFailure({ cell_id: 'a', error: 'Cell not found' }, 'NotebookEdit'), true);
+  });
+  it('an empty or null error field is not a failure', () => {
+    assert.strictEqual(isToolFailure({ error: '' }, 'NotebookEdit'), false);
+    assert.strictEqual(isToolFailure({ error: null }, 'NotebookEdit'), false);
+  });
   it('detects is_error / isError', () => {
-    assert.strictEqual(isToolFailure({ is_error: true }), true);
-    assert.strictEqual(isToolFailure({ isError: true }), true);
+    assert.strictEqual(isToolFailure({ is_error: true }, 'Bash'), true);
+    assert.strictEqual(isToolFailure({ isError: true }, 'mcp__checks__run'), true);
   });
-  it('detects an error field', () => assert.strictEqual(isToolFailure({ error: 'boom' }), true));
-  it('detects non-zero exit_code', () => assert.strictEqual(isToolFailure({ exit_code: 1 }), true));
-  it('detects non-zero status', () => assert.strictEqual(isToolFailure({ status: 127 }), true));
-  it('treats exit_code 0 as success', () => assert.strictEqual(isToolFailure({ exit_code: 0, stdout: 'ok' }), false));
-  it('detects stderr-only bash error', () => assert.strictEqual(isToolFailure({ stderr: 'bash: foo: command not found' }), true));
-  it('does not fail on benign stderr with stdout', () => assert.strictEqual(isToolFailure({ stdout: 'done', stderr: 'note' }), false));
-  it('detects error-ish strings', () => {
-    assert.strictEqual(isToolFailure('Error: file not found'), true);
-    assert.strictEqual(isToolFailure('Traceback (most recent call last)'), true);
+  it('detects a non-zero exit_code from a shell tool only', () => {
+    assert.strictEqual(isToolFailure({ exit_code: 1 }, 'Bash'), true);
+    assert.strictEqual(isToolFailure({ exit_code: 0, stdout: 'ok' }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ exit_code: 1 }, 'Read'), false);
   });
-  it('passes benign strings', () => assert.strictEqual(isToolFailure('all tests passed'), false));
-  it('ignores plain success objects', () => assert.strictEqual(isToolFailure({ stdout: 'ok', exit_code: 0 }), false));
+  it('a search that matched nothing is a success', () => {
+    // grep with no match, captured from Claude Code 2.1.358.
+    assert.strictEqual(isToolFailure({
+      stdout: '', stderr: '', interrupted: false, isImage: false,
+      returnCodeInterpretation: 'No matches found', exitMeaning: 'no_match', noOutputExpected: false,
+    }, 'Bash'), false);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -158,6 +200,14 @@ describe('Unit: applyToolEvent() and churn', () => {
     assert.strictEqual(totalChurn(s), 0);
   });
 
+  it('text in a successful edit result does not start a churn loop', () => {
+    const s = {};
+    applyToolEvent(s, 'Edit', { file_path: '/a.js' }, 'updated: throw new Error("failed")');
+    applyToolEvent(s, 'Edit', { file_path: '/a.js' }, { newString: 'error', stderr: 'failed' });
+    assert.strictEqual(s.toolFailures || 0, 0);
+    assert.strictEqual(totalChurn(s), 0);
+  });
+
   it('accumulates multiple churn loops', () => {
     const s = {};
     applyToolEvent(s, 'Edit', { file_path: '/a' }, { error: 'x' });
@@ -192,6 +242,24 @@ describe('Unit: foldState()', () => {
     const state = foldState([null, 42, { t: 'wat' }, { t: 'tool', failed: false, target: 7 }]);
     assert.strictEqual(state.toolCalls, 1);
     assert.strictEqual(totalChurn(state), 0);
+  });
+
+  it('counts one call when both events arrive for the same tool_use_id', () => {
+    for (const order of [[true, false], [false, true]]) {
+      const state = foldState([
+        ...order.map((failed) => ({ t: 'tool', id: 'toolu_1', failed, target: '/a' })),
+        { t: 'tool', id: 'toolu_2', failed: false, target: '/a' },
+      ]);
+      assert.strictEqual(state.toolCalls, 2);
+      assert.strictEqual(state.toolFailures, 1);
+      assert.strictEqual(totalChurn(state), 1);
+    }
+  });
+
+  it('keeps counting events that carry no id', () => {
+    const state = foldState([{ t: 'tool', failed: true }, { t: 'tool', failed: true }]);
+    assert.strictEqual(state.toolCalls, 2);
+    assert.strictEqual(state.toolFailures, 2);
   });
 
   it('handles empty/undefined event lists', () => {
@@ -655,6 +723,37 @@ describe('Integration: event routing', () => {
     assert.strictEqual(rec.tool_calls, 2);
     assert.strictEqual(rec.tool_failures, 1);
     assert.strictEqual(rec.edit_churn, 1); // fail -> re-edit loop on /x.js
+  });
+
+  it('records no failure for successful calls whose results mention errors', async () => {
+    const home = makeTempHome();
+    const sid = 'int-words';
+    await runHook({
+      hook_event_name: 'PostToolUse', session_id: sid, tool_use_id: 'toolu_1',
+      tool_name: 'mcp__checks__run', tool_input: {},
+      tool_response: '{"checks":12,"summary":"All checks passed, no error found"}',
+    }, home);
+    await runHook({
+      hook_event_name: 'PostToolUse', session_id: sid, tool_use_id: 'toolu_2',
+      tool_name: 'Bash', tool_input: { command: 'npm test' },
+      tool_response: { stdout: '0 failed, no error', stderr: '', interrupted: false, isImage: false, noOutputExpected: false },
+    }, home);
+    await runHook({ hook_event_name: 'SessionEnd', session_id: sid }, home);
+    const rec = readLedgerFile(home)[0];
+    assert.strictEqual(rec.tool_calls, 2);
+    assert.strictEqual(rec.tool_failures, 0);
+    assert.strictEqual(rec.failure_rate, 0);
+  });
+
+  it('counts a call once when PostToolUse and PostToolUseFailure both report it', async () => {
+    const home = makeTempHome();
+    const call = { session_id: 'int-both', tool_use_id: 'toolu_1', tool_name: 'Bash', tool_input: { command: 'exit 3' } };
+    await runHook({ ...call, hook_event_name: 'PostToolUse', tool_response: 'Exit code 3' }, home);
+    await runHook({ ...call, hook_event_name: 'PostToolUseFailure', error: 'Exit code 3', is_interrupt: false }, home);
+    await runHook({ hook_event_name: 'SessionEnd', session_id: 'int-both' }, home);
+    const rec = readLedgerFile(home)[0];
+    assert.strictEqual(rec.tool_calls, 1);
+    assert.strictEqual(rec.tool_failures, 1);
   });
 
   it('does not lose events when PostToolUse hooks fire concurrently', async () => {
