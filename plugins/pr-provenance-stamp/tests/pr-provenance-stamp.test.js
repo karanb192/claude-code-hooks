@@ -485,6 +485,79 @@ describe('Unit: spend estimate', () => {
     });
   }
 
+  it('gives no dollar figure for contradictory cache writes that add no tokens', () => {
+    const neighbour = assistantRow('claude-opus-5-6', { input_tokens: 10_000, output_tokens: 1000 }, 'msg_a');
+    const contradictory = assistantRow('claude-opus-5-6', {
+      input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 2000 },
+      output_tokens: 0,
+    }, 'msg_b');
+    assertUsd(spend(neighbour).dollars, 0.06);
+    for (const r of [spend(neighbour, contradictory), spend(contradictory, neighbour)]) {
+      assert.strictEqual(r.dollars, null);
+      assert.strictEqual(r.inputTokens + r.outputTokens, 11_000);
+      const stamp = renderStamp(buildProvenance(emptyLedger('s'), r));
+      assert.ok(stamp.includes('not estimated: some usage has no known list price (11.0K tokens)'), stamp);
+      assert.ok(!stamp.includes('$'), stamp);
+    }
+  });
+
+  const whole = {
+    input_tokens: 10_000,
+    cache_read_input_tokens: 3000,
+    cache_creation_input_tokens: 3000,
+    cache_creation: { ephemeral_5m_input_tokens: 1000, ephemeral_1h_input_tokens: 2000 },
+    output_tokens: 1500,
+  };
+  const DISAGREEING = [
+    ['leaves the input side out', { output_tokens: 1500 }],
+    ['has another input count', { ...whole, input_tokens: 9000 }],
+    ['has another cache-read count', { ...whole, cache_read_input_tokens: 0 }],
+    ['has another cache-write count', { ...whole, cache_creation_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 } }],
+    ['has other cache-write lifetimes', { ...whole, cache_creation: { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 } }],
+  ];
+  for (const [name, other] of DISAGREEING) {
+    it(`gives no dollar figure when a row of the same message ${name}`, () => {
+      const a = assistantRow('claude-opus-5-6', whole, 'msg_a');
+      const b = assistantRow('claude-opus-5-6', other, 'msg_a');
+      for (const r of [spend(a, b), spend(b, a), spend(a, b, a)]) {
+        assert.strictEqual(r.dollars, null);
+        assert.strictEqual(r.inputTokens, 16_000);
+        assert.strictEqual(r.outputTokens, 1500);
+      }
+    });
+  }
+
+  it('gives no dollar figure when rows of the same message name different models', () => {
+    assert.strictEqual(spend(assistantRow('claude-opus-5-6', usage, 'msg_a'), assistantRow('claude-haiku-4-5', usage, 'msg_a')).dollars, null);
+  });
+
+  it('keeps the output count when a later row of the message has none', () => {
+    const r = spend(assistantRow('claude-opus-5-6', usage, 'msg_a'), assistantRow('claude-opus-5-6', { input_tokens: 1000 }, 'msg_a'));
+    assert.strictEqual(r.outputTokens, 500);
+    assertUsd(r.dollars, 0.014);
+  });
+
+  const COUNTERS = {
+    input_tokens: (v) => ({ input_tokens: v }),
+    cache_read_input_tokens: (v) => ({ cache_read_input_tokens: v }),
+    cache_creation_input_tokens: (v) => ({ cache_creation_input_tokens: v }),
+    ephemeral_5m_input_tokens: (v) => ({ cache_creation: { ephemeral_5m_input_tokens: v } }),
+    ephemeral_1h_input_tokens: (v) => ({ cache_creation: { ephemeral_1h_input_tokens: v } }),
+    output_tokens: (v) => ({ output_tokens: v }),
+  };
+  for (const [name, withValue] of Object.entries(COUNTERS)) {
+    it(`gives no dollar figure when ${name} is not a non-negative number`, () => {
+      for (const bad of ['-1', '"1000"', '"many"', 'true', '{}', '1e999']) {
+        const row = assistantRow('claude-opus-5-6', withValue('BAD'), 'msg_b').replace('"BAD"', bad);
+        const r = spend(priced, row);
+        assert.strictEqual(r.dollars, null, bad);
+        assert.strictEqual(r.inputTokens + r.outputTokens, 1500, bad);
+      }
+    });
+  }
+
   it('reads usage from assistant messages only', () => {
     const real = assistantRow('claude-opus-5-6', usage, 'msg_a');
     for (const type of ['user', 'system', 'progress']) {
