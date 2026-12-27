@@ -148,7 +148,7 @@ describe('Unit: redactSecrets', () => {
   it('redacts GitHub tokens', () => {
     const out = redactSecrets('export GITHUB_TOKEN=ghp_abcdefghij1234567890KLMNOP && npm test');
     assert.ok(!out.includes('ghp_abcdefghij'), out);
-    assert.ok(out.includes('[REDACTED]'), out);
+    assert.ok(out.includes('[redacted]'), out);
     assert.ok(out.includes('npm test'), out);
   });
   it('redacts sk- style API keys', () => {
@@ -158,7 +158,7 @@ describe('Unit: redactSecrets', () => {
   it('redacts key=value secrets', () => {
     const out = redactSecrets('login with token=supersecret123 now');
     assert.ok(!out.includes('supersecret123'), out);
-    assert.ok(out.includes('token=[REDACTED]'), out);
+    assert.ok(out.includes('token=[redacted]'), out);
   });
   it('redacts the credential after an auth scheme, not only the scheme', () => {
     const cases = [
@@ -175,43 +175,99 @@ describe('Unit: redactSecrets', () => {
     for (const c of cases) {
       const out = redactSecrets(c);
       assert.ok(!out.includes('DEMO_PRIVATE_VALUE'), out);
-      assert.ok(out.includes('[REDACTED]'), out);
+      assert.ok(out.includes('[redacted]'), out);
     }
     assert.ok(redactSecrets(cases[4]).endsWith('https://example.com'));
   });
   it('redacts secrets given as flag values', () => {
     for (const [cmd, want] of [
-      ['run --password foo', 'run --password [REDACTED]'],
-      ['run --password=foo', 'run --password=[REDACTED]'],
-      ['run --token foo && npm test', 'run --token [REDACTED] && npm test'],
-      ['run --token=foo -v', 'run --token=[REDACTED] -v'],
-      ['run --secret foo --api-key bar --api_key=baz', 'run --secret [REDACTED] --api-key [REDACTED] --api_key=[REDACTED]'],
-      ['run --passwd foo --pwd bar --auth baz', 'run --passwd [REDACTED] --pwd [REDACTED] --auth [REDACTED]'],
-      ['run -token foo -password=bar', 'run -token [REDACTED] -password=[REDACTED]'],
-      ['run --db-password foo --client-secret=bar', 'run --db-password [REDACTED] --client-secret=[REDACTED]'],
-      ['run --password "foo bar" -v', 'run --password [REDACTED] -v'],
-      ["run --password='foo bar' -v", 'run --password=[REDACTED] -v'],
-      ['run --password "foo ba', 'run --password [REDACTED]'], // cut off by the length limit
-      ['login --password-stdin --token foo', 'login --password-stdin --token [REDACTED]'],
+      ['run --password foo', 'run --password [redacted]'],
+      ['run --password=foo', 'run --password=[redacted]'],
+      ['run --token foo && npm test', 'run --token [redacted] && npm test'],
+      ['run --token=foo -v', 'run --token=[redacted] -v'],
+      ['run --secret foo --api-key bar --api_key=baz', 'run --secret [redacted] --api-key [redacted] --api_key=[redacted]'],
+      ['run --passwd foo --pwd bar --auth baz', 'run --passwd [redacted] --pwd [redacted] --auth [redacted]'],
+      ['run -token foo -password=bar', 'run -token [redacted] -password=[redacted]'],
+      ['run --db-password foo --client-secret=bar', 'run --db-password [redacted] --client-secret=[redacted]'],
+      ['run --password "foo bar" -v', 'run --password [redacted] -v'],
+      ["run --password='foo bar' -v", 'run --password=[redacted] -v'],
+      ['run --password "foo ba', 'run --password [redacted]'], // cut off by the length limit
+      ['login --password-stdin --token foo', 'login --password-stdin --token [redacted]'],
     ]) {
       assert.strictEqual(redactSecrets(cmd), want);
       assert.strictEqual(redactSecrets(want), want);
     }
   });
+  it('drops what follows the marker of an earlier version, which may be the rest of the secret', () => {
+    for (const [old, want] of [
+      ['run --password=[REDACTED] DEMO_SECRET"', 'run --password=[redacted]'],
+      ['run --password=[REDACTED] DEMO_SECRET" -v', 'run --password=[redacted]'],
+      ['run --password=[REDACTED] DEMO_SECRET cut off here', 'run --password=[redacted]'],
+      ['run --password [REDACTED] DEMO_SECRET\\"', 'run --password [redacted]'],
+      ['PASSWORD=[REDACTED] DEMO_SECRET" npm test', 'PASSWORD=[redacted]'],
+      ['{"token": [REDACTED] DEMO_SECRET"}', '{"token": [redacted]'],
+    ]) assert.strictEqual(redactSecrets(old), want);
+  });
+  it('redacts a value to the end of the shell argument', () => {
+    for (const name of ['--password ', '--password=', 'PASSWORD=']) {
+      for (const value of [
+        'first\\ DEMO_SECRET', 'first\\ second\\ DEMO_SECRET', '"first"DEMO_SECRET', 'first" DEMO_SECRET"',
+        '"first "\'DEMO_SECRET last\'', '"first \\" DEMO_SECRET"', '\\"first DEMO_SECRET\\"', "'first DEMO_SECRET'",
+      ]) {
+        assert.strictEqual(redactSecrets(`run ${name}${value} -v`), `run ${name}[redacted] -v`);
+      }
+    }
+  });
+  it('redacts --authorization and other names that begin like --author', () => {
+    for (const flag of ['--authorization', '--authority', '--author-token']) {
+      assert.strictEqual(redactSecrets(`run ${flag} DEMO_SECRET -v`), `run ${flag} [redacted] -v`);
+    }
+  });
+  it('redacts a bearer credential that begins like an ordinary word', () => {
+    for (const value of ['auth_DEMO_SECRET', 'auth-DEMO_SECRET', 'auth.DEMO_SECRET', 'token_DEMO_SECRET', 'tokens/DEMO_SECRET', 'authDEMO_SECRET']) {
+      assert.strictEqual(redactSecrets(`sent Bearer ${value} twice`), 'sent Bearer [redacted] twice');
+    }
+  });
+  it('a second pass changes nothing, for every rule', () => {
+    for (const [text, want] of [
+      ['run --password=[REDACTED] DEMO"', 'run --password=[redacted]'],
+      [`saw ghp_${'a'.repeat(20)} on staging`, 'saw [redacted] on staging'],
+      [`saw github_pat_${'a'.repeat(20)} on staging`, 'saw [redacted] on staging'],
+      [`saw sk-${'a'.repeat(20)} on staging`, 'saw [redacted] on staging'],
+      [`saw xoxb-${'1'.repeat(12)} on staging`, 'saw [redacted] on staging'],
+      ['saw AKIAIOSFODNN7EXAMPLE on staging', 'saw [redacted] on staging'],
+      [`saw eyJ${'a'.repeat(12)}.${'b'.repeat(12)}.${'c'.repeat(12)} on staging`, 'saw [redacted] on staging'],
+      ['Authorization: Bearer DEMO expired on staging', 'Authorization: [redacted] expired on staging'],
+      ['Authorization: Basic DEMO expired on staging', 'Authorization: [redacted] expired on staging'],
+      ['curl -H "Authorization: DEMO" expired on staging', 'curl -H "Authorization: [redacted]" expired on staging'],
+      ['{\\"Authorization\\": \\"Basic DEMO\\"} expired on staging', '{\\"Authorization\\": \\"[redacted] expired on staging'],
+      ['sent Bearer DEMO expired on staging', 'sent Bearer [redacted] expired on staging'],
+      ['run --token DEMO expired on staging', 'run --token [redacted] expired on staging'],
+      ['run --token=DEMO expired on staging', 'run --token=[redacted] expired on staging'],
+      ['PASSWORD=DEMO expired on staging', 'PASSWORD=[redacted] expired on staging'],
+      ['"token": "DEMO" expired on staging', '"token": [redacted] expired on staging'],
+      ['Authorization: DEMO Bearer DEMO --token DEMO', 'Authorization: [redacted] [redacted] --token [redacted]'],
+    ]) {
+      const once = redactSecrets(text);
+      assert.strictEqual(once, want);
+      assert.strictEqual(redactSecrets(once), once);
+    }
+  });
   it('leaves flags that carry no secret alone', () => {
-    for (const s of ['git log --author foo', 'npm test -- --grep foo --bail', 'the pre-auth check failed']) {
+    for (const s of ['git log --author foo', 'git log --author=foo -v', 'npm test -- --grep foo --bail', 'the pre-auth check failed']) {
       assert.strictEqual(redactSecrets(s), s);
     }
   });
   it('flag redaction stays fast on long input', () => {
-    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000)]) {
+    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000),
+      'token=' + '\\'.repeat(100000), 'token=\\"'.repeat(10000), 'authorization: x' + ' '.repeat(100000)]) {
       const t = process.hrtime.bigint();
       redactSecrets(s);
       assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2000);
     }
   });
   it('leaves prose about bearer tokens alone', () => {
-    for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here']) {
+    for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here', 'no bearer auth.']) {
       assert.strictEqual(redactSecrets(s), s);
     }
   });
@@ -384,7 +440,7 @@ describe('Unit: buildDigest', () => {
       toolResult('Error: login --password "DEMO_C DEMO_D" refused', true),
       assistantText('Ran the deploy with --api-key DEMO_E'),
     ], { session_id: 's15' });
-    assert.strictEqual(d.tests[0].command, 'npm test -- --token [REDACTED] --password=[REDACTED]');
+    assert.strictEqual(d.tests[0].command, 'npm test -- --token [redacted] --password=[redacted]');
     assert.strictEqual(d.blockers.length, 2);
     assert.ok(!JSON.stringify(d).includes('DEMO_'), JSON.stringify(d));
   });
@@ -788,9 +844,17 @@ describe('Integration: spawn with temp HOME', () => {
         'tests failing: curl -H "Authorization: Bearer DEMO_PRIVATE_VALUE" && npm test',
       ], 'sent Bearer DEMO_PRIVATE_VALUE to staging');
       const out = await start();
-      assert.ok(out.systemMessage.includes('sent Bearer [REDACTED] to staging'), out.systemMessage);
+      assert.ok(out.systemMessage.includes('sent Bearer [redacted] to staging'), out.systemMessage);
       assert.ok(out.systemMessage.includes('tests failing: curl'), out.systemMessage);
       assert.ok(!JSON.stringify(out).includes('DEMO_PRIVATE_VALUE'), JSON.stringify(out));
+    });
+
+    it('the rest of a half redacted secret in an existing ledger is not shown or injected', async () => {
+      seed(prev, ['Error: login --password=[REDACTED] DEMO_SECRET" refused'], 'Ran login --password=[REDACTED] DEMO_SECRET"');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('• [payments] Ran login --password=[redacted]: PR #7'), out.systemMessage);
+      assert.ok(out.hookSpecificOutput.additionalContext.includes('- [payments] Error: login --password=[redacted]\n'));
+      assert.ok(!JSON.stringify(out).includes('DEMO_SECRET'), JSON.stringify(out));
     });
 
     it('flag secrets in an existing ledger are not shown or injected', async () => {
@@ -799,10 +863,10 @@ describe('Integration: spawn with temp HOME', () => {
         'Error: login --password=DEMO_B refused',
       ], 'Ran the deploy with --api-key DEMO_C');
       const out = await start();
-      assert.ok(out.systemMessage.includes('Ran the deploy with --api-key [REDACTED]'), out.systemMessage);
+      assert.ok(out.systemMessage.includes('Ran the deploy with --api-key [redacted]'), out.systemMessage);
       for (const text of [out.systemMessage, out.hookSpecificOutput.additionalContext]) {
-        assert.ok(text.includes('npm test -- --token [REDACTED] (2 failed)'), text);
-        assert.ok(text.includes('login --password=[REDACTED] refused'), text);
+        assert.ok(text.includes('npm test -- --token [redacted] (2 failed)'), text);
+        assert.ok(text.includes('login --password=[redacted] refused'), text);
         assert.ok(!text.includes('DEMO_'), text);
       }
     });

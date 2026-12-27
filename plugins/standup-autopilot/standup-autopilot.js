@@ -158,29 +158,41 @@ function role(msg) {
 
 // Redact common credential shapes before transcript-derived text hits disk.
 // Conservative by design: better to mangle a fake token than persist a real one.
+const SECRET_NAME = String.raw`(?:token|passw(?:or)?d|pwd|secret|(?:api|access|private)[-_]?key|credentials?|auth)`;
+// One whole shell argument: quoted segments, escaped quotes and escaped spaces
+// included. A quote that never closes runs to the end of the text.
+const ARG = String.raw`(?:\\{1,8}"[\s\S]*?(?:\\{1,8}"|$)|\\{1,8}'[\s\S]*?(?:\\{1,8}'|$)|"(?:\\[\s\S]|[^"\\])*"?|'[^']*'?|\\[\s\S]|[^\s"'\\])+`;
+// For values inside a quoted header, where the next quote ends the value.
+const WORD = String.raw`(?:\\[\s\S]|[^\s"'\\])+`;
+const QUOTED_OR_WORD = String.raw`(?:"[^"]*"?|'[^']*'?|${WORD})`;
+
 const REDACTION_RES = [
+  // Earlier versions wrote "[REDACTED]" and could leave the rest of the secret
+  // after it, with nothing to show where it ends, so all that follows goes.
+  // The marker is lower case now, which keeps a second pass from doing the same.
+  /((?:[=:]|--?[\w-]{1,60})\s*[\\"']*)\[REDACTED\][\s\S]*/g,
   /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, // GitHub tokens
   /\bsk-[A-Za-z0-9_-]{16,}/g, // OpenAI/Anthropic-style keys
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
   /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key ids
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, // JWTs
-  // The scheme and the credential after it. Must run before the generic rule,
-  // which takes the scheme for the value. Older ledgers hold the result of that,
-  // "Authorization: [REDACTED] <credential>", and this matches it too.
-  /(authorization[\\"']*\s*[=:]\s*[\\"']*)[^\s"'\\]+(?:\s+["']?[^\s"'\\]+)?/gi,
-  // A bearer credential outside a header, but not prose such as "bearer tokens".
-  /\b(bearer\s+["']?)(?!(?:tokens?|auth\w*)[.,:;]?(?:\s|$))[^\s"'\\]{6,}/gi,
-  // --password foo, --token=foo, --db-password "two words". A following --flag is
-  // not the value: taking it would leave that flag's own secret in place.
-  /((?<![\w-])--?[\w-]{0,40}?(?:token|passw(?:or)?d|pwd|secret|api[-_]?key|auth(?!or))[\w-]{0,40}(?:=|\s+(?!--[a-z])))(?:"(?:\\[\s\S]|[^"\\])*"?\S*|'[^']*'?\S*|\S+)/gi,
-  /((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|bearer)["']?\s*[=:]\s*)["']?[^\s"']{6,}/gi,
+  // Bearer credential, but not the plain words "bearer token", "bearer auth".
+  new RegExp(String.raw`\b(bearer\s+)(?!(?:tokens?|auth|authentication)[.,:;!?)]*(?:\s|$))${QUOTED_OR_WORD}`, 'gi'),
+  // --password foo, --db-token=foo. A following --flag is not the value: taking
+  // it would leave that flag's own secret in place.
+  new RegExp(String.raw`((?<![\w-])(?!--?author[=\s])--?[\w-]{0,40}?${SECRET_NAME}[\w-]{0,40}(?:=|\s+(?!--[a-z])))${ARG}`, 'gi'),
+  // PASSWORD=foo, "token": "foo"
+  new RegExp(String.raw`((?:${SECRET_NAME}|bearer)[\\"']*\s*[=:]+>?\s*)${ARG}`, 'gi'),
+  // Authorization header: the scheme and the credential after it. With no scheme the
+  // next word goes too, so this runs last, when the secrets around it are gone.
+  new RegExp(String.raw`(authorization[\\"']*\s*[=:]\s*[\\"']*)(?!\[redacted\]|[\\"'])${WORD}(?:\s+(?!\S*authorization)${QUOTED_OR_WORD})?`, 'gi'),
 ];
 
 function redactSecrets(text) {
   if (!text) return text;
   let out = text;
   for (const re of REDACTION_RES) {
-    out = out.replace(re, (match, g1) => (typeof g1 === 'string' ? g1 + '[REDACTED]' : '[REDACTED]'));
+    out = out.replace(re, (match, g1) => (typeof g1 === 'string' ? g1 : '') + '[redacted]');
   }
   return out;
 }
