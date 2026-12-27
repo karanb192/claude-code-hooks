@@ -76,7 +76,7 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
-The `rm` rules judge what the `rm` commands on the line delete. A path that belongs to another command is not a target when that command only reads or copies (`rm -rf dist && cd ..`, `rm -f a.txt && ls /`), and `git rm --cached` and the `--rm` of `docker run` are not an `rm`. The whole line is matched as before when the guard cannot tell what is deleted: a target from a loop variable or a brace list, an `rm` behind `xargs` or `trap`, a move to `/`, a home or `..` before a relative target, a container that is given a shell, or another command on the line that can delete or overwrite the path.
+The `rm` rules read the line as text, so a path of another command can look like a target. That refusal is dropped only when the whole line is proven harmless: `rm` of plain paths below the current directory or below a directory in `/tmp`, `git rm --cached`, `git add`, `mkdir` and `cp` between such paths, `docker run --rm` with nothing of the host handed to the container, and commands that only read (`ls`, `cat`, `du`, `grep`, `cd` as a last step and similar). `rm -rf dist && cd ..` and `rm -f a.txt && ls /` are allowed. Anything else on the line keeps the refusal: a program or option not on that list (`npm ci`), a variable not set to a plain path at the start of the line, `$(...)`, a glob, a write after `cd`, a mount, or a match of any other rule at any level.
 
 ### What it does not catch
 
