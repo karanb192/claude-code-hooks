@@ -9,7 +9,7 @@
  * script with a fresh temp HOME so the real home dir is never polluted.
  */
 
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -613,6 +613,93 @@ describe('Integration: spawn with temp HOME', () => {
     } finally {
       fs.rmSync(freshHome, { recursive: true, force: true });
     }
+  });
+
+  describe('SessionStart output, pinned', () => {
+    const START = { hook_event_name: 'SessionStart', session_id: 'start-pin', source: 'startup' };
+    const day = mod.today();
+    const prev = mod.shiftDate(day, -1);
+    const CARD_TOP = [
+      '',
+      '┌─────────────────────────────────────────────────────────┐',
+      `│  📋 STANDUP · ${prev}${' '.repeat(32)}│`,
+      '└─────────────────────────────────────────────────────────┘',
+      'Yesterday:',
+      '  • [payments] debug CI: PR #7: tests 3/3',
+    ];
+    const CLEAN_CARD = [...CARD_TOP, 'Blocked on: nothing 🎉'].join('\n');
+    const BLOCKED_CARD = [...CARD_TOP, 'Blocked on:', '  ⚠ [payments] flaky CI'].join('\n');
+    const INJECTED = {
+      hookEventName: 'SessionStart',
+      additionalContext: [
+        'Unresolved blockers / open threads from your last standup session(s):',
+        '- [payments] flaky CI',
+        'If any of these are still relevant to the current work, consider resuming them.',
+      ].join('\n'),
+    };
+
+    let home;
+    beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-start-')); });
+    afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+
+    function seed(date, blockers) {
+      const dir = path.join(home, '.claude', 'standup');
+      fs.mkdirSync(dir, { recursive: true });
+      const row = { session_id: 'p', repo: 'payments', task: 'debug CI', prs: ['#7'], blockers, tests: [{ passed: 3, failed: 0 }] };
+      fs.writeFileSync(path.join(dir, `${date}.jsonl`), JSON.stringify(row) + '\n');
+    }
+    async function start() {
+      const { code, stdout, stderr } = await runHook(START, [], home);
+      assert.strictEqual(code, 0);
+      assert.strictEqual(stderr, '');
+      return JSON.parse(stdout);
+    }
+
+    it('first session of the day with blockers: card for the user, blockers for the model', async () => {
+      seed(prev, ['flaky CI']);
+      assert.deepStrictEqual(await start(), { systemMessage: BLOCKED_CARD, hookSpecificOutput: INJECTED });
+    });
+
+    it('first session of the day without blockers: the card alone', async () => {
+      seed(prev, []);
+      assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+    });
+
+    it('later session the same day with blockers: blockers only, even if no session finished a turn', async () => {
+      seed(prev, ['flaky CI']);
+      await start();
+      assert.deepStrictEqual(await start(), { hookSpecificOutput: INJECTED });
+    });
+
+    it('later session the same day without blockers: {}', async () => {
+      seed(prev, []);
+      await start();
+      assert.deepStrictEqual(await start(), {});
+    });
+
+    it('no ledger: {} and nothing is claimed', async () => {
+      assert.deepStrictEqual(await start(), {});
+      assert.ok(!fs.existsSync(path.join(home, '.claude', 'standup')));
+    });
+
+    it('work past midnight does not use up the morning card', async () => {
+      seed(prev, []);
+      seed(day, []);
+      assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+    });
+
+    it('sessions starting together show one card', async () => {
+      seed(prev, []);
+      const outs = await Promise.all(Array.from({ length: 6 }, start));
+      assert.strictEqual(outs.filter((o) => o.systemMessage).length, 1);
+    });
+
+    it('a card marker is not read as a ledger day', async () => {
+      seed(mod.shiftDate(day, -3), []);
+      fs.writeFileSync(path.join(home, '.claude', 'standup', `${prev}.card`), '');
+      const out = await start();
+      assert.ok(out.systemMessage.includes(mod.shiftDate(day, -3)), out.systemMessage);
+    });
   });
 
   it('--card CLI renders a standup card from the ledger', async () => {

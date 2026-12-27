@@ -15,11 +15,13 @@
  *   SessionStart -> (matcher: startup) re-injects the PREVIOUS ledger day's
  *                   unresolved blockers/open threads back into the agent via
  *                   additionalContext, and on the first session of the day
- *                   prints a standup-ready terminal card to stderr.
+ *                   shows you a standup-ready card via systemMessage.
  *
  * Ledger:   ~/.claude/standup/<YYYY-MM-DD>.jsonl  (append-only; one snapshot
  *           per line, deduped on read by session_id with last-write-wins, so
  *           concurrent sessions never clobber each other's digests)
+ * Marker:   ~/.claude/standup/<YYYY-MM-DD>.card  (empty; that day's card has
+ *           been shown)
  * Logs:     ~/.claude/hooks-logs/<YYYY-MM-DD>.jsonl
  *
  * Dates are LOCAL calendar days (your standup is in your timezone, not UTC).
@@ -557,6 +559,17 @@ function findPreviousLedgerDate(fromDate = today(), lookback = 7) {
   return null;
 }
 
+// True for one caller per day. Today's ledger cannot answer this: it stays empty
+// until a session finishes a turn, and work past midnight fills it before morning.
+function claimDailyCard(date = today()) {
+  try {
+    fs.writeFileSync(path.join(STANDUP_DIR(), `${date}.card`), '', { flag: 'wx' });
+    return true;
+  } catch (e) {
+    return e.code !== 'EEXIST'; // unwritable dir: a repeated card beats none
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Event handlers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -592,13 +605,19 @@ function handleSessionStart(data) {
   }
   const rows = readLedger(prevDate);
 
-  // First session of the day: print the standup card to stderr (visible in terminal).
-  const firstToday = readLedger(today()).length === 0;
-  if (firstToday) {
-    try { process.stderr.write('\n' + renderCard(rows, prevDate) + '\n\n'); } catch {}
-  }
+  const out = {};
+
+  // systemMessage is the only output the user sees here: Claude Code hides the
+  // stderr of a hook that exits 0. The leading newline keeps the box off the
+  // "SessionStart:startup says:" line.
+  const card = '\n' + renderCard(rows, prevDate);
+  const firstToday = claimDailyCard();
+  if (firstToday) out.systemMessage = card;
 
   const additionalContext = renderResumeContext(rows);
+  if (additionalContext) {
+    out.hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext };
+  }
   log({
     event: 'SessionStart',
     session_id: data.session_id,
@@ -606,13 +625,7 @@ function handleSessionStart(data) {
     injected: !!additionalContext,
     card: firstToday,
   });
-  if (!additionalContext) return '{}';
-  return JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: 'SessionStart',
-      additionalContext,
-    },
-  });
+  return JSON.stringify(out);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -699,6 +712,7 @@ if (require.main === module) {
     renderSlack,
     renderResumeContext,
     findPreviousLedgerDate,
+    claimDailyCard,
     handleStopOrEnd,
     handleSessionStart,
     today,
