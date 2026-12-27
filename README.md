@@ -13,6 +13,8 @@ Before an agent runs a shell command or edits a file, these hooks check the acti
 
 **Start with guard-pack. Choose your agent:**
 
+Every plugin here runs on Node, so you need Node 18 or later on your `PATH`. Without it guard-pack cannot start, and current Claude Code and Codex then refuse the tool calls it covers until Node is installed.
+
 Claude Code, inside a session:
 
 ```text
@@ -164,6 +166,8 @@ Tools to help you build and debug hooks.
 
 This repo is a **Claude Code plugin marketplace**, so you can install a single hook: no copying scripts, no editing `settings.json` by hand.
 
+Needs Node 18 or later on your `PATH`: every plugin's hook is a Node script.
+
 **1. Add the marketplace (once):**
 
 ```
@@ -244,6 +248,8 @@ Two more things change under Codex.
 ---
 
 ## 🚀 Quick Start
+
+Needs Node 18 or later on your `PATH`.
 
 **1. Add the marketplace and install a hook:**
 

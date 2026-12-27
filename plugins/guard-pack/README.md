@@ -12,6 +12,8 @@ The pack also guards its own install. Through config-guard, the agent cannot edi
 
 ## Install
 
+Needs Node 18 or later on your `PATH`. The pack is a Node script. Without Node it cannot start, and the calls it covers (`Bash`, `Read`, `Edit`, `MultiEdit`, `Write`, `Grep` and agent spawns) are refused until Node is installed; [When the pack fails](#when-the-pack-fails) says which versions refuse.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks
 /plugin install guard-pack@claude-code-hooks
