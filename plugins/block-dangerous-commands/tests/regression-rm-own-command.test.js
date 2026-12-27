@@ -73,6 +73,7 @@ describe('an rm of plain paths beside commands that only read', () => {
     'rm -rf "dist" -- build/out && ls /',
     'OUT=build && rm -rf "$OUT" ${OUT}/x; ls ~',
     'rm -rf dist >/dev/null 2>&1; ls /',
+    'rm -f "out.png" 2>/dev/null',
     '[ -d dist ] && rm -rf dist && ls ~',
   ]));
   it('allows git rm --cached and docker run --rm without anything of the host', () => shouldAllow([
