@@ -160,6 +160,30 @@ describe('Unit: redactSecrets', () => {
     assert.ok(!out.includes('supersecret123'), out);
     assert.ok(out.includes('token=[REDACTED]'), out);
   });
+  it('redacts the credential after an auth scheme, not only the scheme', () => {
+    const cases = [
+      'Authorization: Bearer DEMO_PRIVATE_VALUE',
+      'authorization: Basic DEMO_PRIVATE_VALUE',
+      'Proxy-Authorization: Custom DEMO_PRIVATE_VALUE',
+      'Authorization: DEMO_PRIVATE_VALUE',
+      'curl -H "Authorization: Bearer DEMO_PRIVATE_VALUE" https://example.com',
+      '{"Authorization": "Bearer DEMO_PRIVATE_VALUE"}',
+      '{\\"Authorization\\": \\"Basic DEMO_PRIVATE_VALUE\\"}',
+      'sent Bearer DEMO_PRIVATE_VALUE and got 401',
+      'Authorization: [REDACTED] DEMO_PRIVATE_VALUE', // left by earlier versions
+    ];
+    for (const c of cases) {
+      const out = redactSecrets(c);
+      assert.ok(!out.includes('DEMO_PRIVATE_VALUE'), out);
+      assert.ok(out.includes('[REDACTED]'), out);
+    }
+    assert.ok(redactSecrets(cases[4]).endsWith('https://example.com'));
+  });
+  it('leaves prose about bearer tokens alone', () => {
+    for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here']) {
+      assert.strictEqual(redactSecrets(s), s);
+    }
+  });
   it('redacts JWTs', () => {
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N';
     assert.ok(!redactSecrets(`saw ${jwt} in logs`).includes(jwt));
@@ -525,9 +549,9 @@ function hasGit() {
   }
 }
 
-function runHook(payload, extraArgs = [], home) {
+function runHook(payload, extraArgs = [], home, nodeArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [SCRIPT_PATH, ...extraArgs], {
+    const child = spawn('node', [...nodeArgs, SCRIPT_PATH, ...extraArgs], {
       env: { ...process.env, HOME: home, USERPROFILE: home },
     });
     let stdout = '';
@@ -617,8 +641,12 @@ describe('Integration: spawn with temp HOME', () => {
 
   describe('SessionStart output, pinned', () => {
     const START = { hook_event_name: 'SessionStart', session_id: 'start-pin', source: 'startup' };
-    const day = mod.today();
-    const prev = mod.shiftDate(day, -1);
+    const day = '2026-06-18';
+    const prev = '2026-06-17';
+    const RealDate = Date;
+    // Every spawned hook sees 09:00 on `day`, so a run over midnight changes nothing.
+    const CLOCK = `const D = Date; globalThis.Date = class extends D {
+      constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
     const CARD_TOP = [
       '',
       '┌─────────────────────────────────────────────────────────┐',
@@ -639,17 +667,34 @@ describe('Integration: spawn with temp HOME', () => {
     };
 
     let home;
-    beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-start-')); });
-    afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+    let clock;
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    beforeEach(() => {
+      home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-start-'));
+      clock = path.join(home, 'clock.js');
+      fs.writeFileSync(clock, CLOCK);
+      process.env.HOME = process.env.USERPROFILE = home; // for the in-process cases
+    });
+    afterEach(() => {
+      globalThis.Date = RealDate;
+      for (const k of Object.keys(saved)) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    });
 
-    function seed(date, blockers) {
-      const dir = path.join(home, '.claude', 'standup');
-      fs.mkdirSync(dir, { recursive: true });
-      const row = { session_id: 'p', repo: 'payments', task: 'debug CI', prs: ['#7'], blockers, tests: [{ passed: 3, failed: 0 }] };
-      fs.writeFileSync(path.join(dir, `${date}.jsonl`), JSON.stringify(row) + '\n');
+    const inStandup = (name) => path.join(home, '.claude', 'standup', name);
+    function seedRaw(date, text) {
+      fs.mkdirSync(path.dirname(inStandup('x')), { recursive: true });
+      fs.writeFileSync(inStandup(`${date}.jsonl`), text);
+    }
+    function seed(date, blockers, task = 'debug CI') {
+      const row = { session_id: 'p', repo: 'payments', task, prs: ['#7'], blockers, tests: [{ passed: 3, failed: 0 }] };
+      seedRaw(date, JSON.stringify(row) + '\n');
     }
     async function start() {
-      const { code, stdout, stderr } = await runHook(START, [], home);
+      const { code, stdout, stderr } = await runHook(START, [], home, ['--require', clock]);
       assert.strictEqual(code, 0);
       assert.strictEqual(stderr, '');
       return JSON.parse(stdout);
@@ -694,11 +739,69 @@ describe('Integration: spawn with temp HOME', () => {
       assert.strictEqual(outs.filter((o) => o.systemMessage).length, 1);
     });
 
-    it('a card marker is not read as a ledger day', async () => {
-      seed(mod.shiftDate(day, -3), []);
-      fs.writeFileSync(path.join(home, '.claude', 'standup', `${prev}.card`), '');
+    it('credentials in an existing ledger are not shown or injected', async () => {
+      seed(prev, [
+        'Error: Authorization: Bearer DEMO_PRIVATE_VALUE',
+        'Error: Authorization: [REDACTED] DEMO_PRIVATE_VALUE',
+        'tests failing: curl -H "Authorization: Bearer DEMO_PRIVATE_VALUE" && npm test',
+      ], 'sent Bearer DEMO_PRIVATE_VALUE to staging');
       const out = await start();
-      assert.ok(out.systemMessage.includes(mod.shiftDate(day, -3)), out.systemMessage);
+      assert.ok(out.systemMessage.includes('sent Bearer [REDACTED] to staging'), out.systemMessage);
+      assert.ok(out.systemMessage.includes('tests failing: curl'), out.systemMessage);
+      assert.ok(!JSON.stringify(out).includes('DEMO_PRIVATE_VALUE'), JSON.stringify(out));
+    });
+
+    for (const [what, text] of [['truncated', '{"session_id":"p","repo":"pay'], ['malformed', 'not json\n[]\n{}\n7\n'], ['empty', '']]) {
+      it(`no usable rows (${what} ledger): no card, day unclaimed`, async () => {
+        seedRaw(prev, text);
+        assert.deepStrictEqual(await start(), {});
+        seed(prev, []);
+        assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+      });
+    }
+
+    it('a failed ledger read leaves the day unclaimed', async () => {
+      fs.mkdirSync(inStandup(`${prev}.jsonl`), { recursive: true }); // reading a directory throws
+      assert.deepStrictEqual(await start(), {});
+      fs.rmdirSync(inStandup(`${prev}.jsonl`));
+      seed(prev, []);
+      assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+    });
+
+    it('a start that crosses midnight claims the day it began on', () => {
+      seed(prev, []);
+      let reads = 0;
+      globalThis.Date = class extends RealDate {
+        constructor(...a) {
+          if (a.length) super(...a);
+          else super(reads++ ? '2026-06-19T00:00:00' : `${day}T23:59:59`);
+        }
+      };
+      assert.deepStrictEqual(JSON.parse(mod.handleSessionStart(START)), { systemMessage: CLEAN_CARD });
+      assert.ok(fs.existsSync(inStandup(`${day}.card`)));
+      assert.ok(!fs.existsSync(inStandup('2026-06-19.card')));
+    });
+
+    it('a marker that cannot be created: card on every start, failure logged', (t) => {
+      seed(mod.shiftDate(mod.today(), -1), []);
+      const write = fs.writeFileSync;
+      t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+        if (String(file).endsWith('.card')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        return write(file, ...rest);
+      });
+      for (let i = 0; i < 2; i++) assert.ok(JSON.parse(mod.handleSessionStart(START)).systemMessage);
+      const logs = path.join(home, '.claude', 'hooks-logs');
+      const lines = fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n'));
+      const failures = lines.map((l) => JSON.parse(l)).filter((l) => l.level === 'ERROR');
+      assert.strictEqual(failures.length, 2);
+      assert.match(failures[0].error, /card marker not created: EACCES/);
+    });
+
+    it('a card marker is not read as a ledger day', async () => {
+      seed('2026-06-15', []);
+      fs.writeFileSync(inStandup(`${prev}.card`), '');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('2026-06-15'), out.systemMessage);
     });
   });
 

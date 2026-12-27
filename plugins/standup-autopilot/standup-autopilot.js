@@ -32,8 +32,9 @@
  *
  * Secret hygiene: task summaries, test commands, and blocker snippets are
  * derived from transcript text; common credential shapes (ghp_/sk-/xox
- * tokens, AWS keys, JWTs, key=value secrets) are redacted before anything
- * touches disk. Everything is local: no network calls, ever.
+ * tokens, AWS keys, JWTs, Authorization headers, key=value secrets) are redacted
+ * before anything touches disk, and again when a ledger is shown, because older
+ * ledgers were written with weaker rules. Everything is local: no network calls, ever.
  *
  * Render a standup card any time:   node standup-autopilot.js --card [YYYY-MM-DD]
  *
@@ -163,6 +164,12 @@ const REDACTION_RES = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
   /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key ids
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, // JWTs
+  // The scheme and the credential after it. Must run before the generic rule,
+  // which takes the scheme for the value. Older ledgers hold the result of that,
+  // "Authorization: [REDACTED] <credential>", and this matches it too.
+  /(authorization[\\"']*\s*[=:]\s*[\\"']*)[^\s"'\\]+(?:\s+["']?[^\s"'\\]+)?/gi,
+  // A bearer credential outside a header, but not prose such as "bearer tokens".
+  /\b(bearer\s+["']?)(?!(?:tokens?|auth\w*)[.,:;]?(?:\s|$))[^\s"'\\]{6,}/gi,
   /((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|bearer)["']?\s*[=:]\s*)["']?[^\s"']{6,}/gi,
 ];
 
@@ -470,10 +477,10 @@ function summarizeDay(rows) {
     const key = r.repo || r.cwd || 'unknown';
     if (!byRepo.has(key)) byRepo.set(key, { repo: key, tasks: [], prs: new Set(), blockers: new Set(), tests: [], diffstat: '' });
     const g = byRepo.get(key);
-    if (r.task) g.tasks.push(r.task);
+    if (r.task) g.tasks.push(redactSecrets(r.task));
     if (r.diffstat) g.diffstat = r.diffstat; // latest snapshot wins
     (r.prs || []).forEach((p) => g.prs.add(p));
-    (r.blockers || []).forEach((b) => g.blockers.add(b));
+    (r.blockers || []).forEach((b) => g.blockers.add(redactSecrets(b)));
     (r.tests || []).forEach((t) => g.tests.push(t));
   }
   return [...byRepo.values()].map((g) => ({
@@ -566,7 +573,9 @@ function claimDailyCard(date = today()) {
     fs.writeFileSync(path.join(STANDUP_DIR(), `${date}.card`), '', { flag: 'wx' });
     return true;
   } catch (e) {
-    return e.code !== 'EEXIST'; // unwritable dir: a repeated card beats none
+    if (e.code === 'EEXIST') return false;
+    log({ level: 'ERROR', event: 'SessionStart', error: `card marker not created: ${e.message}` });
+    return true; // a repeated card beats none
   }
 }
 
@@ -598,7 +607,8 @@ function handleStopOrEnd(data) {
 }
 
 function handleSessionStart(data) {
-  const prevDate = findPreviousLedgerDate();
+  const date = today(); // read once: this start may cross midnight
+  const prevDate = findPreviousLedgerDate(date);
   if (!prevDate) {
     log({ event: 'SessionStart', session_id: data.session_id, injected: false });
     return '{}';
@@ -611,8 +621,10 @@ function handleSessionStart(data) {
   // stderr of a hook that exits 0. The leading newline keeps the box off the
   // "SessionStart:startup says:" line.
   const card = '\n' + renderCard(rows, prevDate);
-  const firstToday = claimDailyCard();
-  if (firstToday) out.systemMessage = card;
+  // A ledger that could not be read, or holds nothing to show, must not use up the day.
+  const usable = rows.some((r) => r.repo || r.cwd || r.task || (r.blockers || []).length);
+  const showCard = usable && claimDailyCard(date);
+  if (showCard) out.systemMessage = card;
 
   const additionalContext = renderResumeContext(rows);
   if (additionalContext) {
@@ -623,7 +635,8 @@ function handleSessionStart(data) {
     session_id: data.session_id,
     from: prevDate,
     injected: !!additionalContext,
-    card: firstToday,
+    card: showCard,
+    ...(usable ? {} : { unusableLedger: true }),
   });
   return JSON.stringify(out);
 }
