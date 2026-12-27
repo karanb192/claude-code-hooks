@@ -39,6 +39,22 @@ A run whose result was not captured counts as neither green nor failing: `tests 
 
 The summaries recognised are those of pytest, unittest, jest, vitest, mocha, `node --test`, `go test`, `cargo test`, rspec, eslint, tsc and Maven, matched only at the start of a line. A line the runner marked as passed is never read as a failure, so a passing test named "handles BUILD FAILURE" stays green. When the status is hidden, a failure is also read from words such as `FAILED` or `error:` on any other line. The check sees only what the pipe let through: `npm test | head -5` usually cuts the summary off and reads as not captured. Prefer `npm test 2>&1 | tail -20`, or no pipe at all.
 
+## How spend is estimated
+
+The figure is what the main conversation's tokens cost at Claude API list prices. Each assistant message in the transcript is counted once, and its input, five-minute cache writes, one-hour cache writes, cache reads and output are each charged at that model version's own rate. Claude Haiku 5.5 costs more when a request's prompt is over 100,000 tokens, so its rate is picked per request.
+
+The prices are in `PRICES` near the top of `pr-provenance-stamp.js`, read from the [Claude pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on 2026-12-27. A later price change reaches the stamp with a plugin update.
+
+When any of the usage has no known list price, the receipt keeps the token count and shows no dollar figure, because a partial sum would read as the total:
+
+```
+| Spend (est.) | not estimated: some usage has no known list price (201.5K tokens) |
+```
+
+That happens for a model the table does not list, for fast mode and US-only inference (both billed above the listed rates), and for a cache write whose lifetime the transcript does not record.
+
+Not in the figure: subagents, which Claude Code records in transcripts of their own, and per-use charges such as web search. Bedrock and Google Cloud model ids are priced at the same Claude API rates, which may differ from the provider's bill. On a subscription the figure is what the same tokens would cost on the API. A transcript over 16 MB is not read, so its receipt has no prompt count, spend or models.
+
 ## Configuration
 
 No configuration needed. State is stored per session at `~/.claude/pr-provenance-stamp/<session_id>.jsonl`, one appended line per hook event, so hooks that run in parallel cannot overwrite each other (hook logs at `~/.claude/hooks-logs/`). A `<session_id>.json` ledger left by 1.0.x is still read.

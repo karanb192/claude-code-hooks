@@ -39,7 +39,8 @@
  * their input, so spend is parsed from the transcript JSONL at transcript_path
  * and priced from a static table: figures are ESTIMATES and rendered as such
  * (`~$` / "Spend (est.)"). When the transcript is absent/unparseable, token &
- * dollar figures degrade to omitted (never faked).
+ * dollar figures degrade to omitted (never faked). When any of the usage has
+ * no known list price, the token count stays and the dollar figure is dropped.
  *
  * updatedInput SCHEMA (docs: https://code.claude.com/docs/en/hooks: "PreToolUse:
  * `updatedInput` directly under `hookSpecificOutput` replaces a tool's arguments
@@ -92,14 +93,51 @@ const HOME = process.env.HOME || require('os').homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
 const STATE_DIR = path.join(HOME, '.claude', 'pr-provenance-stamp');
 
-// Cost per 1M tokens (USD). Rough public list-price anchors; used only when the
-// transcript exposes usage. Unknown models fall back to DEFAULT_PRICING.
-const PRICING = {
-  'claude-opus':   { input: 15, output: 75 },
-  'claude-sonnet': { input: 3,  output: 15 },
-  'claude-haiku':  { input: 0.8, output: 4 },
+// Claude API list prices in USD per million tokens, read on 2026-12-27 from
+// https://platform.claude.com/docs/en/about-claude/pricing (standard speed,
+// global inference). Columns follow that page:
+// [input, 5m cache write, 1h cache write, cache read, output]
+const PRICES = {
+  'fable-5-2':  [8, 10, 16, 0.20, 40],
+  'mythos-5-2': [8, 10, 16, 0.20, 40],
+  'fable-5-1':  [10, 12.50, 20, 0.25, 50],
+  'mythos-5-1': [10, 12.50, 20, 0.25, 50],
+  'fable-5':    [10, 12.50, 20, 1, 50],
+  'mythos-5':   [10, 12.50, 20, 1, 50],
+  'opus-5-6':   [4, 5, 8, 0.20, 20],
+  'opus-5-5':   [4, 5, 8, 0.20, 20],
+  'opus-5':     [5, 6.25, 10, 0.50, 25],
+  'opus-4-8':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-7':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-6':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-5':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-1':   [15, 18.75, 30, 1.50, 75],
+  'opus-4':     [15, 18.75, 30, 1.50, 75],
+  'sonnet-5-6': [2, 2.50, 4, 0.10, 10],
+  'sonnet-5-5': [2, 2.50, 4, 0.10, 10],
+  'sonnet-5':   [2, 2.50, 4, 0.20, 10],
+  'sonnet-4-6': [3, 3.75, 6, 0.30, 15],
+  'sonnet-4-5': [3, 3.75, 6, 0.30, 15],
+  'sonnet-4':   [3, 3.75, 6, 0.30, 15],
+  'haiku-5-5':  [0.10, 0.125, 0.20, 0.01, 0.50],
+  'haiku-4-5':  [1, 1.25, 2, 0.10, 5],
 };
-const DEFAULT_PRICING = { input: 3, output: 15 };
+// Models that cost more once one request's prompt (cached or not) is over a size.
+const LONG_PROMPT_PRICES = {
+  'haiku-5-5': { over: 100_000, rates: [0.50, 0.625, 1, 0.05, 2.50] },
+};
+// Other ids of the models above. Listed one by one: an id that is not here gets
+// no price, because a guess would be published in the PR body.
+const MODEL_ALIASES = {
+  'opus-4-5-20251101': 'opus-4-5',
+  'opus-4-1-20250805': 'opus-4-1',
+  'opus-4-0': 'opus-4',
+  'opus-4-20250514': 'opus-4',
+  'sonnet-4-5-20250929': 'sonnet-4-5',
+  'sonnet-4-0': 'sonnet-4',
+  'sonnet-4-20250514': 'sonnet-4',
+  'haiku-4-5-20251001': 'haiku-4-5',
+};
 
 const STAMP_BEGIN = '<!-- pr-provenance-stamp:begin -->';
 const STAMP_END = '<!-- pr-provenance-stamp:end -->';
@@ -386,18 +424,59 @@ function normalizeModel(model) {
   return model;
 }
 
-function priceFor(model) {
-  return PRICING[normalizeModel(model)] || DEFAULT_PRICING;
+/** The versioned id prices are listed under, without provider wrappers. */
+function pricingId(model) {
+  let id = String(model || '').toLowerCase().replace(/\[1m\]$/, '');
+  const bedrock = /^(?:(?:us|eu|apac|global)\.)?anthropic\.(?=claude-)/;
+  if (bedrock.test(id)) id = id.replace(bedrock, '').replace(/-v1(?::0)?$/, '');
+  id = id.replace(/^claude-/, '').replace('@', '-');
+  return Object.hasOwn(MODEL_ALIASES, id) ? MODEL_ALIASES[id] : id;
+}
+
+/** List rates for a model at a prompt size in tokens, or null when not listed. */
+function priceFor(model, promptTokens = 0) {
+  const id = pricingId(model);
+  if (!Object.hasOwn(PRICES, id)) return null;
+  const long = LONG_PROMPT_PRICES[id];
+  const [input, write5m, write1h, read, output] = long && promptTokens > long.over ? long.rates : PRICES[id];
+  return { input, write5m, write1h, read, output };
+}
+
+/** Tokens and list price of one message. `dollars` is null when the price is not known. */
+function costOf(model, usage) {
+  const n = (v) => Number(v) || 0;
+  const split = usage.cache_creation || {};
+  const write5m = n(split.ephemeral_5m_input_tokens);
+  const write1h = n(split.ephemeral_1h_input_tokens);
+  // The aggregate field repeats the split; it is not extra tokens.
+  const write = Math.max(n(usage.cache_creation_input_tokens), write5m + write1h);
+  const input = n(usage.input_tokens);
+  const read = n(usage.cache_read_input_tokens);
+  const output = n(usage.output_tokens);
+  const prompt = input + read + write;
+
+  const price = priceFor(model, prompt);
+  // Fast mode and US-only inference are billed above the listed rates, and a
+  // write with no recorded lifetime could be at either of two rates.
+  const known = price && usage.speed !== 'fast' && usage.inference_geo !== 'us' && write === write5m + write1h;
+  const dollars = known
+    ? (input * price.input + write5m * price.write5m + write1h * price.write1h + read * price.read + output * price.output) / 1e6
+    : null;
+  return { prompt, output, dollars };
 }
 
 /**
- * Parse a transcript JSONL string. Returns { userPrompts, models, tokens, dollars }.
- * Robust to malformed lines; degrades to zeros. usage lives on assistant messages.
+ * Parse a transcript JSONL string. Returns { userPrompts, models, inputTokens,
+ * outputTokens, dollars, hasUsage }. Robust to malformed lines; degrades to
+ * zeros. `dollars` is null when any message has no known price: a partial sum
+ * would read as the total.
  */
 function parseTranscript(text) {
   const out = { userPrompts: 0, models: [], inputTokens: 0, outputTokens: 0, dollars: 0, hasUsage: false };
   if (typeof text !== 'string' || !text.trim()) return out;
   const modelSet = new Set();
+  // One message is stored as a row per content block, each repeating its usage.
+  const messages = new Map();
   for (const line of text.split('\n')) {
     const t = line.trim();
     if (!t) continue;
@@ -425,16 +504,15 @@ function parseTranscript(text) {
     if (inner && inner.model) modelSet.add(normalizeModel(inner.model) || inner.model);
     const usage = (inner && inner.usage) || msg.usage;
     if (usage && typeof usage === 'object') {
-      const inp = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
-      const outp = usage.output_tokens || 0;
-      if (inp || outp) {
-        out.hasUsage = true;
-        out.inputTokens += inp;
-        out.outputTokens += outp;
-        const price = priceFor(inner && inner.model);
-        out.dollars += (inp / 1e6) * price.input + (outp / 1e6) * price.output;
-      }
+      const cost = costOf(inner && inner.model, usage);
+      if (cost.prompt || cost.output) messages.set((inner && inner.id) || Symbol('no id'), cost);
     }
+  }
+  for (const cost of messages.values()) {
+    out.hasUsage = true;
+    out.inputTokens += cost.prompt;
+    out.outputTokens += cost.output;
+    out.dollars = out.dollars == null || cost.dollars == null ? null : out.dollars + cost.dollars;
   }
   out.models = [...modelSet];
   return out;
@@ -637,6 +715,7 @@ function renderStamp(p) {
   const tk = fmtTokens(p.tokens);
   if (d && tk) lines.push(`| Spend (est.) | ${d} (${tk} tokens) |`);
   else if (d) lines.push(`| Spend (est.) | ${d} |`);
+  else if (tk && p.dollars == null) lines.push(`| Spend (est.) | not estimated: some usage has no known list price (${tk} tokens) |`);
   if (p.models.length) lines.push(`| Models | ${p.models.join(', ')} |`);
   const missing = p.testsNotCaptured > 0 ? `${p.testsNotCaptured} not captured` : '';
   if (p.testsTotal > 0) {
@@ -1026,7 +1105,7 @@ function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
     session_id,
     summary: renderSummaryLine(prov),
     prompts: prov.prompts,
-    dollars: Number(prov.dollars.toFixed(4)),
+    dollars: prov.dollars == null ? null : Number(prov.dollars.toFixed(4)),
     tests: `${prov.testsPassed}/${prov.testsTotal}`,
     agentPct: prov.agentPct,
   });
