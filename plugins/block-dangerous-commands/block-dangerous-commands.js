@@ -1440,10 +1440,205 @@ function reducedPaths(text) {
   return text.replace(PATH_TOKEN, (all, before, token) => before + reducePath(token));
 }
 
-function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
-  const threshold = LEVELS[safetyLevel] || 2;
-  // bash removes a backslash-newline outright, joining the two lines.
-  cmd = cmd.replace(/\\\r?\n/g, '');
+// The rm rules read a line as text, so the path they find can belong to another
+// command (rm -rf dist && cd ..), and the rm can be docker's --rm or git rm
+// --cached, which delete no file. When one matches, ownRmText rewrites the line
+// to what it can really delete, and the refusal is dropped when no rm rule
+// matches that. The new text holds, one per line:
+// - each rm (and git rm without --cached) with its own words, and the words of a
+//   command whose output it is given;
+// - the words of any other command that can delete or overwrite, as if rm had them;
+// - for a command not known to only read, its words that name the root, a system
+//   directory or a home.
+// null keeps the refusal. It stands for any doubt: a line the reader is not sure
+// of, an rm it cannot place, or a target that depends on the rest of the line in
+// a way this does not follow.
+const RM_RULES = PATTERNS.filter((p) => p.id.startsWith('rm-'));
+const FAR_RULES = RM_RULES.filter((p) => p.id !== 'rm-cwd' && p.id !== 'rm-parent');
+const SYSTEM_RULES = RM_RULES.filter((p) => p.id === 'rm-root' || p.id === 'rm-system');
+const RM_NAME = /\brm(?![\w.-])/;
+const PLAIN_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+const ONLY_READS = new Set([...INERT, ...DATA_READERS, 'egrep', 'fgrep', 'rg', 'find', 'du', 'df', 'stat', 'file', 'diff', 'cmp', 'less', 'more', 'readlink', 'realpath', 'basename', 'dirname', 'which', 'type', '[[', 'jq', 'id', 'whoami', 'uname', 'shasum', 'sha256sum', 'md5sum']);
+// These two write, and uniq names its output file as a second argument.
+['mkdir', 'tee', 'uniq'].forEach((name) => ONLY_READS.delete(name));
+// Words that make a command one that can delete or overwrite, wherever they stand
+// (npx rimraf, find -delete, git clean, shutil.rmtree in python -c).
+const DESTROYS = /^(?:rmdir|unlink|shred|truncate|dd|mv|chmod|chown|chgrp|rsync|rimraf|del|del-cli|srm|trash(?:-put)?|xargs|parallel|clean|checkout|restore|stash|revert|purge|--remove-files|mkfs.*|wipefs|-(?:exec|execdir|ok|okdir|fls|fprint.*)|-*delete.*|(?:.*\.)?(?:rmtree|unlink|rmdir|removedirs|remove|rmSync|rmdirSync|unlinkSync|removeSync|emptyDirSync))(?:@.*)?$/;
+const RUNS_CODE = /^(?:-[a-z]*[cerp]|--(?:eval|print|run))$/;
+// The root, a directory right under it, or a glob there (/opt, /e*).
+const TOP_LEVEL = /^\/+[^/]*?(?:[*?[]|\/*$)/;
+const CWD = /^(?:\.\/+)*\.?$/;
+
+function ownRmText(line) {
+  const src = dropMentions(line);
+  const read = readShell(src);
+  if (!read.sure || read.heredocs.length) return null;
+  // How often the line spells each name outside $NAME.
+  const named = new Map();
+  for (const [name] of src.replace(PLAIN_VAR, ' ').matchAll(/[A-Za-z_]\w*/g)) named.set(name, (named.get(name) || 0) + 1);
+  if (named.has('IFS') || named.has('HOME') || named.has('PWD')) return null;
+
+  const vars = new Map();
+  let doubt = false;
+  // A word with each $NAME replaced by the one value the line gives it, and with
+  // unknown in place of a name the line never sets and of a substitution. $PWD,
+  // $(pwd) and the top of the repository read as the cwd.
+  const isCwd = (f) => f.cmds.length === 1 && /^(?:pwd(?: -[LP])?|git rev-parse --show-toplevel)$/.test(argv(f.cmds[0]).map((w) => w.value).join(' '));
+  const expand = (w, unknown) => w.parts.map((part) => {
+    if (typeof part !== 'string') return isCwd(part.frame) ? '.' : unknown;
+    if (part.replace(PLAIN_VAR, '').includes('$')) doubt = true;
+    return part.replace(PLAIN_VAR, (all, braced, bare) => {
+      const name = braced || bare;
+      if (name === 'HOME') return all;
+      if (name === 'PWD') return '.';
+      if (name === 'OLDPWD') return '..';
+      if ((named.get(name) || 0) !== (vars.has(name) ? 1 : 0)) doubt = true;
+      return vars.has(name) ? vars.get(name)[unknown] : unknown;
+    });
+  }).join('');
+  // Quotes are taken out so the rm of a nested program ("r''m x") is seen. A
+  // substitution is left out: its commands are read on their own.
+  const namesRm = (w) => {
+    let text = w.value;
+    for (const part of w.parts) if (part.frame) text = text.replace(src.slice(part.from, part.to), () => '');
+    return RM_NAME.test(text.replace(/['"\\]/g, ''));
+  };
+  const own = [];
+  const far = [];
+  const system = [];
+  const moves = [];
+  let lastDelete = -1;
+  // Every unknown value is read as empty, so rm -rf "$DIR"/* is judged as the
+  // rm -rf /* it becomes when DIR is unset.
+  const asRm = (words) => 'rm -f ' + words.map((w) => expand(w, '')).join(' ');
+
+  // The arguments of each command whose output becomes part of these words, in a
+  // substitution or through a name set from one (rm -rf $(echo /etc)).
+  const sources = (words, seen = new Set()) => words.flatMap((w) => {
+    if (seen.has(w)) return [];
+    seen.add(w);
+    const inner = w.frames.flatMap((f) => f.cmds).map(argv);
+    return [...inner.map((a) => asRm(a.slice(1))), ...sources([...inner.flat(), ...setBy(w)], seen)];
+  });
+  // The assignments on the line that give this word its value.
+  const setBy = (w) => w.parts.flatMap((part) => (typeof part === 'string' ? [...part.matchAll(PLAIN_VAR)] : [])).map((m) => vars.get(m[1] || m[2])).filter(Boolean).map((v) => v.word);
+  const valuesOf = (words) => {
+    const seen = new Set(words);
+    for (const w of seen) for (const s of setBy(w)) seen.add(s);
+    return [...seen].map((w) => w.value);
+  };
+
+  const all = read.frames.flatMap((f) => f.cmds);
+  const startOf = (c) => c.words.find((w) => !w.op).start;
+  const commands = all.filter((c) => c.words.some((w) => !w.op)).sort((a, b) => startOf(a) - startOf(b));
+  for (const c of commands) {
+    const words = argv(c);
+    for (const w of c.words) if (w.target && WRITE_REDIRECT.has(w.target) && !SAFE_TARGET.test(w.value)) far.push(asRm([w]), 'rm -f ' + src.slice(w.start, w.end), ...sources([w]));
+    if (doubt) return null;
+    if (!words.length) continue;
+    const program = programWord(words);
+    // The source from one word of the command to its end, with its redirects and a
+    // comment right after it, which the rules have always read.
+    const text = (from) => {
+      const end = Math.max(...c.words.map((w) => w.end || 0));
+      return src.slice(from.start, end) + /^(?:[ \t]*#[^\n]*)?/.exec(src.slice(end))[0];
+    };
+    const at = program ? words.indexOf(program) : words.length;
+    const args = words.slice(at + 1);
+    const name = program ? base(program.value) : '';
+    if (program && program.dynamic) return null;
+    const placed = new Set();
+    let targets = null;
+    let safe = false;
+    if (name === 'rm') {
+      placed.add(program);
+      targets = args;
+    } else if (name === 'git') {
+      let k = 0;
+      while (k < args.length && GIT_INERT_GLOBALS.has(args[k].value)) k += args[k].value === '-C' ? 2 : 1;
+      if (args[k] && args[k].value === 'rm') {
+        const rest = args.slice(k + 1);
+        const stop = rest.findIndex((w) => w.value === '--');
+        safe = rest.slice(0, stop < 0 ? rest.length : stop).some((w) => w.value === '--cached') && !rest.some((w) => w.dynamic || w.value.startsWith('--no'));
+        if (safe || k === 0) placed.add(args[k]);
+        if (!safe) targets = rest;
+      }
+    }
+    const parts = !program ? [] : [...valuesOf(words), ...words.map((w) => expand(w, ''))].flatMap((v) => v.split(/[^\w.@*/-]+/)).map(base);
+    const shell = name === 'eval' || parts.some((v) => PIPE_SHELL.test(v));
+    const destroys = parts.some((v) => DESTROYS.test(v));
+    const before = c.frame.cmds[c.index - 1];
+    const fed = !!before && PIPE_OP.test(before.op);
+    if (name === 'docker') {
+      const run = args.findIndex((w) => w.value === 'run');
+      const flags = args.filter((w, k) => run >= 0 && k > run && w.value === '--rm');
+      if (flags.length) {
+        for (const w of flags) placed.add(w);
+        // A container can delete what a mount shares with the host, so it must not
+        // be handed a shell, code or a deleter, and a mounted directory is judged
+        // as an rm target unless it is the cwd or read-only.
+        const code = parts.findIndex((v) => INTERPRETERS.some(([re]) => re.test(v)));
+        if (shell || destroys || fed || c.words.some((w) => w.op === '<' || w.op === '<<<') || (code >= 0 && parts.slice(code + 1).some((v) => RUNS_CODE.test(v)))) return null;
+        for (const v of args.map((w) => expand(w, ''))) {
+          const m = /^(?:-\w*v|--volume=)?([/~.$][^:]*):(?!.*:ro$)/.exec(v) || /(?:^|[=,])(?:source|src)=([^,]+)/.exec(v);
+          if (m && !CWD.test(m[1])) own.push('rm -f ' + m[1]);
+        }
+        own.push(...sources(args));
+        safe = true;
+      }
+    }
+    if (c.words.some((w) => !w.op && !placed.has(w) && namesRm(w))) return null;
+
+    if (!program) {
+      for (const texts of [own, far, system]) texts.push(text(words[0]));
+      for (const w of words) {
+        const m = /^([A-Za-z_]\w*)=/.exec(w.lead);
+        if (m) vars.set(m[1], { word: w, '': expand(w, '').slice(m[0].length), x: expand(w, 'x').slice(m[0].length) });
+      }
+    } else if (targets) {
+      // Only sudo or command, without options, may come first: an assignment or a
+      // wrapper option (env -C /) can change what the target names.
+      if (words.slice(0, at).some((w) => w.spans.length || !(KEYWORDS.has(w.value) || /^(?:sudo|command)$/.test(w.value)))) return null;
+      if (targets.some((w) => TOP_LEVEL.test(expand(w, 'x')) || /^~[^/]/.test(w.value) || w.parts.some((s) => typeof s === 'string' && s.replace(PLAIN_VAR, '').includes('{')))) return null;
+      own.push(text(program), asRm(targets), ...sources(targets));
+      lastDelete = program.start;
+    } else if (shell || destroys) {
+      if (fed) return null;
+      own.push(text(program), asRm(args), ...sources(args));
+      if (args.length) own.push('rm -f ' + text(args[0]));
+      if (destroys) lastDelete = program.start;
+    } else if (/^(?:cp|ln|install)$/.test(name) && !args.some((w) => /^(?:-\w*t|--target)/.test(w.value))) {
+      if (args.length) system.push(asRm(args.slice(-1)), 'rm -f ' + text(args[args.length - 1]), ...sources(args.slice(-1)));
+    } else if (!safe && !ONLY_READS.has(name) && args.length) {
+      far.push(asRm(args), 'rm -f ' + text(args[0]), ...sources(args));
+    }
+    if (/^(?:cd|pushd|popd)$/.test(name)) {
+      const to = args.find((w) => !/^-./.test(w.value));
+      const paths = to && to.value !== '-' ? [expand(to, ''), expand(to, 'x')] : ['~'];
+      moves.push([program.start, [...paths.filter((p) => !CWD.test(p)).map((p) => 'rm -f ' + p), ...(to ? sources([to]) : [])]]);
+    }
+    if (doubt && !ONLY_READS.has(name)) return null;
+    doubt = false;
+  }
+  // A relative target after a move to the root, a home, a system directory or a
+  // parent is judged by where the line moved; in a loop, a later move counts too.
+  const loops = /\b(?:for|while|until|select)\b/.test(src);
+  for (const [start, texts] of moves) if (lastDelete >= 0 && (loops || start < lastDelete)) own.push(...texts);
+  // The line between two commands keeps a rule from reading one into the next.
+  return [[RM_RULES, own], [FAR_RULES, far], [SYSTEM_RULES, system]].map(([rules, texts]) => [rules, texts.join('\n:\n')]);
+}
+
+// An error here is one more doubt: thrown on, HOOK_FAIL_OPEN would make it an allow.
+function rmDeletesTarget(line) {
+  try {
+    const own = ownRmText(line);
+    return !own || own.some(([rules, text]) => text && rules.some(ruleReader(text)));
+  } catch {
+    return true;
+  }
+}
+
+function ruleReader(cmd) {
   const views = shellViews(cmd);
   const quoted = /["'\\]/.test(cmd);
   const blanked = quotedGlobsBlanked(cmd);
@@ -1455,8 +1650,7 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
     return out.length ? out : null;
   };
   let reduced;
-  for (const p of PATTERNS) {
-    if (LEVELS[p.level] > threshold) continue;
+  return (p) => {
     const full = quoted && p.quoted ? p.quoted : p.regex;
     const plain = p.plain && (quoted && p.plainQuoted ? p.plainQuoted : p.plain);
     const judge = (vs, gvs) => (plain && gvs ? hit(p, plain, vs) || hit(p, full, gvs) : hit(p, full, vs));
@@ -1465,7 +1659,24 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
       if (reduced === undefined) reduced = { views: reduce(views), globViews: reduce(globViews) };
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
-    if (found) return { blocked: true, pattern: p };
+    return found;
+  };
+}
+
+function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
+  const threshold = LEVELS[safetyLevel] || 2;
+  // bash removes a backslash-newline outright, joining the two lines.
+  cmd = cmd.replace(/\\\r?\n/g, '');
+  const matches = ruleReader(cmd);
+  let deletes;
+  for (const p of PATTERNS) {
+    if (LEVELS[p.level] > threshold) continue;
+    if (!matches(p)) continue;
+    if (RM_RULES.includes(p)) {
+      if (deletes === undefined) deletes = rmDeletesTarget(cmd);
+      if (!deletes) continue;
+    }
+    return { blocked: true, pattern: p };
   }
   return { blocked: false, pattern: null };
 }

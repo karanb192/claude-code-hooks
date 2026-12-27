@@ -76,6 +76,8 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
+The `rm` rules judge what the `rm` commands on the line delete. A path that belongs to another command is not a target when that command only reads or copies (`rm -rf dist && cd ..`, `rm -f a.txt && ls /`), and `git rm --cached` and the `--rm` of `docker run` are not an `rm`. The whole line is matched as before when the guard cannot tell what is deleted: a target from a loop variable or a brace list, an `rm` behind `xargs` or `trap`, a move to `/`, a home or `..` before a relative target, a container that is given a shell, or another command on the line that can delete or overwrite the path.
+
 ### What it does not catch
 
 [tests/shell-rewrites.test.js](../../tests/shell-rewrites.test.js) is the record: rewritten commands that must be refused, mentions that must be allowed, and the known misses below. It runs against this guard and guard-pack on every test run, and a change that starts catching a known miss fails it until the entry moves.
