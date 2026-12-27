@@ -199,3 +199,78 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.strictEqual(result.output, '{}');
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Regression Tests - glob characters in the written path (#218)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Regression: glob characters in the written path (#218)', () => {
+  // On git 2.47 the extra staging happens when the written path is new and a
+  // file matching it as a pattern is already tracked and modified, so the
+  // neighbours are committed first and then edited.
+  function stagedAfterWrite(tracked, written) {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-glob-'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-glob-home-'));
+    try {
+      const git = (...args) => execSync(`git ${args.join(' ')}`, { cwd: repo, stdio: 'pipe' });
+      git('init -q');
+      git('config user.email "test@test.com"');
+      git('config user.name "Test"');
+      const write = (rel, content) => {
+        fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+        fs.writeFileSync(path.join(repo, rel), content);
+      };
+      for (const f of tracked) write(f, 'base\n');
+      git('add -A');
+      git('commit -qm base');
+      for (const f of tracked) write(f, 'neighbour edited\n');
+      write(written, 'written by claude\n');
+
+      const input = JSON.stringify({
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(repo, written) },
+        session_id: 'test-session',
+        cwd: repo,
+      });
+      execSync(`node "${SCRIPT_PATH}"`, {
+        cwd: repo,
+        input,
+        stdio: 'pipe',
+        env: { ...process.env, HOME: home, USERPROFILE: home },
+      });
+
+      // -z gives raw NUL-separated names; without it git quotes special characters.
+      return execSync('git diff --cached --name-only -z', { cwd: repo, encoding: 'utf8' })
+        .split('\0')
+        .filter(Boolean)
+        .sort();
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  it('stages only app/[id]/page.tsx when tracked neighbours match the brackets', () => {
+    assert.deepStrictEqual(
+      stagedAfterWrite(['app/i/page.tsx', 'app/d/page.tsx'], 'app/[id]/page.tsx'),
+      ['app/[id]/page.tsx']
+    );
+  });
+
+  it('stages only [ab].txt when tracked a.txt and b.txt match the brackets', () => {
+    assert.deepStrictEqual(stagedAfterWrite(['a.txt', 'b.txt'], '[ab].txt'), ['[ab].txt']);
+  });
+
+  it('stages only a*b.txt when a tracked neighbour matches the star', () => {
+    assert.deepStrictEqual(stagedAfterWrite(['axxb.txt'], 'a*b.txt'), ['a*b.txt']);
+  });
+
+  it('stages only a?.txt when a tracked neighbour matches the question mark', () => {
+    assert.deepStrictEqual(stagedAfterWrite(['ab.txt'], 'a?.txt'), ['a?.txt']);
+  });
+
+  it('still stages only a plain path', () => {
+    assert.deepStrictEqual(stagedAfterWrite(['src/b.js'], 'src/a.js'), ['src/a.js']);
+  });
+});
