@@ -224,6 +224,20 @@ env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before
 node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 ```
 
+## Changing a guard
+
+The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-guard`, `git-safety`, `protect-secrets`, `protect-tests`, `subagent-spawn-cap`) also ship inside `guard-pack` and run in Codex, so a change to one of them touches more than its own script:
+
+1. Copy the changed script over `plugins/guard-pack/lib/<name>.js`. The two files must be byte-identical (`plugins/guard-pack/tests/guard-pack.test.js`).
+2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`. The tests check that the two carry the same number (`tests/codex-standalone.test.js`); they cannot tell that you bumped neither.
+3. Bump `guard-pack`'s version in both of its manifests too, because its copy changed. Again the tests only check that the two match (`plugins/guard-pack/tests/codex.test.js`).
+4. Some files under `lib/` are one file kept in several plugins, and a change to one copy goes into all of them, with a version bump in both manifests of every plugin that ships it:
+   - `lib/host.js`: the seven guards, `guard-pack`, `auto-stage`, `format-code` and `session-logger`
+   - `lib/dispatch.js` and `lib/codex-runner.js`: the seven guards and `guard-pack` (`tests/codex-standalone.test.js`)
+   - `lib/codex-workflow.js`: `auto-stage`, `format-code` and `session-logger` (`tests/codex-workflows.test.js`)
+5. The block between `// >>> shell-reading` and `// <<< shell-reading` is the same in `block-dangerous-commands`, `git-safety` and `protect-secrets` (`tests/shell-reading.test.js`).
+6. If the change makes a guard allow something it refused, compare its verdicts with `main` before you open the PR: the commands in the guard's tests, the recorded replay in `tests/shell-rewrites.test.js`, and the forms next to the one you are fixing (other flags, quoting, a second command on the line). Nothing `main` refuses may become allowed, and no refusal may drop to a lower level, except the exact harmless forms the change is for. Say in the PR which forms are now allowed, and list the harmless forms you left refused because allowing them would let something else through. A false-positive fix that also lets a dangerous command through is the usual way a guard gets weaker.
+
 ## Versioning
 
 Plugin versions are independent of the repo `package.json` version and independent of each other. Bump a plugin's `version` in its `.claude-plugin/plugin.json` whenever that plugin's shipped files change: the install cache is keyed by version, so a bump is what forces installed copies to refresh. Versions only ever move forward: never reset or downgrade one for cosmetic consistency (a re-published old version can collide with a stale cached copy of that same version on users' machines). Describe the bump in the PR so it is intentional rather than drift.
