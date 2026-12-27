@@ -285,6 +285,126 @@ describe('Unit: redactSecrets', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Unit: redaction never shows what the first released rules hid. The rules below
+// are a frozen copy of those: do not update them along with the plugin.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BASELINE_RES = [
+  /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, // GitHub tokens
+  /\bsk-[A-Za-z0-9_-]{16,}/g, // OpenAI/Anthropic-style keys
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
+  /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key ids
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, // JWTs
+  /((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|bearer)["']?\s*[=:]\s*)["']?[^\s"']{6,}/gi,
+];
+
+function baselineRedact(text) {
+  if (!text) return text;
+  let out = text;
+  for (const re of BASELINE_RES) {
+    out = out.replace(re, (match, g1) => (typeof g1 === 'string' ? g1 + '[REDACTED]' : '[REDACTED]'));
+  }
+  return out;
+}
+
+// Seeded, so a failure can be repeated. Every secret value in a line is unique.
+function lineGenerator(seed) {
+  const rnd = (n) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const pick = (list) => list[rnd(list.length)];
+  let count = 0;
+  let secrets;
+  const secret = () => {
+    const v = pick(['Q', 'QxQ', 'Qlonger', 'Q_much-longer.value/x+']) + (count++).toString(36) + 'Z' + pick(['', '', '==']);
+    secrets.push(v);
+    return v;
+  };
+  const known = () => {
+    const v = pick(['ghp_', 'sk-', 'xoxb-', 'github_pat_']) + 'A1b2C3d4E5f6G7h8' + (count++).toString(36);
+    secrets.push(v);
+    return v;
+  };
+  const names = ['token', 'password', 'secret', 'api_key', 'access_key', 'passwd', 'apikey', 'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'private_key', 'pwd', 'authorization', 'bearer'];
+  const value = () => pick([
+    secret, secret, known, () => `"${secret()}"`, () => `'${secret()}'`, () => `"${secret()} ${secret()}"`,
+    () => `${secret()}\\ ${secret()}`, () => `"${secret()}"'${secret()} x'`, () => `\\"${secret()}\\"`,
+  ])();
+  const json = () => {
+    const [q, colon, comma] = [pick(['"', '"', '\\"']), pick([':', ': ']), pick([',', ', '])];
+    const fields = Array.from({ length: 2 + rnd(3) }, () => `${q}${pick([...names, 'user'])}${q}${colon}${q}${pick([secret, known])()}${q}`);
+    return `{${fields.join(comma)}}`;
+  };
+  const part = () => pick([
+    json, json, known,
+    () => `--${pick(names)}${pick([' ', '='])}${value()}`,
+    () => `-${pick(names)} ${value()}`,
+    () => `${pick(names)}${pick(['=', ': ', ' = ', ':'])}${value()}`,
+    () => `Authorization: ${pick(['Bearer ', 'Basic ', 'Custom ', ''])}${secret()}`,
+    () => `-H "Authorization: ${pick(['Bearer ', 'Basic ', ''])}${secret()}"`,
+    () => `-H '${pick(names)}: ${secret()}'`,
+    () => `Bearer ${value()}`,
+    () => `https://example.com/?token=${secret()}&secret=${secret()}`,
+  ])();
+  return () => {
+    secrets = [];
+    let text = pick(['', 'run ', 'Error: ', 'tests failing: npm test -- ']);
+    for (let i = 1 + rnd(4); i > 0; i--) text += part() + pick([' ', ' ', ' ', '', ',', ' && npm test ', ' expired on staging ']);
+    if (rnd(4) === 0) text = text.slice(0, 1 + rnd(text.length));
+    return { text, secrets };
+  };
+}
+
+describe('Unit: redaction against the first released rules', () => {
+  const { redactSecrets } = mod;
+
+  for (const name of ['password', 'secret', 'api_key', 'access_key', 'token']) {
+    it(`masks ${name} as the field right after another secret`, () => {
+      const out = redactSecrets(`{"token": "abc123","${name}": "DEMO_PASSWORD"}`);
+      assert.ok(!out.includes('DEMO_PASSWORD'), out);
+      assert.ok(!out.includes('abc123'), out);
+      assert.strictEqual(redactSecrets(out), out);
+    });
+  }
+
+  it('hides everything they hid, on the first and the second pass', () => {
+    const next = lineGenerator(20261228);
+    let compared = 0;
+    for (let i = 0; i < 20000; i++) {
+      const { text, secrets } = next();
+      const before = baselineRedact(text);
+      const once = redactSecrets(text);
+      const twice = redactSecrets(once);
+      for (const s of secrets) {
+        if (!text.includes(s) || before.includes(s)) continue;
+        compared++;
+        assert.ok(!once.includes(s) && !twice.includes(s), JSON.stringify({ text, before, once, twice }));
+      }
+      // Stronger: every piece left visible was visible before, secret or not.
+      for (const piece of once.split('[redacted]')) {
+        assert.ok(before.includes(piece), JSON.stringify({ text, before, once, piece }));
+      }
+      assert.strictEqual(twice, once, text);
+    }
+    assert.ok(compared > 20000, `only ${compared} values compared`);
+  });
+
+  it('a new mask is not taken for the marker of an earlier version', () => {
+    assert.strictEqual(
+      redactSecrets('PASSWORD=DEMO_SECRET npm test -- --grep login'),
+      'PASSWORD=[redacted] npm test -- --grep login'
+    );
+    assert.strictEqual(
+      redactSecrets('PASSWORD=[REDACTED] DEMO_SECRET" npm test -- --grep login'),
+      'PASSWORD=[redacted]'
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Unit: buildDigest: the core
 // ─────────────────────────────────────────────────────────────────────────────
 

@@ -158,41 +158,123 @@ function role(msg) {
 
 // Redact common credential shapes before transcript-derived text hits disk.
 // Conservative by design: better to mangle a fake token than persist a real one.
-const SECRET_NAME = String.raw`(?:token|passw(?:or)?d|pwd|secret|(?:api|access|private)[-_]?key|credentials?|auth)`;
-// One whole shell argument: quoted segments, escaped quotes and escaped spaces
-// included. A quote that never closes runs to the end of the text.
-const ARG = String.raw`(?:\\{1,8}"[\s\S]*?(?:\\{1,8}"|$)|\\{1,8}'[\s\S]*?(?:\\{1,8}'|$)|"(?:\\[\s\S]|[^"\\])*"?|'[^']*'?|\\[\s\S]|[^\s"'\\])+`;
-// For values inside a quoted header, where the next quote ends the value.
-const WORD = String.raw`(?:\\[\s\S]|[^\s"'\\])+`;
-const QUOTED_OR_WORD = String.raw`(?:"[^"]*"?|'[^']*'?|${WORD})`;
-
-const REDACTION_RES = [
-  // Earlier versions wrote "[REDACTED]" and could leave the rest of the secret
-  // after it, with nothing to show where it ends, so all that follows goes.
-  // The marker is lower case now, which keeps a second pass from doing the same.
-  /((?:[=:]|--?[\w-]{1,60})\s*[\\"']*)\[REDACTED\][\s\S]*/g,
+//
+// Two lists. BASE_RES is frozen: what it hides stays hidden, whatever is added
+// to EXTRA_RES. See redactSecrets for why that holds.
+const BASE_RES = [
   /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, // GitHub tokens
   /\bsk-[A-Za-z0-9_-]{16,}/g, // OpenAI/Anthropic-style keys
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
   /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key ids
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, // JWTs
+  /((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|bearer)["']?\s*[=:]\s*)["']?[^\s"']{6,}/gi,
+];
+
+const SECRET_NAME = String.raw`(?:token|passw(?:or)?d|pwd|secret|(?:api|access|private)[-_]?key|credentials?|auth)`;
+// One whole shell argument: quoted segments, escaped quotes and escaped spaces
+// included. A quote that never closes runs to the end of the text.
+const ARG = String.raw`(?:\\{1,8}"[\s\S]*?(?:\\{1,8}"|$)|\\{1,8}'[\s\S]*?(?:\\{1,8}'|$)|"(?:\\[\s\S]?|[^"\\])*"?|'[^']*'?|\\[\s\S]?|[^\s"'\\])+`;
+// For values inside a quoted header, where the next quote ends the value.
+const WORD = String.raw`(?:\\[\s\S]?|[^\s"'\\])+`;
+const QUOTED_OR_WORD = String.raw`(?:"[^"]*"?|'[^']*'?|${WORD})`;
+
+// Group 1 is what stays visible in front of the secret.
+const EXTRA_RES = [
+  // Earlier versions wrote "[REDACTED]" and could leave the rest of the secret
+  // after it, with nothing to show where it ends, so all that follows goes.
+  // New masks are lower case, so this never fires on them.
+  /((?:[=:]|--?[\w-]{1,60})\s*[\\"']*)\[REDACTED\][\s\S]*/g,
+  // Authorization header: the scheme and the credential after it.
+  new RegExp(String.raw`(authorization[\\"']*\s*[=:]\s*[\\"']*)(?!\[redacted\]|[\\"'])${WORD}(?:\s+${QUOTED_OR_WORD})?`, 'gi'),
   // Bearer credential, but not the plain words "bearer token", "bearer auth".
   new RegExp(String.raw`\b(bearer\s+)(?!(?:tokens?|auth|authentication)[.,:;!?)]*(?:\s|$))${QUOTED_OR_WORD}`, 'gi'),
-  // --password foo, --db-token=foo. A following --flag is not the value: taking
-  // it would leave that flag's own secret in place.
+  // --password foo, --db-token=foo. A following --flag is not the value.
   new RegExp(String.raw`((?<![\w-])(?!--?author[=\s])--?[\w-]{0,40}?${SECRET_NAME}[\w-]{0,40}(?:=|\s+(?!--[a-z])))${ARG}`, 'gi'),
   // PASSWORD=foo, "token": "foo"
   new RegExp(String.raw`((?:${SECRET_NAME}|bearer)[\\"']*\s*[=:]+>?\s*)${ARG}`, 'gi'),
-  // Authorization header: the scheme and the credential after it. With no scheme the
-  // next word goes too, so this runs last, when the secrets around it are gone.
-  new RegExp(String.raw`(authorization[\\"']*\s*[=:]\s*[\\"']*)(?!\[redacted\]|[\\"'])${WORD}(?:\s+(?!\S*authorization)${QUOTED_OR_WORD})?`, 'gi'),
 ];
 
+const MASK = '[redacted]';
+const MAX_NESTED_MATCHES = 500;
+
+// Marks what the frozen list hides, running it exactly as it always ran: one rule
+// after the other, each on the last one's output. origin maps that output back to
+// the characters of the text.
+function markBase(text, hidden) {
+  let cur = text;
+  let origin = null;
+  for (const re of BASE_RES) {
+    const out = [];
+    const from = [];
+    let end = 0;
+    const keep = (a, b) => {
+      out.push(cur.slice(a, b));
+      for (let i = a; i < b; i++) from.push(origin ? origin[i] : i);
+    };
+    for (const m of cur.matchAll(re)) {
+      const secret = m.index + (m[1] || '').length;
+      keep(end, secret);
+      end = m.index + m[0].length;
+      for (let i = secret; i < end; i++) {
+        const at = origin ? origin[i] : i;
+        if (at >= 0) hidden[at] = 1;
+      }
+      out.push('[REDACTED]');
+      for (let i = 0; i < '[REDACTED]'.length; i++) from.push(-1);
+    }
+    if (!end) continue;
+    keep(end, cur.length);
+    cur = out.join('');
+    origin = from;
+  }
+}
+
+// Marks every match of the newer rules in the text itself. The search resumes at
+// the start of each secret, not its end, so a match that runs over the name of the
+// next secret cannot stop that one from being found.
+function markExtra(text, hidden) {
+  for (const re of EXTRA_RES) {
+    let nested = 0;
+    let done = 0;
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(text))) {
+      const secret = m.index + m[1].length;
+      let end = m.index + m[0].length;
+      if (m.index < done && ++nested > MAX_NESTED_MATCHES) end = text.length; // keeps the scan short
+      hidden.fill(1, secret, end);
+      done = Math.max(done, end);
+      if (nested > MAX_NESTED_MATCHES) break;
+      re.lastIndex = secret;
+    }
+  }
+}
+
+// Both lists read the original text and only ever mark characters as hidden, so no
+// rule can undo or hide another's match. Running one list on the other's output
+// would not do: a mask in the wrong place hides where a secret begins or ends.
+function redactOnce(text) {
+  const hidden = new Uint8Array(text.length);
+  markBase(text, hidden);
+  markExtra(text, hidden);
+  let out = '';
+  for (let i = 0; i < text.length;) {
+    const start = i;
+    const state = hidden[i];
+    while (i < text.length && hidden[i] === state) i++;
+    out += state ? MASK : text.slice(start, i);
+  }
+  return out;
+}
+
+// Repeats until nothing changes, so redacting stored text again cannot change it.
+// The bound is a safety net: each pass only hides more, and two are nearly always enough.
 function redactSecrets(text) {
   if (!text) return text;
-  let out = text;
-  for (const re of REDACTION_RES) {
-    out = out.replace(re, (match, g1) => (typeof g1 === 'string' ? g1 : '') + '[redacted]');
+  let out = redactOnce(text);
+  for (let i = 0, prev = text; out !== prev && i < 10; i++) {
+    prev = out;
+    out = redactOnce(out);
   }
   return out;
 }
