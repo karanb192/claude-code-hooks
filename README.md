@@ -44,7 +44,7 @@ Open `/hooks` in Codex and approve the pack. Approve it again after updates; Cod
   </tr>
 </table>
 
-A growing collection of tested, documented hooks. Every one installs as a one-command Claude Code plugin: run `/plugin marketplace add karanb192/claude-code-hooks`, then `/plugin install <name>@claude-code-hooks`; see [Install as a plugin](#-install-as-a-plugin) for the 22-plugin catalog. Prefer to own the file? Every plugin's script also works standalone: copy `plugins/<name>/<name>.js` and wire it into `settings.json` yourself ([Quick Start](#-quick-start)).
+A growing collection of tested, documented hooks. Every one installs as a one-command Claude Code plugin: run `/plugin marketplace add karanb192/claude-code-hooks`, then `/plugin install <name>@claude-code-hooks`; see [Install as a plugin](#-install-as-a-plugin) for the 22-plugin catalog. Prefer to own the file? Every plugin's script except guard-pack's also works standalone: copy `plugins/<name>/<name>.js` and wire it into `settings.json` yourself ([Quick Start](#-quick-start)).
 
 ---
 
@@ -205,7 +205,7 @@ This repo is a **Claude Code plugin marketplace**, so you can install a single h
 
 > ⚡ The pure recorder events in these plugins run **async**: they record in the background and add **~zero latency** to a tool call. Guard hooks stay synchronous on purpose: a deny has to land before the tool runs. Plugins with a card render it on demand via their own command (e.g. `/context-hogs:leaderboard`) and at SessionEnd.
 
-Prefer the classic route? Every plugin's script is self-contained: copy `plugins/<name>/<name>.js` and register it in `settings.json` yourself; see [Quick Start](#-quick-start).
+Prefer the classic route? Every plugin's script except guard-pack's is self-contained: copy `plugins/<name>/<name>.js` and register it in `settings.json` yourself. guard-pack also needs its `lib/` directory next to the script; see [Quick Start](#-quick-start).
 
 ### Migrating from hook-scripts/
 
@@ -256,14 +256,25 @@ Two more things change under Codex.
 
 ### The classic way (copy the script)
 
-Every plugin's script works standalone, so you can skip the marketplace and own the file:
+Every plugin's script except guard-pack's works standalone, so you can skip the marketplace and own the file:
 
-**1. Copy the hook script:**
+**1. Clone this repo and copy the hook script:**
 
 ```bash
+git clone https://github.com/karanb192/claude-code-hooks.git
+cd claude-code-hooks
 mkdir -p ~/.claude/hooks
 cp plugins/block-dangerous-commands/block-dangerous-commands.js ~/.claude/hooks/
 ```
+
+guard-pack loads its guards from `lib/`, so give it a directory of its own and copy both:
+
+```bash
+mkdir -p ~/.claude/hooks/guard-pack
+cp -R plugins/guard-pack/guard-pack.js plugins/guard-pack/lib ~/.claude/hooks/guard-pack/
+```
+
+Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its hooks.json](plugins/guard-pack/hooks/hooks.json).
 
 **2. Add to `.claude/settings.json`:**
 
