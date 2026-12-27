@@ -229,11 +229,14 @@ node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-guard`, `git-safety`, `protect-secrets`, `protect-tests`, `subagent-spawn-cap`) also ship inside `guard-pack` and run in Codex, so a change to one of them touches more than its own script:
 
 1. Copy the changed script over `plugins/guard-pack/lib/<name>.js`. The two files must be byte-identical (`plugins/guard-pack/tests/guard-pack.test.js`).
-2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`, to the same number (`tests/codex-standalone.test.js`).
-3. Bump `guard-pack`'s version in both of its manifests too. Its copy changed, and no test reminds you.
-4. `lib/host.js`, `lib/dispatch.js` and `lib/codex-runner.js` are the same file in every guard and in `guard-pack`, and `lib/host.js` and `lib/codex-workflow.js` are shared with `auto-stage`, `format-code` and `session-logger`. Change one copy and you change them all (`tests/codex-standalone.test.js`, `tests/codex-workflows.test.js`).
+2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`. The tests check that the two carry the same number (`tests/codex-standalone.test.js`); they cannot tell that you bumped neither.
+3. Bump `guard-pack`'s version in both of its manifests too, because its copy changed. Again the tests only check that the two match (`plugins/guard-pack/tests/codex.test.js`).
+4. Some files under `lib/` are one file kept in several plugins, and a change to one copy goes into all of them, with a version bump in both manifests of every plugin that ships it:
+   - `lib/host.js`: the seven guards, `guard-pack`, `auto-stage`, `format-code` and `session-logger`
+   - `lib/dispatch.js` and `lib/codex-runner.js`: the seven guards and `guard-pack` (`tests/codex-standalone.test.js`)
+   - `lib/codex-workflow.js`: `auto-stage`, `format-code` and `session-logger` (`tests/codex-workflows.test.js`)
 5. The block between `// >>> shell-reading` and `// <<< shell-reading` is the same in `block-dangerous-commands`, `git-safety` and `protect-secrets` (`tests/shell-reading.test.js`).
-6. If the change makes a guard allow something it refused, say in the PR exactly which forms are now allowed, and add tests for the nearby forms that must stay refused. A false-positive fix that also lets a dangerous command through is the usual way a guard gets weaker.
+6. If the change makes a guard allow something it refused, compare its verdicts with `main` before you open the PR: the commands in the guard's tests, the recorded replay in `tests/shell-rewrites.test.js`, and the forms next to the one you are fixing (other flags, quoting, a second command on the line). Nothing `main` refuses may become allowed, and no refusal may drop to a lower level, except the exact harmless forms the change is for. Say in the PR which forms are now allowed, and list the harmless forms you left refused because allowing them would let something else through. A false-positive fix that also lets a dangerous command through is the usual way a guard gets weaker.
 
 ## Versioning
 
