@@ -19,7 +19,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 |-------|------|--------------|
 | SessionStart | sync | Parse CLAUDE.md into numbered atomic rules; snapshot which rules loaded this session. |
 | PostToolUse (`Edit\|MultiEdit\|Write`) | async (zero added latency) | Score the change against each rule; update per-rule relevant/followed/violated tallies in the ledger. |
-| SessionEnd | sync | Render the worst-first compliance scorecard and persist it. |
+| SessionEnd | sync | Render the worst-first compliance scorecard and persist it. Claude Code discards a hook's output at SessionEnd, so it is not shown then: run `/dead-rules-audit:scorecard` to see it. |
 
 `/dead-rules-audit:scorecard` renders the worst-first compliance scorecard on demand, highlighting the worst offenders and any `promote→hook` rules.
 

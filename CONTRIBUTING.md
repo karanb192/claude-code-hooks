@@ -99,7 +99,9 @@ whose output Claude Code actually consumes **MUST stay synchronous**:
 - returns a `permissionDecision`: every guard plugin's `PreToolUse`,
   `dead-end-registry` `PreToolUse`
 - rewrites `updatedInput`: `pr-provenance-stamp` `PreToolUse`
-- renders a `systemMessage` card: `context-hogs` `SessionEnd`
+- builds its card and writes files at session end: `context-hogs` `SessionEnd` (Claude Code
+  discards what a `SessionEnd` hook returns, `systemMessage` included, so the card reaches
+  the user through the plugin's slash command, never from this event)
 - blocks via exit code 2: `config-watch` `ConfigChange`
 
 Mark one of those `async` and its output is dropped: the feature silently no-ops (a
