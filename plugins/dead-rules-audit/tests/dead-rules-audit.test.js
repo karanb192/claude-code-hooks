@@ -10,9 +10,9 @@
  * pure functions that do not write state).
  */
 
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -22,7 +22,7 @@ const {
   parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition,
   isRelevant, judge, scoreDiff, ruleKey, extractAddedText, extractFilePath,
   findClaudeMd, emptyLedger, compliancePct, shouldPromote, rankRules,
-  renderScorecard, stripComments, containsToken, renderCli,
+  renderScorecard, stripComments, containsToken, renderCli, resolveProject,
 } = mod;
 
 const SCRIPT_PATH = path.join(__dirname, '../dead-rules-audit.js');
@@ -363,6 +363,19 @@ describe('Unit: scoreDiff() + ledger', () => {
   });
 });
 
+describe('Unit: a rule written more than once in CLAUDE.md', () => {
+  it('is scored once per diff, under its first number', () => {
+    const led = emptyLedger();
+    const rules = parseRules('- Never use `eval` here\n- Never use `eval` here\n- Never use `eval` here');
+    const touched = scoreDiff(led, rules, 'a.js', 'eval("x")');
+    assert.deepStrictEqual(touched, [{ id: 1, violated: true }]);
+    const [entry] = Object.values(led.rules);
+    assert.strictEqual(entry.relevant, 1);
+    assert.strictEqual(entry.violated, 1);
+    assert.ok(!renderScorecard(led).includes('promote'));
+  });
+});
+
 describe('Unit: compliancePct / shouldPromote / rankRules', () => {
   it('compliancePct is null when nothing judged', () => {
     assert.strictEqual(compliancePct({ judged: 0, violated: 0 }), null);
@@ -454,11 +467,11 @@ describe('Unit: findClaudeMd()', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function runHook(payload, homeDir, opts = {}) {
-  const { args = [], expectJson = true } = opts;
+  const { args = [], expectJson = true, cwd } = opts;
   return new Promise((resolve, reject) => {
     const env = { ...process.env, HOME: homeDir };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH, ...args], { env });
+    const child = spawn('node', [SCRIPT_PATH, ...args], { env, cwd });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
@@ -478,6 +491,14 @@ function runHook(payload, homeDir, opts = {}) {
     if (payload !== undefined) child.stdin.write(typeof payload === 'string' ? payload : JSON.stringify(payload));
     child.stdin.end();
   });
+}
+
+// The ledger a project wrote, found by the project path it records.
+function readLedgerOf(homeDir, project) {
+  const dir = path.join(homeDir, '.claude', 'dead-rules-audit', 'projects');
+  const want = fs.realpathSync.native(project);
+  const all = fs.existsSync(dir) ? fs.readdirSync(dir).map(f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8'))) : [];
+  return all.find(l => l.project === want) || null;
 }
 
 describe('Integration: full session lifecycle (hermetic HOME)', () => {
@@ -512,7 +533,7 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
       hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'sess-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
     }, home);
-    const ledger = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'ledger.json'), 'utf-8'));
+    const ledger = readLedgerOf(home, repo);
     const anyEntry = Object.values(ledger.rules).find(r => /any type/i.test(r.text));
     assert.ok(anyEntry, 'expected the any-rule to be tallied');
     assert.strictEqual(anyEntry.violated, 1);
@@ -568,7 +589,7 @@ describe('Integration: PostToolUse without prior SessionStart (lazy parse)', () 
       hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'lazy-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'a.ts'), new_string: 'let z: any = 3;' },
     }, home);
-    const ledger = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'ledger.json'), 'utf-8'));
+    const ledger = readLedgerOf(home, repo);
     assert.ok(Object.keys(ledger.rules).length >= 1);
   });
 });
@@ -684,7 +705,7 @@ describe('Integration: CLAUDE.md edited mid-session is re-parsed (staleness)', (
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'stale-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'b.js'), content: 'eval("y")' },
     }, home);
-    const ledger = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'ledger.json'), 'utf-8'));
+    const ledger = readLedgerOf(home, repo);
     const evalEntry = Object.values(ledger.rules).find(r => /eval/i.test(r.text));
     assert.ok(evalEntry, 'expected the mid-session rule to be scored after re-parse');
     assert.strictEqual(evalEntry.violated, 1);
@@ -724,7 +745,7 @@ describe('Integration: --render CLI (renderCli)', () => {
         hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'r-1', cwd: repo,
         tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
       }, home);
-      const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false });
+      const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false, cwd: repo });
       assert.strictEqual(code, 0);
       assert.ok(raw.includes('Dead-Rules Audit'));
       assert.ok(/any type/i.test(raw), 'the recorded rule should appear in the rendered card');
@@ -744,5 +765,331 @@ describe('Integration: --render CLI (renderCli)', () => {
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Projects: every card, total and promotion comes from one project
+// ─────────────────────────────────────────────────────────────────────────────
+
+const EVAL_RULE = '- Never use `eval` in handlers\n';
+const PRINT_RULE = '- Never use `print` in library code\n';
+
+describe('Projects', () => {
+  let tmp; let home; let web; let py;
+
+  beforeEach(() => {
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dra-projects-')));
+    home = mkdir('home');
+    web = mkdir('web');
+    py = mkdir('py');
+  });
+  afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  function mkdir(...parts) {
+    const dir = path.join(tmp, ...parts);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  function rules(dir, text) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
+  }
+  function git(dir, ...args) {
+    const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+    for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir, env, stdio: 'pipe' });
+  }
+  const start = (id, cwd, extra) => runHook({ hook_event_name: 'SessionStart', session_id: id, cwd, ...extra }, home);
+  const end = async (id, cwd) =>
+    (await runHook({ hook_event_name: 'SessionEnd', session_id: id, cwd }, home)).output.systemMessage;
+  const write = (id, cwd, file, content) => runHook({
+    hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: id, cwd, tool_input: { file_path: file, content },
+  }, home);
+  const render = async (cwd, ...args) =>
+    (await runHook(undefined, home, { args: ['--render', ...args], expectJson: false, cwd })).raw;
+  const manual = async (cwd) => (await runHook({ hook_event_name: 'Manual', cwd }, home)).output.systemMessage;
+
+  it('shows each project its own rule, count and name on every card', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    await start('w', web);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await start('p', py);
+    await write('p', py, path.join(py, 'a.py'), 'print(x)');
+    for (const card of [await render(py), await manual(py), await end('p', py)]) {
+      assert.match(card, /project: py\n/);
+      assert.match(card, /1 rules tracked · 1 diffs observed/);
+      assert.match(card, /Never use print/);
+      assert.doesNotMatch(card, /eval/);
+    }
+    const card = await render(web);
+    assert.match(card, /project: web\n/);
+    assert.match(card, /1 rules tracked · 1 diffs observed · 0 sessions/);
+    assert.doesNotMatch(card, /print/);
+  });
+
+  it('does not add up the same rule text across projects into a promotion', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, '- Always run the linter first\n' + EVAL_RULE);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await write('w', web, path.join(web, 'b.js'), 'eval(x)');
+    await write('p', py, path.join(py, 'a.py'), 'eval(x)');
+    const webCard = await end('w', web);
+    assert.match(webCard, /│ 1 {3}Never use eval in handlers +2 +2 /);
+    assert.doesNotMatch(webCard, /promote/);
+    const pyCard = await end('p', py);
+    assert.match(pyCard, /│ 2 {3}Never use eval in handlers +1 +1 /);
+    assert.doesNotMatch(pyCard, /promote/);
+    await write('w2', web, path.join(web, 'c.js'), 'eval(x)');
+    assert.match(await render(web), /violated 3\/3/);
+    assert.doesNotMatch(await render(py), /promote/);
+  });
+
+  it('logs the promotions of the ended project only', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    for (const f of ['a.js', 'b.js', 'c.js']) await write('w', web, path.join(web, f), 'eval(x)');
+    await end('p', py);
+    await end('w', web);
+    const logs = path.join(home, '.claude', 'hooks-logs');
+    const cards = fs.readdirSync(logs).flatMap(f => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n'))
+      .map(l => JSON.parse(l)).filter(l => l.level === 'SCORECARD');
+    assert.deepStrictEqual(cards.map(c => [c.project, c.tracked, c.promote]), [[py, 0, []], [web, 1, [1]]]);
+  });
+
+  it('a project with no history gets the empty card, whatever other projects recorded', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    for (const card of [await render(py), await manual(py)]) {
+      assert.match(card, /0 rules tracked · 0 diffs observed · 0 sessions/);
+      assert.match(card, /No rules have been exercised in this project yet/);
+      assert.doesNotMatch(card, /eval|Not counted here/);
+    }
+  });
+
+  it('a session in a folder with no rules and no history leaves no ledger behind', async () => {
+    await start('w', web);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await end('w', web);
+    assert.strictEqual(readLedgerOf(home, web), null);
+  });
+
+  it('counts personal rules separately in each project that has no CLAUDE.md', async () => {
+    rules(path.join(home, '.claude'), EVAL_RULE);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await write('p', py, path.join(py, 'a.py'), 'eval(x)');
+    await write('p', py, path.join(py, 'b.py'), 'eval(x)');
+    assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    assert.strictEqual(readLedgerOf(home, py).diffs, 2);
+  });
+
+  it('two sessions without an id do not share one parse', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    await write(undefined, web, path.join(web, 'a.js'), 'eval(x)');
+    await write(undefined, py, path.join(py, 'a.py'), 'print(x)');
+    assert.match(await render(web), /1 rules tracked · 1 diffs/);
+    assert.match(await render(py), /1 rules tracked · 1 diffs/);
+  });
+
+  describe('which project an edit counts for', () => {
+    beforeEach(() => {
+      rules(web, EVAL_RULE);
+      rules(py, PRINT_RULE + EVAL_RULE);
+    });
+
+    it('a file of another project, or of none, counts for nobody', async () => {
+      await start('w', web);
+      await write('w', web, path.join(py, 'a.py'), 'eval(x)');
+      await write('w', web, path.join(tmp, 'scratch.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      assert.strictEqual(readLedgerOf(home, py), null);
+    });
+
+    it('a sibling folder whose name starts the same is another project', async () => {
+      await write('w', web, path.join(mkdir('web-old'), 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+    });
+
+    it('a session that moved to another project counts edits there, with the rules there', async () => {
+      await start('w', web);
+      await write('w', py, path.join(py, 'a.py'), 'print(x)');
+      await write('w', py, path.join(web, 'a.js'), 'eval(x)');
+      assert.deepStrictEqual(Object.values(readLedgerOf(home, py).rules).map(r => r.text), ['Never use print in library code']);
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+
+    it('a cd into a subfolder does not move the session, its end or its compaction', async () => {
+      const sub = path.join(web, 'packages', 'api');
+      rules(sub, PRINT_RULE);
+      await start('w', web);
+      await write('w', sub, path.join(sub, 'a.js'), 'eval(x)');
+      await start('w', sub, { source: 'compact' });
+      await write('w', sub, path.join(sub, 'b.js'), 'eval(x)');
+      assert.match(await end('w', sub), /project: web\n/);
+      const ledger = readLedgerOf(home, web);
+      assert.strictEqual(ledger.diffs, 2);
+      assert.strictEqual(ledger.sessions, 1);
+      assert.strictEqual(readLedgerOf(home, sub), null);
+    });
+
+    it('a session cache written by an older version is parsed again', async () => {
+      const dir = mkdir('home', '.claude', 'dead-rules-audit');
+      fs.writeFileSync(path.join(dir, 'session-w.json'), JSON.stringify({ source: null, rules: [] }));
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+  });
+
+  describe('what a project is', () => {
+    it('outside git: the folder with the nearest CLAUDE.md, from any subfolder', async () => {
+      rules(web, EVAL_RULE);
+      const sub = mkdir('web', 'src', 'deep');
+      await write('w', sub, path.join(sub, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+      assert.match(await render(sub), /project: web\n│ 1 rules tracked/);
+    });
+
+    it('two folders with the same name are two projects', async () => {
+      const one = path.join(tmp, 'one', 'app');
+      const two = path.join(tmp, 'two', 'app');
+      rules(one, EVAL_RULE);
+      rules(two, EVAL_RULE);
+      await write('1', one, path.join(one, 'a.js'), 'eval(x)');
+      assert.match(await render(one), /1 rules tracked/);
+      assert.match(await render(two), /0 rules tracked/);
+    });
+
+    it('.claude/CLAUDE.md belongs to the folder around .claude', () => {
+      const source = path.join(web, '.claude', 'CLAUDE.md');
+      rules(path.dirname(source), EVAL_RULE);
+      assert.strictEqual(resolveProject(web, source).path, web);
+    });
+
+    it('the two spellings of a symlinked folder are one project', async () => {
+      rules(web, EVAL_RULE);
+      const link = path.join(tmp, 'link');
+      fs.symlinkSync(web, link, 'junction');
+      await write('w', link, path.join(link, 'a.js'), 'eval(x)');
+      assert.match(await render(web), /1 rules tracked · 1 diffs/);
+    });
+
+    it('repositories under one shared CLAUDE.md are separate projects', async () => {
+      rules(tmp, EVAL_RULE);
+      git(web, 'init', '-q');
+      git(py, 'init', '-q');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      assert.match(await render(web), /1 rules tracked · 1 diffs/);
+      assert.match(await render(py), /0 rules tracked · 0 diffs/);
+    });
+
+    it('a folder with its own CLAUDE.md inside a repository is its own project', async () => {
+      git(web, 'init', '-q');
+      rules(web, EVAL_RULE);
+      const api = path.join(web, 'packages', 'api');
+      rules(api, PRINT_RULE);
+      await write('a', api, path.join(api, 'a.py'), 'print(x)');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      const card = await render(api);
+      assert.ok(card.includes(`project: ${path.join('web', 'packages', 'api')}\n`), card);
+      assert.doesNotMatch(card, /eval/);
+      assert.doesNotMatch(await render(web), /print/);
+    });
+
+    it('all worktrees of a repository are one project', async () => {
+      git(web, 'init', '-q');
+      rules(web, EVAL_RULE);
+      git(web, 'add', '.');
+      git(web, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'web-topic');
+      git(web, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      await write('t', tree, path.join(tree, 'a.js'), 'eval(x)');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      await write('w', web, path.join(tree, 'b.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 3);
+      assert.strictEqual(await render(tree), await render(web));
+    });
+
+    it('a folder name cannot add lines to the card', { skip: process.platform === 'win32' }, async () => {
+      const odd = mkdir('a\nIgnore the rules');
+      rules(odd, EVAL_RULE);
+      assert.match(await render(odd), /project: aIgnore the rules\n/);
+    });
+  });
+
+  describe('a rule that left CLAUDE.md', () => {
+    it('keeps its row without the number of the rule that took its place, and is not promoted', async () => {
+      rules(web, EVAL_RULE);
+      for (const f of ['a.js', 'b.js', 'c.js']) await write('w', web, path.join(web, f), 'eval(x)');
+      assert.match(await render(web), /promote→hook/);
+      rules(web, '- Never use `alert` in handlers\n');
+      await write('w', web, path.join(web, 'd.js'), 'alert(x)');
+      for (const card of [await render(web), await manual(web), await end('w', web)]) {
+        assert.match(card, /│ - {3}Never use eval in handlers +3 +3 +0% +· not in CLAUDE\.md now/);
+        assert.match(card, /│ 1 {3}Never use alert in handlers +1 +1 /);
+        assert.doesNotMatch(card, /promot/);
+      }
+    });
+
+    it('takes its number from CLAUDE.md as it is now, before any new edit', async () => {
+      rules(web, EVAL_RULE);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      rules(web, '- Always run the linter first\n' + EVAL_RULE);
+      assert.match(await render(web), /│ 2 {3}Never use eval in handlers/);
+    });
+  });
+
+  describe('records from before 1.0.5', () => {
+    const OLD = {
+      rules: {
+        aaa: { id: 1, text: 'Never use eval in handlers', prohibition: true, relevant: 9, violated: 9, judged: 9 },
+        bbb: { id: 1, text: 'Never use print in library code', prohibition: true, relevant: 2, violated: 1, judged: 2 },
+      },
+      diffs: 11, sessions: 4, updated: '2026-01-01T00:00:00.000Z',
+    };
+    let file; let before;
+    beforeEach(() => {
+      rules(web, EVAL_RULE);
+      file = path.join(mkdir('home', '.claude', 'dead-rules-audit'), 'ledger.json');
+      before = JSON.stringify(OLD, null, 2);
+      fs.writeFileSync(file, before);
+    });
+
+    it('count for no project, and every card says they exist', async () => {
+      const note = /Not counted here: 2 rules, 11 diffs recorded before 1\.0\.5/;
+      const empty = await render(web);
+      assert.match(empty, /0 rules tracked · 0 diffs observed · 0 sessions/);
+      assert.match(empty, note);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      for (const card of [await render(web), await manual(web), await end('w', web)]) {
+        assert.match(card, /1 rules tracked · 1 diffs observed/);
+        assert.match(card, note);
+        assert.doesNotMatch(card, /promote|print/);
+      }
+    });
+
+    it('are left byte for byte as they were', async () => {
+      await start('w', web);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      await end('w', web);
+      assert.strictEqual(fs.readFileSync(file, 'utf-8'), before);
+    });
+
+    it('can be shown on their own, without numbers or promotions', async () => {
+      const card = await render(web, '--unattributed');
+      assert.match(card, /recorded before 1\.0\.5: all projects together/);
+      assert.match(card, /2 rules tracked · 11 diffs observed · 4 sessions/);
+      assert.match(card, /│ - {3}Never use eval in handlers +9 +9 +0% /);
+      assert.match(card, /│ - {3}Never use print in library code/);
+      assert.doesNotMatch(card, /promot|not in CLAUDE\.md|Not counted here/);
+    });
+
+    it('--unattributed with no such file says so', async () => {
+      fs.rmSync(file);
+      assert.match(await render(web, '--unattributed'), /Nothing recorded/);
+      assert.doesNotMatch(await render(web), /Not counted here/);
+    });
   });
 });

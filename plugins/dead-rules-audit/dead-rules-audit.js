@@ -4,11 +4,12 @@
  *
  * Parses CLAUDE.md into numbered atomic rules at SessionStart, then on every
  * Edit/Write passively tallies: per rule: how often it was RELEVANT to the
- * change and whether it was FOLLOWED or VIOLATED. Tallies persist in a local
- * JSONL ledger under ~/.claude/dead-rules-audit/. At SessionEnd (and on manual
- * invocation) it renders a worst-first compliance scorecard: rule text, times
- * relevant, times violated, compliance %, plus a "promote to hook?" suggestion
- * for chronically-ignored rules. Zero deps, zero network, fully deterministic.
+ * change and whether it was FOLLOWED or VIOLATED. Tallies persist in one local
+ * ledger per project under ~/.claude/dead-rules-audit/projects/. At SessionEnd
+ * (and on manual invocation) it renders that project's worst-first compliance
+ * scorecard: rule text, times relevant, times violated, compliance %, plus a
+ * "promote to hook?" suggestion for chronically-ignored rules. Zero deps, zero
+ * network, fully deterministic.
  *
  * Registers on THREE events (branch on hook_event_name):
  *   - SessionStart : parse CLAUDE.md, snapshot which rules loaded this session
@@ -19,10 +20,11 @@
  * is ALSO persisted to ~/.claude/hooks-logs/<date>.jsonl (SCORECARD entries) so
  * it stays durable and re-viewable. You can re-render on demand any time with
  * the --render flag (`node dead-rules-audit.js --render`, e.g. as a weekly
- * maintenance/cron command) or by piping an explicit
- * `{"hook_event_name":"Manual"}` payload. On malformed, empty, or unrecognized
- * stdin the hook prints `{}` and exits 0: a hook must never turn garbage input
- * into output.
+ * maintenance/cron command), run from the project's folder, or by piping an
+ * explicit `{"hook_event_name":"Manual","cwd":"/path/to/project"}` payload.
+ * `--render --unattributed` shows the history recorded before ledgers were kept
+ * per project. On malformed, empty, or unrecognized stdin the hook prints `{}`
+ * and exits 0: a hook must never turn garbage input into output.
  *
  * COST CAVEAT (verified, issue #11008): hooks do NOT receive token/cost data.
  * The "relevant vs violated" judgement here is a deterministic keyword/pattern
@@ -205,6 +207,88 @@ function findClaudeMd(cwd) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Project identity: which project a folder, a rule set or an edit belongs to.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Canonical path, also for a path whose last parts do not exist (yet, or any
+// more). A hook's cwd and process.cwd() can spell one folder two ways (/var and
+// /private/var on macOS), and that must not make two projects of it.
+function realPath(p) {
+  const full = path.resolve(p);
+  let dir = full;
+  let tail = '';
+  for (;;) {
+    try { return path.join(fs.realpathSync.native(dir), tail); } catch {}
+    const parent = path.dirname(dir);
+    if (parent === dir) return full;
+    tail = path.join(path.basename(dir), tail);
+    dir = parent;
+  }
+}
+
+function isInside(folder, target) {
+  const rel = path.relative(folder, target);
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+// The checkout around `dir`: `root` is its folder, `id` the path that stands for
+// the repository. They differ only in a linked worktree, whose `.git` is a file
+// leading to the main checkout, so every worktree of a repository shares one id.
+function findRepo(dir) {
+  for (;;) {
+    const dotGit = path.join(dir, '.git');
+    try {
+      if (fs.statSync(dotGit).isDirectory()) return { root: dir, id: dir };
+      let id = dir;
+      try {
+        const gitDir = path.resolve(dir, fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m)[1]);
+        const common = realPath(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf-8').trim()));
+        id = path.basename(common) === '.git' ? path.dirname(common) : common;
+      } catch {} // a submodule has no commondir: it is its own repository
+      return { root: dir, id };
+    } catch {}
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+// Where a real path sits in its repository's main checkout.
+function mainCheckoutPath(real) {
+  const repo = findRepo(real);
+  return repo ? path.join(repo.id, path.relative(repo.root, real)) : real;
+}
+
+// The project of a session working in `cwd` with the rules in `source`: the
+// repository, or the folder inside it that has its own CLAUDE.md. Outside git it
+// is the folder that has the CLAUDE.md. The personal ~/.claude/CLAUDE.md belongs
+// to no project, so with only that one the folder itself is the project.
+function resolveProject(cwd, source) {
+  const here = realPath(cwd);
+  const repo = findRepo(here);
+  let owner = null;
+  if (source) {
+    const dir = realPath(path.dirname(source));
+    if (dir !== realPath(path.join(home(), '.claude'))) {
+      owner = path.basename(dir) === '.claude' ? path.dirname(dir) : dir;
+    }
+  }
+  if (!repo) {
+    const root = owner || here;
+    return { path: root, name: projectName(path.basename(root) || root) };
+  }
+  // A CLAUDE.md above the repository covers several projects and names none.
+  const rel = owner && isInside(repo.root, owner) ? path.relative(repo.root, owner) : '';
+  return { path: path.join(repo.id, rel), name: projectName(path.join(path.basename(repo.id) || repo.id, rel)) };
+}
+
+// The name is printed on the card, which the skill puts in front of the model:
+// a folder name must not be able to add lines there.
+function projectName(name) {
+  return name.replace(/[\x00-\x1f\x7f]/g, '');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Scoring: deterministic heuristic judgement of a single Edit/Write diff.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -308,8 +392,8 @@ function judge(rule, filePath, addedText) {
 }
 
 // Ledger entries are keyed by a stable hash of the rule TEXT, not the rule's
-// positional id: ids renumber whenever CLAUDE.md is edited, and the ledger is
-// shared across projects: keying by id would merge unrelated rules' tallies.
+// positional id: ids renumber whenever CLAUDE.md is edited, so keying by id would
+// merge unrelated rules' tallies.
 function ruleKey(rule) {
   return crypto.createHash('sha1').update(String(rule.text)).digest('hex').slice(0, 12);
 }
@@ -317,10 +401,13 @@ function ruleKey(rule) {
 // Apply one diff to a ledger object (in place) and return the touched rule ids.
 function scoreDiff(ledger, rules, filePath, addedText) {
   const touched = [];
+  const seen = new Set(); // a rule written twice in CLAUDE.md is still one rule
   for (const rule of rules) {
+    const key = ruleKey(rule);
+    if (seen.has(key)) continue;
+    seen.add(key);
     const verdict = judge(rule, filePath, addedText);
     if (!verdict.relevant) continue;
-    const key = ruleKey(rule);
     const entry = ledger.rules[key] || (ledger.rules[key] = {
       id: rule.id, text: rule.text, prohibition: rule.prohibition,
       relevant: 0, violated: 0, judged: 0,
@@ -336,10 +423,18 @@ function scoreDiff(ledger, rules, filePath, addedText) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Ledger persistence: one JSONL row per event, plus a rolled-up state file.
+// Ledger persistence: one rolled-up state file per project.
 // ─────────────────────────────────────────────────────────────────────────────
 
-function ledgerPath() {
+function ledgerPath(project) {
+  const hash = crypto.createHash('sha1').update(project.path).digest('hex').slice(0, 12);
+  const name = path.basename(project.path).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
+  return path.join(STATE_DIR(), 'projects', `${name}-${hash}.json`);
+}
+
+// Versions up to 1.0.4 kept every project in this one file. Its entries do not
+// say which project they came from, so it is only ever read, never split up.
+function unattributedLedgerPath() {
   return path.join(STATE_DIR(), 'ledger.json');
 }
 
@@ -347,24 +442,27 @@ function emptyLedger() {
   return { rules: {}, diffs: 0, sessions: 0, updated: null };
 }
 
-function loadLedger() {
+function readLedger(file) {
   try {
-    const raw = fs.readFileSync(ledgerPath(), 'utf-8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
     if (parsed && typeof parsed === 'object' && parsed.rules) return parsed;
   } catch {}
   return emptyLedger();
+}
+
+function loadLedger(project) {
+  return readLedger(ledgerPath(project));
 }
 
 // Write-temp-then-rename so a concurrent reader never sees a torn file. This
 // does not serialize concurrent sessions (a simultaneous read-modify-write can
 // still lose one increment) but it guarantees the ledger stays parseable, and a
 // lost tally is self-healing noise in a heuristic counter.
-function saveLedger(ledger) {
-  const dir = STATE_DIR();
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+function saveLedger(project, ledger) {
+  const target = ledgerPath(project);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  ledger.project = project.path;
   ledger.updated = new Date().toISOString();
-  const target = ledgerPath();
   const tmp = `${target}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2));
   fs.renameSync(tmp, target);
@@ -399,34 +497,64 @@ function rankRules(ledger) {
   });
 }
 
+// Ranked rows for the card. Given the rules CLAUDE.md holds now, a row takes its
+// number from them. A rule that is no longer there is `retired`: its old number
+// may belong to another rule by now.
+function scorecardRows(ledger, rules) {
+  const rows = rankRules(ledger);
+  if (!rules) return rows;
+  const ids = new Map();
+  for (const r of rules) if (!ids.has(r.text)) ids.set(r.text, r.id);
+  return rows.map(r => (ids.has(r.text) ? { ...r, id: ids.get(r.text) } : { ...r, id: '-', retired: true }));
+}
+
+function promotions(rows) {
+  return rows.filter(r => !r.retired && shouldPromote(r));
+}
+
 function pad(s, n) {
   s = String(s);
   return s.length >= n ? s.slice(0, n) : s + ' '.repeat(n - s.length);
 }
 
-function renderScorecard(ledger) {
-  const rows = rankRules(ledger);
+// opts.project: name for the header. opts.rules: the rules in force now.
+// opts.unattributed: the pre-1.0.5 ledger, to mention under a project's card.
+// opts.note: a line for the header.
+function renderScorecard(ledger, opts = {}) {
+  const rows = scorecardRows(ledger, opts.rules);
   const lines = [];
   lines.push('┌─ CLAUDE.md Dead-Rules Audit ' + '─'.repeat(40));
+  if (opts.project) lines.push(`│ project: ${opts.project}`);
+  if (opts.note) lines.push(`│ ${opts.note}`);
   const totalViol = rows.reduce((s, r) => s + r.violated, 0);
   const totalJudged = rows.reduce((s, r) => s + r.judged, 0);
   const overall = totalJudged ? Math.round(((totalJudged - totalViol) / totalJudged) * 100) : null;
   lines.push(`│ ${rows.length} rules tracked · ${ledger.diffs || 0} diffs observed · ${ledger.sessions || 0} sessions`);
   lines.push(`│ overall compliance on judgeable rules: ${overall === null ? 'n/a' : overall + '%'} (heuristic est.)`);
   lines.push('├' + '─'.repeat(68));
-  if (rows.length === 0) {
-    lines.push('│ No rules have been exercised yet: edit some files, then run /dead-rules-audit:scorecard again.');
+  const older = opts.unattributed ? Object.keys(opts.unattributed.rules).length : 0;
+  const close = () => {
+    if (older) {
+      lines.push('├' + '─'.repeat(68));
+      lines.push(`│ Not counted here: ${older} rules, ${opts.unattributed.diffs || 0} diffs recorded before 1.0.5 without a project (see README).`);
+    }
     lines.push('└' + '─'.repeat(68));
     return lines.join('\n');
+  };
+  if (rows.length === 0) {
+    lines.push(opts.note ? '│ Nothing recorded.'
+      : '│ No rules have been exercised in this project yet: edit some files, then run /dead-rules-audit:scorecard again.');
+    return close();
   }
   lines.push(`│ ${pad('#', 3)} ${pad('rule', 34)} ${pad('rel', 4)} ${pad('viol', 5)} ${pad('comp', 5)} flag`);
   lines.push('├' + '─'.repeat(68));
   for (const r of rows.slice(0, 20)) {
     const pct = compliancePct(r);
-    const flag = shouldPromote(r) ? '⚠ promote→hook' : (r.judged === 0 ? '· advisory' : '');
+    const flag = r.retired ? (opts.note ? '' : '· not in CLAUDE.md now')
+      : shouldPromote(r) ? '⚠ promote→hook' : (r.judged === 0 ? '· advisory' : '');
     lines.push(`│ ${pad(r.id, 3)} ${pad(r.text, 34)} ${pad(r.relevant, 4)} ${pad(r.violated, 5)} ${pad(pct === null ? 'n/a' : pct + '%', 5)} ${flag}`);
   }
-  const promote = rows.filter(shouldPromote);
+  const promote = promotions(rows);
   if (promote.length) {
     lines.push('├' + '─'.repeat(68));
     lines.push('│ Suggested promotions (Claude ignores these: make them deterministic):');
@@ -434,13 +562,21 @@ function renderScorecard(ledger) {
       lines.push(`│   #${r.id} "${r.text}": violated ${r.violated}/${r.judged}`);
     }
   }
-  lines.push('└' + '─'.repeat(68));
-  return lines.join('\n');
+  return close();
+}
+
+function renderProjectCard(session, ledger) {
+  return renderScorecard(ledger, {
+    project: session.project.name,
+    rules: session.rules,
+    unattributed: readLedger(unattributedLedgerPath()),
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Session state: remember which rules loaded for THIS session so we can re-use
-// the parse across many PostToolUse calls without re-reading CLAUDE.md.
+// Session state: remember which project THIS session started in and which rules
+// loaded, so we can re-use the parse across many PostToolUse calls without
+// re-reading CLAUDE.md, and a later `cd` does not move the session elsewhere.
 // ─────────────────────────────────────────────────────────────────────────────
 
 function sessionStatePath(sessionId) {
@@ -452,12 +588,14 @@ function loadSessionState(sessionId) {
   try {
     const raw = fs.readFileSync(sessionStatePath(sessionId), 'utf-8');
     const parsed = JSON.parse(raw);
-    if (parsed && Array.isArray(parsed.rules)) return parsed;
+    // A cache written before 1.0.5 has no project: parse again.
+    if (parsed && Array.isArray(parsed.rules) && parsed.project && parsed.project.path) return parsed;
   } catch {}
   return null;
 }
 
-function saveSessionRules(sessionId, rules, source) {
+function saveSession(sessionId, { cwd, project, source, rules }) {
+  if (!sessionId) return;
   const dir = STATE_DIR();
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   let mtimeMs = null;
@@ -471,7 +609,7 @@ function saveSessionRules(sessionId, rules, source) {
   }
   fs.writeFileSync(
     sessionStatePath(sessionId),
-    JSON.stringify({ source, mtimeMs, size, ts: new Date().toISOString(), rules })
+    JSON.stringify({ cwd, project, source, mtimeMs, size, ts: new Date().toISOString(), rules })
   );
 }
 
@@ -491,28 +629,48 @@ function pruneStaleSessionState() {
   } catch {}
 }
 
+// Read the rules and the project that apply in a folder. The folder is made
+// canonical first, so the hooks and --render walk up the same parents.
+function readProject(folder) {
+  const cwd = realPath(folder || process.cwd());
+  const source = findClaudeMd(cwd);
+  let rules = [];
+  try { if (source) rules = parseRules(fs.readFileSync(source, 'utf-8')); } catch {}
+  return { cwd, project: resolveProject(cwd, source), source, rules };
+}
+
 // Rebuild the session's rule set lazily if SessionStart never ran (e.g. hook
 // only registered on PostToolUse), and re-parse when CLAUDE.md changed on disk
 // mid-session (mtime/size drift) so the session never scores against stale
 // rules. Cheap and cost-bounded: one stat per PostToolUse.
-function ensureSessionRules(sessionId, cwd) {
-  const state = loadSessionState(sessionId);
+function ensureSession(sessionId, cwd) {
+  const state = sessionId ? loadSessionState(sessionId) : null;
   if (state) {
-    if (!state.source) return state.rules; // no CLAUDE.md at parse time
+    if (!state.source) return state; // no CLAUDE.md at parse time
     try {
       const st = fs.statSync(state.source);
-      if (st.mtimeMs === state.mtimeMs && st.size === state.size) return state.rules;
+      if (st.mtimeMs === state.mtimeMs && st.size === state.size) return state;
     } catch {
       // Source vanished: fall through and re-resolve from scratch.
     }
   }
-  const mdPath = findClaudeMd(cwd);
-  if (!mdPath) { saveSessionRules(sessionId, [], null); return []; }
-  let text = '';
-  try { text = fs.readFileSync(mdPath, 'utf-8'); } catch { return []; }
-  const rules = parseRules(text);
-  saveSessionRules(sessionId, rules, mdPath);
-  return rules;
+  const session = readProject(state ? state.cwd : cwd);
+  saveSession(sessionId, session);
+  return session;
+}
+
+// The project an edit counts for: the session's own when the file is in it, else
+// the one the session has moved to. A file in neither is another project's: this
+// session's rules were not written for it, and Claude was not given that
+// project's rules.
+function projectOfEdit(data, filePath) {
+  const cwd = data.cwd || process.cwd();
+  const file = path.resolve(cwd, filePath || '.');
+  const target = mainCheckoutPath(path.join(realPath(path.dirname(file)), path.basename(file)));
+  const session = ensureSession(data.session_id, cwd);
+  if (isInside(session.project.path, target)) return session;
+  const moved = readProject(cwd);
+  return isInside(moved.project.path, target) ? moved : null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -521,35 +679,40 @@ function ensureSessionRules(sessionId, cwd) {
 
 function handleSessionStart(data) {
   pruneStaleSessionState();
-  const mdPath = findClaudeMd(data.cwd);
-  if (!mdPath) {
-    saveSessionRules(data.session_id, [], null);
+  // A compaction fires this event again, maybe after a `cd`: keep the project.
+  const state = data.source === 'compact' && data.session_id ? loadSessionState(data.session_id) : null;
+  const session = readProject(state ? state.cwd : data.cwd);
+  saveSession(data.session_id, session);
+  if (!session.source) {
     log({ level: 'SESSION_START', rules: 0, reason: 'no CLAUDE.md found', session_id: data.session_id });
     return {};
   }
-  let text = '';
-  try { text = fs.readFileSync(mdPath, 'utf-8'); } catch { return {}; }
-  const rules = parseRules(text);
-  saveSessionRules(data.session_id, rules, mdPath);
-  log({ level: 'SESSION_START', source: mdPath, rules: rules.length, session_id: data.session_id });
+  log({
+    level: 'SESSION_START', project: session.project.path, source: session.source,
+    rules: session.rules.length, session_id: data.session_id,
+  });
   return {};
 }
 
 function handlePostToolUse(data) {
   const tool = data.tool_name;
   if (tool !== 'Edit' && tool !== 'Write' && tool !== 'MultiEdit') return {};
-  const rules = ensureSessionRules(data.session_id, data.cwd);
-  if (!rules.length) return {};
   const filePath = extractFilePath(data.tool_input);
   const addedText = extractAddedText(data.tool_input);
   if (!addedText && !filePath) return {};
-  const ledger = loadLedger();
-  const touched = scoreDiff(ledger, rules, filePath, addedText);
-  saveLedger(ledger);
+  const session = projectOfEdit(data, filePath);
+  if (!session) {
+    log({ level: 'OUTSIDE_PROJECT', file: filePath, session_id: data.session_id });
+    return {};
+  }
+  if (!session.rules.length) return {};
+  const ledger = loadLedger(session.project);
+  const touched = scoreDiff(ledger, session.rules, filePath, addedText);
+  saveLedger(session.project, ledger);
   const violations = touched.filter(t => t.violated);
   if (touched.length) {
     log({
-      level: 'SCORED', file: filePath, session_id: data.session_id,
+      level: 'SCORED', project: session.project.path, file: filePath, session_id: data.session_id,
       relevant_rules: touched.map(t => t.id), violated_rules: violations.map(t => t.id),
     });
   }
@@ -557,18 +720,22 @@ function handlePostToolUse(data) {
 }
 
 function handleSessionEnd(data) {
-  const ledger = loadLedger();
-  ledger.sessions = (ledger.sessions || 0) + 1;
-  saveLedger(ledger);
-  const card = renderScorecard(ledger);
-  const promote = rankRules(ledger).filter(shouldPromote);
+  const session = ensureSession(data.session_id, data.cwd);
+  const ledger = loadLedger(session.project);
+  // No file for a folder that has neither rules nor history.
+  if (session.rules.length || ledger.updated) {
+    ledger.sessions = (ledger.sessions || 0) + 1;
+    saveLedger(session.project, ledger);
+  }
+  const card = renderProjectCard(session, ledger);
   // Surface the scorecard to the user via systemMessage (a universal hook-output
   // field the docs display across all events) AND persist the full card to the
   // JSONL log so it stays durable and re-renderable via
   // `node dead-rules-audit.js --render`. Then clean up this session's parse cache.
   log({
-    level: 'SCORECARD', session_id: data.session_id, tracked: Object.keys(ledger.rules).length,
-    promote: promote.map(r => r.id), card,
+    level: 'SCORECARD', project: session.project.path, session_id: data.session_id,
+    tracked: Object.keys(ledger.rules).length,
+    promote: promotions(scorecardRows(ledger, session.rules)).map(r => r.id), card,
   });
   try { fs.unlinkSync(sessionStatePath(data.session_id)); } catch {}
   return { systemMessage: '\n' + card + '\n' };
@@ -581,13 +748,22 @@ async function readStdin() {
 }
 
 // On-demand scorecard for manual invocation: `node dead-rules-audit.js --render`
-// prints the same worst-first card the SessionEnd hook renders, straight to
-// stdout (plain text, never a hook JSON envelope), without reading stdin. This is
-// the ONLY no-stdin render path and it powers the /dead-rules-audit:scorecard
-// skill. It degrades to a friendly message on empty state and NEVER throws.
+// prints the same worst-first card the SessionEnd hook renders, for the project
+// of the current folder, straight to stdout (plain text, never a hook JSON
+// envelope), without reading stdin. This is the ONLY no-stdin render path and it
+// powers the /dead-rules-audit:scorecard skill. It degrades to a friendly message on empty state and NEVER throws.
 function renderCli() {
   try {
-    process.stdout.write('\n' + renderScorecard(loadLedger()) + '\n');
+    let card;
+    if (process.argv.includes('--unattributed')) {
+      card = renderScorecard(readLedger(unattributedLedgerPath()), {
+        rules: [], note: 'recorded before 1.0.5: all projects together',
+      });
+    } else {
+      const here = readProject(process.cwd());
+      card = renderProjectCard(here, loadLedger(here.project));
+    }
+    process.stdout.write('\n' + card + '\n');
   } catch (e) {
     process.stdout.write(
       '\ndead-rules-audit: could not render scorecard (' + (e && e.message) + ')\n'
@@ -623,7 +799,8 @@ async function main() {
     else if (event === 'Manual') {
       // Explicit, well-formed manual payload: the documented scripted way to
       // fetch the card as hook-shaped JSON.
-      out = { systemMessage: '\n' + renderScorecard(loadLedger()) + '\n' };
+      const here = readProject(data.cwd);
+      out = { systemMessage: '\n' + renderProjectCard(here, loadLedger(here.project)) + '\n' };
     }
     // Any other/missing event name is a deliberate no-op ({}).
     process.stdout.write(JSON.stringify(out || {}));
@@ -644,6 +821,7 @@ if (require.main === module) {
     parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition, isRelevant, judge,
     stripComments, containsToken,
     scoreDiff, ruleKey, extractAddedText, extractFilePath, findClaudeMd,
+    realPath, resolveProject, ledgerPath,
     emptyLedger, compliancePct, shouldPromote, rankRules, renderScorecard,
     PROMOTE_MIN_VIOLATIONS, PROMOTE_RATE,
     handleSessionStart, handlePostToolUse, handleSessionEnd,
