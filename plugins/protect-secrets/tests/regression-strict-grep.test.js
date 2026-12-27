@@ -48,6 +48,22 @@ const ALLOWED = [
   ['base64 docs/.npmrc.md', 'strict'],
 ];
 
+const LONG_GREPS = [
+  ['many terms and no recursive flag', 'token ', 10000],
+  ['many recursive flags and no term', '-r ', 20000],
+];
+
+// CPU time, not the clock: a busy CI runner stretches the clock and fails a fixed limit at random.
+function cpuMs(fn) {
+  const start = process.cpuUsage();
+  fn();
+  const used = process.cpuUsage(start);
+  return (used.user + used.system) / 1000;
+}
+
+// The speed check below runs one command four times and a command four times as long once.
+// The two cost the same when time grows in step with length; the long one costs about four
+// times as much when time grows with the square of the length, which is what the grep rule once did.
 for (const [name, mod] of [['protect-secrets', standalone], ['guard-pack copy', bundled]]) {
   describe(`${name}: recorded inputs are refused`, () => {
     for (const [command, level] of REFUSED) {
@@ -58,12 +74,22 @@ for (const [name, mod] of [['protect-secrets', standalone], ['guard-pack copy', 
     }
   });
 
-  it(`${name}: a long grep with many terms and no recursive flag stays fast`, () => {
-    const started = Date.now();
-    mod.check('Bash', { command: 'grep ' + 'token '.repeat(10000) }, 'strict');
-    mod.check('Bash', { command: 'grep ' + '-r '.repeat(20000) }, 'strict');
-    assert.ok(Date.now() - started < 500, `took ${Date.now() - started}ms`);
-  });
+  for (const [label, word, size] of LONG_GREPS) {
+    it(`${name}: a long grep with ${label} takes time in step with its length`, () => {
+      const run = (words) => mod.check('Bash', { command: 'grep ' + word.repeat(words) }, 'strict');
+      assert.strictEqual(run(size / 4).blocked, false);
+      assert.strictEqual(run(size).blocked, false);
+      let quarters = Infinity;
+      let whole = Infinity;
+      for (let i = 0; i < 3; i++) {
+        quarters = Math.min(quarters, cpuMs(() => { for (let j = 0; j < 4; j++) run(size / 4); }));
+        whole = Math.min(whole, cpuMs(() => run(size)));
+      }
+      const said = `${size} words took ${whole.toFixed(0)} ms of CPU, four runs of ${size / 4} took ${quarters.toFixed(0)} ms`;
+      assert.ok(whole < 2 * quarters, said);
+      assert.ok(whole < 5000, said);
+    });
+  }
 
   describe(`${name}: neighbouring commands stay allowed`, () => {
     for (const [command, level] of ALLOWED) {
