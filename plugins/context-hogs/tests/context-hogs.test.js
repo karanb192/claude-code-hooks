@@ -20,6 +20,10 @@ const {
   repoKey,
   normalizePath,
   responseBytes,
+  measureResponse,
+  imageTokens,
+  imageTier,
+  readImageSize,
   attributePaths,
   offenderLabel,
   aggregate,
@@ -161,7 +165,7 @@ describe('Unit: responseBytes()', () => {
     assert.strictEqual(responseBytes(undefined), 0);
   });
   it('falls back to serialization for unknown object shapes', () => {
-    assert.ok(responseBytes({ weird: { nested: 'data here' } }) > 0);
+    assert.strictEqual(responseBytes({ weird: { nested: 'data here' } }), 32);
   });
   it('measures the Read tool shape { type, file: { content } } exactly', () => {
     const r = { type: 'text', file: { filePath: '/repo/a.ts', content: 'x'.repeat(4000), numLines: 100 } };
@@ -173,7 +177,139 @@ describe('Unit: responseBytes()', () => {
   it('never returns NaN for odd primitives', () => {
     assert.ok(Number.isFinite(responseBytes(42)));
     assert.ok(Number.isFinite(responseBytes(true)));
-    assert.ok(Number.isFinite(responseBytes({ content: [{ type: 'image' }] })));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit: images: counted by width and height, never by encoded bytes
+// ─────────────────────────────────────────────────────────────────────────────
+
+const HIGH = 'claude-opus-5-6';
+const STANDARD = 'claude-sonnet-4-5-20250929';
+
+// Headers only, padded so that a byte count would be far off.
+function pngData(width, height, pad = 40000) {
+  const b = Buffer.alloc(24 + pad);
+  b.write('\x89PNG\r\n\x1a\n', 0, 'latin1');
+  b.writeUInt32BE(13, 8);
+  b.write('IHDR', 12, 'latin1');
+  b.writeUInt32BE(width, 16);
+  b.writeUInt32BE(height, 20);
+  return b;
+}
+const png64 = (w, h) => pngData(w, h).toString('base64');
+
+function readImage(width, height, original = { width, height }) {
+  return {
+    type: 'image',
+    file: {
+      base64: 'A'.repeat(654544),
+      type: 'image/png',
+      originalSize: 490913,
+      dimensions: { originalWidth: original.width, originalHeight: original.height, displayWidth: width, displayHeight: height },
+    },
+  };
+}
+const imageBlock = (data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } });
+
+describe('Unit: imageTokens() / imageTier()', () => {
+  it('counts 28x28 patches exactly inside the limits of either tier', () => {
+    for (const model of [HIGH, STANDARD, undefined]) {
+      assert.deepStrictEqual(imageTokens({ width: 700, height: 700 }, model), { tokens: 625, upperBound: false });
+      assert.deepStrictEqual(imageTokens({ width: 200, height: 200 }, model), { tokens: 64, upperBound: false });
+      assert.deepStrictEqual(imageTokens({ width: 1092, height: 1092 }, model), { tokens: 1521, upperBound: false });
+    }
+  });
+  it('1920x1080 is exact on the high-resolution tier and bounded elsewhere', () => {
+    const size = { width: 1920, height: 1080 };
+    assert.deepStrictEqual(imageTokens(size, HIGH), { tokens: 2691, upperBound: false });
+    assert.deepStrictEqual(imageTokens(size, STANDARD), { tokens: 1568, upperBound: true });
+    assert.deepStrictEqual(imageTokens(size, undefined), { tokens: 2691, upperBound: true });
+  });
+  it('an image over the high-resolution limits is bounded by its cap', () => {
+    assert.deepStrictEqual(imageTokens({ width: 3840, height: 2160 }, HIGH), { tokens: 4784, upperBound: true });
+  });
+  it('a long thin image over the edge limit never exceeds its own patches', () => {
+    assert.deepStrictEqual(imageTokens({ width: 100, height: 3000 }, HIGH), { tokens: 432, upperBound: true });
+  });
+  it('reads the tier from the model id', () => {
+    const high = ['claude-opus-4-7', 'claude-sonnet-5', 'claude-haiku-5-5', 'us.anthropic.claude-opus-4-7-v1:0', 'claude-opus-5-6[1m]'];
+    const standard = ['claude-opus-4-20250514', 'claude-opus-4-6', 'claude-3-5-sonnet-20241022', STANDARD];
+    for (const m of high) assert.strictEqual(imageTier(m), 'high', m);
+    for (const m of standard) assert.strictEqual(imageTier(m), 'standard', m);
+    for (const m of [undefined, '', 'opus', 'some-other-model-9']) assert.strictEqual(imageTier(m), null, String(m));
+  });
+});
+
+describe('Unit: readImageSize()', () => {
+  it('reads PNG and GIF headers', () => {
+    assert.deepStrictEqual(readImageSize(pngData(700, 400)), { width: 700, height: 400 });
+    assert.deepStrictEqual(readImageSize(Buffer.from('474946383961bc029001', 'hex')), { width: 700, height: 400 });
+  });
+  it('reads the three WebP header kinds', () => {
+    const webp = (kind, fill) => {
+      const b = Buffer.alloc(40);
+      b.write('RIFF', 0, 'latin1'); b.write('WEBP', 8, 'latin1'); b.write(kind, 12, 'latin1');
+      fill(b);
+      return b;
+    };
+    const expected = { width: 700, height: 400 };
+    assert.deepStrictEqual(readImageSize(webp('VP8 ', (b) => { b.writeUInt16LE(700, 26); b.writeUInt16LE(400, 28); })), expected);
+    assert.deepStrictEqual(readImageSize(webp('VP8L', (b) => { b[20] = 0x2f; b.writeUInt32LE(699 | (399 << 14), 21); })), expected);
+    assert.deepStrictEqual(readImageSize(webp('VP8X', (b) => { b.writeUIntLE(699, 24, 3); b.writeUIntLE(399, 27, 3); })), expected);
+  });
+  it('finds the JPEG size after earlier segments, skipping a huffman table', () => {
+    const b = Buffer.from('ffd8' + 'ffe00004aaaa' + 'ffc40005000000' + 'ffff' + 'c2001108019002bc03', 'hex');
+    assert.deepStrictEqual(readImageSize(b), { width: 700, height: 400 });
+  });
+  it('returns null for other, truncated or empty data', () => {
+    for (const b of [Buffer.alloc(0), Buffer.from('hello'), pngData(700, 400).subarray(0, 18), Buffer.from('ffd8ffe0', 'hex'), pngData(0, 0)]) {
+      assert.strictEqual(readImageSize(b), null);
+    }
+  });
+});
+
+describe('Unit: measureResponse() with images', () => {
+  const m = (r, model = HIGH) => measureResponse(r, model);
+  const exact = (tokens, bytes = 0, images = 1) => ({ bytes, tokens, images, unknownImages: 0, upperBound: false });
+
+  it('an image-only Read is counted from its reported size', () => {
+    assert.deepStrictEqual(m(readImage(700, 700)), exact(625));
+  });
+  it('a resized image is counted at the size that was sent, not the original', () => {
+    const r = readImage(2000, 1125, { width: 3840, height: 2160 });
+    assert.deepStrictEqual(m(r), exact(2952));
+    assert.deepStrictEqual(m(r, STANDARD), { ...exact(1568), upperBound: true });
+  });
+  it('image-only content arrays are read from the image header', () => {
+    assert.deepStrictEqual(m([imageBlock(png64(700, 700))]), exact(625));
+    assert.deepStrictEqual(m({ content: [imageBlock(png64(700, 700))] }), exact(625));
+    assert.deepStrictEqual(m([{ type: 'image', data: png64(700, 700), mimeType: 'image/png' }]), exact(625));
+  });
+  it('mixed text and images are each counted and summed', () => {
+    const blocks = [{ type: 'text', text: 'abcd' }, imageBlock(png64(700, 700)), imageBlock(png64(200, 200))];
+    assert.deepStrictEqual(m(blocks), exact(1 + 625 + 64, 4, 2));
+    assert.deepStrictEqual(m({ content: blocks }), exact(1 + 625 + 64, 4, 2));
+  });
+  it('an image Bash printed as a data URI is not counted as text', () => {
+    const stdout = 'data:image/png;base64,' + png64(700, 700);
+    assert.deepStrictEqual(m({ stdout, stderr: '', isImage: true }), exact(625));
+    assert.deepStrictEqual(m({ stdout: 'abcd', stderr: '', isImage: false }), exact(1, 4, 0));
+  });
+  it('images inside a notebook or extracted PDF pages leave only the text to be serialized', () => {
+    const notebook = (image) => ({ type: 'notebook', file: { cells: [{ source: 'plot()', outputs: [{ text: '<Figure>', ...image }] }] } });
+    const bytes = responseBytes(notebook({}));
+    assert.deepStrictEqual(m(notebook({ image: { image_data: png64(700, 700), media_type: 'image/png' } })), exact(625 + estimateTokens(bytes), bytes));
+    const pages = m({ type: 'parts', pages: [{ base64: png64(700, 700), mediaType: 'image/jpeg' }] });
+    assert.deepStrictEqual(pages, exact(625 + 8, 31));
+  });
+  it('an image with no readable size is unknown, and adds no tokens', () => {
+    const unknown = (tokens, bytes) => ({ bytes, tokens, images: 1, unknownImages: 1, upperBound: false });
+    assert.deepStrictEqual(m({ content: [{ type: 'image' }] }), unknown(0, 0));
+    assert.deepStrictEqual(m([imageBlock('A'.repeat(4000))]), unknown(0, 0));
+    assert.deepStrictEqual(m({ type: 'image', file: { base64: 'A'.repeat(4000), type: 'image/png' } }), unknown(0, 0));
+    assert.deepStrictEqual(m({ stdout: 'not a data uri', stderr: '', isImage: true }), unknown(0, 0));
+    assert.deepStrictEqual(m([{ type: 'text', text: 'abcd' }, { type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }]), unknown(1, 4));
   });
 });
 
@@ -319,6 +455,36 @@ describe('Unit: aggregate()', () => {
     assert.strictEqual(agg.rows[0].path, 'twice.ts');
   });
 
+  it('a recorded zero is not turned back into a byte estimate', () => {
+    const agg = aggregate([{ path: 'a.png', bytes: 4000, tokens: 0, tool: 'Read', images: 1, unknown_images: 1 }]);
+    assert.strictEqual(agg.allRows[0].tokens, 0);
+    assert.strictEqual(agg.allRows[0].unknownReads, 1);
+  });
+
+  it('an image Read recorded before images were measured has an unknown cost', () => {
+    const agg = aggregate([
+      { path: 'shot.png', bytes: 654725, tokens: 163682, tool: 'Read' },
+      { path: 'photo.JPG', bytes: 654725, tokens: 163682, tool: 'Read' },
+      { path: 'src/a.ts', bytes: 400, tokens: 100, tool: 'Read' },
+      { path: 'icon.png', bytes: 40, tokens: 10, tool: 'Bash' },
+    ]);
+    assert.deepStrictEqual(agg.allRows.map((r) => [r.path, r.tokens, r.unknownReads]), [
+      ['src/a.ts', 100, 0], ['icon.png', 10, 0], ['shot.png', 0, 1], ['photo.JPG', 0, 1],
+    ]);
+    assert.strictEqual(agg.totals.tokens, 110);
+    assert.strictEqual(agg.totals.unknownReads, 2);
+  });
+
+  it('a new image row keeps its count beside an old one for the same file', () => {
+    const agg = aggregate([
+      { path: 'shot.png', bytes: 654725, tokens: 163682, tool: 'Read' },
+      { path: 'shot.png', bytes: 0, tokens: 625, tool: 'Read', images: 1 },
+    ]);
+    assert.strictEqual(agg.allRows[0].tokens, 625);
+    assert.strictEqual(agg.allRows[0].reads, 2);
+    assert.strictEqual(agg.allRows[0].unknownReads, 1);
+  });
+
   it('handles empty input', () => {
     const agg = aggregate([]);
     assert.strictEqual(agg.rows.length, 0);
@@ -354,6 +520,45 @@ describe('Unit: renderCard()', () => {
     assert.ok(card.includes(' 1. a.ts'));
   });
 
+  const image = { path: 'shot.png', tool: 'Read', bytes: 0, images: 1 };
+  const oldImage = { path: 'shot.png', tool: 'Read', bytes: 654725, tokens: 163682 };
+  const footnote = '   Image cost unknown: width and height were not recorded, so those images are not in the totals.';
+  const card = (rows) => renderCard(aggregate(rows, { usdPerMTok: 3 })).split('\n').slice(1);
+
+  it('renders a measured image like any other file', () => {
+    assert.deepStrictEqual(card([{ ...image, tokens: 625 }]), [
+      '   1 files · 1 reads · ~625 tokens · ~$0.0019 est', '',
+      '    1. shot.png',
+      '       read 1× · ~625 tok · ~$0.0019',
+    ]);
+  });
+
+  it('says "up to" for a bounded image', () => {
+    assert.deepStrictEqual(card([{ ...image, tokens: 1568, upper_bound: true }]), [
+      '   1 files · 1 reads · up to ~1.6K tokens · up to ~$0.0047 est', '',
+      '    1. shot.png',
+      '       read 1× · up to ~1.6K tok · up to ~$0.0047',
+    ]);
+  });
+
+  it('says the cost is unknown in place of a number', () => {
+    assert.deepStrictEqual(card([oldImage]), [
+      '   1 files · 1 reads · image cost unknown in 1 read', '',
+      '    1. shot.png',
+      '       read 1× · image cost unknown in 1 read', '',
+      footnote,
+    ]);
+  });
+
+  it('shows the known part beside the unknown one', () => {
+    assert.deepStrictEqual(card([oldImage, oldImage, { ...image, tokens: 625 }]), [
+      '   1 files · 3 reads · ~625 tokens · ~$0.0019 est · image cost unknown in 2 reads', '',
+      '    1. shot.png',
+      '       read 3× · ~625 tok · ~$0.0019 · image cost unknown in 2 reads', '',
+      footnote,
+    ]);
+  });
+
   it('truncates very long paths from the left', () => {
     const longPath = 'very/deeply/nested/directory/structure/with/many/levels/file.ts';
     const card = renderCard(aggregate([{ path: longPath, bytes: 400, tokens: 100 }]));
@@ -377,6 +582,14 @@ describe('Unit: suggestClaudeMdBlock()', () => {
 
   it('returns empty string when nothing worth suggesting', () => {
     assert.strictEqual(suggestClaudeMdBlock(aggregate([])), '');
+  });
+
+  it('never suggests ignoring an image because of an unknown cost', () => {
+    const old = { path: 'shot.png', bytes: 654725, tokens: 163682, tool: 'Read' };
+    assert.strictEqual(suggestClaudeMdBlock(aggregate([old])), '');
+    const block = suggestClaudeMdBlock(aggregate([old, { path: 'src/a.ts', bytes: 4000, tokens: 1000, tool: 'Read' }]));
+    assert.ok(block.includes('Read(src/a.ts)'));
+    assert.ok(!block.includes('shot.png'));
   });
 
   it('includes an actionable permissions deny-rule snippet', () => {
@@ -525,6 +738,40 @@ describe('Integration: hook flow', () => {
     assert.strictEqual(rows[0].bytes, 8000);
     assert.strictEqual(rows[0].tokens, 2000);
     try { fs.rmSync(rCwd, { recursive: true, force: true }); } catch {}
+  });
+
+  it('PostToolUse image Read → the ledger row holds the image count, not the encoded bytes', async () => {
+    const iCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-image-repo-'));
+    const read = (file, tool_response, model) => runHook({
+      hook_event_name: 'PostToolUse', tool_name: 'Read',
+      tool_input: { file_path: path.join(iCwd, file) }, tool_response, model, cwd: iCwd, session_id: 's4',
+    }, home);
+    await read('shot.png', readImage(700, 700), HIGH);
+    await read('big.png', readImage(2000, 1125, { width: 3840, height: 2160 }), STANDARD);
+    await read('odd.png', { type: 'image', file: { base64: 'AAAA' } }, HIGH);
+    const ledger = path.join(home, '.claude', 'context-hogs', repoKey(iCwd), 'ledger.jsonl');
+    const rows = fs.readFileSync(ledger, 'utf8').trim().split('\n').map((l) => { const { ts, ...r } = JSON.parse(l); return r; });
+    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4' };
+    assert.deepStrictEqual(rows, [
+      { ...row, path: 'shot.png', tokens: 625 },
+      { ...row, path: 'big.png', tokens: 1568, upper_bound: true },
+      { ...row, path: 'odd.png', tokens: 0, unknown_images: 1 },
+    ]);
+    try { fs.rmSync(iCwd, { recursive: true, force: true }); } catch {}
+  });
+
+  it('SessionEnd removes a saved suggestion that only rested on an old image row', async () => {
+    const oCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-old-image-repo-'));
+    const dir = path.join(home, '.claude', 'context-hogs', repoKey(oCwd));
+    fs.mkdirSync(dir, { recursive: true });
+    const line = JSON.stringify({ path: 'shot.png', tool: 'Read', bytes: 654725, tokens: 163682 }) + '\n';
+    fs.writeFileSync(path.join(dir, 'ledger.jsonl'), line);
+    fs.writeFileSync(path.join(dir, 'suggested-claude-md.txt'), 'Read(shot.png)\n');
+    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: oCwd }, home);
+    assert.ok(output.systemMessage.includes('image cost unknown in 1 read'));
+    assert.ok(!fs.existsSync(path.join(dir, 'suggested-claude-md.txt')));
+    assert.strictEqual(fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8'), line, 'the ledger itself is left as it was');
+    try { fs.rmSync(oCwd, { recursive: true, force: true }); } catch {}
   });
 
   it('ledgers are scoped per repo: repo B paths never leak into repo A card', async () => {
