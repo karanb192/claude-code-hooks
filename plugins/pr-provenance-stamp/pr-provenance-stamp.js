@@ -39,7 +39,8 @@
  * their input, so spend is parsed from the transcript JSONL at transcript_path
  * and priced from a static table: figures are ESTIMATES and rendered as such
  * (`~$` / "Spend (est.)"). When the transcript is absent/unparseable, token &
- * dollar figures degrade to omitted (never faked).
+ * dollar figures degrade to omitted (never faked). When any of the usage has
+ * no known list price, the token count stays and the dollar figure is dropped.
  *
  * updatedInput SCHEMA (docs: https://code.claude.com/docs/en/hooks: "PreToolUse:
  * `updatedInput` directly under `hookSpecificOutput` replaces a tool's arguments
@@ -92,14 +93,81 @@ const HOME = process.env.HOME || require('os').homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
 const STATE_DIR = path.join(HOME, '.claude', 'pr-provenance-stamp');
 
-// Cost per 1M tokens (USD). Rough public list-price anchors; used only when the
-// transcript exposes usage. Unknown models fall back to DEFAULT_PRICING.
-const PRICING = {
-  'claude-opus':   { input: 15, output: 75 },
-  'claude-sonnet': { input: 3,  output: 15 },
-  'claude-haiku':  { input: 0.8, output: 4 },
+// Claude API list prices in USD per million tokens, read on 2026-12-27 from
+// https://platform.claude.com/docs/en/about-claude/pricing (standard speed,
+// global inference). Columns follow that page:
+// [input, 5m cache write, 1h cache write, cache read, output]
+const PRICES = {
+  'fable-5-2':  [8, 10, 16, 0.20, 40],
+  'mythos-5-2': [8, 10, 16, 0.20, 40],
+  'fable-5-1':  [10, 12.50, 20, 0.25, 50],
+  'mythos-5-1': [10, 12.50, 20, 0.25, 50],
+  'fable-5':    [10, 12.50, 20, 1, 50],
+  'mythos-5':   [10, 12.50, 20, 1, 50],
+  'opus-5-6':   [4, 5, 8, 0.20, 20],
+  'opus-5-5':   [4, 5, 8, 0.20, 20],
+  'opus-5':     [5, 6.25, 10, 0.50, 25],
+  'opus-4-8':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-7':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-6':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-5':   [5, 6.25, 10, 0.50, 25],
+  'opus-4-1':   [15, 18.75, 30, 1.50, 75],
+  'opus-4':     [15, 18.75, 30, 1.50, 75],
+  'sonnet-5-6': [2, 2.50, 4, 0.10, 10],
+  'sonnet-5-5': [2, 2.50, 4, 0.10, 10],
+  'sonnet-5':   [2, 2.50, 4, 0.20, 10],
+  'sonnet-4-6': [3, 3.75, 6, 0.30, 15],
+  'sonnet-4-5': [3, 3.75, 6, 0.30, 15],
+  'sonnet-4':   [3, 3.75, 6, 0.30, 15],
+  'haiku-5-5':  [0.10, 0.125, 0.20, 0.01, 0.50],
+  'haiku-4-5':  [1, 1.25, 2, 0.10, 5],
 };
-const DEFAULT_PRICING = { input: 3, output: 15 };
+// Models that cost more once one request's prompt (cached or not) is over a size.
+const LONG_PROMPT_PRICES = {
+  'haiku-5-5': { over: 100_000, rates: [0.50, 0.625, 1, 0.05, 2.50] },
+};
+// Every id that gets a price: Claude API, Google Cloud (`@date`) and Bedrock.
+// Matched whole, because a guess would be published in the PR body. Bedrock's
+// regional ids (us., eu., jp., au.) are left out from the 4.5 models on: they
+// cost more than the rates above.
+const MODEL_IDS = {
+  'fable-5-2': ['claude-fable-5-2', 'anthropic.claude-fable-5-2', 'global.anthropic.claude-fable-5-2'],
+  'mythos-5-2': ['claude-mythos-5-2', 'anthropic.claude-mythos-5-2', 'global.anthropic.claude-mythos-5-2'],
+  'fable-5-1': ['claude-fable-5-1', 'anthropic.claude-fable-5-1', 'global.anthropic.claude-fable-5-1'],
+  'mythos-5-1': ['claude-mythos-5-1', 'anthropic.claude-mythos-5-1', 'global.anthropic.claude-mythos-5-1'],
+  'fable-5': ['claude-fable-5', 'anthropic.claude-fable-5', 'global.anthropic.claude-fable-5'],
+  'mythos-5': ['claude-mythos-5', 'anthropic.claude-mythos-5'],
+  'opus-5-6': ['claude-opus-5-6', 'anthropic.claude-opus-5-6', 'global.anthropic.claude-opus-5-6'],
+  'opus-5-5': ['claude-opus-5-5', 'anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+  'opus-5': ['claude-opus-5', 'anthropic.claude-opus-5', 'global.anthropic.claude-opus-5'],
+  'opus-4-8': ['claude-opus-4-8', 'anthropic.claude-opus-4-8', 'global.anthropic.claude-opus-4-8'],
+  'opus-4-7': ['claude-opus-4-7', 'anthropic.claude-opus-4-7', 'global.anthropic.claude-opus-4-7'],
+  'opus-4-6': ['claude-opus-4-6', 'anthropic.claude-opus-4-6-v1', 'global.anthropic.claude-opus-4-6-v1'],
+  'opus-4-5': [
+    'claude-opus-4-5', 'claude-opus-4-5-20251101', 'claude-opus-4-5@20251101',
+    'anthropic.claude-opus-4-5-20251101-v1:0', 'global.anthropic.claude-opus-4-5-20251101-v1:0',
+  ],
+  'opus-4-1': [
+    'claude-opus-4-1', 'claude-opus-4-1-20250805', 'claude-opus-4-1@20250805',
+    'anthropic.claude-opus-4-1-20250805-v1:0', 'us.anthropic.claude-opus-4-1-20250805-v1:0',
+  ],
+  'opus-4': ['claude-opus-4', 'claude-opus-4-0', 'claude-opus-4-20250514', 'claude-opus-4@20250514'],
+  'sonnet-5-6': ['claude-sonnet-5-6', 'anthropic.claude-sonnet-5-6', 'global.anthropic.claude-sonnet-5-6'],
+  'sonnet-5-5': ['claude-sonnet-5-5', 'anthropic.claude-sonnet-5-5', 'global.anthropic.claude-sonnet-5-5'],
+  'sonnet-5': ['claude-sonnet-5', 'anthropic.claude-sonnet-5', 'global.anthropic.claude-sonnet-5'],
+  'sonnet-4-6': ['claude-sonnet-4-6', 'anthropic.claude-sonnet-4-6', 'global.anthropic.claude-sonnet-4-6'],
+  'sonnet-4-5': [
+    'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-5@20250929',
+    'anthropic.claude-sonnet-4-5-20250929-v1:0', 'global.anthropic.claude-sonnet-4-5-20250929-v1:0',
+  ],
+  'sonnet-4': ['claude-sonnet-4', 'claude-sonnet-4-0', 'claude-sonnet-4-20250514', 'claude-sonnet-4@20250514'],
+  'haiku-5-5': ['claude-haiku-5-5', 'anthropic.claude-haiku-5-5', 'global.anthropic.claude-haiku-5-5'],
+  'haiku-4-5': [
+    'claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-haiku-4-5@20251001',
+    'anthropic.claude-haiku-4-5', 'anthropic.claude-haiku-4-5-20251001-v1:0', 'global.anthropic.claude-haiku-4-5-20251001-v1:0',
+  ],
+};
+const PRICE_KEY_BY_ID = new Map(Object.entries(MODEL_IDS).flatMap(([key, ids]) => ids.map((id) => [id, key])));
 
 const STAMP_BEGIN = '<!-- pr-provenance-stamp:begin -->';
 const STAMP_END = '<!-- pr-provenance-stamp:end -->';
@@ -386,18 +454,83 @@ function normalizeModel(model) {
   return model;
 }
 
-function priceFor(model) {
-  return PRICING[normalizeModel(model)] || DEFAULT_PRICING;
+/** List rates for a model at a prompt size in tokens, or null when not listed. */
+function priceFor(model, promptTokens = 0) {
+  const key = PRICE_KEY_BY_ID.get(model);
+  if (!key) return null;
+  const long = LONG_PROMPT_PRICES[key];
+  const [input, write5m, write1h, read, output] = long && promptTokens > long.over ? long.rates : PRICES[key];
+  return { input, write5m, write1h, read, output };
+}
+
+/** The listed rates are for these values; a field that is absent was not set to another. */
+function isStandardBilling(usage) {
+  const standard = { speed: 'standard', service_tier: 'standard', inference_geo: 'global' };
+  return Object.entries(standard).every(([field, value]) => usage[field] == null || usage[field] === value);
 }
 
 /**
- * Parse a transcript JSONL string. Returns { userPrompts, models, tokens, dollars }.
- * Robust to malformed lines; degrades to zeros. usage lives on assistant messages.
+ * One transcript row's usage. `sound` is false when its counters cannot all be
+ * true: one is not a non-negative number, or the cache-write total differs from
+ * its lifetimes. Such a row has no known price, even when it adds no tokens.
+ */
+function readUsage(model, usage) {
+  let sound = true;
+  const n = (v) => {
+    if (v == null) return 0;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    sound = false;
+    return 0;
+  };
+  const split = usage.cache_creation || {};
+  const write5m = n(split.ephemeral_5m_input_tokens);
+  const write1h = n(split.ephemeral_1h_input_tokens);
+  const input = n(usage.input_tokens);
+  const read = n(usage.cache_read_input_tokens);
+  const output = usage.output_tokens == null ? null : n(usage.output_tokens);
+  // The aggregate repeats the split; it is not extra tokens. It is the count
+  // used when the two disagree.
+  const aggregate = usage.cache_creation_input_tokens;
+  const write = aggregate == null ? write5m + write1h : n(aggregate);
+  if (write !== write5m + write1h) sound = false;
+  return { model, input, write5m, write1h, read, prompt: input + read + write, output, sound, standard: isStandardBilling(usage) };
+}
+
+/**
+ * Fold a later row of the same message into the earlier ones. Claude Code
+ * repeats the model and input-side counters on every row, so rows that differ
+ * there leave the price unknown; the larger prompt is then the token count.
+ */
+function mergeRows(prev, row) {
+  const same = ['model', 'input', 'write5m', 'write1h', 'read', 'prompt'].every((k) => prev[k] === row[k]);
+  return {
+    ...row,
+    prompt: Math.max(prev.prompt, row.prompt),
+    output: row.output == null ? prev.output : row.output,
+    sound: prev.sound && row.sound && same,
+    standard: prev.standard && row.standard,
+  };
+}
+
+/** List price of one message, or null when it is not known. */
+function dollarsOf(m) {
+  const price = m.sound && m.standard && priceFor(m.model, m.prompt);
+  if (!price) return null;
+  return (m.input * price.input + m.write5m * price.write5m + m.write1h * price.write1h + m.read * price.read + m.output * price.output) / 1e6;
+}
+
+/**
+ * Parse a transcript JSONL string. Returns { userPrompts, models, inputTokens,
+ * outputTokens, dollars, hasUsage }. Robust to malformed lines; degrades to
+ * zeros. `dollars` is null when any message has no known price: a partial sum
+ * would read as the total.
  */
 function parseTranscript(text) {
   const out = { userPrompts: 0, models: [], inputTokens: 0, outputTokens: 0, dollars: 0, hasUsage: false };
   if (typeof text !== 'string' || !text.trim()) return out;
   const modelSet = new Set();
+  // One message is stored as a row per content block, each repeating its usage.
+  const messages = new Map();
   for (const line of text.split('\n')) {
     const t = line.trim();
     if (!t) continue;
@@ -424,17 +557,20 @@ function parseTranscript(text) {
     const inner = msg.message || msg;
     if (inner && inner.model) modelSet.add(normalizeModel(inner.model) || inner.model);
     const usage = (inner && inner.usage) || msg.usage;
-    if (usage && typeof usage === 'object') {
-      const inp = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
-      const outp = usage.output_tokens || 0;
-      if (inp || outp) {
-        out.hasUsage = true;
-        out.inputTokens += inp;
-        out.outputTokens += outp;
-        const price = priceFor(inner && inner.model);
-        out.dollars += (inp / 1e6) * price.input + (outp / 1e6) * price.output;
-      }
+    if (role === 'assistant' && usage && typeof usage === 'object') {
+      const id = (inner && inner.id) || Symbol('no id');
+      const row = readUsage(inner && inner.model, usage);
+      const prev = messages.get(id);
+      messages.set(id, prev ? mergeRows(prev, row) : row);
     }
+  }
+  for (const m of messages.values()) {
+    if (m.sound && !m.prompt && !m.output) continue;
+    const dollars = dollarsOf(m);
+    out.hasUsage = true;
+    out.inputTokens += m.prompt;
+    out.outputTokens += m.output;
+    out.dollars = out.dollars == null || dollars == null ? null : out.dollars + dollars;
   }
   out.models = [...modelSet];
   return out;
@@ -637,6 +773,7 @@ function renderStamp(p) {
   const tk = fmtTokens(p.tokens);
   if (d && tk) lines.push(`| Spend (est.) | ${d} (${tk} tokens) |`);
   else if (d) lines.push(`| Spend (est.) | ${d} |`);
+  else if (tk && p.dollars == null) lines.push(`| Spend (est.) | not estimated: some usage has no known list price (${tk} tokens) |`);
   if (p.models.length) lines.push(`| Models | ${p.models.join(', ')} |`);
   const missing = p.testsNotCaptured > 0 ? `${p.testsNotCaptured} not captured` : '';
   if (p.testsTotal > 0) {
@@ -1026,7 +1163,7 @@ function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
     session_id,
     summary: renderSummaryLine(prov),
     prompts: prov.prompts,
-    dollars: Number(prov.dollars.toFixed(4)),
+    dollars: prov.dollars == null ? null : Number(prov.dollars.toFixed(4)),
     tests: `${prov.testsPassed}/${prov.testsTotal}`,
     agentPct: prov.agentPct,
   });
