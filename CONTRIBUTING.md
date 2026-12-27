@@ -224,6 +224,17 @@ env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before
 node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 ```
 
+## Changing a guard
+
+The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-guard`, `git-safety`, `protect-secrets`, `protect-tests`, `subagent-spawn-cap`) also ship inside `guard-pack` and run in Codex, so a change to one of them touches more than its own script:
+
+1. Copy the changed script over `plugins/guard-pack/lib/<name>.js`. The two files must be byte-identical (`plugins/guard-pack/tests/guard-pack.test.js`).
+2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`, to the same number (`tests/codex-standalone.test.js`).
+3. Bump `guard-pack`'s version in both of its manifests too. Its copy changed, and no test reminds you.
+4. `lib/host.js`, `lib/dispatch.js` and `lib/codex-runner.js` are the same file in every guard and in `guard-pack`, and `lib/host.js` and `lib/codex-workflow.js` are shared with `auto-stage`, `format-code` and `session-logger`. Change one copy and you change them all (`tests/codex-standalone.test.js`, `tests/codex-workflows.test.js`).
+5. The block between `// >>> shell-reading` and `// <<< shell-reading` is the same in `block-dangerous-commands`, `git-safety` and `protect-secrets` (`tests/shell-reading.test.js`).
+6. If the change makes a guard allow something it refused, say in the PR exactly which forms are now allowed, and add tests for the nearby forms that must stay refused. A false-positive fix that also lets a dangerous command through is the usual way a guard gets weaker.
+
 ## Versioning
 
 Plugin versions are independent of the repo `package.json` version and independent of each other. Bump a plugin's `version` in its `.claude-plugin/plugin.json` whenever that plugin's shipped files change: the install cache is keyed by version, so a bump is what forces installed copies to refresh. Versions only ever move forward: never reset or downgrade one for cosmetic consistency (a re-published old version can collide with a stale cached copy of that same version on users' machines). Describe the bump in the PR so it is intentional rather than drift.
