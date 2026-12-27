@@ -2,7 +2,14 @@
 
 > A personal flight recorder for Claude Code quality: records your own per-session failure rate, edit churn, and tokens/task by model version, and flags real shifts when a model changes.
 
-nerf-receipts registers on six hook events. As you work, `PostToolUse` and `PostToolUseFailure` count every tool call, its failures, and same-file edit churn; `Stop` and `SubagentStop` count turn-end events, all async, so they add no latency. At `SessionEnd` it parses token usage from the session transcript, finalizes four per-session signals (tool-failure rate, edit churn, turn-end count, tokens-per-completed-task), and appends one record to a JSONL ledger. At `SessionStart` it renders a trend card (a sparkline per metric, keyed by model id and Claude Code version) and flags meaningful shifts (>=25% relative change in the mean) that coincide with a model change. A shift needs at least 3 sessions on each side that measured that metric, and `n` is how many did. The same card is available on demand via `/nerf-receipts:receipts`.
+nerf-receipts registers on six hook events. As you work, `PostToolUse` and `PostToolUseFailure` count every tool call, its failures, and same-file edit churn; `Stop` and `SubagentStop` count turn-end events, all async, so they add no latency. At `SessionEnd` it parses token usage from the session transcript, finalizes four per-session signals (tool-failure rate, edit churn, turn-end count, tokens-per-completed-task), and appends one record to a JSONL ledger. At `SessionStart` it renders a trend card (a sparkline per metric, keyed by model id and Claude Code version) and flags meaningful shifts (>=25% relative change in the mean) that coincide with a model change. A shift needs at least 3 sessions on each side that measured that metric, and `n` is how many did across both. The warning names both models in full:
+
+```
+│ ⚠ retry/failure rate +80% (5.0% → 9.0%) vs claude-opus-5-5   │
+│   since claude-opus-5-6, n=6                                 │
+```
+
+The same card is available on demand via `/nerf-receipts:receipts`.
 
 ## Install
 

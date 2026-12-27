@@ -25,6 +25,7 @@ const {
   extractMeta,
   mean,
   sparkline,
+  wrapText,
   detectShifts,
   renderTrendCard,
   MIN_SESSIONS_FOR_TREND,
@@ -728,6 +729,23 @@ describe('Unit: renderTrendCard()', () => {
     assert.ok(card.toLowerCase().includes("not in your head"));
   });
 
+  // The warning rows of a card, without the frame, joined back into one line each.
+  function warnings(card) {
+    const text = card.split('\n').map((l) => l.slice(2, -2).trimEnd()).join('\n');
+    return text.split('\n⚠ ').slice(1).map((w) => w.split(/\n(?!  \S)|\n  it's not/)[0].replace(/\n  /g, ' '));
+  }
+
+  it('names both models in full and the sample count in every warning', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess('claude-opus-5-5', 0.05, 100000)),
+      ...Array.from({ length: 3 }, () => sess('claude-opus-5-6', 0.09, 180000)),
+    ];
+    assert.deepStrictEqual(warnings(renderTrendCard(recs)), [
+      'retry/failure rate +80% (5.0% → 9.0%) vs claude-opus-5-5 since claude-opus-5-6, n=6',
+      'tokens per task +80% (100000 → 180000) vs claude-opus-5-5 since claude-opus-5-6, n=6',
+    ]);
+  });
+
   it('is honest about unknown-model sessions instead of claiming shifts', () => {
     const recs = [
       ...Array.from({ length: 4 }, () => sess('claude-x-1', 0.10, 1000)),
@@ -766,6 +784,33 @@ describe('Unit: renderTrendCard()', () => {
     const card = renderTrendCard(recs);
     const widths = new Set(card.split('\n').map((l) => [...l].length));
     assert.strictEqual(widths.size, 1, `expected uniform row width, got ${[...widths]}`);
+    for (const w of warnings(card)) {
+      assert.ok(w.includes('claude-extremely-long-model-name-4-6-20260601-preview'), w);
+      assert.ok(w.includes('claude-another-very-long-model-name-5-0-20260901-rc'), w);
+      assert.ok(w.endsWith('n=8'), w);
+    }
+    assert.strictEqual(warnings(card).length, 2);
+  });
+
+  it('continues a model id longer than a row instead of cutting it', () => {
+    const arn = (n) => `arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/${'abcdefghij'.repeat(n)}`;
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess(arn(1), 0.05, 1000)),
+      ...Array.from({ length: 3 }, () => sess(arn(6), 0.09, 1000)),
+    ];
+    const card = renderTrendCard(recs);
+    assert.strictEqual(new Set(card.split('\n').map((l) => [...l].length)).size, 1);
+    const joined = card.split('\n').map((l) => l.slice(2, -2).trim()).join('');
+    assert.ok(joined.includes(arn(1)));
+    assert.ok(joined.includes(arn(6)));
+    assert.ok(joined.includes('n=6'));
+  });
+
+  it('wrapText fills rows, indents the rest and loses nothing', () => {
+    assert.deepStrictEqual(wrapText('aa bb cc', 5), ['aa bb', '  cc']);
+    assert.deepStrictEqual(wrapText('aa bb', 60), ['aa bb']);
+    assert.deepStrictEqual(wrapText('a bcdefghij k', 6), ['a', '  bcde', '  fghi', '  j k']);
+    assert.deepStrictEqual(wrapText('', 5), []);
   });
 });
 

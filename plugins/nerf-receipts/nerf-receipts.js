@@ -12,8 +12,9 @@
  * On SessionStart it renders a recent-sessions sparkline trend card and flags
  * meaningful shifts (>=25% relative change in the mean, heuristic: not a
  * significance test) that coincide with a model change
- * ("retry rate +82% since claude-x-2 rollout, n=140 sessions": n is the real
- * count of sessions in the two compared runs).
+ * ("retry/failure rate +82% (5.0% → 9.1%) vs claude-x-1 since claude-x-2,
+ * n=140": n is the count of sessions in the two compared runs that measured
+ * that metric).
  *
  * Registers on 6 events (branch on hook_event_name):
  *   - PostToolUse / PostToolUseFailure : count every tool call, failure + churn
@@ -476,6 +477,32 @@ function pct(n) {
 }
 
 /**
+ * Wrap text to rows of at most `width` characters, indenting every row after
+ * the first. A word longer than a row continues on the next one, so a long
+ * model id is never cut short.
+ */
+function wrapText(text, width, indent = '  ') {
+  const rows = [];
+  let line = '';
+  for (let word of text.split(' ')) {
+    if (line.trim() && [...line, ...word].length + 1 > width) {
+      rows.push(line);
+      line = indent;
+    }
+    if (line.trim()) line += ' ';
+    while ([...line, ...word].length > width) {
+      const room = width - [...line].length;
+      rows.push(line + [...word].slice(0, room).join(''));
+      word = [...word].slice(room).join('');
+      line = indent;
+    }
+    line += word;
+  }
+  if (line.trim()) rows.push(line);
+  return rows;
+}
+
+/**
  * Records whose counts can be compared with each other (see COUNTING).
  */
 function comparable(records) {
@@ -500,7 +527,8 @@ function renderTrendCard(ledger) {
   const avgChurn = mean(recent.map((r) => r.edit_churn));
 
   // Clamp every body row to the card width (matching the 64-char borders) so
-  // long values can't break the frame.
+  // long values can't break the frame. A shift line is wrapped instead: its
+  // model ids and n are the point of it.
   const row = (text) => ('│ ' + text).slice(0, 62).padEnd(62) + ' │';
 
   const lines = [];
@@ -521,7 +549,8 @@ function renderTrendCard(ledger) {
       } else {
         detail = `${s.label} ${pct(s.relChange)} (${Math.round(s.before)} → ${Math.round(s.after)})`;
       }
-      lines.push(row(`⚠ ${detail} since ${s.toModel}, n=${s.n}`));
+      const warning = `⚠ ${detail} vs ${s.fromModel} since ${s.toModel}, n=${s.n}`;
+      lines.push(...wrapText(warning, 60).map(row));
     }
     lines.push(row(`  it's not in your head: you have the receipts.`));
   } else {
@@ -782,6 +811,7 @@ if (require.main === module) {
     extractMeta,
     mean,
     sparkline,
+    wrapText,
     detectShifts,
     renderTrendCard,
     renderCli,
