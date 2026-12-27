@@ -12,7 +12,7 @@ The pack also guards its own install. Through config-guard, the agent cannot edi
 
 ## Install
 
-Needs Node 18 or later on your `PATH`. The pack is a Node script. Without Node it cannot start, and the calls it covers (`Bash`, `Read`, `Edit`, `MultiEdit`, `Write`, `Grep` and agent spawns) are refused until Node is installed; [When the pack fails](#when-the-pack-fails) says which versions refuse.
+The agent needs Node 18 or later on its `PATH`. The pack is a Node script. Without `node` it cannot start, and Claude Code v2.1.295 or later then refuses the calls it covers (`Bash`, `Read`, `Edit`, `MultiEdit`, `Write`, `Grep` and agent spawns) until the agent can find `node`; see [When the pack fails](#when-the-pack-fails).
 
 ```
 /plugin marketplace add karanb192/claude-code-hooks
@@ -33,6 +33,8 @@ In 1.7.0, block-dangerous-commands, git-safety and protect-secrets share a shell
 codex plugin marketplace add karanb192/claude-code-hooks
 codex plugin add guard-pack@claude-code-hooks
 ```
+
+Codex needs Node 18 or later on its `PATH` too; without `node` the pack's command fails and Codex blocks the call.
 
 Then open `/hooks` in Codex and approve guard-pack. Codex skips a hook nobody has approved, and it skips the pack again after every update until you approve the new version.
 
