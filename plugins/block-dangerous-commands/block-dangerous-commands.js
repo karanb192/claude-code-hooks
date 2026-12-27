@@ -1441,63 +1441,34 @@ function reducedPaths(text) {
 }
 
 // The rm rules read a line as text, so the path they find can belong to another
-// command (rm -rf dist && cd ..), and the rm can be docker's --rm or git rm
-// --cached, which delete no file. The refusal is dropped only for a line this
-// proves harmless: every command on it is one of the few below, with options
-// named here and arguments that can be read in full. Anything else keeps it: an
-// unknown program or option, a value the line does not spell out, a substitution,
-// a group, a loop, a heredoc, a comment, a write to a file, an error in here.
+// command (rm -rf dist && cd ..), or the rm can be git rm --cached, which deletes
+// no file. The refusal is dropped only for a line this proves harmless: the shell
+// expands nothing in it but ~, and every command on it is one of the few below
+// with options named here. Anything else keeps the refusal, an error included.
 //
-// Commands that write no file and run no program, whatever their options, apart
-// from printf -v, which sets a name.
-const READS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'du', 'df', 'stat', 'pwd', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'cut', 'tr', 'basename', 'dirname', 'readlink', 'realpath', 'test', '[', 'true', 'false', ':']);
+// No $, backtick, brace, glob, backslash, parenthesis, # or !, so each word is what
+// it looks like and no word can turn into another option or a second one.
+const LITERAL_LINE = /^[\w@%+=:,./~ '"\t\n;&|<>-]*$/;
+// Commands that write no file, run no program and set no name, whatever their
+// options. ~ is one word for them. printf, test and stat can set a name in bash or zsh.
+const READS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'du', 'df', 'pwd', 'echo', 'grep', 'true', 'false']);
 // Commands that change files, limited to these options and to plain paths.
 const CHANGES = { rm: /^(?:-[rRfvdiI]+|--(?:recursive|force|verbose))$/, mkdir: /^-[pv]+$/, cp: /^-[rRafpv]+$/ };
 const GIT_ADD = /^(?:-[Auvn]+|--(?:all|update|verbose|dry-run))$/;
 const GIT_UNTRACK = /^(?:-[rfqn]+|--(?:cached|force|quiet|dry-run|ignore-unmatch))$/;
-// docker run options that give the container nothing of the host: no mount, no
-// device, no privilege, no file. The second group takes the next word as a value.
-const DOCKER_ALONE = /^(?:--rm|-[itd]+)$/;
-const DOCKER_ALONE_VALUE = /^(?:-e|--env|--name|-w|--workdir)$/;
-const IMAGE = /^[A-Za-z0-9][\w./:@-]*$/;
-// Below the cwd or below a directory in /tmp, spelled in full: no glob, no ~, no
-// .., no hidden name.
+// Below the cwd or below a directory in /tmp, with no .. and no hidden name.
 const PLAIN_PATH = /^(?:\/tmp\/)?[\w@][\w.@-]*(?:\/[\w@][\w.@-]*)*\/?$/;
-// Names a line may set: none of them changes what a program does.
-const LOCAL_NAME = /^(?:[A-Za-z]|(?:DIR|OUT|DIST|BUILD|SCRATCH|WORK))=/;
 
 function provenHarmless(src) {
-  // A control character, a comment or a $ form other than $NAME is not followed.
-  if (!/^[\x20-\x7e\t\n]*$/.test(src) || /(?:^|[\s;&|])#/.test(src)) return false;
+  if (!LITERAL_LINE.test(src)) return false;
   const read = readShell(src);
-  if (!read.sure || read.frames.length > 1) return false;
-  const vars = new Map();
-  // The word as the program gets it, or null. $HOME counts only for a command that
-  // reads, where any value is harmless.
-  let home = false;
-  const literal = (w) => {
-    if (!w.dynamic) return /[$`]/.test(w.value) ? null : w.value;
-    // The reader writes _ for a quoted separator, so such a word is not read in full.
-    let known = w.parts.join('') === w.value;
-    const text = w.parts.join('').replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (all, braced, bare) => {
-      const name = braced || bare;
-      if (name === 'HOME') { home = true; return '~'; }
-      if (!vars.has(name)) known = false;
-      return vars.get(name);
-    });
-    return known && !/[$`]/.test(text) ? text : null;
-  };
-  // Options that match known, then plain paths. After -- a word is a path.
-  const plain = (args, known) => {
-    const stop = args.indexOf('--');
-    return args.every((v, k) => k === stop || ((stop < 0 || k < stop) && known.test(v)) || PLAIN_PATH.test(v));
-  };
-  let leading = true;
+  if (!read.sure) return false;
   let moved = false;
   let copies = false;
   let usesGit = false;
   for (const c of read.top.cmds) {
-    if (!/^(?:\n|;|&&?|\|\|?|\|&)?$/.test(c.op)) return false;
+    // Not in the background, and not a ;; or the like.
+    if (!/^(?:\n|;|&&|\|\|?|\|&)?$/.test(c.op)) return false;
     // Output may go to /dev/null or to another descriptor, and nowhere else.
     for (let k = 0; k < c.words.length; k++) {
       const w = c.words[k];
@@ -1505,50 +1476,32 @@ function provenHarmless(src) {
       const to = c.words[k + 1] ? c.words[k + 1].value : '';
       if (!(/^(?:>|>>|&>|&>>)$/.test(w.op) && to === '/dev/null') && !(w.op === '>&' && /^[12]$/.test(to))) return false;
     }
-    const words = argv(c);
-    if (!words.length) return false;
-    if (LOCAL_NAME.test(words[0].lead)) {
-      // Only at the start of the line, where nothing can skip it or run it apart.
-      const value = literal(words[0]);
-      const at = value === null ? -1 : value.indexOf('=');
-      if (!leading || words.length > 1 || !/^(?:;|\n|&&)$/.test(c.op) || at < 0 || vars.has(value.slice(0, at)) || !PLAIN_PATH.test(value.slice(at + 1))) return false;
-      vars.set(value.slice(0, at), value.slice(at + 1));
-      continue;
-    }
-    leading = false;
-    if (words[0].spans.length) return false;
-    const name = words[0].value;
-    home = false;
-    const args = words.slice(1).map(literal);
-    if (args.includes(null)) return false;
-    const mentions = (list) => list.some((v) => /\brm\b/.test(v));
+    const [program, ...rest] = argv(c);
+    if (!program || program.spans.length) return false;
+    const name = program.value;
+    const args = rest.map((w) => w.value);
     if (READS.has(name) || name === 'cd') {
-      if (mentions(args) || (name === 'printf' && args.some((v) => v.startsWith('-')))) return false;
+      if (args.some((v) => /\brm\b/.test(v))) return false;
       moved = moved || name === 'cd';
       continue;
     }
     // After a cd a relative path no longer names what it seems to.
-    if (moved || home) return false;
+    if (moved) return false;
+    const git = name === 'git' ? args.shift() : '';
+    const stop = args.indexOf('--');
+    const options = args.filter((v, k) => v.startsWith('-') && (stop < 0 || k < stop));
+    const operands = args.filter((v, k) => k !== stop && !(v.startsWith('-') && (stop < 0 || k < stop)));
+    const only = (known, path) => options.every((v) => known.test(v)) && operands.every((v) => path.test(v));
     if (Object.prototype.hasOwnProperty.call(CHANGES, name)) {
-      if (!plain(args, CHANGES[name])) return false;
+      if (!only(CHANGES[name], PLAIN_PATH)) return false;
       copies = copies || name === 'cp';
-    } else if (name === 'git' && args[0] === 'add') {
-      if (!args.slice(1).every((v) => v === '.' || GIT_ADD.test(v) || PLAIN_PATH.test(v))) return false;
+    } else if (git === 'add') {
+      if (!args.every((v) => v === '.' || GIT_ADD.test(v) || PLAIN_PATH.test(v))) return false;
       usesGit = true;
-    } else if (name === 'git' && args[0] === 'rm') {
-      const rest = args.slice(1);
-      const stop = rest.indexOf('--');
-      const options = stop < 0 ? rest : rest.slice(0, stop);
-      if (!options.includes('--cached') || !options.every((v) => !v.startsWith('-') || GIT_UNTRACK.test(v))) return false;
+    } else if (git === 'rm') {
+      // Only the index changes, so an operand may be any path, but not a ~ or =name.
+      if (!options.includes('--cached') || !only(GIT_UNTRACK, /^[\w@%+:,./-]+$/)) return false;
       usesGit = true;
-    } else if (name === 'docker' && args[0] === 'run') {
-      let k = 1;
-      while (k < args.length && args[k].startsWith('-')) {
-        if (DOCKER_ALONE_VALUE.test(args[k])) k += 2;
-        else if (DOCKER_ALONE.test(args[k])) k++;
-        else return false;
-      }
-      if (!IMAGE.test(args[k] || '') || mentions(args.slice(k)) || mentions(args.slice(1, k).filter((v) => v !== '--rm'))) return false;
     } else return false;
   }
   // git runs hooks, and a file copied by the same line could be one.
