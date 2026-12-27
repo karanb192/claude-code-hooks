@@ -79,6 +79,9 @@ const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const MIN_SESSIONS_FOR_TREND = 6;
 // Trend card considers at most this many recent sessions.
 const TREND_WINDOW = 200;
+// Stamped on every record. Records up to 1.0.4 have none: their failure and
+// prompt counts ran high, so next to newer ones they would show a false shift.
+const COUNTING = 2;
 
 function log(data) {
   try {
@@ -191,6 +194,35 @@ const EMPTY_TRANSCRIPT_STATS = Object.freeze({
   inputTokens: null, outputTokens: null, totalTokens: null, userPrompts: 0, model: null, ccVersion: null,
 });
 
+// User rows Claude Code writes itself: `!` shell input and output, built-in
+// commands such as /compact (a custom command starts with <command-message>),
+// background-task notices and interrupt markers.
+const HARNESS_TEXT = /^\s*(<(bash-(input|stdout|stderr)|local-command-[a-z]+|command-name|task-notification)>|\[Request interrupted by user)/;
+// Who can start a task. Rows without an origin come from `claude -p` and older
+// versions; the other kinds (task-notification, peer, ...) are not a person.
+const PROMPT_ORIGINS = new Set(['human', 'channel']);
+
+function hasPromptContent(content) {
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+  if (!Array.isArray(blocks)) return false;
+  return blocks.some((b) => b && (b.type === 'image' || b.type === 'document' ||
+    (b.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '' && !HARNESS_TEXT.test(b.text))));
+}
+
+/**
+ * Whether a transcript row is a prompt someone sent. A message sent while
+ * Claude is working is stored as a queued_command attachment, not a user row.
+ */
+function isPromptRow(row) {
+  if (row.isSidechain || row.isMeta || row.isCompactSummary) return false;
+  const queued = row.type === 'attachment' && row.attachment && row.attachment.type === 'queued_command' &&
+    row.attachment.commandMode === 'prompt' ? row.attachment : null;
+  if (row.type !== 'user' && !queued) return false;
+  const origin = queued ? queued.origin : row.origin;
+  if (origin && origin.kind && !PROMPT_ORIGINS.has(origin.kind)) return false;
+  return hasPromptContent(queued ? queued.prompt : (row.message && row.message.content) || row.content);
+}
+
 /**
  * Parse a transcript JSONL string into token/prompt/model aggregates.
  * Returns { inputTokens, outputTokens, totalTokens, userPrompts, model, ccVersion }
@@ -199,7 +231,9 @@ const EMPTY_TRANSCRIPT_STATS = Object.freeze({
  * Real-transcript quirks handled (verified against ~/.claude/projects JSONL):
  *   - one assistant message spans several lines (one per content block), each
  *     repeating the same message.usage -> dedupe usage by message id;
- *   - sidechain (subagent) and isMeta "user" lines are not genuine prompts;
+ *   - other row types can carry a user or assistant message too (an
+ *     api-request-blob repeats what was sent), so only the row's own type counts;
+ *   - many "user" lines are not genuine prompts (see isPromptRow);
  *   - assistant lines carry message.model ("<synthetic>" entries are skipped);
  *   - every line carries a top-level `version` = the Claude Code version.
  */
@@ -222,26 +256,16 @@ function parseTranscript(raw) {
 
     if (typeof msg.version === 'string' && msg.version) ccVersion = msg.version;
 
-    const role = msg.role || (msg.message && msg.message.role);
+    if (isPromptRow(msg)) userPrompts += 1;
+    if (msg.type !== 'assistant') continue;
 
-    // Count genuine user prompts (not tool_result echoes, subagent sidechains,
-    // or synthetic isMeta lines).
-    if ((msg.type === 'user' || role === 'user') && !msg.isSidechain && !msg.isMeta) {
-      const content = (msg.message && msg.message.content) || msg.content;
-      const isToolResultOnly = Array.isArray(content) &&
-        content.length > 0 && content.every((c) => c && c.type === 'tool_result');
-      if (!isToolResultOnly) userPrompts += 1;
+    const model = msg.message && msg.message.model;
+    if (typeof model === 'string' && model && !model.startsWith('<')) {
+      modelCounts.set(model, (modelCounts.get(model) || 0) + 1);
     }
 
-    if (msg.type === 'assistant' || role === 'assistant') {
-      const model = msg.message && msg.message.model;
-      if (typeof model === 'string' && model && !model.startsWith('<')) {
-        modelCounts.set(model, (modelCounts.get(model) || 0) + 1);
-      }
-    }
-
-    // Usage lives on assistant messages. Dedupe by message id: a message split
-    // across N content-block lines repeats the same usage N times.
+    // Dedupe usage by message id: a message split across N content-block lines
+    // repeats the same usage N times.
     const usage = (msg.message && msg.message.usage) || msg.usage;
     if (usage && typeof usage === 'object') {
       const key = (msg.message && msg.message.id) || msg.uuid || `line-${i}`;
@@ -322,6 +346,7 @@ function buildSessionRecord(state, transcriptStats, meta) {
 
   return {
     ts: new Date().toISOString(),
+    counting: COUNTING,
     session_id: meta.session_id || null,
     model,
     cc_version: ccVersion,
@@ -358,6 +383,16 @@ function mean(arr) {
   return nums.reduce((a, b) => a + b, 0) / nums.length;
 }
 
+/**
+ * A session's value for one metric, or null when the session did not measure it.
+ * A session without tool calls has no failure rate; its record says 0.
+ */
+function measured(record, key) {
+  if (key === 'failure_rate' && record.tool_calls === 0) return null;
+  const v = record[key];
+  return typeof v === 'number' && isFinite(v) ? v : null;
+}
+
 const SPARK_CHARS = '▁▂▃▄▅▆▇█';
 
 /**
@@ -381,10 +416,11 @@ function sparkline(series) {
 /**
  * Compare the most-recent model run against the run just before it and report
  * shifts on failure_rate and tokens_per_task (>= threshold relative change in
- * the mean, both runs >= minPerGroup sessions). Runs are CONTIGUOUS stretches
+ * the mean, both runs >= minPerGroup sessions that measured that metric). Runs
+ * are CONTIGUOUS stretches
  * of the same model in chronological order: this keeps eras honest when a
  * user bounces between models (A, B, A never blames B for A's numbers), and n
- * is the real session count of the two compared runs. Sessions with an
+ * is the number of sessions behind that metric's two means. Sessions with an
  * unknown model are never used to claim a shift.
  */
 function detectShifts(records, opts = {}) {
@@ -403,7 +439,6 @@ function detectShifts(records, opts = {}) {
   const curr = runs[runs.length - 1];
   const prev = runs[runs.length - 2];
   if (curr.model === 'unknown' || prev.model === 'unknown') return [];
-  if (prev.records.length < minPerGroup || curr.records.length < minPerGroup) return [];
 
   const shifts = [];
   const metrics = [
@@ -411,8 +446,11 @@ function detectShifts(records, opts = {}) {
     { key: 'tokens_per_task', label: 'tokens per task', pct: false },
   ];
   for (const m of metrics) {
-    const before = mean(prev.records.map((r) => r[m.key]));
-    const after = mean(curr.records.map((r) => r[m.key]));
+    const beforeValues = prev.records.map((r) => measured(r, m.key)).filter((v) => v != null);
+    const afterValues = curr.records.map((r) => measured(r, m.key)).filter((v) => v != null);
+    if (beforeValues.length < minPerGroup || afterValues.length < minPerGroup) continue;
+    const before = mean(beforeValues);
+    const after = mean(afterValues);
     if (before == null || after == null || before === 0) continue;
     const rel = (after - before) / before;
     if (Math.abs(rel) >= threshold) {
@@ -425,7 +463,7 @@ function detectShifts(records, opts = {}) {
         direction: rel > 0 ? 'up' : 'down',
         fromModel: prev.model,
         toModel: curr.model,
-        n: curr.records.length + prev.records.length,
+        n: beforeValues.length + afterValues.length,
       });
     }
   }
@@ -438,18 +476,26 @@ function pct(n) {
 }
 
 /**
+ * Records whose counts can be compared with each other (see COUNTING).
+ */
+function comparable(records) {
+  return (records || []).filter((r) => r.counting === COUNTING);
+}
+
+/**
  * Render the shareable trend card (plain text, screenshot-friendly).
  */
-function renderTrendCard(records) {
-  if (!records || records.length < MIN_SESSIONS_FOR_TREND) return null;
+function renderTrendCard(ledger) {
+  const records = comparable(ledger);
+  if (records.length < MIN_SESSIONS_FOR_TREND) return null;
   const recent = records.slice(-TREND_WINDOW);
   const window = recent.slice(-14); // last ~14 sessions for the sparkline
 
-  const failSeries = window.map((r) => (typeof r.failure_rate === 'number' ? r.failure_rate * 100 : NaN));
-  const tokenSeries = window.map((r) => (typeof r.tokens_per_task === 'number' ? r.tokens_per_task : NaN));
-  const churnSeries = window.map((r) => (typeof r.edit_churn === 'number' ? r.edit_churn : NaN));
+  const failSeries = window.map((r) => measured(r, 'failure_rate'));
+  const tokenSeries = window.map((r) => measured(r, 'tokens_per_task'));
+  const churnSeries = window.map((r) => measured(r, 'edit_churn'));
 
-  const avgFail = mean(recent.map((r) => r.failure_rate));
+  const avgFail = mean(recent.map((r) => measured(r, 'failure_rate')));
   const avgTokens = mean(recent.map((r) => r.tokens_per_task));
   const avgChurn = mean(recent.map((r) => r.edit_churn));
 
@@ -487,6 +533,8 @@ function renderTrendCard(records) {
   if (unknownCount > 0) {
     lines.push(row(`note: ${unknownCount}/${recent.length} sessions missing a model id`));
   }
+  const leftOut = ledger.length - records.length;
+  if (leftOut > 0) lines.push(row(`note: sessions left out, recorded before 1.0.5: ${leftOut}`));
   lines.push('╰──────────────────────────────────────────────────────────────╯');
   return lines.join('\n');
 }
@@ -659,9 +707,14 @@ function renderCli() {
         '/nerf-receipts:receipts again to see your model-quality trend card.\n'
       );
     } else {
+      const count = comparable(records).length;
+      const leftOut = records.length - count;
       process.stdout.write(
-        `Only ${records.length} session${records.length === 1 ? '' : 's'} recorded so far: ` +
+        `Only ${count} session${count === 1 ? '' : 's'} recorded so far: ` +
         `need at least ${MIN_SESSIONS_FOR_TREND} to draw an honest trend card.\n` +
+        (leftOut > 0
+          ? `Left out: ${leftOut} recorded before 1.0.5, which counted failures and prompts too high.\n`
+          : '') +
         'Keep using Claude Code and check back after a few more sessions.\n'
       );
     }
@@ -733,6 +786,7 @@ if (require.main === module) {
     renderTrendCard,
     renderCli,
     MIN_SESSIONS_FOR_TREND,
+    COUNTING,
     MAX_TRANSCRIPT_BYTES,
     // persistence (exported for hermetic integration-ish unit tests)
     appendLedger,

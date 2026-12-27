@@ -28,6 +28,7 @@ const {
   detectShifts,
   renderTrendCard,
   MIN_SESSIONS_FOR_TREND,
+  COUNTING,
   MAX_TRANSCRIPT_BYTES,
 } = require('../nerf-receipts.js');
 
@@ -368,6 +369,80 @@ describe('Unit: parseTranscript()', () => {
     assert.strictEqual(parseTranscript(jsonl).userPrompts, 1);
   });
 
+  it('counts only rows whose own type is user', () => {
+    // Row shapes captured from Claude Code 2.1.358.
+    const jsonl = [
+      { type: 'queue-operation', operation: 'enqueue', content: 'check it' },
+      { type: 'user', isSidechain: false, promptSource: 'sdk', message: { role: 'user', content: 'check it' } },
+      { type: 'api-request-blob', hash: 'h', message: { role: 'user', content: [{ type: 'text', text: '<system-reminder>context</system-reminder>' }] } },
+      { type: 'assistant', message: { id: 'a', role: 'assistant', model: 'claude-x', usage: { input_tokens: 63000, output_tokens: 180 } } },
+      { type: 'last-prompt', lastPrompt: 'check it' },
+    ].map((r) => JSON.stringify(r)).join('\n');
+    const r = parseTranscript(jsonl);
+    assert.strictEqual(r.userPrompts, 1);
+    assert.strictEqual(r.totalTokens, 63180);
+  });
+
+  it('counts what a person sent and nothing Claude Code wrote itself', () => {
+    const human = { origin: { kind: 'human' } };
+    const rows = (list) => list.map(([extra, content]) =>
+      JSON.stringify({ type: 'user', ...extra, message: { role: 'user', content } })).join('\n');
+    const prompts = [
+      [human, 'typed'],
+      [{}, 'from claude -p'],
+      [{ origin: { kind: 'channel', server: 'chat' } }, 'from a channel'],
+      [human, '<command-message>hey</command-message>\n<command-name>/hey</command-name>'],
+      [human, [{ type: 'image', source: {} }]],
+      [human, [{ type: 'text', text: '<ide_opened_file>a.js</ide_opened_file>' }, { type: 'text', text: 'fix this' }]],
+    ];
+    const notPrompts = [
+      [{ origin: { kind: 'task-notification' } }, '<task-notification>\n<task-id>b1</task-id>'],
+      [{}, '<task-notification>\n<task-id>b1</task-id>'],
+      [{ origin: { kind: 'peer', from: 'x' } }, 'from another agent'],
+      [{ isCompactSummary: true, isVisibleInTranscriptOnly: true }, 'This session is being continued'],
+      [{}, '<command-name>/compact</command-name>\n            <command-message>compact</command-message>'],
+      [{}, '<local-command-stdout>Compacted</local-command-stdout>'],
+      [{}, '<bash-input>echo shell</bash-input>'],
+      [{}, '<bash-stdout>shell</bash-stdout><bash-stderr></bash-stderr>'],
+      [{ interruptedMessageId: 'msg_3' }, [{ type: 'text', text: '[Request interrupted by user for tool use]' }]],
+      [{}, ''],
+      [{}, '  \n'],
+      [{}, []],
+      [{}, [{ type: 'text', text: '' }]],
+      [{}, undefined],
+    ];
+    for (const p of prompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 1, JSON.stringify(p));
+    for (const p of notPrompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 0, JSON.stringify(p));
+    assert.strictEqual(parseTranscript(rows([...prompts, ...notPrompts])).userPrompts, prompts.length);
+  });
+
+  it('counts a prompt queued while Claude was working once', () => {
+    const queued = (commandMode, kind) => JSON.stringify({
+      type: 'attachment', isSidechain: false,
+      attachment: { type: 'queued_command', prompt: 'and the tests', commandMode, origin: { kind } },
+    });
+    const jsonl = [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'first' } }),
+      JSON.stringify({ type: 'queue-operation', operation: 'enqueue', content: 'and the tests' }),
+      queued('prompt', 'human'),
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'user', content: [{ type: 'text', text: 'The user sent a new message: and the tests' }] } }),
+      queued('task-notification', 'task-notification'),
+    ].join('\n');
+    assert.strictEqual(parseTranscript(jsonl).userPrompts, 2);
+  });
+
+  it('takes model and usage from assistant rows only', () => {
+    const jsonl = [
+      JSON.stringify({ type: 'assistant', message: { id: 'a', role: 'assistant', model: 'claude-main', usage: { input_tokens: 10, output_tokens: 5 } } }),
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'assistant', model: 'claude-other', usage: { input_tokens: 900, output_tokens: 1 } } }),
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'assistant', model: 'claude-other' } }),
+      JSON.stringify({ type: 'progress', usage: { input_tokens: 900, output_tokens: 1 } }),
+    ].join('\n');
+    const r = parseTranscript(jsonl);
+    assert.strictEqual(r.model, 'claude-main');
+    assert.strictEqual(r.totalTokens, 15);
+  });
+
   it('returns null model/version when transcript lacks them', () => {
     const r = parseTranscript(JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }));
     assert.strictEqual(r.model, null);
@@ -506,7 +581,7 @@ describe('Unit: mean() and sparkline()', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function sess(model, failure_rate, tokens_per_task) {
-  return { model, failure_rate, tokens_per_task, edit_churn: 0 };
+  return { counting: COUNTING, model, failure_rate, tokens_per_task, edit_churn: 0 };
 }
 
 describe('Unit: detectShifts()', () => {
@@ -586,6 +661,32 @@ describe('Unit: detectShifts()', () => {
     assert.deepStrictEqual(detectShifts([...unknown, ...known]), []);
   });
 
+  it('needs enough measured sessions per metric, not enough sessions', () => {
+    const recs = [
+      sess('m1', 0.10, 1000), sess('m1', 0.10, null), sess('m1', 0.10, null),
+      sess('m2', 0.20, 9000), sess('m2', 0.20, null), sess('m2', 0.20, null),
+    ];
+    const shifts = detectShifts(recs);
+    assert.deepStrictEqual(shifts.map((s) => [s.metric, s.n]), [['failure_rate', 6]]);
+  });
+
+  it('reports n as the sessions that measured the metric', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess('m1', 0.10, 1000)), sess('m1', 0.10, null),
+      ...Array.from({ length: 4 }, () => sess('m2', 0.20, 2000)), sess('m2', 0.20, null),
+    ];
+    assert.deepStrictEqual(detectShifts(recs).map((s) => [s.metric, s.n]), [['failure_rate', 9], ['tokens_per_task', 7]]);
+  });
+
+  it('a session without tool calls is not a failure-rate sample', () => {
+    const idle = (model) => ({ ...sess(model, 0, 1000), tool_calls: 0 });
+    const recs = [
+      sess('m1', 0.10, 1000), sess('m1', 0.10, 1000), sess('m1', 0.10, 1000),
+      sess('m2', 0.10, 1000), idle('m2'), idle('m2'),
+    ];
+    assert.deepStrictEqual(detectShifts(recs), []);
+  });
+
   it('honors explicit zero-ish option overrides', () => {
     const recs = [
       sess('m1', 0.10, 1000), sess('m1', 0.10, 1000), sess('m1', 0.10, 1000),
@@ -636,6 +737,25 @@ describe('Unit: renderTrendCard()', () => {
     assert.ok(!card.includes('⚠'), 'must not claim a shift driven by unknown sessions');
     assert.ok(card.includes('missing a model id'));
     assert.ok(card.includes('4/8'));
+  });
+
+  it('leaves sessions counted by older versions out of the card and says so', () => {
+    const old = Array.from({ length: 6 }, () => ({ ...sess('claude-x-1', 0.50, 500), counting: undefined }));
+    const recent = Array.from({ length: 6 }, () => sess('claude-x-2', 0.10, 1000));
+    assert.strictEqual(renderTrendCard(old), null);
+    const card = renderTrendCard([...old, ...recent]);
+    assert.ok(!card.includes('⚠'), 'a change in counting is not a model shift');
+    assert.ok(card.includes('avg 10.0%'));
+    assert.ok(card.includes('sessions left out, recorded before 1.0.5: 6'));
+    assert.ok(!renderTrendCard(recent).includes('left out'));
+  });
+
+  it('averages the failure rate over sessions that made tool calls', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => ({ ...sess('m', 0.10, 1000), tool_calls: 10 })),
+      ...Array.from({ length: 3 }, () => ({ ...sess('m', 0, 1000), tool_calls: 0 })),
+    ];
+    assert.ok(renderTrendCard(recs).includes('avg 10.0%'));
   });
 
   it('keeps every card row the same width even with long values', () => {
@@ -990,6 +1110,19 @@ describe('Integration: --render CLI', () => {
     assert.doesNotMatch(stdout, /No nerf-receipts data recorded yet/i, 'should see the recorded session');
     assert.match(stdout, new RegExp(`at least ${MIN_SESSIONS_FOR_TREND}`));
     assert.doesNotMatch(stdout.trim(), /^\{/, 'render output is plain text, not JSON');
+  });
+
+  it('says when the recorded sessions predate the current counting', async () => {
+    const home = makeTempHome();
+    const ledgerFile = ledgerPath(home);
+    fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+    const rows = Array.from({ length: 8 }, () => JSON.stringify({ ...sess('claude-x-1', 0.5, 500), counting: undefined }));
+    fs.writeFileSync(ledgerFile, rows.join('\n') + '\n');
+
+    const { stdout } = await runRender(home);
+    assert.match(stdout, /Only 0 sessions recorded so far/);
+    assert.match(stdout, /Left out: 8 recorded before 1\.0\.5/);
+    assert.strictEqual(readLedgerFile(home).length, 8, 'the old records stay in the ledger');
   });
 
   it('renders the full trend card once enough sessions are recorded', async () => {
