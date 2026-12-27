@@ -34,10 +34,14 @@ afterEach(() => {
   tmpDirs.length = 0;
 });
 
-function tmpFile(ext, content) {
+function tmpDir() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'format-code-test-'));
   tmpDirs.push(dir);
-  const filePath = path.join(dir, `test${ext}`);
+  return dir;
+}
+
+function tmpFile(ext, content) {
+  const filePath = path.join(tmpDir(), `test${ext}`);
   fs.writeFileSync(filePath, content || '');
   return filePath;
 }
@@ -183,6 +187,34 @@ describe('Unit: formatFile()', () => {
 // ----------------------------------------------------------------------------
 
 describe('Integration: stdin/stdout hook flow', () => {
+  it('honors project .prettierignore patterns for nested files and formats their siblings', async () => {
+    const root = tmpDir();
+    fs.writeFileSync(path.join(root, '.prettierignore'), 'gen/*.js\n!gen/keep.js\n');
+    fs.mkdirSync(path.join(root, 'gen'));
+    const before = 'const  a = 1\n';
+    for (const name of ['skip.js', 'keep.js']) {
+      const file = path.join('gen', name);
+      fs.writeFileSync(path.join(root, file), before);
+      const { code, output } = await runHook({ tool_name: 'Edit', tool_input: { file_path: file }, cwd: root });
+      assert.strictEqual(code, 0);
+      assert.deepStrictEqual(output, {});
+    }
+    assert.strictEqual(readContent(path.join(root, 'gen/skip.js')), before);
+    assert.strictEqual(readContent(path.join(root, 'gen/keep.js')), 'const a = 1;\n');
+  });
+
+  it('does not inherit .prettierignore across a nested repository boundary', async () => {
+    const root = tmpDir();
+    fs.writeFileSync(path.join(root, '.prettierignore'), '*.json\n');
+    const repo = path.join(root, 'child');
+    fs.mkdirSync(repo);
+    fs.mkdirSync(path.join(repo, '.git'));
+    const file = path.join(repo, 'app.json');
+    fs.writeFileSync(file, '{"a":1}');
+    await runHook({ tool_name: 'Write', tool_input: { file_path: file }, cwd: root });
+    assert.ok(readContent(file).includes('"a": 1'));
+  });
+
   it('formats .py file via Write tool and returns {}', async () => {
     const fp = tmpFile('.py', 'x=1\n');
     const { code, output } = await runHook({

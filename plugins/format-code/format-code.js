@@ -35,8 +35,21 @@ const FORMATTERS = {
   ],
 };
 
+function prettierIgnoreArgs(file) {
+  // Keep npx in the file's directory so it still selects the local Prettier.
+  const start = path.dirname(file);
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    const ignore = path.join(dir, '.prettierignore');
+    if (fs.existsSync(ignore)) {
+      // Explicit paths replace Prettier 3's defaults, including .gitignore.
+      return dir === start ? [] : ['--ignore-path', '.gitignore', '--ignore-path', ignore];
+    }
+    if (fs.existsSync(path.join(dir, '.git')) || path.dirname(dir) === dir) return [];
+  }
+}
+
 for (const ext of PRETTIER_EXTS) {
-  FORMATTERS[ext] = (fp) => [['npx', '--yes', 'prettier', '--write', fp]];
+  FORMATTERS[ext] = (fp) => [['npx', '--yes', 'prettier', ...prettierIgnoreArgs(fp), '--write', fp]];
 }
 
 function log(data) {
