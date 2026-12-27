@@ -61,9 +61,13 @@ function cpuMs(fn) {
   return (used.user + used.system) / 1000;
 }
 
-// The speed check below runs one command four times and a command four times as long once.
-// The two cost the same when time grows in step with length; the long one costs about four
-// times as much when time grows with the square of the length, which is what the grep rule once did.
+// The speed check below runs one command sixteen times and a command sixteen times as long once.
+// The two cost about the same when time grows in step with length. When time grows with the square
+// of the length, which is what the grep rule once did, the long one costs about ten times as much.
+// The limit is five: on Node 18 a healthy rule already measures up to about twice.
+const PARTS = 16;
+const ROUNDS = 5;
+const LIMIT = 5;
 for (const [name, mod] of [['protect-secrets', standalone], ['guard-pack copy', bundled]]) {
   describe(`${name}: recorded inputs are refused`, () => {
     for (const [command, level] of REFUSED) {
@@ -76,17 +80,19 @@ for (const [name, mod] of [['protect-secrets', standalone], ['guard-pack copy', 
 
   for (const [label, word, size] of LONG_GREPS) {
     it(`${name}: a long grep with ${label} takes time in step with its length`, () => {
-      const run = (words) => mod.check('Bash', { command: 'grep ' + word.repeat(words) }, 'strict');
-      assert.strictEqual(run(size / 4).blocked, false);
-      assert.strictEqual(run(size).blocked, false);
-      let quarters = Infinity;
+      const short = 'grep ' + word.repeat(size / PARTS);
+      const long = 'grep ' + word.repeat(size);
+      const run = (command) => mod.check('Bash', { command }, 'strict');
+      assert.strictEqual(run(short).blocked, false);
+      assert.strictEqual(run(long).blocked, false);
+      let parts = Infinity;
       let whole = Infinity;
-      for (let i = 0; i < 3; i++) {
-        quarters = Math.min(quarters, cpuMs(() => { for (let j = 0; j < 4; j++) run(size / 4); }));
-        whole = Math.min(whole, cpuMs(() => run(size)));
+      for (let i = 0; i < ROUNDS; i++) {
+        parts = Math.min(parts, cpuMs(() => { for (let j = 0; j < PARTS; j++) run(short); }));
+        whole = Math.min(whole, cpuMs(() => run(long)));
       }
-      const said = `${size} words took ${whole.toFixed(0)} ms of CPU, four runs of ${size / 4} took ${quarters.toFixed(0)} ms`;
-      assert.ok(whole < 2 * quarters, said);
+      const said = `${size} words took ${whole.toFixed(0)} ms of CPU, ${PARTS} runs of ${size / PARTS} took ${parts.toFixed(0)} ms`;
+      assert.ok(whole < LIMIT * parts, said);
       assert.ok(whole < 5000, said);
     });
   }
