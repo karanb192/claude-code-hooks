@@ -32,9 +32,9 @@
  *
  * Secret hygiene: task summaries, test commands, and blocker snippets are
  * derived from transcript text; common credential shapes (ghp_/sk-/xox
- * tokens, AWS keys, JWTs, Authorization headers, key=value secrets) are redacted
- * before anything touches disk, and again when a ledger is shown, because older
- * ledgers were written with weaker rules. Everything is local: no network calls, ever.
+ * tokens, AWS keys, JWTs, Authorization headers, --password style flags, key=value
+ * secrets) are redacted before anything touches disk, and again when a ledger is
+ * shown, because older ledgers were written with weaker rules. Everything is local: no network calls, ever.
  *
  * Render a standup card any time:   node standup-autopilot.js --card [YYYY-MM-DD]
  *
@@ -170,6 +170,9 @@ const REDACTION_RES = [
   /(authorization[\\"']*\s*[=:]\s*[\\"']*)[^\s"'\\]+(?:\s+["']?[^\s"'\\]+)?/gi,
   // A bearer credential outside a header, but not prose such as "bearer tokens".
   /\b(bearer\s+["']?)(?!(?:tokens?|auth\w*)[.,:;]?(?:\s|$))[^\s"'\\]{6,}/gi,
+  // --password foo, --token=foo, --db-password "two words". A following --flag is
+  // not the value: taking it would leave that flag's own secret in place.
+  /((?<![\w-])--?[\w-]{0,40}?(?:token|passw(?:or)?d|pwd|secret|api[-_]?key|auth(?!or))[\w-]{0,40}(?:=|\s+(?!--[a-z])))(?:"(?:\\[\s\S]|[^"\\])*"?\S*|'[^']*'?\S*|\S+)/gi,
   /((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|bearer)["']?\s*[=:]\s*)["']?[^\s"']{6,}/gi,
 ];
 

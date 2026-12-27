@@ -179,6 +179,37 @@ describe('Unit: redactSecrets', () => {
     }
     assert.ok(redactSecrets(cases[4]).endsWith('https://example.com'));
   });
+  it('redacts secrets given as flag values', () => {
+    for (const [cmd, want] of [
+      ['run --password foo', 'run --password [REDACTED]'],
+      ['run --password=foo', 'run --password=[REDACTED]'],
+      ['run --token foo && npm test', 'run --token [REDACTED] && npm test'],
+      ['run --token=foo -v', 'run --token=[REDACTED] -v'],
+      ['run --secret foo --api-key bar --api_key=baz', 'run --secret [REDACTED] --api-key [REDACTED] --api_key=[REDACTED]'],
+      ['run --passwd foo --pwd bar --auth baz', 'run --passwd [REDACTED] --pwd [REDACTED] --auth [REDACTED]'],
+      ['run -token foo -password=bar', 'run -token [REDACTED] -password=[REDACTED]'],
+      ['run --db-password foo --client-secret=bar', 'run --db-password [REDACTED] --client-secret=[REDACTED]'],
+      ['run --password "foo bar" -v', 'run --password [REDACTED] -v'],
+      ["run --password='foo bar' -v", 'run --password=[REDACTED] -v'],
+      ['run --password "foo ba', 'run --password [REDACTED]'], // cut off by the length limit
+      ['login --password-stdin --token foo', 'login --password-stdin --token [REDACTED]'],
+    ]) {
+      assert.strictEqual(redactSecrets(cmd), want);
+      assert.strictEqual(redactSecrets(want), want);
+    }
+  });
+  it('leaves flags that carry no secret alone', () => {
+    for (const s of ['git log --author foo', 'npm test -- --grep foo --bail', 'the pre-auth check failed']) {
+      assert.strictEqual(redactSecrets(s), s);
+    }
+  });
+  it('flag redaction stays fast on long input', () => {
+    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000)]) {
+      const t = process.hrtime.bigint();
+      redactSecrets(s);
+      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2000);
+    }
+  });
   it('leaves prose about bearer tokens alone', () => {
     for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here']) {
       assert.strictEqual(redactSecrets(s), s);
@@ -345,6 +376,17 @@ describe('Unit: buildDigest', () => {
     assert.ok(!persisted.includes(token), persisted);
     assert.ok(!persisted.includes('abc123secretvalue'), persisted);
     assert.ok(d.tests[0].command.includes('npm test'), d.tests[0].command);
+  });
+
+  it('redacts flag secrets from the task, test commands and blockers before they are stored', () => {
+    const d = buildDigest([
+      toolUse('Bash', { command: 'npm test -- --token DEMO_A --password=DEMO_B' }),
+      toolResult('Error: login --password "DEMO_C DEMO_D" refused', true),
+      assistantText('Ran the deploy with --api-key DEMO_E'),
+    ], { session_id: 's15' });
+    assert.strictEqual(d.tests[0].command, 'npm test -- --token [REDACTED] --password=[REDACTED]');
+    assert.strictEqual(d.blockers.length, 2);
+    assert.ok(!JSON.stringify(d).includes('DEMO_'), JSON.stringify(d));
   });
 
   it('records branch and diffstat from ctx', () => {
@@ -749,6 +791,20 @@ describe('Integration: spawn with temp HOME', () => {
       assert.ok(out.systemMessage.includes('sent Bearer [REDACTED] to staging'), out.systemMessage);
       assert.ok(out.systemMessage.includes('tests failing: curl'), out.systemMessage);
       assert.ok(!JSON.stringify(out).includes('DEMO_PRIVATE_VALUE'), JSON.stringify(out));
+    });
+
+    it('flag secrets in an existing ledger are not shown or injected', async () => {
+      seed(prev, [
+        'tests failing: npm test -- --token DEMO_A (2 failed)',
+        'Error: login --password=DEMO_B refused',
+      ], 'Ran the deploy with --api-key DEMO_C');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('Ran the deploy with --api-key [REDACTED]'), out.systemMessage);
+      for (const text of [out.systemMessage, out.hookSpecificOutput.additionalContext]) {
+        assert.ok(text.includes('npm test -- --token [REDACTED] (2 failed)'), text);
+        assert.ok(text.includes('login --password=[REDACTED] refused'), text);
+        assert.ok(!text.includes('DEMO_'), text);
+      }
     });
 
     for (const [what, text] of [['truncated', '{"session_id":"p","repo":"pay'], ['malformed', 'not json\n[]\n{}\n7\n'], ['empty', '']]) {
