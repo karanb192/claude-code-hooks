@@ -22,7 +22,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipt
 | `Stop` | async (zero added latency) | Counts turn-end events |
 | `SubagentStop` | async (zero added latency) | Counts subagent turn-end events |
 | `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger |
-| `SessionStart` | sync | Renders the trend card and flags model-change shifts via `additionalContext` |
+| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. That text goes to the model, not to your screen: run `/nerf-receipts:receipts` to see the card |
 
 `/nerf-receipts:receipts` renders the model-quality trend card on demand (failure rate, edit churn, tokens/task by model version, each with a sparkline).
 

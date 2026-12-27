@@ -18,7 +18,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install context-hogs
 | Event | Runs | What happens |
 |-------|------|--------------|
 | PostToolUse (`Read\|Grep\|Glob\|Bash`) | async (zero added latency) | Measures the tool result's bytes, resolves the file path(s) it belongs to, appends a ledger row. |
-| SessionEnd | sync | Aggregates the whole ledger, renders the leaderboard card via `systemMessage`, and writes a suggested CLAUDE.md ignore block for the top offenders. |
+| SessionEnd | sync | Aggregates the ledger rows it has kept, builds the leaderboard card, and writes a suggested CLAUDE.md ignore block when files qualify. Claude Code discards a hook's output at SessionEnd, so the card is not shown then: run `/context-hogs:leaderboard` to see it. |
 
 `/context-hogs:leaderboard` renders this repo's context-cost leaderboard on demand.
 

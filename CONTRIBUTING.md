@@ -99,11 +99,15 @@ whose output Claude Code actually consumes **MUST stay synchronous**:
 - returns a `permissionDecision`: every guard plugin's `PreToolUse`,
   `dead-end-registry` `PreToolUse`
 - rewrites `updatedInput`: `pr-provenance-stamp` `PreToolUse`
-- renders a `systemMessage` card: `context-hogs` `SessionEnd`
 - blocks via exit code 2: `config-watch` `ConfigChange`
 
 Mark one of those `async` and its output is dropped: the feature silently no-ops (a
 guard that denies asynchronously denies nothing).
+
+`SessionEnd` is not on that list: Claude Code discards what a hook returns there,
+`systemMessage` included, so nothing a plugin builds at session end is displayed. Use the
+event to save state (`context-hogs` writes its suggestion file there, `dead-rules-audit` and
+`nerf-receipts` save their records) and show the card through the plugin's slash command.
 
 ### The skill (card-rendering plugins only)
 
