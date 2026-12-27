@@ -2,11 +2,12 @@
 name: board
 description: Show the wanted-poster bounty board: this repo's TODO/FIXME/HACK debt priced as aging XP bounties
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/bounty-board.js" --render)
 ---
 
 # Bounty board
 
-!`node "${CLAUDE_SKILL_DIR}/../../bounty-board.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/bounty-board.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/bounty-board.js" --render`
 
 The card above is this repository's open bounties: each TODO/FIXME/HACK/skip/lint-suppression
 priced as a wanted-poster bounty whose XP scales with its git-blame age (older debt = fatter

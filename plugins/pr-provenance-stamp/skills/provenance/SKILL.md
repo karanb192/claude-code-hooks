@@ -2,11 +2,12 @@
 name: provenance
 description: Preview the provenance receipt (prompts, est. spend, tests run, agent-authored lines) for the current session ledger
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/pr-provenance-stamp.js" --render)
 ---
 
 # Provenance receipt
 
-!`node "${CLAUDE_SKILL_DIR}/../../pr-provenance-stamp.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/pr-provenance-stamp.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/pr-provenance-stamp.js" --render`
 
 The block above is the provenance receipt exactly as it would be stamped into a PR
 body when you run `gh pr create`, built from the most recent session ledger the

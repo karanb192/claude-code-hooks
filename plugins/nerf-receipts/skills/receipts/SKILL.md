@@ -2,11 +2,12 @@
 name: receipts
 description: Show your personal model-quality trend card (failure rate, edit churn, tokens/task by model version)
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/nerf-receipts.js" --render)
 ---
 
 # Nerf receipts: your model-quality trend card
 
-!`node "${CLAUDE_SKILL_DIR}/../../nerf-receipts.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/nerf-receipts.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/nerf-receipts.js" --render`
 
 The card above is your own per-session flight recorder, aggregated across your recent
 Claude Code sessions and keyed by model id and Claude Code version: failure rate, edit
