@@ -7,7 +7,8 @@
  * A skill line that starts with !` runs a shell command when the slash command
  * loads. Outside auto mode Claude Code aborts the slash command unless the
  * skill's allowed-tools frontmatter approves that exact command, and it checks
- * a compound line (||, &&, ;, |, a redirect) part by part.
+ * a compound line (||, &&, ;, |, a redirect) part by part. Every skill in this
+ * repo is a card skill: one inline command, the plugin's own --render.
  */
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -45,15 +46,14 @@ test('the repo has skills with inline commands to check', () => {
 for (const { plugin, file } of skillFiles()) {
   const rel = path.relative(path.resolve(__dirname, '..'), file).split(path.sep).join('/');
   const { allowed, commands } = read(file);
-  for (const command of commands) {
-    test(`${rel}: the inline command is one plain command`, () => {
-      assert.doesNotMatch(command, /[;&|<>]|\$\(/, `checked part by part, so allowed-tools cannot cover it: ${command}`);
-    });
-    test(`${rel}: allowed-tools approves the inline command`, () => {
-      assert.strictEqual(allowed, `Bash(${command})`);
-    });
-    test(`${rel}: the inline command runs this plugin's own script`, () => {
-      assert.ok(command.startsWith(`node "\${CLAUDE_PLUGIN_ROOT}/${plugin}.js" `), command);
-    });
-  }
+  const render = `node "\${CLAUDE_PLUGIN_ROOT}/${plugin}.js" --render`;
+  test(`${rel}: one inline command, the plugin's own render`, () => {
+    assert.deepStrictEqual(commands, [render]);
+  });
+  test(`${rel}: the inline command is one plain command`, () => {
+    for (const command of commands) assert.doesNotMatch(command, /[;&|<>]|\$\(/, `checked part by part, so allowed-tools cannot cover it: ${command}`);
+  });
+  test(`${rel}: allowed-tools approves the inline command`, () => {
+    assert.strictEqual(allowed, `Bash(${render})`);
+  });
 }
