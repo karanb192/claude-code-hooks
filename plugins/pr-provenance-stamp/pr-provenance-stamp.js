@@ -126,18 +126,48 @@ const PRICES = {
 const LONG_PROMPT_PRICES = {
   'haiku-5-5': { over: 100_000, rates: [0.50, 0.625, 1, 0.05, 2.50] },
 };
-// Other ids of the models above. Listed one by one: an id that is not here gets
-// no price, because a guess would be published in the PR body.
-const MODEL_ALIASES = {
-  'opus-4-5-20251101': 'opus-4-5',
-  'opus-4-1-20250805': 'opus-4-1',
-  'opus-4-0': 'opus-4',
-  'opus-4-20250514': 'opus-4',
-  'sonnet-4-5-20250929': 'sonnet-4-5',
-  'sonnet-4-0': 'sonnet-4',
-  'sonnet-4-20250514': 'sonnet-4',
-  'haiku-4-5-20251001': 'haiku-4-5',
+// Every id that gets a price: Claude API, Google Cloud (`@date`) and Bedrock.
+// Matched whole, because a guess would be published in the PR body. Bedrock's
+// regional ids (us., eu., jp., au.) are left out from the 4.5 models on: they
+// cost more than the rates above.
+const MODEL_IDS = {
+  'fable-5-2': ['claude-fable-5-2', 'anthropic.claude-fable-5-2', 'global.anthropic.claude-fable-5-2'],
+  'mythos-5-2': ['claude-mythos-5-2', 'anthropic.claude-mythos-5-2', 'global.anthropic.claude-mythos-5-2'],
+  'fable-5-1': ['claude-fable-5-1', 'anthropic.claude-fable-5-1', 'global.anthropic.claude-fable-5-1'],
+  'mythos-5-1': ['claude-mythos-5-1', 'anthropic.claude-mythos-5-1', 'global.anthropic.claude-mythos-5-1'],
+  'fable-5': ['claude-fable-5', 'anthropic.claude-fable-5', 'global.anthropic.claude-fable-5'],
+  'mythos-5': ['claude-mythos-5', 'anthropic.claude-mythos-5'],
+  'opus-5-6': ['claude-opus-5-6', 'anthropic.claude-opus-5-6', 'global.anthropic.claude-opus-5-6'],
+  'opus-5-5': ['claude-opus-5-5', 'anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5-5'],
+  'opus-5': ['claude-opus-5', 'anthropic.claude-opus-5', 'global.anthropic.claude-opus-5'],
+  'opus-4-8': ['claude-opus-4-8', 'anthropic.claude-opus-4-8', 'global.anthropic.claude-opus-4-8'],
+  'opus-4-7': ['claude-opus-4-7', 'anthropic.claude-opus-4-7', 'global.anthropic.claude-opus-4-7'],
+  'opus-4-6': ['claude-opus-4-6', 'anthropic.claude-opus-4-6-v1', 'global.anthropic.claude-opus-4-6-v1'],
+  'opus-4-5': [
+    'claude-opus-4-5', 'claude-opus-4-5-20251101', 'claude-opus-4-5@20251101',
+    'anthropic.claude-opus-4-5-20251101-v1:0', 'global.anthropic.claude-opus-4-5-20251101-v1:0',
+  ],
+  'opus-4-1': [
+    'claude-opus-4-1', 'claude-opus-4-1-20250805', 'claude-opus-4-1@20250805',
+    'anthropic.claude-opus-4-1-20250805-v1:0', 'us.anthropic.claude-opus-4-1-20250805-v1:0',
+  ],
+  'opus-4': ['claude-opus-4', 'claude-opus-4-0', 'claude-opus-4-20250514', 'claude-opus-4@20250514'],
+  'sonnet-5-6': ['claude-sonnet-5-6', 'anthropic.claude-sonnet-5-6', 'global.anthropic.claude-sonnet-5-6'],
+  'sonnet-5-5': ['claude-sonnet-5-5', 'anthropic.claude-sonnet-5-5', 'global.anthropic.claude-sonnet-5-5'],
+  'sonnet-5': ['claude-sonnet-5', 'anthropic.claude-sonnet-5', 'global.anthropic.claude-sonnet-5'],
+  'sonnet-4-6': ['claude-sonnet-4-6', 'anthropic.claude-sonnet-4-6', 'global.anthropic.claude-sonnet-4-6'],
+  'sonnet-4-5': [
+    'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-5@20250929',
+    'anthropic.claude-sonnet-4-5-20250929-v1:0', 'global.anthropic.claude-sonnet-4-5-20250929-v1:0',
+  ],
+  'sonnet-4': ['claude-sonnet-4', 'claude-sonnet-4-0', 'claude-sonnet-4-20250514', 'claude-sonnet-4@20250514'],
+  'haiku-5-5': ['claude-haiku-5-5', 'anthropic.claude-haiku-5-5', 'global.anthropic.claude-haiku-5-5'],
+  'haiku-4-5': [
+    'claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-haiku-4-5@20251001',
+    'anthropic.claude-haiku-4-5', 'anthropic.claude-haiku-4-5-20251001-v1:0', 'global.anthropic.claude-haiku-4-5-20251001-v1:0',
+  ],
 };
+const PRICE_KEY_BY_ID = new Map(Object.entries(MODEL_IDS).flatMap(([key, ids]) => ids.map((id) => [id, key])));
 
 const STAMP_BEGIN = '<!-- pr-provenance-stamp:begin -->';
 const STAMP_END = '<!-- pr-provenance-stamp:end -->';
@@ -424,22 +454,19 @@ function normalizeModel(model) {
   return model;
 }
 
-/** The versioned id prices are listed under, without provider wrappers. */
-function pricingId(model) {
-  let id = String(model || '').toLowerCase().replace(/\[1m\]$/, '');
-  const bedrock = /^(?:(?:us|eu|apac|global)\.)?anthropic\.(?=claude-)/;
-  if (bedrock.test(id)) id = id.replace(bedrock, '').replace(/-v1(?::0)?$/, '');
-  id = id.replace(/^claude-/, '').replace('@', '-');
-  return Object.hasOwn(MODEL_ALIASES, id) ? MODEL_ALIASES[id] : id;
-}
-
 /** List rates for a model at a prompt size in tokens, or null when not listed. */
 function priceFor(model, promptTokens = 0) {
-  const id = pricingId(model);
-  if (!Object.hasOwn(PRICES, id)) return null;
-  const long = LONG_PROMPT_PRICES[id];
-  const [input, write5m, write1h, read, output] = long && promptTokens > long.over ? long.rates : PRICES[id];
+  const key = PRICE_KEY_BY_ID.get(model);
+  if (!key) return null;
+  const long = LONG_PROMPT_PRICES[key];
+  const [input, write5m, write1h, read, output] = long && promptTokens > long.over ? long.rates : PRICES[key];
   return { input, write5m, write1h, read, output };
+}
+
+/** The listed rates are for these values; a field that is absent was not set to another. */
+function isStandardBilling(usage) {
+  const standard = { speed: 'standard', service_tier: 'standard', inference_geo: 'global' };
+  return Object.entries(standard).every(([field, value]) => usage[field] == null || usage[field] === value);
 }
 
 /** Tokens and list price of one message. `dollars` is null when the price is not known. */
@@ -448,17 +475,17 @@ function costOf(model, usage) {
   const split = usage.cache_creation || {};
   const write5m = n(split.ephemeral_5m_input_tokens);
   const write1h = n(split.ephemeral_1h_input_tokens);
-  // The aggregate field repeats the split; it is not extra tokens.
-  const write = Math.max(n(usage.cache_creation_input_tokens), write5m + write1h);
+  // The aggregate repeats the split; it is not extra tokens. It is the count
+  // used when the two disagree, and then the lifetimes are not known.
+  const aggregate = usage.cache_creation_input_tokens;
+  const write = aggregate == null ? write5m + write1h : n(aggregate);
   const input = n(usage.input_tokens);
   const read = n(usage.cache_read_input_tokens);
   const output = n(usage.output_tokens);
   const prompt = input + read + write;
 
   const price = priceFor(model, prompt);
-  // Fast mode and US-only inference are billed above the listed rates, and a
-  // write with no recorded lifetime could be at either of two rates.
-  const known = price && usage.speed !== 'fast' && usage.inference_geo !== 'us' && write === write5m + write1h;
+  const known = price && isStandardBilling(usage) && write === write5m + write1h;
   const dollars = known
     ? (input * price.input + write5m * price.write5m + write1h * price.write1h + read * price.read + output * price.output) / 1e6
     : null;
@@ -503,12 +530,18 @@ function parseTranscript(text) {
     const inner = msg.message || msg;
     if (inner && inner.model) modelSet.add(normalizeModel(inner.model) || inner.model);
     const usage = (inner && inner.usage) || msg.usage;
-    if (usage && typeof usage === 'object') {
+    if (role === 'assistant' && usage && typeof usage === 'object') {
+      const id = (inner && inner.id) || Symbol('no id');
       const cost = costOf(inner && inner.model, usage);
-      if (cost.prompt || cost.output) messages.set((inner && inner.id) || Symbol('no id'), cost);
+      const prev = messages.get(id);
+      const latest = prev && !cost.prompt && !cost.output ? prev : cost;
+      // A row that could not be priced is not made priceable by a later one.
+      const priced = cost.dollars != null && (!prev || prev.dollars != null);
+      messages.set(id, { ...latest, dollars: priced ? latest.dollars : null });
     }
   }
   for (const cost of messages.values()) {
+    if (!cost.prompt && !cost.output) continue;
     out.hasUsage = true;
     out.inputTokens += cost.prompt;
     out.outputTokens += cost.output;

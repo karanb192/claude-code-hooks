@@ -51,9 +51,9 @@ When any of the usage has no known list price, the receipt keeps the token count
 | Spend (est.) | not estimated: some usage has no known list price (201.5K tokens) |
 ```
 
-That happens for a model the table does not list, for fast mode and US-only inference (both billed above the listed rates), and for a cache write whose lifetime the transcript does not record.
+That happens for a model id the script does not list, for any speed, service tier or inference region other than the standard ones (fast mode and US-only inference, for example, are billed above the listed rates), and for cache writes whose recorded lifetimes are missing or do not add up to the recorded total. The token count uses the recorded total.
 
-Not in the figure: subagents, which Claude Code records in transcripts of their own, and per-use charges such as web search. Bedrock and Google Cloud model ids are priced at the same Claude API rates, which may differ from the provider's bill. On a subscription the figure is what the same tokens would cost on the API. A transcript over 16 MB is not read, so its receipt has no prompt count, spend or models.
+Not in the figure: subagents, which Claude Code records in transcripts of their own, and per-use charges such as web search. The Bedrock and Google Cloud ids in the script are priced at the same Claude API rates, which may differ from the provider's bill. Bedrock's regional ids, such as `us.anthropic.claude-opus-5-6`, get no dollar figure because regional endpoints cost more. On a subscription the figure is what the same tokens would cost on the API. A transcript over 16 MB is not read, so its receipt has no prompt count, spend or models.
 
 ## Configuration
 

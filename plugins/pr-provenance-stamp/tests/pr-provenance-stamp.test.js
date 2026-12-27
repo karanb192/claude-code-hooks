@@ -327,10 +327,12 @@ describe('Unit: pricing', () => {
     });
   }
 
-  it('reads the same model through provider ids and the 1M context suffix', () => {
+  it('prices the provider ids and aliases that are written out', () => {
     const same = {
-      'claude-opus-5-6[1m]': 'claude-opus-5-6',
-      'global.anthropic.claude-opus-5-6-v1:0': 'claude-opus-5-6',
+      'anthropic.claude-opus-5-6': 'claude-opus-5-6',
+      'global.anthropic.claude-opus-5-6': 'claude-opus-5-6',
+      'global.anthropic.claude-opus-4-6-v1': 'claude-opus-4-6',
+      'us.anthropic.claude-opus-4-1-20250805-v1:0': 'claude-opus-4-1',
       'anthropic.claude-haiku-4-5-20251001-v1:0': 'claude-haiku-4-5',
       'claude-sonnet-4-5@20250929': 'claude-sonnet-4-5',
       'claude-opus-4-0': 'claude-opus-4',
@@ -343,9 +345,18 @@ describe('Unit: pricing', () => {
   });
 
   it('has no price for a model that is not listed, even in a known family', () => {
-    for (const id of ['mystery', 'claude-opus-9', 'claude-opus', 'claude-3-5-sonnet', 'claude-opus-5-6-20990101', 'constructor', '', null]) {
+    for (const id of ['mystery', 'claude-opus-9', 'claude-opus', 'claude-3-5-sonnet', 'claude-opus-5-6-20990101', 'opus-5-6', 'constructor', '', null]) {
       assert.strictEqual(priceFor(id), null, String(id));
     }
+  });
+
+  it('never turns an unlisted id into a listed one', () => {
+    const unlisted = [
+      'claude-opus-5@6', 'claude-opus@5-6', 'claude-sonnet-4@6', 'claude-opus-4@20251101',
+      'anthropic.claude-opus-5-6-v1:0', 'global.anthropic.claude-opus-4-6', 'anthropic.claude-opus-4-5',
+      'us.anthropic.claude-opus-5-6', 'eu.anthropic.claude-sonnet-4-6', 'claude-opus-5-6[1m]', 'Claude-Opus-5-6',
+    ];
+    for (const id of unlisted) assert.strictEqual(priceFor(id), null, id);
   });
 });
 
@@ -427,7 +438,10 @@ describe('Unit: spend estimate', () => {
     ['an unknown model', assistantRow('claude-opus-9', usage)],
     ['no model', assistantRow(undefined, usage)],
     ['fast mode', assistantRow('claude-opus-5-6', { ...usage, speed: 'fast' })],
+    ['an unknown speed', assistantRow('claude-opus-5-6', { ...usage, speed: 'future' })],
     ['US-only inference', assistantRow('claude-opus-5-6', { ...usage, inference_geo: 'us' })],
+    ['an unknown inference region', assistantRow('claude-opus-5-6', { ...usage, inference_geo: 'eu' })],
+    ['a service tier other than standard', assistantRow('claude-opus-5-6', { ...usage, service_tier: 'batch' })],
     ['a cache write with no recorded lifetime', assistantRow('claude-opus-5-6', { input_tokens: 0, cache_creation_input_tokens: 1000, output_tokens: 500 })],
   ];
   for (const [name, row] of NOT_PRICED) {
@@ -439,8 +453,47 @@ describe('Unit: spend estimate', () => {
     });
   }
 
-  it('prices standard-speed global rows, the values Claude Code records', () => {
-    assertUsd(spend(assistantRow('claude-opus-5-6', { ...usage, speed: 'standard', inference_geo: 'global' })).dollars, 0.014);
+  it('prices standard-speed, standard-tier, global rows, the values Claude Code records', () => {
+    assertUsd(spend(assistantRow('claude-opus-5-6', { ...usage, speed: 'standard', service_tier: 'standard', inference_geo: 'global' })).dollars, 0.014);
+  });
+
+  for (const [name, restricted] of [['fast-mode', { speed: 'fast' }], ['US-only', { inference_geo: 'us' }]]) {
+    it(`gives no dollar figure for a message with a ${name} row, whichever row comes last`, () => {
+      const marked = assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 1, ...restricted }, 'msg_a');
+      const plain = assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 500 }, 'msg_a');
+      const plainLast = spend(marked, plain, plain);
+      assert.strictEqual(plainLast.dollars, null);
+      assert.strictEqual(plainLast.outputTokens, 500, 'tokens still follow the latest row');
+      const markedLast = spend(plain, marked);
+      assert.strictEqual(markedLast.dollars, null);
+      assert.strictEqual(markedLast.outputTokens, 1);
+      const zero = assistantRow('claude-opus-5-6', { input_tokens: 0, output_tokens: 0, ...restricted }, 'msg_a');
+      assert.strictEqual(spend(zero, plain).dollars, null);
+      assert.strictEqual(spend(plain, zero).dollars, null);
+    });
+  }
+
+  for (const [name, aggregate, split] of [['below', 1000, 2000], ['above', 2000, 1000], ['zero against', 0, 2000]]) {
+    it(`gives no dollar figure when the cache-write total is ${name} its lifetimes, and counts the total`, () => {
+      const r = spend(assistantRow('claude-haiku-5-5', {
+        input_tokens: 99_000,
+        cache_creation_input_tokens: aggregate,
+        cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: split },
+      }));
+      assert.strictEqual(r.dollars, null);
+      assert.strictEqual(r.inputTokens, 99_000 + aggregate);
+    });
+  }
+
+  it('reads usage from assistant messages only', () => {
+    const real = assistantRow('claude-opus-5-6', usage, 'msg_a');
+    for (const type of ['user', 'system', 'progress']) {
+      const other = JSON.stringify({ type, message: { id: 'msg_a', model: 'claude-opus-5-6', usage: { input_tokens: 9, output_tokens: 9 } } });
+      const alone = JSON.stringify({ type, usage: { input_tokens: 9, output_tokens: 9 } });
+      const r = spend(real, other, alone);
+      assertUsd(r.dollars, 0.014);
+      assert.strictEqual(r.inputTokens + r.outputTokens, 1500);
+    }
   });
 
   it('is not put off by the zero-usage rows Claude Code writes itself', () => {
