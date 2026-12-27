@@ -384,7 +384,7 @@ Input that is not JSON still passes, because the host never sends it and there i
 
 ## 🗺️ OWASP mapping
 
-[docs/owasp-llm-top-10-2026.md](docs/owasp-llm-top-10-2026.md) maps the hooks in this repo that bear on a risk against the [OWASP LLM Top 10 2026](https://genai.owasp.org/resource/owasp-genai-llm-top-10-2026/), risk by risk.
+[docs/owasp-llm-top-10-2026.md](docs/owasp-llm-top-10-2026.md) maps selected hooks in this repo against the [OWASP LLM Top 10 2026](https://genai.owasp.org/resource/owasp-genai-llm-top-10-2026/), risk by risk.
 The verdicts are honest: risks a runtime hook genuinely covers are marked covered, risks it cannot touch are marked N/A, and the gaps (rate limiting, output scanning, dependency validation) are listed as wanted contributions.
 It also points agent-specific risks at the OWASP Top 10 for Agentic Applications and names the four ASI risks these hooks land on.
 
