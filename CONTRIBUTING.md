@@ -114,11 +114,12 @@ A plugin with an on-demand card ships one skill that renders it. `skills/<skill>
 name: <skill>
 description: One line describing what the card shows
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/<name>.js" --render)
 ---
 
 # Title
 
-!`node "${CLAUDE_SKILL_DIR}/../../<name>.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/<name>.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/<name>.js" --render`
 
 Prose telling Claude how to summarize the rendered card. Keep it short; do not re-run
 any commands.
@@ -126,8 +127,11 @@ any commands.
 
 - Frontmatter `name` **must match the folder name**; `disable-model-invocation: true`
   keeps it an explicit slash command, not something the model fires on its own.
-- The `!`…`` line shells out to your script's `--render` mode: `${CLAUDE_SKILL_DIR}/../../`
-  (two levels up to the plugin root) primary, `${CLAUDE_PLUGIN_ROOT}` fallback.
+- The `!`…`` line shells out to your script's `--render` mode. Keep it one plain command
+  and repeat it word for word in `allowed-tools`. Outside auto mode Claude Code aborts a
+  slash command whose inline command is not pre-approved, and a line with `||`, `&&`, `;`
+  or a redirect is checked part by part, so one approval no longer covers it.
+  `tests/skill-commands.test.js` checks both.
 - It is invoked as **`/<name>:<skill>`**, e.g. `/context-hogs:leaderboard`.
 
 ### The hook-script contract

@@ -2,11 +2,12 @@
 name: dead-ends
 description: List this repo's recorded dead ends: approaches already tried and abandoned, with reasons and cost
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/dead-end-registry.js" --render)
 ---
 
 # Dead ends
 
-!`node "${CLAUDE_SKILL_DIR}/../../dead-end-registry.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/dead-end-registry.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/dead-end-registry.js" --render`
 
 The list above is this repository's recorded dead ends: approaches that were tried
 and then reverted or ruled out, newest first, each with the date it was tried, why it

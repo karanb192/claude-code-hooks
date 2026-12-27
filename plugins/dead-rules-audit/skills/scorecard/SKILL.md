@@ -2,11 +2,12 @@
 name: scorecard
 description: Show the CLAUDE.md compliance scorecard: which rules Claude actually follows vs ignores
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/dead-rules-audit.js" --render)
 ---
 
 # CLAUDE.md compliance scorecard
 
-!`node "${CLAUDE_SKILL_DIR}/../../dead-rules-audit.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/dead-rules-audit.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/dead-rules-audit.js" --render`
 
 The card above is a worst-first audit of your CLAUDE.md rules, aggregated across
 your recent sessions: how often each rule was relevant to an edit, how often it was

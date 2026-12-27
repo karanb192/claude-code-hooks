@@ -2,11 +2,12 @@
 name: status
 description: Show this session's prompt-cache state, the cold-comeback price, and the cache writes paid so far
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/cache-tax.js" --render)
 ---
 
 # Prompt-cache status
 
-!`node "${CLAUDE_SKILL_DIR}/../../cache-tax.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/cache-tax.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/cache-tax.js" --render`
 
 The card above is this session's prompt-cache state from its own transcript: which
 cache tier the main conversation is on, whether the cache is warm or has lapsed, how
