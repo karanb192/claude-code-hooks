@@ -374,6 +374,44 @@ describe('Unit: a rule written more than once in CLAUDE.md', () => {
     assert.strictEqual(entry.violated, 1);
     assert.ok(!renderScorecard(led).includes('promote'));
   });
+  it('is the same rule when one copy is indented, whatever the list marker', () => {
+    for (const marker of ['-', '*', '1.', '>']) {
+      const led = emptyLedger();
+      const rules = parseRules(`${marker} Never use \`eval\` here\n  ${marker} Never use \`eval\` here`);
+      assert.deepStrictEqual(rules.map(r => r.text), ['Never use eval here', 'Never use eval here'], marker);
+      scoreDiff(led, rules, 'a.js', 'eval("x")');
+      assert.deepStrictEqual(Object.values(led.rules).map(r => r.violated), [1], marker);
+    }
+  });
+  it('an indented code comment does not become a rule', () => {
+    assert.deepStrictEqual(parseRules('    # never commit this file'), []);
+  });
+  it('counts when any of its copies applies: only one may name a code token', () => {
+    const led = emptyLedger();
+    const rules = parseRules('- Never use eval here\n- Never use `eval` here');
+    scoreDiff(led, rules, 'a.js', 'eval("x")');
+    const [entry] = Object.values(led.rules);
+    assert.deepStrictEqual([entry.relevant, entry.judged, entry.violated], [1, 1, 1]);
+  });
+});
+
+describe('Unit: long rules that start the same', () => {
+  const start = 'Never let this happen in any module of the code base ' + 'whatever the reason may be '.repeat(8);
+  const rules = parseRules(`- ${start} so no \`eval\`\n- ${start} so no \`alert\``);
+
+  it('are shortened to the same text for display', () => {
+    assert.strictEqual(rules[0].text, rules[1].text);
+    assert.notStrictEqual(ruleKey(rules[0]), ruleKey(rules[1]));
+  });
+  it('are scored, numbered, promoted and retired as two rules', () => {
+    const led = emptyLedger();
+    for (const f of ['a.js', 'b.js', 'c.js']) scoreDiff(led, rules, f, 'alert(x)');
+    assert.deepStrictEqual(Object.keys(led.rules), [ruleKey(rules[1])]);
+    assert.match(renderScorecard(led, { rules }), /#2 "Never let this happen[^\n]*violated 3\/3/);
+    const card = renderScorecard(led, { rules: [rules[0]] });
+    assert.match(card, /│ - .*not in CLAUDE\.md now/);
+    assert.doesNotMatch(card, /promot/);
+  });
 });
 
 describe('Unit: compliancePct / shouldPromote / rankRules', () => {
@@ -908,6 +946,56 @@ describe('Projects', () => {
       assert.strictEqual(readLedgerOf(home, py), null);
     });
 
+    it('a repository nested in the project is another project', async () => {
+      const inner = path.join(web, 'vendor', 'inner');
+      git(web, 'init', '-q');
+      rules(inner, PRINT_RULE);
+      git(inner, 'init', '-q');
+      await start('w', web);
+      await write('w', web, path.join(inner, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      for (const f of ['b.js', 'c.js', 'd.js']) await write('w', inner, path.join(inner, f), 'print(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      assert.match(await render(inner), /project: inner\n│ 1 rules tracked · 3 diffs/);
+    });
+
+    it('so is a repository inside a folder that is not in git', async () => {
+      const inner = mkdir('web', 'inner');
+      git(inner, 'init', '-q');
+      await start('w', web);
+      await write('w', web, path.join(inner, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+
+    it('and a submodule', async () => {
+      git(py, 'init', '-q');
+      git(py, 'add', '.');
+      git(py, 'commit', '-qm', 'rules');
+      git(web, 'init', '-q');
+      git(web, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', py, 'libs/py');
+      const sub = path.join(web, 'libs', 'py');
+      await start('w', web);
+      await write('w', sub, path.join(sub, 'a.py'), 'print(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      assert.match(await render(sub), /project: py\n│ 1 rules tracked · 1 diffs/);
+      assert.match(await render(py), /0 rules tracked · 0 diffs/);
+    });
+
+    it('a link in the project to a file elsewhere is that other file', { skip: process.platform === 'win32' }, async () => {
+      git(web, 'init', '-q');
+      git(py, 'init', '-q');
+      fs.writeFileSync(path.join(py, 'real.js'), 'eval(x)');
+      fs.symlinkSync(path.join(py, 'real.js'), path.join(web, 'link.js'));
+      await write('w', web, path.join(web, 'link.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      fs.writeFileSync(path.join(web, 'own.js'), 'eval(x)');
+      fs.symlinkSync('own.js', path.join(web, 'own-link.js'));
+      await write('w', web, path.join(web, 'own-link.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+
     it('a sibling folder whose name starts the same is another project', async () => {
       await write('w', web, path.join(mkdir('web-old'), 'a.js'), 'eval(x)');
       assert.strictEqual(readLedgerOf(home, web), null);
@@ -968,6 +1056,24 @@ describe('Projects', () => {
       assert.strictEqual(resolveProject(web, source).path, web);
     });
 
+    for (const inGit of [true, false]) {
+      it(`a linked .claude folder belongs to the folder that has the link (${inGit ? 'in' : 'outside'} git)`, async () => {
+        if (inGit) git(web, 'init', '-q');
+        const packages = ['a', 'b', 'c'].map(n => mkdir('web', 'packages', n));
+        rules(mkdir('config', 'a'), EVAL_RULE);
+        rules(mkdir('config', 'b'), EVAL_RULE);
+        rules(path.join(home, '.claude'), EVAL_RULE);
+        const targets = [path.join(tmp, 'config', 'a'), path.join(tmp, 'config', 'b'), path.join(home, '.claude')];
+        packages.forEach((dir, i) => fs.symlinkSync(targets[i], path.join(dir, '.claude'), 'junction'));
+        const counts = [1, 2, 1];
+        for (const [i, dir] of packages.entries()) {
+          for (let n = 0; n < counts[i]; n++) await write(`s${i}`, dir, path.join(dir, `${n}.js`), 'eval(x)');
+        }
+        assert.deepStrictEqual(packages.map(dir => (readLedgerOf(home, dir) || {}).diffs), counts);
+        for (const dir of packages) assert.doesNotMatch(await render(dir), /promote/);
+      });
+    }
+
     it('the two spellings of a symlinked folder are one project', async () => {
       rules(web, EVAL_RULE);
       const link = path.join(tmp, 'link');
@@ -1009,6 +1115,20 @@ describe('Projects', () => {
       await write('w', web, path.join(web, 'a.js'), 'eval(x)');
       await write('w', web, path.join(tree, 'b.js'), 'eval(x)');
       assert.strictEqual(readLedgerOf(home, web).diffs, 3);
+      assert.strictEqual(await render(tree), await render(web));
+    });
+
+    it('also when git keeps its data in a separate folder', async () => {
+      rules(web, EVAL_RULE);
+      git(web, 'init', '-q', '--separate-git-dir', path.join(tmp, 'web-data'));
+      git(web, 'add', '.');
+      git(web, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'web-topic');
+      git(web, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      await write('t', tree, path.join(tree, 'a.js'), 'eval(x)');
+      await write('w', web, path.join(tree, 'b.js'), 'eval(x)');
+      assert.match(await render(web), /1 rules tracked · 3 diffs/);
       assert.strictEqual(await render(tree), await render(web));
     });
 
@@ -1058,7 +1178,7 @@ describe('Projects', () => {
     });
 
     it('count for no project, and every card says they exist', async () => {
-      const note = /Not counted here: 2 rules, 11 diffs recorded before 1\.0\.5/;
+      const note = /Not counted here: 2 rules, 11 diffs, 4 sessions recorded before 1\.0\.5/;
       const empty = await render(web);
       assert.match(empty, /0 rules tracked · 0 diffs observed · 0 sessions/);
       assert.match(empty, note);
@@ -1084,6 +1204,16 @@ describe('Projects', () => {
       assert.match(card, /│ - {3}Never use eval in handlers +9 +9 +0% /);
       assert.match(card, /│ - {3}Never use print in library code/);
       assert.doesNotMatch(card, /promot|not in CLAUDE\.md|Not counted here/);
+    });
+
+    it('are mentioned even when none of them is about a rule', async () => {
+      for (const [counts, text] of [[{ diffs: 7, sessions: 4 }, '7 diffs, 4 sessions'], [{ diffs: 0, sessions: 4 }, '0 diffs, 4 sessions']]) {
+        fs.writeFileSync(file, JSON.stringify({ rules: {}, ...counts, updated: null }));
+        assert.ok((await render(web)).includes(`Not counted here: 0 rules, ${text} recorded`));
+        const card = await render(web, '--unattributed');
+        assert.match(card, /No rules were exercised/);
+        assert.doesNotMatch(card, /Nothing recorded/);
+      }
     });
 
     it('--unattributed with no such file says so', async () => {

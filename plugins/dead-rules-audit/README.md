@@ -29,19 +29,19 @@ Rules, totals and `promote→hook` flags on a card come from one project only. T
 
 | You work in | The project is |
 |-------------|----------------|
-| A git repository | The repository. All its worktrees share one scorecard. |
+| A git repository | The repository. All its worktrees share one scorecard. A submodule, or a repository inside another folder or repository, is a project of its own. |
 | A folder inside a repository that has its own CLAUDE.md | That folder, with its own scorecard. |
 | A folder that is not in a git repository | The folder that holds the nearest CLAUDE.md. |
 | The same, with no CLAUDE.md except your personal `~/.claude/CLAUDE.md` | The folder you are in, so run the scorecard from there and not from a subfolder. |
 
 - **Rules from outside the project.** When a project has no CLAUDE.md, the nearest one above it is used, then `~/.claude/CLAUDE.md`. Those rules are counted separately in each project that uses them.
-- **Edits.** An edit counts for the project the session started in when the file is inside that project. If the session has since moved to another project, an edit to a file there counts for that project. Edits to any other file are not counted.
+- **Edits.** An edit counts for the project the session started in when the file belongs to that project. A link counts as the file it points to. If the session has since moved to another project, an edit to a file there counts for the new one. Edits to any other file are not counted.
 - **Rules you removed or reworded.** They stay on the card and in the totals, marked `not in CLAUDE.md now`, with `-` for a number and no `promote→hook` flag.
 - **Moved folders.** A project is known by its path, so a moved or renamed one starts a new scorecard.
 
 ### History from before 1.0.5
 
-Versions up to 1.0.4 kept all projects in one file, `~/.claude/dead-rules-audit/ledger.json`, without saying which project a record came from. That cannot be worked out afterwards, so those records count for no project and every project's card starts from zero. The file is kept as it was, and each card has a line saying how much is in it. To see it:
+Versions up to 1.0.4 kept all projects in one file, `~/.claude/dead-rules-audit/ledger.json`, without saying which project a record came from. That cannot be worked out afterwards, so those records count for no project and every project's card starts from zero. The file is kept as it was, and each card has a line saying how many rules, diffs and sessions are in it. To see it:
 
 ```
 node ~/.claude/plugins/marketplaces/claude-code-hooks/plugins/dead-rules-audit/dead-rules-audit.js --render --unattributed

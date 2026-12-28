@@ -96,10 +96,10 @@ const DIRECTIVE_RE = /\b(always|never|do not|don'?t|must|should|prefer|avoid|use
 // highest-signal tokens for relevance matching (see ruleKeywords).
 function stripMarkdown(line) {
   return line
-    .replace(/^[-*+]\s+/, '')          // bullet
-    .replace(/^\d+[.)]\s+/, '')        // ordered list "1. "
+    .replace(/^\s*[-*+]\s+/, '')       // bullet, nested or not
+    .replace(/^\s*\d+[.)]\s+/, '')     // ordered list "1. "
     .replace(/^#{1,6}\s+/, '')         // heading marker
-    .replace(/^>\s+/, '')              // blockquote
+    .replace(/^\s*>\s+/, '')           // blockquote
     .replace(/[*_]/g, '')              // inline emphasis (leave ` for ruleKeywords)
     .trim();
 }
@@ -175,6 +175,7 @@ function parseRules(mdText) {
     if (n > MAX_RULES) break;
     rules.push({
       id: n,
+      key: ruleKey({ text: display }),          // from the whole text, not the shortened one
       text: display.length > 240 ? display.slice(0, 237) + '...' : display,
       prohibition: isProhibition(display),
       keywords: ruleKeywords(cleaned),          // parse tokens from ticked text
@@ -231,55 +232,68 @@ function isInside(folder, target) {
   return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 
-// The checkout around `dir`: `root` is its folder, `id` the path that stands for
-// the repository. They differ only in a linked worktree, whose `.git` is a file
-// leading to the main checkout, so every worktree of a repository shares one id.
-function findRepo(dir) {
-  for (;;) {
-    const dotGit = path.join(dir, '.git');
-    try {
-      if (fs.statSync(dotGit).isDirectory()) return { root: dir, id: dir };
-      let id = dir;
-      try {
-        const gitDir = path.resolve(dir, fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m)[1]);
-        const common = realPath(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf-8').trim()));
-        id = path.basename(common) === '.git' ? path.dirname(common) : common;
-      } catch {} // a submodule has no commondir: it is its own repository
-      return { root: dir, id };
-    } catch {}
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
+// Which repository a path is in and where, the one answer behind every question
+// of ownership. `repo` is git's common directory, the same for all worktrees of a
+// repository and different for a nested one or a submodule; null outside git.
+// `path` is the place in the main checkout, so it too is the same in every
+// worktree. When git keeps its data elsewhere, that folder stands for the checkout.
+function locate(p) {
+  const real = realPath(p);
+  for (let dir = real; ; dir = path.dirname(dir)) {
+    const repo = gitCommonDir(path.join(dir, '.git'));
+    if (repo) {
+      return { repo, path: path.join(checkoutRoot(repo), path.relative(dir, real)) };
+    }
+    if (path.dirname(dir) === dir) return { repo: null, path: real };
   }
 }
 
-// Where a real path sits in its repository's main checkout.
-function mainCheckoutPath(real) {
-  const repo = findRepo(real);
-  return repo ? path.join(repo.id, path.relative(repo.root, real)) : real;
+// `.git` is git's directory, or a file naming it. In a linked worktree that
+// directory names the common one in turn.
+function gitCommonDir(dotGit) {
+  try {
+    if (fs.statSync(dotGit).isDirectory()) return realPath(dotGit);
+    const gitDir = path.resolve(path.dirname(dotGit), fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m)[1]);
+    try {
+      return realPath(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf-8').trim()));
+    } catch {
+      return realPath(gitDir);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function checkoutRoot(repo) {
+  return path.basename(repo) === '.git' ? path.dirname(repo) : repo;
+}
+
+function owns(project, place) {
+  return project.repo === place.repo && isInside(project.path, place.path);
+}
+
+// The folder a CLAUDE.md speaks for: the one it sits in, or the one around its
+// `.claude`. Read from the path as found, because `.claude` may be a link to a
+// folder shared by several projects. The personal file speaks for no folder.
+function configFolder(source) {
+  const dir = path.dirname(source);
+  if (path.basename(dir) !== '.claude') return dir;
+  const folder = path.dirname(dir);
+  return realPath(folder) === realPath(home()) ? null : folder;
 }
 
 // The project of a session working in `cwd` with the rules in `source`: the
 // repository, or the folder inside it that has its own CLAUDE.md. Outside git it
-// is the folder that has the CLAUDE.md. The personal ~/.claude/CLAUDE.md belongs
-// to no project, so with only that one the folder itself is the project.
+// is the folder that has the CLAUDE.md, or `cwd` when no folder has one.
 function resolveProject(cwd, source) {
-  const here = realPath(cwd);
-  const repo = findRepo(here);
-  let owner = null;
-  if (source) {
-    const dir = realPath(path.dirname(source));
-    if (dir !== realPath(path.join(home(), '.claude'))) {
-      owner = path.basename(dir) === '.claude' ? path.dirname(dir) : dir;
-    }
-  }
-  if (!repo) {
-    const root = owner || here;
-    return { path: root, name: projectName(path.basename(root) || root) };
-  }
+  const here = locate(cwd);
+  const folder = source ? configFolder(source) : null;
+  const config = folder ? locate(folder) : null;
+  const root = here.repo && checkoutRoot(here.repo);
   // A CLAUDE.md above the repository covers several projects and names none.
-  const rel = owner && isInside(repo.root, owner) ? path.relative(repo.root, owner) : '';
-  return { path: path.join(repo.id, rel), name: projectName(path.join(path.basename(repo.id) || repo.id, rel)) };
+  const place = config && config.repo === here.repo ? config.path : root || here.path;
+  const name = root ? path.join(path.basename(root) || root, path.relative(root, place)) : path.basename(place) || place;
+  return { repo: here.repo, path: place, name: projectName(name) };
 }
 
 // The name is printed on the card, which the skill puts in front of the model:
@@ -391,32 +405,38 @@ function judge(rule, filePath, addedText) {
   return { relevant: true, violated: false, judged: true };
 }
 
-// Ledger entries are keyed by a stable hash of the rule TEXT, not the rule's
+// Ledger entries are keyed by a stable hash of the full rule TEXT, not the rule's
 // positional id: ids renumber whenever CLAUDE.md is edited, so keying by id would
 // merge unrelated rules' tallies.
 function ruleKey(rule) {
-  return crypto.createHash('sha1').update(String(rule.text)).digest('hex').slice(0, 12);
+  return rule.key || crypto.createHash('sha1').update(String(rule.text)).digest('hex').slice(0, 12);
 }
 
 // Apply one diff to a ledger object (in place) and return the touched rule ids.
+// A rule written several times in CLAUDE.md is still one rule: its copies count
+// once, with the strongest verdict among them.
 function scoreDiff(ledger, rules, filePath, addedText) {
-  const touched = [];
-  const seen = new Set(); // a rule written twice in CLAUDE.md is still one rule
+  const hits = new Map();
   for (const rule of rules) {
-    const key = ruleKey(rule);
-    if (seen.has(key)) continue;
-    seen.add(key);
     const verdict = judge(rule, filePath, addedText);
     if (!verdict.relevant) continue;
+    const key = ruleKey(rule);
+    const hit = hits.get(key) || { rule, judged: false, violated: false };
+    hit.judged = hit.judged || !!verdict.judged;
+    hit.violated = hit.violated || verdict.violated;
+    hits.set(key, hit);
+  }
+  const touched = [];
+  for (const [key, { rule, judged, violated }] of hits) {
     const entry = ledger.rules[key] || (ledger.rules[key] = {
       id: rule.id, text: rule.text, prohibition: rule.prohibition,
       relevant: 0, violated: 0, judged: 0,
     });
     entry.id = rule.id; // display id from the latest parse
     entry.relevant += 1;
-    if (verdict.judged) entry.judged += 1;
-    if (verdict.violated) entry.violated += 1;
-    touched.push({ id: rule.id, violated: !!verdict.violated });
+    if (judged) entry.judged += 1;
+    if (violated) entry.violated += 1;
+    touched.push({ id: rule.id, violated });
   }
   ledger.diffs = (ledger.diffs || 0) + 1;
   return touched;
@@ -501,15 +521,21 @@ function rankRules(ledger) {
 // number from them. A rule that is no longer there is `retired`: its old number
 // may belong to another rule by now.
 function scorecardRows(ledger, rules) {
-  const rows = rankRules(ledger);
-  if (!rules) return rows;
+  if (!rules) return rankRules(ledger);
   const ids = new Map();
-  for (const r of rules) if (!ids.has(r.text)) ids.set(r.text, r.id);
-  return rows.map(r => (ids.has(r.text) ? { ...r, id: ids.get(r.text) } : { ...r, id: '-', retired: true }));
+  for (const r of rules) if (!ids.has(ruleKey(r))) ids.set(ruleKey(r), r.id);
+  return rankRules({
+    rules: Object.entries(ledger.rules || {}).map(([key, r]) => (
+      ids.has(key) ? { ...r, id: ids.get(key) } : { ...r, id: '-', retired: true })),
+  });
 }
 
 function promotions(rows) {
   return rows.filter(r => !r.retired && shouldPromote(r));
+}
+
+function hasHistory(ledger) {
+  return !!(Object.keys(ledger.rules).length || ledger.diffs || ledger.sessions);
 }
 
 function pad(s, n) {
@@ -532,17 +558,17 @@ function renderScorecard(ledger, opts = {}) {
   lines.push(`│ ${rows.length} rules tracked · ${ledger.diffs || 0} diffs observed · ${ledger.sessions || 0} sessions`);
   lines.push(`│ overall compliance on judgeable rules: ${overall === null ? 'n/a' : overall + '%'} (heuristic est.)`);
   lines.push('├' + '─'.repeat(68));
-  const older = opts.unattributed ? Object.keys(opts.unattributed.rules).length : 0;
+  const older = opts.unattributed;
   const close = () => {
-    if (older) {
+    if (older && hasHistory(older)) {
       lines.push('├' + '─'.repeat(68));
-      lines.push(`│ Not counted here: ${older} rules, ${opts.unattributed.diffs || 0} diffs recorded before 1.0.5 without a project (see README).`);
+      lines.push(`│ Not counted here: ${Object.keys(older.rules).length} rules, ${older.diffs || 0} diffs, ${older.sessions || 0} sessions recorded before 1.0.5 without a project (see README).`);
     }
     lines.push('└' + '─'.repeat(68));
     return lines.join('\n');
   };
   if (rows.length === 0) {
-    lines.push(opts.note ? '│ Nothing recorded.'
+    lines.push(opts.note ? (hasHistory(ledger) ? '│ No rules were exercised.' : '│ Nothing recorded.')
       : '│ No rules have been exercised in this project yet: edit some files, then run /dead-rules-audit:scorecard again.');
     return close();
   }
@@ -659,18 +685,17 @@ function ensureSession(sessionId, cwd) {
   return session;
 }
 
-// The project an edit counts for: the session's own when the file is in it, else
-// the one the session has moved to. A file in neither is another project's: this
+// The project an edit counts for: the session's own when it owns the file, else
+// the one the session has moved to. A file of neither is another project's: this
 // session's rules were not written for it, and Claude was not given that
 // project's rules.
 function projectOfEdit(data, filePath) {
   const cwd = data.cwd || process.cwd();
-  const file = path.resolve(cwd, filePath || '.');
-  const target = mainCheckoutPath(path.join(realPath(path.dirname(file)), path.basename(file)));
+  const place = locate(path.resolve(cwd, filePath || '.'));
   const session = ensureSession(data.session_id, cwd);
-  if (isInside(session.project.path, target)) return session;
+  if (owns(session.project, place)) return session;
   const moved = readProject(cwd);
-  return isInside(moved.project.path, target) ? moved : null;
+  return owns(moved.project, place) ? moved : null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
