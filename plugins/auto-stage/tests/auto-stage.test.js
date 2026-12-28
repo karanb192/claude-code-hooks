@@ -59,12 +59,28 @@ let tempDir, testFile;
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('Unit: isInGitRepo()', () => {
-  it('returns true for file in git repo', () => {
-    assert.strictEqual(isInGitRepo(__filename), true);
+  // A repository and a plain folder made here, so the result does not depend on
+  // where the source or the temp folder lives. The ceiling stops git from
+  // finding a repository above the plain folder.
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-repo-')));
+  const inherited = process.env.GIT_CEILING_DIRECTORIES;
+  before(() => {
+    for (const dir of ['repo', 'plain']) fs.mkdirSync(path.join(parent, dir));
+    execSync('git init -q', { cwd: path.join(parent, 'repo'), stdio: 'pipe' });
+    process.env.GIT_CEILING_DIRECTORIES = parent;
+  });
+  after(() => {
+    if (inherited === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = inherited;
+    fs.rmSync(parent, { recursive: true, force: true });
   });
 
-  it('returns false for /tmp', () => {
-    assert.strictEqual(isInGitRepo('/tmp/somefile.txt'), false);
+  it('returns true for file in git repo', () => {
+    assert.strictEqual(isInGitRepo(path.join(parent, 'repo', 'file.txt')), true);
+  });
+
+  it('returns false for a file outside any git repo', () => {
+    assert.strictEqual(isInGitRepo(path.join(parent, 'plain', 'file.txt')), false);
   });
 
   it('returns false for nonexistent path', () => {
