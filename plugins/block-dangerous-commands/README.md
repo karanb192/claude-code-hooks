@@ -76,6 +76,8 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
+The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line holds more than one command, the reason says to run the `rm` and the other command as two separate calls, each with the `cd` and variables it needs, and each call is judged again.
+
 ### What it does not catch
 
 [tests/shell-rewrites.test.js](../../tests/shell-rewrites.test.js) is the record: rewritten commands that must be refused, mentions that must be allowed, and the known misses below. It runs against this guard and guard-pack on every test run, and a change that starts catching a known miss fails it until the entry moves.

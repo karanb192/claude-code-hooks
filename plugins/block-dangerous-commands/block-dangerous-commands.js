@@ -1440,6 +1440,24 @@ function reducedPaths(text) {
   return text.replace(PATH_TOKEN, (all, before, token) => before + reducePath(token));
 }
 
+// The rm rules read the whole line, so the path they name may be an argument of
+// another command on it. Each call is judged on its own, so the reason says to
+// split such a line. A name set on this line is gone in the next call, so the
+// advice keeps a command together with the cd and variables it needs.
+// This only words the refusal: no verdict depends on it, and an error here
+// leaves the reason as it was.
+const SPLIT_HINT = 'If that path belongs to another command on this line, run the rm and the other command as two separate calls, each with the cd and variables it needs.';
+function withSplitHint(p, cmd) {
+  if (!p.id.startsWith('rm-')) return p;
+  // A loop or case header is not a command of its own.
+  try {
+    const programs = readShell(cmd).top.cmds.map(argv).filter((words) => commandIndex(words) < words.length && !/^(?:for|select|case|esac)$/.test(words[0].value));
+    return programs.length > 1 ? { ...p, reason: `${p.reason}. ${SPLIT_HINT}` } : p;
+  } catch {
+    return p;
+  }
+}
+
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   const threshold = LEVELS[safetyLevel] || 2;
   // bash removes a backslash-newline outright, joining the two lines.
@@ -1465,7 +1483,7 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
       if (reduced === undefined) reduced = { views: reduce(views), globViews: reduce(globViews) };
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
-    if (found) return { blocked: true, pattern: p };
+    if (found) return { blocked: true, pattern: withSplitHint(p, cmd) };
   }
   return { blocked: false, pattern: null };
 }
