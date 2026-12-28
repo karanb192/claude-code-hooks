@@ -1266,7 +1266,11 @@ describe('Unit: handlePreToolUse()', () => {
     // Documented schema: updatedInput under hookSpecificOutput with "ask",
     // which shows the rewritten command instead of auto-approving it.
     assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'ask');
-    assert.ok(typeof out.hookSpecificOutput.permissionDecisionReason === 'string');
+    // In an unattended run this reason is all Claude gets back, as an error.
+    const reason = out.hookSpecificOutput.permissionDecisionReason;
+    assert.match(reason, /needs your approval/);
+    assert.match(reason, /did not run/);
+    assert.doesNotMatch(reason, /\bappended\b/, 'must not read as if the receipt was already added');
   });
 
   it('asks, never allows, so a chained command cannot skip the prompt', () => {

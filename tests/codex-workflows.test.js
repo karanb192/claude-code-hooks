@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
+const { needs } = require('./formatters.js');
 
 const root = path.resolve(__dirname, '..');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-workflows-')));
@@ -17,6 +18,9 @@ after(() => fs.rmSync(temp, { recursive: true, force: true }));
 const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: codexHome };
 delete env.CC_SESSION_LOG_DIR;
 delete env.CC_SESSION_BASH_TRUNCATE;
+// The Codex hook runs both from PATH and accepts only Prettier 3.
+const RUFF = needs('ruff', ['ruff']);
+const PRETTIER = needs('Prettier 3', ['prettier'], { version: /^3\./ });
 const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
 function repo() {
   const dir = fs.mkdtempSync(path.join(temp, 'repo-'));
@@ -184,14 +188,14 @@ test('real Ruff skips project configuration without reading it or writing a cach
   assert.equal(fs.existsSync(path.join(temp, 'format-code/.ruff_cache')), false);
 });
 
-test('Ruff formatting preserves unused imports and re-exports even without configuration', () => {
+test('Ruff formatting preserves unused imports and re-exports even without configuration', RUFF, () => {
   const dir = repo();
   fs.writeFileSync(path.join(dir, 'api.py'), 'import os\nfrom .core import Engine\nx=  1\n');
   run('format-code', { cwd: dir, ...patch('*** Update File: api.py', '@@', '-x=  0', '+x=  1') });
   assert.equal(fs.readFileSync(path.join(dir, 'api.py'), 'utf8'), 'import os\nfrom .core import Engine\n\nx = 1\n');
 });
 
-test('configured Python re-exports and JavaScript project style survive a one-line patch', () => {
+test('configured Python re-exports and JavaScript project style survive a one-line patch', PRETTIER, () => {
   const dir = repo();
   fs.mkdirSync(path.join(dir, 'pkg'));
   fs.writeFileSync(path.join(dir, 'pyproject.toml'), '[tool.ruff.lint]\nignore = ["F401"]\n');
@@ -227,7 +231,7 @@ test('ancestor formatter settings and ignore files skip only their formatter and
   }
 });
 
-test('configuration discovery stops at the repository root and leaves unrelated settings alone', () => {
+test('configuration discovery stops at the repository root and leaves unrelated settings alone', PRETTIER.skip ? PRETTIER : RUFF, () => {
   const dir = repo(), nested = path.join(dir, 'child');
   fs.mkdirSync(nested); git(nested, 'init', '-q');
   fs.writeFileSync(path.join(dir, '.prettierrc'), '{}');

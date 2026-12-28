@@ -15,12 +15,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 
 const { getFormatter, formatFile, log, FORMATTERS } = require('../format-code.js');
+const { needs } = require('../../../tests/formatters.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../format-code.js');
 
 // Hermetic HOME: the hook logs to ~/.claude/hooks-logs: keep test noise
 // out of the real home directory. realpathSync: /var vs /private/var on macOS.
 const TEST_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hook-test-home-')));
+
+// Asked the way the hook runs them, from a folder outside any project. The hook's
+// `npx --yes` would download a missing Prettier; a test run should not.
+const probe = { env: { ...process.env, HOME: TEST_HOME }, cwd: TEST_HOME };
+const RUFF = needs('uv and ruff', ['uv', 'run', 'ruff'], probe);
+const PRETTIER = needs('Prettier 3', ['npx', '--no-install', 'prettier'], { ...probe, version: /^3\./ });
 
 // ----------------------------------------------------------------------------
 // Test helpers
@@ -143,14 +150,18 @@ describe('Unit: formatFile()', () => {
     assert.strictEqual(result.error, 'unsupported file type');
   });
 
-  it('returns error for invalid Python syntax', () => {
+  it('returns error for invalid Python syntax', RUFF, () => {
     const fp = tmpFile('.py', 'def broken(\n');
     const result = formatFile(fp, '/tmp', 'test-session');
     assert.strictEqual(result.success, false);
     assert.strictEqual(result.formatter, 'ruff');
+    // Ruff runs with --quiet and gives no reason, so show it was the syntax: a
+    // ruff that never ran would fail on the corrected file too.
+    fs.writeFileSync(fp, 'def fixed():\n    pass\n');
+    assert.strictEqual(formatFile(fp, '/tmp', 'test-session').success, true);
   });
 
-  it('formats .py files with ruff and fixes spacing', () => {
+  it('formats .py files with ruff and fixes spacing', RUFF, () => {
     const fp = tmpFile('.py', 'x=1\n');
     const result = formatFile(fp, '/tmp', 'test-session');
     assert.strictEqual(result.success, true);
@@ -159,14 +170,14 @@ describe('Unit: formatFile()', () => {
     assert.ok(content.includes('x = 1'), `Expected ruff to add spaces around '=' but got: ${JSON.stringify(content)}`);
   });
 
-  it('formats .md files with prettier', () => {
+  it('formats .md files with prettier', PRETTIER, () => {
     const fp = tmpFile('.md', '# Hello\n');
     const result = formatFile(fp, '/tmp', 'test-session');
     assert.strictEqual(result.success, true);
     assert.strictEqual(result.formatter, 'prettier');
   });
 
-  it('formats .json files with prettier', () => {
+  it('formats .json files with prettier', PRETTIER, () => {
     const fp = tmpFile('.json', '{"a":1}');
     const result = formatFile(fp, '/tmp', 'test-session');
     assert.strictEqual(result.success, true);
@@ -175,7 +186,7 @@ describe('Unit: formatFile()', () => {
     assert.ok(content.includes('"a": 1'), `Expected prettier to add space after colon but got: ${JSON.stringify(content)}`);
   });
 
-  it('resolves relative paths using cwd', () => {
+  it('resolves relative paths using cwd', RUFF, () => {
     const fp = tmpFile('.py', 'x=1\n');
     const relPath = path.basename(fp);
     const result = formatFile(relPath, path.dirname(fp), 'test-session');
@@ -188,7 +199,7 @@ describe('Unit: formatFile()', () => {
 // ----------------------------------------------------------------------------
 
 describe('Integration: stdin/stdout hook flow', () => {
-  it('honors project .prettierignore patterns for nested files and formats their siblings', async () => {
+  it('honors project .prettierignore patterns for nested files and formats their siblings', PRETTIER, async () => {
     const root = tmpDir();
     fs.writeFileSync(path.join(root, '.prettierignore'), 'gen/*.js\n!gen/keep.js\n');
     fs.mkdirSync(path.join(root, 'gen'));
@@ -204,7 +215,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.strictEqual(readContent(path.join(root, 'gen/keep.js')), 'const a = 1;\n');
   });
 
-  it('does not inherit .prettierignore across a nested repository boundary', async () => {
+  it('does not inherit .prettierignore across a nested repository boundary', PRETTIER, async () => {
     const root = tmpDir();
     fs.writeFileSync(path.join(root, '.prettierignore'), '*.json\n');
     const repo = path.join(root, 'child');
@@ -216,7 +227,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.ok(readContent(file).includes('"a": 1'));
   });
 
-  it('formats .py file via Write tool and returns {}', async () => {
+  it('formats .py file via Write tool and returns {}', RUFF, async () => {
     const fp = tmpFile('.py', 'x=1\n');
     const { code, output } = await runHook({
       tool_name: 'Write',
@@ -230,7 +241,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.ok(content.includes('x = 1'), `Expected formatting but got: ${JSON.stringify(content)}`);
   });
 
-  it('formats .json file via Edit tool and returns {}', async () => {
+  it('formats .json file via Edit tool and returns {}', PRETTIER, async () => {
     const fp = tmpFile('.json', '{"a":1}');
     const { code, output } = await runHook({
       tool_name: 'Edit',
@@ -262,8 +273,8 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.deepStrictEqual(output, {});
     assert.strictEqual(fs.existsSync(path.join(dir, 'HACKED')), false, 'Shell injection triggered: HACKED file created');
 
-    const content = readContent(fp);
-    assert.ok(content.includes('x = 1'), 'File should still be processed');
+    // The check above needs no formatter: a shell would run the substitution before looking for one.
+    if (!RUFF.skip) assert.ok(readContent(fp).includes('x = 1'), 'File should still be processed');
   });
 
   it('returns {} for non-matching tool (Read)', async () => {

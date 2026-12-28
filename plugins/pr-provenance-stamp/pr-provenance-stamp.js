@@ -59,6 +59,9 @@
  *   - Every stamped `gh pr create` / `glab mr create` shows a permission
  *     prompt with the rewritten command, even if a rule would have allowed it.
  *     The hook only appends to the --body argument.
+ *   - An unattended run (`claude -p` with nothing set up to answer
+ *     permission prompts) refuses the command, and Claude gets the reason as
+ *     the tool result. The reason says the command did not run.
  *   - GitHub issue #15897 (updatedInput silently dropped) was a MULTI-hook
  *     aggregation bug: a later PreToolUse hook's empty result clobbered an
  *     earlier hook's updatedInput: reported fixed as of Claude Code v2.1.168.
@@ -1173,7 +1176,9 @@ function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'ask',
-      permissionDecisionReason: 'pr-provenance-stamp: appended provenance receipt to the --body argument',
+      // With nothing to answer the prompt (an unattended claude -p), the call is refused and
+      // Claude reads this text as the tool result, so it must say so.
+      permissionDecisionReason: 'pr-provenance-stamp needs your approval to add a provenance receipt to the --body of this command. If you are reading this as an error, the command did not run and nothing was created.',
       updatedInput: { ...tool_input, command: newCommand },
     },
   };
