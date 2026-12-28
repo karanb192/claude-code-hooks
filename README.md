@@ -391,7 +391,7 @@ It also points agent-specific risks at the OWASP Top 10 for Agentic Applications
 
 ## 🧪 Testing
 
-Requires **Node ≥ 18** (no npm dependencies). The `format-code` tests exercise the real formatters, so have Prettier 3 (`prettier`), `ruff`, and `uv` on your PATH (CI installs them) or expect those few tests to fail. All hooks include comprehensive tests, run in CI on Node 18, 20, and 22:
+Requires **Node ≥ 18** (no npm dependencies). The `format-code` tests exercise the real formatters, so install Prettier 3 (`npm install -g prettier@3`), `ruff`, and `uv` to run them all; a test whose formatter is missing is skipped and names it. CI installs all three and skips none. All hooks include comprehensive tests, run in CI on Node 18, 20, and 22:
 
 ```bash
 # Run all tests

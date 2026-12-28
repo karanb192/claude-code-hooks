@@ -224,6 +224,9 @@ env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before
 node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 ```
 
+The formatting tests run the real tools: Prettier 3, `ruff` and `uv`. Where one is
+missing, its tests are skipped and say which tool they need; in CI they always run.
+
 ## Changing a guard
 
 The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-guard`, `git-safety`, `protect-secrets`, `protect-tests`, `subagent-spawn-cap`) also ship inside `guard-pack` and run in Codex, so a change to one of them touches more than its own script:

@@ -713,7 +713,10 @@ describe('dispatch', () => {
     assert.strictEqual(r.status, 0);
   });
   it('treats a status line payload without a flag as a status line', () => {
-    const r = run({ model: { id: 'claude-fable-5-1' }, context_window: {}, prompt_cache: { warm: true, ttl: '1h', expires_at: Date.now() / 1000 + 600, recache_tokens_if_cold: 50000 } });
-    assert.match(r.out, /^cache 10m left · 50k · cold costs \$1\.00$/);
+    const now = Date.now();
+    const payload = { model: { id: 'claude-fable-5-1' }, context_window: {}, prompt_cache: { warm: true, ttl: '1h', expires_at: now / 1000 + 600, recache_tokens_if_cold: 50000 } };
+    assert.strictEqual(statusLine(payload, now), 'cache 10m left · 50k · cold costs $1.00');
+    // The process reads its own clock when it starts, so its minutes are not exact.
+    assert.match(run(payload).out, /^cache \d+m left · 50k · cold costs \$1\.00$/);
   });
 });
