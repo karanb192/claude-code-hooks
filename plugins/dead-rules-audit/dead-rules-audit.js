@@ -73,6 +73,8 @@ const PROMOTE_RATE = 0.5;
 // never keep more than this many rules.
 const MAX_CLAUDE_MD_BYTES = 256 * 1024;
 const MAX_RULES = 200;
+// `.git` and `commondir` files hold one path: anything bigger is not git's.
+const MAX_GIT_FILE_BYTES = 64 * 1024;
 // Session files left behind by crashed sessions (SessionEnd never fired)
 // are pruned after this many milliseconds.
 const SESSION_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -243,14 +245,22 @@ function locate(p) {
   }
 }
 
+// Only an ordinary file is read: opening a named pipe would wait forever.
+function readGitFile(file) {
+  const st = fs.statSync(file);
+  if (!st.isFile() || st.size > MAX_GIT_FILE_BYTES) throw new Error('not a git file');
+  return fs.readFileSync(file, 'utf-8').trim();
+}
+
 // `.git` is git's directory, or a file naming it. In a linked worktree that
 // directory names the common one in turn. Like git, take only one with a HEAD.
 function gitCommonDir(dotGit) {
   try {
     let common = dotGit;
     if (!fs.statSync(dotGit).isDirectory()) {
-      common = path.resolve(path.dirname(dotGit), fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m)[1]);
-      try { common = path.resolve(common, fs.readFileSync(path.join(common, 'commondir'), 'utf-8').trim()); } catch {}
+      common = path.resolve(path.dirname(dotGit), readGitFile(dotGit).match(/^gitdir:\s*(.+?)\s*$/m)[1]);
+      const pointer = path.join(common, 'commondir');
+      if (fs.existsSync(pointer)) common = path.resolve(common, readGitFile(pointer));
     }
     fs.lstatSync(path.join(common, 'HEAD'));
     return realPath(common);
@@ -647,13 +657,14 @@ function readProject(folder) {
   return { cwd, project: resolveProject(cwd, source), source, rules };
 }
 
-// The project the session started in, wherever a `cd` has taken it since. Read
-// again, in case CLAUDE.md changed; as it was at the start if the folder is gone,
-// like a worktree removed on the way out.
+// The project the session started in, wherever a `cd` has taken it since and
+// whatever became of its folder or its CLAUDE.md. The rules are read again, in
+// case they changed, but only while the folder is still that same project.
 function startedIn(data) {
   const state = data.session_id ? loadSessionState(data.session_id) : null;
   if (!state) return readProject(data.cwd);
-  return fs.existsSync(state.cwd) ? readProject(state.cwd) : state;
+  const now = readProject(state.cwd);
+  return ledgerPath(now.project) === ledgerPath(state.project) ? now : state;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -12,7 +12,7 @@
 
 const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1083,6 +1083,29 @@ describe('Projects', () => {
       assert.match(await end('t', tree), /project: web\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
     });
 
+    for (const compacted of [false, true]) {
+      it(`a session ends in the project it started in, also when its CLAUDE.md is gone${compacted ? ', after a compaction' : ''}`, async () => {
+        const sub = path.join(web, 'api');
+        rules(sub, PRINT_RULE);
+        await start('w', sub);
+        await write('w', sub, path.join(sub, 'a.js'), 'print(x)');
+        const ledger = readLedgerOf(home, sub);
+        fs.rmSync(path.join(sub, 'CLAUDE.md'));
+        if (compacted) await start('w', sub, { source: 'compact' });
+        assert.match(await end('w', sub), /project: api\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
+        assert.strictEqual(readLedgerOf(home, web), null);
+        rules(sub, PRINT_RULE);
+        assert.deepStrictEqual({ ...readLedgerOf(home, sub), updated: null }, { ...ledger, sessions: 1, updated: null });
+      });
+    }
+
+    it('the end card has the rules as they are by then, when the project is the same', async () => {
+      await start('w', web);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      rules(web, PRINT_RULE);
+      assert.match(await end('w', web), /not in CLAUDE\.md now/);
+    });
+
     it('a session file written by an older version is not used', async () => {
       const dir = mkdir('home', '.claude', 'dead-rules-audit');
       fs.writeFileSync(path.join(dir, 'session-w.json'), JSON.stringify({ source: null, rules: [] }));
@@ -1189,6 +1212,44 @@ describe('Projects', () => {
       await write('w', web, path.join(tree, 'b.js'), 'eval(x)');
       assert.match(await render(web), /1 rules tracked · 3 diffs/);
       assert.strictEqual(await render(tree), await render(web));
+    });
+
+    it('git metadata that is no ordinary small file is no repository, and is not waited for', { skip: process.platform === 'win32' }, () => {
+      const pipe = (file) => execFileSync('mkfifo', [file]);
+      const layouts = {
+        'a pipe as .git': (dir) => pipe(path.join(dir, '.git')),
+        'a link to a pipe as .git': (dir) => { pipe(path.join(dir, 'pipe')); fs.symlinkSync('pipe', path.join(dir, '.git')); },
+        'a pipe as commondir': (dir) => {
+          fs.mkdirSync(path.join(dir, 'data'));
+          fs.writeFileSync(path.join(dir, 'data', 'HEAD'), 'ref: refs/heads/main\n');
+          pipe(path.join(dir, 'data', 'commondir'));
+          fs.writeFileSync(path.join(dir, '.git'), 'gitdir: data\n');
+        },
+        'a huge .git file': (dir) => {
+          fs.mkdirSync(path.join(dir, 'data'));
+          fs.writeFileSync(path.join(dir, 'data', 'HEAD'), 'ref: refs/heads/main\n');
+          fs.writeFileSync(path.join(dir, '.git'), 'gitdir: data\n' + '\n'.repeat(1024 * 1024));
+        },
+      };
+      for (const [name, build] of Object.entries(layouts)) {
+        const dir = mkdir('odd', name);
+        rules(dir, EVAL_RULE);
+        build(dir);
+        const run = (event) => {
+          const input = JSON.stringify({
+            session_id: 'o', cwd: dir, tool_name: 'Write', tool_input: { file_path: path.join(dir, 'a.js'), content: 'eval(x)' }, ...event,
+          });
+          const { status, signal, stdout } = spawnSync(process.execPath, [SCRIPT_PATH], {
+            input, env: { ...process.env, HOME: home }, timeout: 15000, killSignal: 'SIGKILL', encoding: 'utf-8',
+          });
+          assert.deepStrictEqual([status, signal, stdout], [0, null, '{}'], `${name}: ${event.hook_event_name}`);
+        };
+        run({ hook_event_name: 'SessionStart' });
+        run({ hook_event_name: 'PostToolUse' });
+        const saved = fs.readdirSync(path.join(home, '.claude', 'dead-rules-audit', 'projects'))
+          .map(f => JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'projects', f), 'utf-8')).project);
+        assert.ok(saved.some(p => p.repo === null && p.path === dir), name);
+      }
     });
 
     it('a folder name cannot add lines to the card', { skip: process.platform === 'win32' }, async () => {
