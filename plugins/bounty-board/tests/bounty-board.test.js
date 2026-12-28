@@ -57,9 +57,9 @@ function commitAll(dir, msg) {
 }
 
 /** Spawn the hook with a temp HOME + payload; resolve parsed stdout JSON. */
-function runHook(payload, homeDir) {
+function runHook(payload, homeDir, extraEnv = {}) {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, HOME: homeDir };
+    const env = { ...process.env, HOME: homeDir, ...extraEnv };
     delete env.CCH_SLA_WEBHOOK;
     const child = spawn('node', [SCRIPT_PATH], { env });
     let stdout = '';
@@ -226,7 +226,7 @@ describe('Unit: priceBounty()', () => {
     assert.ok(priceBounty(5, 100) > priceBounty(2, 100));
   });
 
-  it('handles NaN / negative age as base', () => {
+  it('an unknown (NaN) or negative age adds nothing to the base', () => {
     assert.strictEqual(priceBounty(4, NaN), SEVERITY_XP[4]);
     assert.strictEqual(priceBounty(4, -50), SEVERITY_XP[4]);
   });
@@ -239,7 +239,10 @@ describe('Unit: priceBounty()', () => {
 // ── Unit: ageLabel ────────────────────────────────────────────────────────────
 
 describe('Unit: ageLabel()', () => {
-  it('labels unknown age as new', () => assert.strictEqual(ageLabel(NaN), 'new'));
+  it('says so when the age is unknown, also after a trip through the ledger', () => {
+    assert.strictEqual(ageLabel(NaN), 'age unknown');
+    assert.strictEqual(ageLabel(JSON.parse(JSON.stringify(NaN))), 'age unknown');
+  });
   it('labels zero as new', () => assert.strictEqual(ageLabel(0), 'new'));
   it('labels sub-day as today', () => assert.strictEqual(ageLabel(0.5), 'today'));
   it('labels days', () => assert.strictEqual(ageLabel(12), '12d old'));
@@ -1103,6 +1106,117 @@ describe('Integration: SessionStart on resume', () => {
   });
 });
 
+// ── Integration: the board says what it does not know ────────────────────────
+
+/** A PATH whose `git` runs `body` for one subcommand and the real git for the rest. */
+function gitThat(dir, sub, body) {
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n[ "$1" = "${sub}" ] && ${body}\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  return { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+}
+
+/** Commit `files` on 1 January 2020, start a session, return the board Claude gets and the /board output. */
+async function boards(files, { env = () => ({}), then } = {}) {
+  const home = mkTmp('cch-bounty-know-home-');
+  const repo = fs.realpathSync(mkTmp('cch-bounty-know-'));
+  try {
+    initGitRepo(repo);
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(repo, name), text);
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    const date = '2020-01-01T00:00:00Z';
+    execFileSync('git', ['commit', '-q', '-m', 'old'], {
+      cwd: repo,
+      env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+    });
+    const extra = env(home);
+    const hook = (event, more) =>
+      runHook({ hook_event_name: event, session_id: 'k', cwd: repo, ...more }, home, extra).then(
+        (r) => r.output.hookSpecificOutput?.additionalContext || ''
+      );
+    const start = await hook('SessionStart', { source: 'startup' });
+    const render = (await runRender(repo, home, extra)).stdout;
+    const after = then ? await then(repo, (more) => hook('PostToolUse', more)) : '';
+    return { start, render, after };
+  } finally {
+    [home, repo].forEach((d) => fs.rmSync(d, { recursive: true, force: true }));
+  }
+}
+
+const manyFiles = (n, text) =>
+  Object.fromEntries(Array.from({ length: n }, (_, i) => [`f${String(i + 1).padStart(3, '0')}.js`, text(i + 1)]));
+
+describe('Integration: the board says what it does not know', () => {
+  it('an age that could not be computed reads "age unknown", on both boards and in the payout', async () => {
+    const { start, render, after } = await boards(
+      { 'p06.js': '// TODO old\n' },
+      {
+        env: (home) => gitThat(home, 'blame', 'exit 1'),
+        then: (repo, post) => {
+          fs.writeFileSync(path.join(repo, 'p06.js'), 'let x;\n');
+          return post({ tool_name: 'Bash', tool_input: { command: 'x' } });
+        },
+      }
+    );
+    for (const board of [start, render]) {
+      assert.match(board, /p06\.js:1 +age unknown · 100 XP║/);
+      assert.match(board, /Age unknown for 1: priced at base XP, may be older/);
+      assert.doesNotMatch(board, /\bnew\b/);
+    }
+    assert.match(start, /TODO at p06\.js:1 \(age unknown\)/, 'the side quest says it too');
+    assert.match(after, /\(\+100 XP, age unknown\)/);
+  });
+
+  it('a known age is shown whole, with no note', async () => {
+    const { render } = await boards({ 'a.js': '// TODO old\n' });
+    assert.match(render, /y old · 400 XP║/);
+    assert.doesNotMatch(render, /age unknown|Partial scan/i);
+  });
+
+  it('500 files: 400+ bounties and a note that the scan stopped', async () => {
+    const { start, render } = await boards(manyFiles(500, (i) => `// TODO item ${i}\n`));
+    for (const board of [start, render]) {
+      assert.match(board, /400\+ open bounties/);
+      assert.match(board, /Partial scan: read 400 of 500 files/);
+    }
+  });
+
+  it('nothing found in a partial scan is not "squeaky clean"', async () => {
+    const { start, render } = await boards(manyFiles(500, (i) => (i > 400 ? '// TODO beyond\n' : 'let x;\n')));
+    for (const board of [start, render]) {
+      assert.match(board, /No debt found in the part that was scanned/);
+      assert.match(board, /Partial scan: read 400 of 500 files/);
+      assert.doesNotMatch(board, /squeaky clean/);
+    }
+  });
+
+  it('names the other limits: file size, markers per file, board size', async () => {
+    const markers = (n) => Array.from({ length: n }, (_, i) => `// TODO ${i}`).join('\n');
+    const big = await boards({ 'big.js': '// TODO big\n' + 'let x;\n'.repeat(40000) });
+    assert.match(big.render, /Partial scan: skipped 1 file over 256KB/);
+    const flood = await boards({ 'flood.js': markers(51), 'full.js': markers(50) });
+    assert.match(flood.render, /Partial scan: only 50 markers kept in 1 file /);
+    const full = await boards(manyFiles(21, () => markers(50)));
+    assert.match(full.render, /1000\+ open bounties/);
+    assert.match(full.render, /Partial scan: stopped at 1,000 bounties/);
+  });
+
+  it('git too slow to list the files is a partial scan, not a clean repo', async () => {
+    const { start, render } = await boards(
+      { 'a.js': '// TODO x\n' },
+      { env: (home) => gitThat(home, 'ls-files', 'exec sleep 5') }
+    );
+    for (const board of [start, render]) assert.match(board, /git could not list the files in time/);
+  });
+
+  it('a complete, clean scan stays silent at session start', async () => {
+    const { start, render } = await boards({ 'a.js': 'let x;\n' });
+    assert.strictEqual(start, '');
+    assert.match(render, /squeaky clean/);
+  });
+});
+
 // ── Integration: defensive / no-op paths ─────────────────────────────────────
 
 describe('Integration: defensive behavior', () => {
@@ -1176,9 +1290,9 @@ describe('Config: RULES structure', () => {
 // scans the current working directory (not a stdin cwd) and prints a plain-text
 // card, never a hook JSON envelope.
 
-function runRender(cwd, home) {
+function runRender(cwd, home, extraEnv = {}) {
   return new Promise((resolve) => {
-    const env = { ...process.env, HOME: home };
+    const env = { ...process.env, HOME: home, ...extraEnv };
     delete env.CCH_SLA_WEBHOOK;
     const child = spawn('node', [SCRIPT_PATH, '--render'], { cwd, env });
     let stdout = '';

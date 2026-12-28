@@ -28,7 +28,8 @@
  *
  * Fast + cost-bounded: caps files scanned (400), bytes per file (256KB),
  * bounties per file/board, per-blame subprocess time, and a ~1.8s hard total
- * budget for scan + blame: cheap even on large monorepos. If you want
+ * budget for scan + blame: cheap even on large monorepos. When a limit is hit
+ * the board says so, and an age that was not computed reads "age unknown". If you want
  * SessionStart fully off the critical path, add "async": true to the hook
  * entry (note: async SessionStart hooks cannot inject additionalContext, so
  * the side quests only work in the default synchronous mode).
@@ -182,7 +183,7 @@ function classifyLine(line) {
 
 /**
  * Price a bounty. XP = severity base, scaled up by age in days (older = fatter),
- * capped so nothing gets absurd. Age unknown (0) → base only.
+ * capped so nothing gets absurd. Age unknown (NaN) → base only.
  */
 function priceBounty(severity, ageDays) {
   const base = SEVERITY_XP[severity] || 100;
@@ -234,7 +235,8 @@ function fmtXp(n) {
 
 /** Human-readable age label. */
 function ageLabel(ageDays) {
-  if (!Number.isFinite(ageDays) || ageDays <= 0) return 'new';
+  if (!Number.isFinite(ageDays)) return 'age unknown';
+  if (ageDays <= 0) return 'new';
   if (ageDays < 1) return 'today';
   if (ageDays < 30) return `${Math.round(ageDays)}d old`;
   if (ageDays < 365) return `${Math.round(ageDays / 30)}mo old`;
@@ -264,28 +266,47 @@ function cardRow(content) {
   return '║' + gutter + body.padEnd(budget) + '║';
 }
 
+/**
+ * What the scan did not cover, one short line each; [] when it saw everything.
+ * Every line fits a card row.
+ */
+function coverageNotes(coverage) {
+  const c = coverage || {};
+  if (c.listFailed) return ['Partial scan: git could not list the files in time'];
+  const n = (count, noun) => `${fmtXp(count)} ${noun}${count === 1 ? '' : 's'}`;
+  const notes = [];
+  if (c.unread) notes.push(`Partial scan: read ${fmtXp(c.read)} of ${n(c.read + c.unread, 'file')}`);
+  if (c.tooLarge) notes.push(`Partial scan: skipped ${n(c.tooLarge, 'file')} over ${MAX_FILE_BYTES / 1024}KB`);
+  if (c.overFileCap) notes.push(`Partial scan: only ${MAX_BOUNTIES_PER_FILE} markers kept in ${n(c.overFileCap, 'file')}`);
+  if (c.boardFull) notes.push(`Partial scan: stopped at ${fmtXp(MAX_TOTAL_BOUNTIES)} bounties`);
+  return notes;
+}
+
 /** Render the wanted-poster board as a shareable text card. */
-function renderBoard(bounties, cwdName) {
+function renderBoard(bounties, cwdName, coverage) {
+  const gaps = coverageNotes(coverage);
+  const unaged = bounties.filter((b) => !Number.isFinite(b.ageDays)).length;
   const sorted = [...bounties].sort((a, b) => b.xp - a.xp);
   const shown = sorted.slice(0, BOARD_RENDER_LIMIT);
   const totalXp = sorted.reduce((s, b) => s + b.xp, 0);
   const lines = [];
   lines.push(CARD_TOP);
   lines.push(cardRow(`🤠 BOUNTY BOARD: ${sanitizeForDisplay(cwdName).slice(0, 34)}`));
-  lines.push(cardRow(`${bounties.length} open bounties · ${fmtXp(totalXp)} XP on the table`));
+  lines.push(cardRow(`${bounties.length}${gaps.length && bounties.length ? '+' : ''} open bounties · ${fmtXp(totalXp)} XP on the table`));
+  for (const gap of gaps) lines.push(cardRow(gap));
+  if (unaged) lines.push(cardRow(`Age unknown for ${fmtXp(unaged)}: priced at base XP, may be older`));
   lines.push(CARD_MID);
   if (shown.length === 0) {
-    lines.push(cardRow('No debt found: this repo is squeaky clean. 🏆'));
+    lines.push(cardRow(gaps.length ? 'No debt found in the part that was scanned.' : 'No debt found: this repo is squeaky clean. 🏆'));
   }
   for (const b of shown) {
     const tag = `WANTED: ${b.rule}`;
     const loc = sanitizeForDisplay(`${b.file}:${b.line}`);
     const meta = `${ageLabel(b.ageDays)} · ${fmtXp(b.xp)} XP`;
-    // tag(16) + loc(28) + gap + meta(right): pre-fit each column so the
-    // combined body never overflows the inner width.
-    const left = `${tag.padEnd(16)} ${String(loc).slice(0, 28).padEnd(28)}`;
-    const room = (CARD_INNER - 2) - left.length - 1;
-    lines.push(cardRow(`${left} ${meta.padStart(Math.max(0, room))}`));
+    // tag(16) + loc + gap + meta(right): the location gives way, so the age
+    // and the XP are never cut.
+    const room = (CARD_INNER - 2) - 16 - 1 - 1 - meta.length;
+    lines.push(cardRow(`${tag.padEnd(16)} ${loc.slice(0, room).padEnd(room)} ${meta}`));
   }
   if (sorted.length > shown.length) {
     lines.push(cardRow(`… and ${sorted.length - shown.length} more bounties`));
@@ -341,6 +362,7 @@ function renderPayout(cleared, earnedXp, remaining) {
 
 // ── Impure helpers (git / fs), all defensive ─────────────────────────────────
 
+/** Tracked files; [] outside a repo; null when git did not finish, which is not the same as none. */
 function gitTrackedFiles(cwd) {
   try {
     const out = execFileSync('git', ['ls-files', '-z'], {
@@ -352,15 +374,15 @@ function gitTrackedFiles(cwd) {
     // git ls-files -z emits NUL-delimited paths; split on the NUL byte (\0),
     // NOT a space: do not 'fix' this into a literal space or multi-file scans break.
     return out.split('\0').filter(Boolean);
-  } catch {
-    return [];
+  } catch (e) {
+    return e && (e.code === 'ETIMEDOUT' || e.code === 'ENOBUFS') ? null : [];
   }
 }
 
 /**
  * Age in days of a specific line via git blame; NaN on any failure
  * (shallow clone, untracked file, blame timeout, …): callers degrade to
- * base pricing. Never called past `deadline`, and each subprocess has its
+ * base pricing and show the age as unknown. Never called past `deadline`, and each subprocess has its
  * own short timeout, so the worst case is deadline + one in-flight call.
  */
 function blameAgeDays(cwd, relPath, lineNo, deadline) {
@@ -387,36 +409,56 @@ function blameAgeDays(cwd, relPath, lineNo, deadline) {
  */
 function scanRepo(cwd) {
   const started = Date.now();
-  const files = gitTrackedFiles(cwd).filter(
+  const tracked = gitTrackedFiles(cwd);
+  const files = (tracked || []).filter(
     (f) => SCAN_EXTS.has(path.extname(f).toLowerCase()) && !SKIP_PATH_RE.test(f)
   );
   const raw = [];
   let scannedFiles = 0;
+  const coverage = { listFailed: tracked === null, read: 0, unread: 0, tooLarge: 0, overFileCap: 0, boardFull: false };
 
-  for (const rel of files) {
-    if (scannedFiles >= MAX_FILES) break;
-    if (raw.length >= MAX_TOTAL_BOUNTIES) break;
-    if (Date.now() - started > SCAN_TIME_BUDGET_MS) break;
+  for (const [i, rel] of files.entries()) {
+    const boardFull = raw.length >= MAX_TOTAL_BOUNTIES;
+    if (boardFull || scannedFiles >= MAX_FILES || Date.now() - started > SCAN_TIME_BUDGET_MS) {
+      coverage.boardFull = coverage.boardFull || boardFull;
+      coverage.unread += files.length - i;
+      break;
+    }
     const abs = path.join(cwd, rel);
     let stat;
     try {
       stat = fs.statSync(abs);
-    } catch {
+    } catch (e) {
+      if (e.code !== 'ENOENT') coverage.unread++; // a deleted file holds no debt
       continue;
     }
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
+    if (!stat.isFile()) continue;
+    if (stat.size > MAX_FILE_BYTES) {
+      coverage.tooLarge++;
+      continue;
+    }
     let content;
     try {
       content = fs.readFileSync(abs, 'utf-8');
     } catch {
+      coverage.unread++;
       continue;
     }
     scannedFiles++;
-    for (const b of extractBounties(rel, content)) {
-      if (raw.length >= MAX_TOTAL_BOUNTIES) break;
+    const found = extractBounties(rel, content, MAX_BOUNTIES_PER_FILE + 1);
+    if (found.length > MAX_BOUNTIES_PER_FILE) {
+      coverage.overFileCap++;
+      found.pop();
+    }
+    for (const b of found) {
+      if (raw.length >= MAX_TOTAL_BOUNTIES) {
+        coverage.boardFull = true;
+        break;
+      }
       raw.push(b);
     }
   }
+  coverage.read = scannedFiles;
 
   // Age + price the highest-severity bounties first, within a blame budget.
   // The blame deadline is also clamped to the TOTAL budget: even if the file
@@ -432,7 +474,7 @@ function scanRepo(cwd) {
     b.ageDays = age;
     b.xp = priceBounty(b.severity, age);
   }
-  return { bounties: raw, scannedFiles, elapsedMs: Date.now() - started };
+  return { bounties: raw, scannedFiles, coverage, elapsedMs: Date.now() - started };
 }
 
 // ── Session state (ledger) ───────────────────────────────────────────────────
@@ -531,7 +573,7 @@ function handleSessionStart(data) {
   const cwd = data.cwd || process.cwd();
   const sessionId = data.session_id;
   const scannedAt = Date.now();
-  const { bounties, scannedFiles, elapsedMs } = scanRepo(cwd);
+  const { bounties, scannedFiles, coverage, elapsedMs } = scanRepo(cwd);
 
   // SessionStart also fires on resume/compact/clear for the SAME session id.
   // Preserve earnings already banked in this session instead of resetting to 0,
@@ -553,16 +595,16 @@ function handleSessionStart(data) {
     earnedXp: (prev && prev.earnedXp) || 0,
   });
 
-  log({ event: 'SessionStart', session_id: sessionId, cwd, source: data.source, bounties: open.length, scannedFiles, elapsedMs });
+  log({ event: 'SessionStart', session_id: sessionId, cwd, source: data.source, bounties: open.length, scannedFiles, partial: coverageNotes(coverage).length > 0, elapsedMs });
 
-  if (open.length === 0) return {};
+  if (open.length === 0 && coverageNotes(coverage).length === 0) return {};
 
-  const board = renderBoard(open, path.basename(cwd));
+  const board = renderBoard(open, path.basename(cwd), coverage);
   const quests = renderSideQuests(open);
   return {
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
-      additionalContext: `${board}\n\n${quests}`,
+      additionalContext: quests ? `${board}\n\n${quests}` : board,
     },
   };
 }
@@ -990,7 +1032,7 @@ function handlePostToolUse(data) {
   }
   if (clearedNow.length) {
     const names = clearedNow
-      .map((c) => `${c.rule} ${sanitizeForDisplay(c.file)}:${c.line} (+${c.xp} XP)`)
+      .map((c) => `${c.rule} ${sanitizeForDisplay(c.file)}:${c.line} (+${c.xp} XP${Number.isFinite(c.ageDays) ? '' : ', age unknown'})`)
       .join(', ');
     notes.push(`🏆 Bounty cleared! ${names}. Session total: ${fmtXp(state.earnedXp)} XP.`);
   }
@@ -1068,8 +1110,8 @@ async function main() {
 function renderCli() {
   try {
     const cwd = process.cwd();
-    const { bounties } = scanRepo(cwd);
-    if (!bounties.length) {
+    const { bounties, coverage } = scanRepo(cwd);
+    if (!bounties.length && !coverageNotes(coverage).length) {
       process.stdout.write(
         'No open bounties: this repo is squeaky clean, or it is not a git repo. 🏆\n' +
         'The bounty board prices tracked TODO/FIXME/HACK/XXX/BUG/skip/lint-suppress markers; ' +
@@ -1077,7 +1119,7 @@ function renderCli() {
       );
       return;
     }
-    process.stdout.write(renderBoard(bounties, path.basename(cwd || '')) + '\n');
+    process.stdout.write(renderBoard(bounties, path.basename(cwd || ''), coverage) + '\n');
   } catch (e) {
     process.stdout.write('bounty-board: could not render the board (' + e.message + ')\n');
   }
@@ -1100,6 +1142,7 @@ if (require.main === module) {
     priceBounty,
     sanitizeForDisplay,
     ageLabel,
+    coverageNotes,
     renderBoard,
     renderSideQuests,
     renderPayout,
