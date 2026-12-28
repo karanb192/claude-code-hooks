@@ -232,7 +232,7 @@ missing, its tests are skipped and say which tool they need; in CI they always r
 The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-guard`, `git-safety`, `protect-secrets`, `protect-tests`, `subagent-spawn-cap`) also ship inside `guard-pack` and run in Codex, so a change to one of them touches more than its own script:
 
 1. Copy the changed script over `plugins/guard-pack/lib/<name>.js`. The two files must be byte-identical (`plugins/guard-pack/tests/guard-pack.test.js`).
-2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`. The tests check that the two carry the same number (`tests/codex-standalone.test.js`); they cannot tell that you bumped neither.
+2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`. The tests check that the two carry the same number (`tests/codex-standalone.test.js`); that you bumped at all is checked on the pull request (see [Versioning](#versioning)).
 3. Bump `guard-pack`'s version in both of its manifests too, because its copy changed. Again the tests only check that the two match (`plugins/guard-pack/tests/codex.test.js`).
 4. Some files under `lib/` are one file kept in several plugins, and a change to one copy goes into all of them, with a version bump in both manifests of every plugin that ships it:
    - `lib/host.js`: the seven guards, `guard-pack`, `auto-stage`, `format-code` and `session-logger`
@@ -244,6 +244,10 @@ The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-
 ## Versioning
 
 Plugin versions are independent of the repo `package.json` version and independent of each other. Bump a plugin's `version` in its `.claude-plugin/plugin.json` whenever that plugin's shipped files change: the install cache is keyed by version, so a bump is what forces installed copies to refresh. Versions only ever move forward: never reset or downgrade one for cosmetic consistency (a re-published old version can collide with a stale cached copy of that same version on users' machines). Describe the bump in the PR so it is intentional rather than drift.
+
+The `Plugin versions` job checks this on every pull request, against the branch it will merge into. It counts every file in the plugin's folder as shipped, both manifests included, except the plugin's own `README.md` and its `tests/`: a change to those alone needs no bump. The new version must be higher than the one on the base branch, so if another pull request has taken your number in the meantime, take the next one. `cache-tax` is the one exception: its versions are released in pull requests of their own, so its files may change without a bump, but its version still may not go back.
+
+To run the check yourself, commit your change and run `node tests/version-bumps.js`. It compares with `origin/main`; in a fork, fetch this repository and name its branch instead (`node tests/version-bumps.js upstream/main`). `npm test` does not run it.
 
 ## Pull Request Process
 
