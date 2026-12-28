@@ -2,7 +2,7 @@
 
 > Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and verifies + pays out the bounties you genuinely clear.
 
-On SessionStart it scans your git-tracked files, matches comment markers (TODO/FIXME/HACK/XXX/BUG), skipped tests, and lint suppressions, and prices each as a "wanted poster" bounty whose XP scales with git-blame age and severity: older debt pays more. It renders the board as a card and injects the top 3 as side quests via `additionalContext`. A PostToolUse hook re-checks touched files after each edit and pays out the bounties it can show were cleared (see [What pays](#what-pays); rewording, moving or renaming transfers the bounty instead of paying). SessionEnd builds a payout card (XP earned, bounties cleared, and the remaining burn-down) and logs the totals; Claude Code does not display it (see the table). Scanning is cost-bounded (400 files, 256KB/file, 50 markers/file, 1,000 bounties, ~1.8s total) so it stays cheap on large repos. When a limit is reached the board says the scan was partial, and a bounty whose age could not be worked out in time reads "age unknown" and is priced at base XP.
+On SessionStart it scans your git-tracked files, matches comment markers (TODO/FIXME/HACK/XXX/BUG), skipped tests, and lint suppressions, and prices each as a "wanted poster" bounty whose XP scales with git-blame age and severity: older debt pays more. It renders the board as a card and injects the top 3 as side quests via `additionalContext`. A PostToolUse hook reads the patch of each edit Claude makes and pays out the bounties whose markers it removes (see [What pays](#what-pays); rewording transfers the bounty instead of paying, and a rename never pays). SessionEnd builds a payout card (XP earned, bounties cleared, and the remaining burn-down) and logs the totals; Claude Code does not display it (see the table). Scanning is cost-bounded (400 files, 256KB/file, 400 characters/line, 50 markers/file, 1,000 bounties, ~1.8s total) so it stays cheap on large repos. When a limit is reached the board says the scan was partial, and a bounty whose age could not be worked out in time reads "age unknown" and is priced at base XP.
 
 ## Install
 
@@ -18,29 +18,27 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 | Event | Runs | What happens |
 | --- | --- | --- |
 | SessionStart | sync | Scans tracked files, prices each TODO/FIXME/HACK/skip/lint-suppression as an aging bounty, and gives Claude the board with the top 3 as side quests via `additionalContext` (the model reads it; it is not printed on your screen). Re-fires on resume/compact without resetting earnings. |
-| PostToolUse (`Edit\|MultiEdit\|Write\|NotebookEdit\|Bash`) | sync | After a file is touched, re-checks that file's bounties (after a Bash command, every open bounty) and pays out any whose marker was shown to be cleared (verify-then-reward). When a marker is gone and nothing shows a fix, it says so once and pays nothing. Sync because it returns an `additionalContext` message. |
+| PostToolUse (`Edit\|MultiEdit\|Write\|NotebookEdit`) | sync | Reads the patch the edit tool reports and pays out each bounty whose marker the patch removes (verify-then-reward). It does not run after Bash. Sync because it returns an `additionalContext` payout message. |
 | SessionEnd | sync | Builds the payout card (XP earned this session, bounties cleared, the remaining board burn-down) and logs the totals to `~/.claude/hooks-logs/`. Claude Code discards a hook's output at SessionEnd, so the payout card is not shown. During the session Claude is told of each payout through `additionalContext`, and `/bounty-board:board` shows you the open board. |
 
 `/bounty-board:board` renders the current bounty board on demand and calls out the fattest open bounties.
 
 ## What pays
 
-A marker that is missing from its file is not enough. The bounty is paid when one of these shows the removal:
-
-- The current commit, or the index, still has the marker and your working tree does not.
-- A commit made in this checkout during the session took it out.
-- The edit tool that just ran took it out.
-- It was never committed, and a command rewrote its file with content that is new to git.
+An edit by Claude pays when its patch removes a marker's line and does not put the marker back. Nothing else does: a marker that is merely gone may be on another branch, in a stash or in a renamed file.
 
 | What happened | Result |
 | --- | --- |
-| The marker is fixed or deleted, or its file is deleted | Paid |
-| The marker is reworded, moved to another file, or its file is renamed (with or without `git mv`) | Not paid; the bounty follows the marker and keeps its XP |
-| A marker is cut in one edit and pasted elsewhere by a later one | The payout is taken back and the bounty returns |
-| It left with a branch switch, a stash, a reset, a pull or a merge | Not paid; it waits off the board and returns with its XP if the marker does |
-| git could not answer in time, or the file cannot be read | Not paid |
+| Claude's edit fixes or deletes the marker | Paid |
+| Claude's edit rewords the marker | Not paid; the bounty and its XP go to the new text |
+| Claude moves the marker to another file with two edits, in either order | Not in the total |
+| A shell command removes it: `git switch`, `git stash`, `mv`, but also `sed` or `rm` | Not paid |
+| You remove it in your own editor | Not paid |
+| The marker is back in the file it was cleared from | Off the total for as long as it is there |
 
-Limits: a file moved out of the repository, or into an ignored dependency or build folder (`node_modules`, `dist`, `.venv` and similar), looks deleted and pays. So does `git checkout <branch> -- <file>` when it brings back a version without the marker, because your next commit would remove it. For a marker that was never committed, a command that leaves the file exactly as git already has it, or stages the result with `git add`, does not pay: a stash or a restore looks the same.
+The board is what a scan finds, at session start, on resume or compaction, and in `/bounty-board:board`. A marker that was renamed, stashed or left on another branch is on the board again when a scan sees it.
+
+Two limits. A marker that an edit cuts and a shell command then pastes into another file is paid, because no edit shows the paste. And because the total follows the files on disk, a fix committed on one branch is off the total while a branch without the fix is checked out.
 
 ## Configuration
 

@@ -78,6 +78,11 @@ function runHook(payload, homeDir, extraEnv = {}) {
   });
 }
 
+/** The part of an edit tool's response the hook reads. */
+function patchOf(removed, added, newStart = 1) {
+  return { structuredPatch: [{ newStart, lines: [...removed.map((l) => `-${l}`), ...added.map((l) => `+${l}`)] }] };
+}
+
 // ── Unit: classifyLine ────────────────────────────────────────────────────────
 
 describe('Unit: classifyLine()', () => {
@@ -599,6 +604,7 @@ describe('Integration: SessionStart → PostToolUse → SessionEnd', () => {
         cwd: repo,
         tool_name: 'Edit',
         tool_input: { file_path: path.join(repo, 'auth.js') },
+        tool_response: patchOf(['function login() {}', '// FIXME insecure token check'], ['function login() { /* fixed */ }']),
       },
       home
     );
@@ -687,7 +693,6 @@ describe('Integration: payout gaming', () => {
     );
     assert.deepStrictEqual(output, {}, 'rename must not pay');
     assert.strictEqual(ledger().earnedXp, 0);
-    assert.ok(ledger().open.some((b) => b.file === 'moved.js'), 'the bounty follows the file');
   });
 
   it('rewording a marker does NOT pay out: the bounty transfers instead', async () => {
@@ -699,6 +704,7 @@ describe('Integration: payout gaming', () => {
         cwd: repo,
         tool_name: 'Edit',
         tool_input: { file_path: path.join(repo, 'reworded.js') },
+        tool_response: patchOf(['// HACK temporary workaround'], ['// HACK: temporary workaround!!']),
       },
       home
     );
@@ -710,75 +716,74 @@ describe('Integration: payout gaming', () => {
     assert.strictEqual(hack.text, '// HACK: temporary workaround!!');
   });
 
-  it('genuinely deleting a file with unique debt DOES pay out', async () => {
+  it('deleting a file from the shell does NOT pay out: it looks the same as a branch switch', async () => {
     fs.unlinkSync(path.join(repo, 'deleted.js'));
     const { output } = await runHook(
       { hook_event_name: 'PostToolUse', session_id: 'sess-game', cwd: repo, tool_name: 'Bash', tool_input: { command: 'rm deleted.js' } },
       home
     );
-    const ctx = output.hookSpecificOutput?.additionalContext || '';
-    assert.ok(ctx.includes('Bounty cleared'), `expected payout, got: ${JSON.stringify(output)}`);
-    assert.ok(ctx.includes('FIXME'));
-    assert.ok(ledger().earnedXp > 0);
+    assert.deepStrictEqual(output, {});
+    assert.strictEqual(ledger().earnedXp, 0);
   });
 });
 
-// ── Integration: only a marker shown to be cleared is paid ───────────────────
+// ── Integration: only an edit whose patch removes the marker pays ────────────
 
 /** A throwaway repo and home, driven through the real hook script. */
-function openSession(prefix, { sub = '' } = {}) {
-  const home = mkTmp(`cch-bounty-${prefix}-home-`);
-  const repo = fs.realpathSync(mkTmp(`cch-bounty-${prefix}-`));
+function openSession({ sub = '' } = {}) {
+  const home = mkTmp('cch-bounty-pay-home-');
+  const repo = fs.realpathSync(mkTmp('cch-bounty-pay-'));
   const cwd = path.join(repo, sub);
-  const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_EDITOR: 'true' };
-  const event = (name, extra) => runHook({ hook_event_name: name, session_id: 's', cwd, ...extra }, home);
+  const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
+  const event = async (name, extra) =>
+    (await runHook({ hook_event_name: name, session_id: 's', cwd, ...extra }, home)).output;
+  const text = (output) => output.hookSpecificOutput?.additionalContext || '';
+  const ledgerFile = path.join(home, '.claude', 'bounty-board', 's.json');
   const s = {
-    home,
     repo,
+    ledgerFile,
     sh: (cmd) => execFileSync('sh', ['-c', cmd], { cwd: repo, env, stdio: 'ignore' }),
-    write: (file, text) => {
-      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
-      fs.writeFileSync(path.join(repo, file), text);
+    write: (file, content) => {
+      const abs = path.resolve(repo, file);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content);
     },
-    start: (source = 'startup') => event('SessionStart', { source }),
-    said: async (extra) => (await event('PostToolUse', extra)).output.hookSpecificOutput?.additionalContext || '',
-    bash: (cmd) => {
+    start: async (source = 'startup') => text(await event('SessionStart', { source })),
+    end: async () => (await event('SessionEnd', {})).systemMessage,
+    bash: async (cmd) => {
       s.sh(cmd);
-      return s.said({ tool_name: 'Bash', tool_input: { command: cmd } });
+      return text(await event('PostToolUse', { tool_name: 'Bash', tool_input: { command: cmd } }));
     },
-    /** Replace `from` with `to` the way the Edit tool does, with the patch it reports. */
-    edit: (file, from, to) => {
-      const abs = path.join(repo, file);
-      fs.writeFileSync(abs, fs.readFileSync(abs, 'utf-8').replace(from, to));
-      const lines = [...from.split('\n').map((l) => `-${l}`), ...to.split('\n').map((l) => `+${l}`)];
-      return s.said({
-        tool_name: 'Edit',
-        tool_input: { file_path: path.join(cwd, path.relative(cwd, abs)), old_string: from, new_string: to },
-        tool_response: { filePath: abs, structuredPatch: [{ lines }] },
-      });
+    /** Replace `from` with `to` as the Edit tool does; `response` overrides what the tool reports. */
+    edit: async (file, from, to, response) => {
+      const abs = path.resolve(repo, file);
+      const old = fs.readFileSync(abs, 'utf-8');
+      assert.ok(old.includes(from));
+      fs.writeFileSync(abs, old.replace(from, () => to));
+      const lines = (t) => (t ? t.split('\n') : []);
+      const patch = patchOf(lines(from), lines(to), old.slice(0, old.indexOf(from)).split('\n').length);
+      return text(
+        await event('PostToolUse', { tool_name: 'Edit', tool_input: { file_path: abs }, tool_response: response || patch })
+      );
     },
-    ledger: () => JSON.parse(fs.readFileSync(path.join(home, '.claude', 'bounty-board', 's.json'), 'utf-8')),
+    ledger: () => JSON.parse(fs.readFileSync(ledgerFile, 'utf-8')),
     where: () => s.ledger().open.map((b) => `${b.rule} ${b.file}:${b.line}`).sort(),
     close: () => [home, repo].forEach((d) => fs.rmSync(d, { recursive: true, force: true })),
   };
+  // main has no debt; `feature` has a FIXME and a TODO in old.js and a HACK in new.js.
   initGitRepo(repo);
-  s.sh('git checkout -q -b main');
-  return s;
-}
-
-/** main has no debt; `feature` has a FIXME and a TODO in old.js and a HACK in new.js. */
-function featureBranch(s) {
   s.write('old.js', 'let a = 1;\n');
-  commitAll(s.repo, 'base');
-  s.sh('git checkout -q -b feature');
+  s.write('sub/keep.js', 'let k;\n');
+  s.sh('git checkout -q -b main && git add -A && git commit -q -m base && git checkout -q -b feature');
   s.write('old.js', '// FIXME fragile\n// TODO tidy\nlet a = 1;\n');
   s.write('new.js', '// HACK shim\n');
-  commitAll(s.repo, 'debt');
+  commitAll(repo, 'debt');
+  return s;
 }
 
 const scenario = (name, fn, opts) =>
   it(name, async () => {
-    const s = openSession('pay', opts);
+    const s = openSession(opts);
     try {
       await fn(s);
     } finally {
@@ -786,273 +791,182 @@ const scenario = (name, fn, opts) =>
     }
   });
 
-const assertUnpaid = (s, said) => {
-  assert.doesNotMatch(said, /Bounty cleared|\+\d+ XP/);
-  assert.strictEqual(s.ledger().earnedXp, 0);
-};
-const assertPaid = (s, said, xp) => {
-  assert.match(said, /Bounty cleared/);
-  assert.strictEqual(s.ledger().earnedXp, xp);
-};
-
-describe('Integration: a marker that only left the checkout is not paid', () => {
-  scenario('git switch main', async (s) => {
-    featureBranch(s);
-    await s.start();
-    const said = await s.bash('git switch main');
-    assertUnpaid(s, said);
-    assert.match(said, /no XP for FIXME old\.js:1, TODO old\.js:2, HACK new\.js:1/);
-    assert.strictEqual(await s.bash('true'), '', 'said once, and a later command does not collect either');
-    assert.strictEqual(s.ledger().earnedXp, 0);
-    assert.strictEqual(await s.bash('git switch feature'), '');
-    assert.deepStrictEqual(s.where(), ['FIXME old.js:1', 'HACK new.js:1', 'TODO old.js:2']);
-    assertPaid(s, await s.bash('rm new.js'), 350);
-  });
-
-  scenario('git stash, then git stash pop', async (s) => {
-    featureBranch(s);
-    fs.appendFileSync(path.join(s.repo, 'old.js'), '// FIXME uncommitted\n');
-    await s.start();
-    const said = await s.bash('git stash');
-    assertUnpaid(s, said);
-    assert.match(said, /no XP for FIXME old\.js:4/);
-    assert.strictEqual(await s.bash('git stash pop'), '');
-    assert.ok(s.where().includes('FIXME old.js:4'));
-  });
-
-  scenario('git restore of an uncommitted marker', async (s) => {
-    featureBranch(s);
-    fs.appendFileSync(path.join(s.repo, 'old.js'), '// FIXME uncommitted\n');
-    await s.start();
-    assertUnpaid(s, await s.bash('git restore old.js'));
-  });
-
-  scenario('git stash of one hunk, leaving the file otherwise edited', async (s) => {
-    featureBranch(s);
-    s.write('old.js', '// BUG parked\n// FIXME fragile\n// TODO tidy\nlet a = 1;\nlet b;\nlet c;\nlet d;\nlet e;\nlet f;\nlet g;\nlet h;\n');
-    commitAll(s.repo, 'longer');
-    s.write('old.js', '// XXX parked\n' + fs.readFileSync(path.join(s.repo, 'old.js'), 'utf-8') + 'let kept;\n');
-    await s.start();
-    assertUnpaid(s, await s.bash("printf 'y\\nn\\n' | git stash push -p"));
-    assert.match(fs.readFileSync(path.join(s.repo, 'old.js'), 'utf-8'), /let kept/);
-  });
-
-  scenario('git reset --hard to an older commit', async (s) => {
-    featureBranch(s);
-    await s.start();
-    assertUnpaid(s, await s.bash('git reset --hard HEAD~1'));
-  });
-
-  scenario('git pull of a fix somebody else made', async (s) => {
-    featureBranch(s);
-    s.sh('git clone -q . "$HOME/theirs" && cd "$HOME/theirs" && git config user.email o@example.com && git config user.name O && rm new.js && git commit -qam fix');
-    await s.start();
-    assertUnpaid(s, await s.bash('git pull -q "$HOME/theirs" feature'));
-    assert.ok(!fs.existsSync(path.join(s.repo, 'new.js')), 'the pull did land');
-  });
-
-  scenario('a fix from the other side of an unfinished merge', async (s) => {
-    featureBranch(s);
-    s.sh('git checkout -q -b theirs && rm new.js && git commit -qam fix && git checkout -q feature && echo 1 > x.js && git add x.js && git commit -qm x');
-    await s.start();
-    assertUnpaid(s, await s.bash('git merge --no-commit theirs'));
-    assertUnpaid(s, await s.bash('git commit -qm merged'));
-  });
-
-  scenario('git sparse-checkout', async (s) => {
-    featureBranch(s);
-    s.write('docs/a.js', 'let a;\n');
-    s.write('lib/b.js', '// HACK in lib\n');
-    commitAll(s.repo, 'dirs');
-    await s.start();
-    assertUnpaid(s, await s.bash('git sparse-checkout set docs'));
-    assert.ok(!fs.existsSync(path.join(s.repo, 'lib/b.js')));
-  });
-
-  scenario('a move that was committed, then a switch away', async (s) => {
-    featureBranch(s);
-    await s.start();
-    await s.bash('git mv new.js renamed.js && git commit -qm move');
-    assertUnpaid(s, await s.bash('git switch main'));
-  });
-
-  scenario('a committed move that was reset, then a switch away', async (s) => {
-    featureBranch(s);
-    await s.start();
-    await s.bash('git mv new.js renamed.js && git commit -qm move');
-    await s.bash('git reset -q --hard HEAD~1');
-    assert.ok(s.where().includes('HACK new.js:1'));
-    assertUnpaid(s, await s.bash('git switch main'));
-  });
-
-  scenario('away markers survive a resume', async (s) => {
-    featureBranch(s);
-    await s.start();
-    await s.bash('git switch main');
-    await s.start('resume');
-    assertUnpaid(s, await s.bash('true'));
-    await s.bash('git switch feature');
-    assert.strictEqual(s.where().length, 3);
-  });
-});
-
-describe('Integration: a moved marker keeps its bounty', () => {
-  for (const cmd of ['mv new.js renamed.js', 'git mv new.js renamed.js', 'git mv new.js renamed.js && git commit -qm mv']) {
+describe('Integration: a shell command never pays', { concurrency: 4 }, () => {
+  for (const cmd of [
+    'git switch main',
+    'mv new.js renamed.js',
+    'git mv new.js renamed.js',
+    'mkdir lib && mv old.js new.js lib/ && mv lib moved',
+    'git mv new.js renamed.js && git commit -qm move && git switch main',
+    'cat new.js >> old.js && echo "let x;" > new.js',
+    'git reset -q --hard main',
+    'rm new.js',
+  ]) {
     scenario(cmd, async (s) => {
-      featureBranch(s);
       await s.start();
       assert.strictEqual(await s.bash(cmd), '');
+      assert.strictEqual(await s.bash('true'), '', 'and a later command does not collect either');
       assert.strictEqual(s.ledger().earnedXp, 0);
-      assert.ok(s.where().includes('HACK renamed.js:1'), 'still on the board, at its new place');
-      assertPaid(s, await s.bash('echo "let x;" > renamed.js'), 350);
     });
   }
 
-  scenario('a rename that is undone goes back to the old name', async (s) => {
-    featureBranch(s);
+  scenario('git stash of an uncommitted marker, which is back on the board after stash pop', async (s) => {
+    fs.appendFileSync(path.join(s.repo, 'old.js'), '// FIXME uncommitted\n');
     await s.start();
-    await s.bash('mv new.js renamed.js');
-    assert.strictEqual(await s.bash('mv renamed.js new.js'), '');
-    assert.ok(s.where().includes('HACK new.js:1'));
-  });
-
-  scenario('a rename to a name git ignores', async (s) => {
-    s.write('.gitignore', '*.bak\nold/\n');
-    featureBranch(s);
-    await s.start();
-    assert.strictEqual(await s.bash('mv new.js new.js.bak'), '');
-    assert.strictEqual(await s.bash('mkdir old && mv new.js.bak old/new.js'), '');
+    assert.strictEqual(await s.bash('git stash'), '');
     assert.strictEqual(s.ledger().earnedXp, 0);
+    assert.doesNotMatch(await s.start('compact'), /uncommitted/);
+    await s.bash('git stash pop');
+    assert.match(await s.start('compact'), /uncommitted/);
   });
 
-  scenario('copied first, original removed by a later command', async (s) => {
-    featureBranch(s);
+  scenario('the hook is not wired to Bash, and a Bash event touches nothing', async (s) => {
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(__dirname, '../hooks/hooks.json'), 'utf-8'));
+    for (const h of hooks.PostToolUse) assert.ok(!new RegExp(`^(?:${h.matcher})$`).test('Bash'));
     await s.start();
-    await s.bash('cp new.js copy.js');
-    assert.strictEqual(await s.bash('rm new.js'), '');
-    assert.ok(s.where().includes('HACK copy.js:1'));
+    const before = fs.statSync(s.ledgerFile);
+    await s.bash('git switch main');
+    assert.strictEqual(fs.statSync(s.ledgerFile).ino, before.ino, 'the ledger is not rewritten');
   });
-
-  scenario('moved between two tracked files', async (s) => {
-    featureBranch(s);
-    await s.start();
-    assert.strictEqual(await s.bash('cat new.js >> old.js && echo "let x;" > new.js'), '');
-    assert.strictEqual(s.ledger().earnedXp, 0);
-    assert.ok(s.where().includes('HACK old.js:4'));
-  });
-
-  scenario('pasted by one edit, cut by the next', async (s) => {
-    featureBranch(s);
-    await s.start();
-    assert.strictEqual(await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;'), '');
-    assert.strictEqual(await s.edit('new.js', '// HACK shim', 'let x;'), '');
-    assert.ok(s.where().includes('HACK old.js:3'));
-  });
-
-  scenario('cut by one edit, pasted by the next: the payout is taken back', async (s) => {
-    featureBranch(s);
-    await s.start();
-    assertPaid(s, await s.edit('new.js', '// HACK shim', 'let x;'), 350);
-    assert.match(await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;'), /Moved, not cleared: HACK old\.js:3\. 350 XP taken back/);
-    assert.strictEqual(s.ledger().earnedXp, 0);
-    assert.strictEqual(s.ledger().cleared.length, 0);
-    assertPaid(s, await s.edit('old.js', '// HACK shim', 'let y;'), 350);
-  });
-
-  scenario('from a session in a subfolder to a file above it', async (s) => {
-    s.write('sub/a b.js', '// HACK "shim" é\n');
-    s.write('top.js', 'let t;\n');
-    commitAll(s.repo, 'debt');
-    s.sh('git config grep.fullName true && git config submodule.recurse true && git config color.ui always && git config log.showSignature true');
-    await s.start();
-    assert.strictEqual(await s.bash('cat "sub/a b.js" >> top.js && echo "let x;" > "sub/a b.js"'), '');
-    assert.deepStrictEqual(s.where(), ['HACK ../top.js:2']);
-    assertPaid(s, await s.bash('sed -i.tmp /HACK/d top.js && rm top.js.tmp && git commit -qam fix'), 350);
-  }, { sub: 'sub' });
 });
 
-describe('Integration: a scan limit is not a cleared marker', () => {
-  scenario('50 new markers ahead of the old ones', async (s) => {
-    featureBranch(s);
+describe('Integration: only a patch that removes the marker pays', { concurrency: 4 }, () => {
+  scenario('an edit that fixes a marker', async (s) => {
     await s.start();
-    const flood = Array.from({ length: 50 }, (_, i) => `// XXX item ${i}`).join('\n');
-    s.write('flood.txt', flood + '\n');
-    assert.strictEqual(await s.bash('cat flood.txt old.js > o && mv o old.js && cat flood.txt new.js > n && mv n new.js'), '');
+    assert.match(await s.edit('old.js', '// FIXME fragile', 'let solid;'), /Bounty cleared! FIXME old\.js:1 \(\+500 XP\)\. Session total: 500 XP/);
+    assert.deepStrictEqual(s.where(), ['HACK new.js:1', 'TODO old.js:2']);
+    await s.start('resume');
+    assert.strictEqual(s.ledger().earnedXp, 500);
+    assert.match(await s.edit('new.js', '// HACK shim', ''), /Session total: 850 XP/);
+    const card = await s.end();
+    assert.match(card, /cleared this session: 2/);
+    assert.match(card, /850/);
+  });
+
+  scenario('a missing patch, or one that shows something else, proves nothing', async (s) => {
+    await s.start();
+    s.sh('git switch main');
+    assert.strictEqual(await s.edit('old.js', 'let a = 1;', 'let a = 2;', { success: true }), '');
+    assert.strictEqual(await s.edit('old.js', 'let a = 2;', 'let a = 3;'), '');
     assert.strictEqual(s.ledger().earnedXp, 0);
-    assert.strictEqual(s.ledger().open.length, 3);
+    assert.strictEqual(s.where().length, 3);
+  });
+
+  scenario('a marker put back by the same edit', async (s) => {
+    await s.start();
+    assert.strictEqual(await s.edit('old.js', '// FIXME fragile\n// TODO tidy', '// TODO tidy\n  // FIXME  fragile'), '');
+    assert.strictEqual(s.ledger().earnedXp, 0);
   });
 
   scenario('a marker joined into a line too long to read', async (s) => {
-    featureBranch(s);
     await s.start();
-    assert.strictEqual(await s.bash('printf "%0500d %s\\n" 0 "// HACK shim" > new.js'), '');
+    assert.strictEqual(await s.edit('new.js', '// HACK shim', `${'x'.repeat(500)} // HACK shim`), '');
     assert.strictEqual(s.ledger().earnedXp, 0);
   });
 
-  scenario('git cannot answer', async (s) => {
-    featureBranch(s);
+  scenario('50 new markers ahead of the old one', async (s) => {
     await s.start();
-    s.sh('rm new.js && mv .git .git-away');
-    const said = await s.said({ tool_name: 'Bash', tool_input: { command: 'rm new.js' } });
-    assertUnpaid(s, said);
-    assert.match(said, /the check could not finish/);
+    const flood = Array.from({ length: 50 }, (_, i) => `// XXX item ${i}`).join('\n');
+    assert.strictEqual(await s.edit('new.js', '// HACK shim', `${flood}\n// HACK shim`), '');
+    assert.match(await s.edit('new.js', '\n// HACK shim', ''), /\+350 XP/);
+  });
+
+  scenario('a reworded marker keeps its XP and pays when it is fixed', async (s) => {
+    await s.start();
+    assert.strictEqual(await s.edit('old.js', '// TODO tidy', '// TODO tidy up later'), '');
+    assert.ok(s.where().includes('TODO old.js:2'));
+    assert.match(await s.edit('old.js', '// TODO tidy up later', ''), /\+100 XP/);
+  });
+
+  scenario('one of two identical markers', async (s) => {
+    s.write('twins.js', '// @ts-ignore\nlet a;\n// @ts-ignore\nlet b;\n');
+    commitAll(s.repo, 'twins');
+    await s.start();
+    assert.match(await s.edit('twins.js', '// @ts-ignore\nlet a;', 'let a;'), /Session total: 200 XP/);
+    await s.start('resume');
+    assert.ok(s.where().includes('LINT_SUPPRESS twins.js:2'), 'the other one is still open');
+    assert.match(await s.edit('twins.js', '// @ts-ignore\nlet b;', 'let b;'), /Session total: 400 XP/);
+  });
+
+  scenario('a marker whose file was renamed since the scan', async (s) => {
+    await s.start();
+    await s.bash('mkdir lib && mv new.js lib/renamed.js');
+    assert.match(await s.edit('lib/renamed.js', '// HACK shim', 'let x;'), /HACK lib\/renamed\.js:1 \(\+350 XP\)/);
+  });
+
+  scenario('a renamed marker is still on the board after a compaction', async (s) => {
+    await s.start();
+    await s.bash('git mv new.js renamed.js');
+    await s.start('compact');
+    assert.ok(s.where().includes('HACK renamed.js:1'));
   });
 });
 
-describe('Integration: a marker that is really cleared still pays', () => {
-  const pays = (cmd, xp, setup = () => {}) =>
-    scenario(cmd, async (s) => {
-      featureBranch(s);
-      setup(s);
-      await s.start();
-      assertPaid(s, await s.bash(cmd), xp);
-      assert.ok(!/no XP/.test(await s.bash('true')));
-    });
-  pays('sed -i.tmp /FIXME/d old.js && rm old.js.tmp', 500);
-  pays('sed -i.tmp /FIXME/d old.js && rm old.js.tmp && git add -A', 500);
-  pays('sed -i.tmp /FIXME/d old.js && rm old.js.tmp && git commit -qam fix', 500);
-  pays('sed -i.tmp /FIXME/d old.js && rm old.js.tmp && git commit -qa --amend --no-edit', 500);
-  pays('git switch -q -c fix && rm new.js && git commit -qam fix', 350);
-  pays('git rm -q new.js && git commit -qm fix', 350);
-  pays('rm old.js new.js', 950);
-  pays('sed -i.tmp /uncommitted/d old.js && rm old.js.tmp', 500, (s) =>
-    fs.appendFileSync(path.join(s.repo, 'old.js'), '// FIXME uncommitted\nlet more;\n'));
-  pays('sed -i.tmp /uncommitted/d old.js && rm old.js.tmp && git commit -qam wip', 500, (s) =>
-    fs.appendFileSync(path.join(s.repo, 'old.js'), '// FIXME uncommitted\nlet more;\n'));
-  pays('rm staged.js', 350, (s) => {
-    s.write('staged.js', '// XXX staged\n');
-    s.sh('git add staged.js');
+describe('Integration: the total never counts a marker that is still in the code', { concurrency: 4 }, () => {
+  scenario('cut by one edit, pasted by the next, then really fixed', async (s) => {
+    await s.start();
+    assert.match(await s.edit('new.js', '// HACK shim', 'let x;'), /Session total: 350 XP/);
+    assert.match(await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;'), /off the total: HACK new\.js:1 \(-350 XP\)\. Session total: 0 XP/);
+    assert.match(await s.edit('old.js', '// HACK shim', 'let y;'), /Session total: 350 XP/);
   });
 
-  scenario('an uncommitted marker removed by the edit tool', async (s) => {
-    featureBranch(s);
-    fs.appendFileSync(path.join(s.repo, 'old.js'), '// FIXME uncommitted\n');
+  scenario('pasted by one edit, cut by the next', async (s) => {
     await s.start();
-    assertPaid(s, await s.edit('old.js', '// FIXME uncommitted\n', ''), 500);
+    assert.strictEqual(await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;'), '');
+    assert.strictEqual(await s.edit('new.js', '// HACK shim', 'let x;'), '');
+    assert.strictEqual(s.ledger().earnedXp, 0);
   });
 
-  scenario('a renamed marker removed and committed in one command', async (s) => {
-    featureBranch(s);
+  scenario('moved by edits, committed, then left behind on its branch', async (s) => {
     await s.start();
-    await s.bash('mv new.js renamed.js');
-    assertPaid(s, await s.bash('echo "let x;" > renamed.js && git add -A && git commit -qm fix'), 350);
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;');
+    await s.bash('git commit -qam move && git switch main');
+    assert.match(await s.end(), /XP earned: +0 /);
   });
 
-  scenario('fixed after switching back, in the same command', async (s) => {
-    featureBranch(s);
+  scenario('moved into a file the write tool creates', async (s) => {
     await s.start();
-    await s.bash('git switch main');
-    assertPaid(s, await s.bash('git switch feature && echo "let b;" > old.js'), 600);
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    s.write('fresh.js', '');
+    const said = await s.edit('fresh.js', '', '// HACK shim\n', { type: 'create', content: '// HACK shim\n', structuredPatch: [] });
+    assert.match(said, /Session total: 0 XP/);
   });
 
-  scenario('an identical marker that was always elsewhere does not block the payout', async (s) => {
-    s.write('a.js', '// eslint-disable-next-line\n');
-    s.write('b.js', '// eslint-disable-next-line\n');
-    commitAll(s.repo, 'twins');
+  scenario('a fix that git undid', async (s) => {
     await s.start();
-    assertPaid(s, await s.bash('rm a.js'), 200);
-    assert.deepStrictEqual(s.where(), ['LINT_SUPPRESS b.js:1']);
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    await s.bash('git checkout -- new.js');
+    assert.match(await s.edit('old.js', '// TODO tidy', ''), /\+100 XP.*off the total: HACK new\.js:1 \(-350 XP\)\. Session total: 100 XP/);
+    const ledger = fs.readFileSync(s.ledgerFile);
+    const card = await s.end();
+    assert.match(card, /cleared this session: 1/);
+    assert.match(card, /remaining on board: +2 /, 'FIXME, and the HACK that is back');
+    fs.writeFileSync(s.ledgerFile, ledger);
+    await s.start('resume');
+    assert.ok(s.where().includes('HACK new.js:1'), 'open again');
+    assert.match(await s.end(), /remaining on board: +2 /);
   });
+
+  scenario('the same marker in another repository changes nothing here', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    for (const other of ['nested', '../' + path.basename(s.repo) + '-other']) {
+      s.write(`${other}/a.js`, 'let a;\n');
+      s.sh(`git init -q "${other}"`);
+      assert.strictEqual(await s.edit(`${other}/a.js`, 'let a;', '// HACK shim'), '');
+    }
+    fs.rmSync(`${s.repo}-other`, { recursive: true });
+    assert.strictEqual(s.ledger().earnedXp, 350);
+  });
+
+  scenario('moved above the folder the session runs in', async (s) => {
+    s.write('sub/keep.js', '// BUG here\n');
+    commitAll(s.repo, 'sub');
+    await s.start();
+    await s.edit('sub/keep.js', '// BUG here', '');
+    assert.match(await s.edit('old.js', 'let a = 1;', '// BUG here'), /Session total: 0 XP/);
+  }, { sub: 'sub' });
 });
 
 // ── Integration: resume/compact must not reset session earnings ─────────────
@@ -1087,6 +1001,7 @@ describe('Integration: SessionStart on resume', () => {
         cwd: repo,
         tool_name: 'Edit',
         tool_input: { file_path: path.join(repo, 'a.js') },
+        tool_response: patchOf(['// FIXME fragile parser'], []),
       },
       home
     );
@@ -1147,7 +1062,7 @@ async function boards(files, { env = () => ({}), then } = {}) {
 const manyFiles = (n, text) =>
   Object.fromEntries(Array.from({ length: n }, (_, i) => [`f${String(i + 1).padStart(3, '0')}.js`, text(i + 1)]));
 
-describe('Integration: the board says what it does not know', () => {
+describe('Integration: the board says what it does not know', { concurrency: 4 }, () => {
   it('an age that could not be computed reads "age unknown", on both boards and in the payout', async () => {
     const { start, render, after } = await boards(
       { 'p06.js': '// TODO old\n' },
@@ -1155,7 +1070,11 @@ describe('Integration: the board says what it does not know', () => {
         env: (home) => gitThat(home, 'blame', 'exit 1'),
         then: (repo, post) => {
           fs.writeFileSync(path.join(repo, 'p06.js'), 'let x;\n');
-          return post({ tool_name: 'Bash', tool_input: { command: 'x' } });
+          return post({
+            tool_name: 'Edit',
+            tool_input: { file_path: path.join(repo, 'p06.js') },
+            tool_response: patchOf(['// TODO old'], ['let x;']),
+          });
         },
       }
     );
@@ -1202,12 +1121,33 @@ describe('Integration: the board says what it does not know', () => {
     assert.match(full.render, /Partial scan: stopped at 1,000 bounties/);
   });
 
-  it('git too slow to list the files is a partial scan, not a clean repo', async () => {
+  it('a file list git could not give is an error, not a clean repo', async () => {
     const { start, render } = await boards(
       { 'a.js': '// TODO x\n' },
-      { env: (home) => gitThat(home, 'ls-files', 'exec sleep 5') }
+      { env: (home) => gitThat(home, 'ls-files', 'exit 128') }
     );
-    for (const board of [start, render]) assert.match(board, /git could not list the files in time/);
+    for (const board of [start, render]) {
+      assert.match(board, /Scan failed: git could not list the files of this repo/);
+      assert.match(board, /Nothing was scanned/);
+      assert.doesNotMatch(board, /squeaky clean|No open bounties/);
+    }
+  });
+
+  it('a marker on a line too long to read is named as a gap', async () => {
+    const { start, render } = await boards({ 'a.js': `let x = "${'y'.repeat(500)}"; // FIXME far right\n` });
+    for (const board of [start, render]) {
+      assert.match(board, /Partial scan: markers on overlong lines in 1 file/);
+      assert.doesNotMatch(board, /squeaky clean/);
+    }
+    const plain = await boards({ 'a.js': `let x = "${'y'.repeat(500)}";\n` });
+    assert.strictEqual(plain.start, '', 'a long line without a marker is no gap');
+  });
+
+  it('the longest marker names keep their XP on the card', () => {
+    const row = (rule, xp) => renderBoard([{ rule, file: 'a/long/path/to/some/file.js', line: 12, xp, ageDays: NaN }], 'r').split('\n');
+    assert.ok(row('SKIPPED_TEST', 1400).some((l) => /WANTED: SKIPPED_TEST .* age unknown · 1,400 XP║$/.test(l)));
+    assert.ok(row('LINT_SUPPRESS', 200).some((l) => /WANTED: LINT_SUPPRESS .* age unknown · 200 XP║$/.test(l)));
+    for (const l of row('LINT_SUPPRESS', 200)) if (l.startsWith('║')) assert.strictEqual(l.length, 64);
   });
 
   it('a complete, clean scan stays silent at session start', async () => {
