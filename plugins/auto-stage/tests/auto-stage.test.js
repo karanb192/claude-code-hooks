@@ -305,38 +305,54 @@ describe('Regression: another process holds the index lock (#216)', () => {
 
   // The real git behind a wrapper that records each `git add`. With RELEASE set
   // it removes the test's lock after a failed one, as if the holder had finished,
-  // so no test depends on timing. With TRANSLATED set it stands in for a git that
-  // prints its messages in the caller's language.
+  // so no test depends on timing. DURING is a command to run just before that, as
+  // if it happened during the wait. LATER does the same once the hook has asked
+  // git where the lock is. With TRANSLATED set the wrapper stands in for
+  // a git that prints its messages in the caller's language.
   const bin = path.join(temp, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
 PATH=$REAL_PATH
-case " $* " in *" add "*) echo add >> "$CALLS";; *) exec git "$@";; esac
+case " $* " in *" add "*) echo "$*" | tr '\\n' ' ' >> "$CALLS"; echo >> "$CALLS";; 
+  *" --git-path "*) git "$@"; rc=$?
+    if [ -n "$LATER" ]; then (cd "$REPO" && eval "$LATER") >/dev/null 2>&1; rm -f "$LOCK"; fi
+    exit $rc;;
+  *) exec git "$@";;
+esac
 if [ -n "$TRANSLATED" ] && [ -e "$LOCK" ] && [ "$LC_ALL$LC_MESSAGES" != C ]; then
   echo "fatal: Konnte '$LOCK' nicht erstellen: Die Datei existiert bereits." >&2; rc=128
 else
   git "$@"; rc=$?
 fi
-if [ $rc != 0 ] && [ -n "$RELEASE" ]; then rm -f "$LOCK"; fi
+if [ $rc != 0 ] && [ -n "$RELEASE" ]; then (cd "$REPO" && eval "$DURING") >/dev/null 2>&1; rm -f "$LOCK"; fi
 exit $rc
 `, { mode: 0o755 });
 
   const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
 
-  function fixture(...files) {
+  // As if the caller had these set. A fixture that lets them through fails below.
+  const controls = { RELEASE: '', TRANSLATED: '', DURING: '', LATER: '' };
+  for (const key of Object.keys(controls)) process.env[key] = '1';
+  after(() => { for (const key of Object.keys(controls)) delete process.env[key]; });
+
+  const fixture = (...files) => fixtureIn('repo', ...files);
+  function fixtureIn(name, ...files) {
     const dir = fs.mkdtempSync(path.join(temp, 'case-'));
-    const repo = path.join(dir, 'repo'), home = path.join(dir, 'home'), calls = path.join(dir, 'calls');
+    const repo = path.join(dir, name), home = path.join(dir, 'home'), calls = path.join(dir, 'calls');
     fs.mkdirSync(repo);
     fs.mkdirSync(home);
     fs.writeFileSync(calls, '');
     git(repo, 'init', '-q');
     fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
-    for (const file of files) fs.writeFileSync(path.join(repo, file), 'value\n');
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      fs.writeFileSync(path.join(repo, file), 'value\n');
+    }
     const lock = path.join(repo, '.git', 'index.lock');
     return {
       repo, home, lock, files,
       env: {
-        ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
+        ...process.env, ...controls, REPO: repo, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
         PATH: bin + path.delimiter + process.env.PATH, REAL_PATH: process.env.PATH, CALLS: calls, LOCK: lock,
       },
       adds: () => fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length,
@@ -409,6 +425,96 @@ exit $rc
       const logs = run(host, f);
       assert.deepStrictEqual(f.staged(), []);
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+    });
+  }
+
+  // What may be staged is decided again on each try, not only before the wait.
+  for (const [name, host] of Object.entries(hosts)) {
+    it(`${name}: stages nothing when the file became a folder during the wait`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, f, { RELEASE: '1', DURING: 'rm a.txt; mkdir a.txt; echo x > a.txt/unrelated.txt' });
+      assert.ok(fs.existsSync(path.join(f.repo, 'a.txt/unrelated.txt')));
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts, l.error]), [['ERROR', 1, 'Refusing to stage a directory']]);
+    });
+
+    it(`${name}: stages nothing when the folder became another repository during the wait`, () => {
+      const f = fixture('sub/a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, f, { RELEASE: '1', DURING: 'git init -q sub' });
+      assert.strictEqual(git(path.join(f.repo, 'sub'), 'rev-parse', '--git-dir'), '.git\n');
+      assert.strictEqual(git(path.join(f.repo, 'sub'), 'ls-files'), '');
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+    });
+
+    it(`${name}: stages nothing when a link in the path was moved to another repository during the wait`, () => {
+      const f = fixture('a.txt'), other = fixture('a.txt');
+      const link = path.join(path.dirname(f.repo), 'link');
+      fs.symlinkSync(f.repo, link);
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, { ...f, repo: link }, { RELEASE: '1', DURING: `rm ../link; ln -s '${other.repo}' ../link` });
+      assert.strictEqual(fs.realpathSync(link), other.repo);
+      assert.deepStrictEqual([f.staged(), other.staged()], [[], []]);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+    });
+
+    it(`${name}: recognises the lock when the repository folder has line breaks in its name`, () => {
+      const f = fixtureIn('line\nbreak\rhere', 'a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, f, { RELEASE: '1' });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['STAGED', 2]]);
+    });
+
+    it(`${name}: recognises the lock when the session works through a link`, () => {
+      const f = fixture('a.txt');
+      const link = path.join(path.dirname(f.repo), 'link');
+      fs.symlinkSync(f.repo, link);
+      fs.writeFileSync(f.lock, '');
+      run(host, { ...f, repo: link }, { RELEASE: '1', PWD: link });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+    });
+  }
+
+  it('Claude Code: checks the repository again right before the next try', () => {
+    const f = fixture('sub/a.txt');
+    fs.writeFileSync(f.lock, '');
+    const logs = run(hosts['Claude Code'], f, { LATER: 'git init -q sub' });
+    assert.strictEqual(git(path.join(f.repo, 'sub'), 'ls-files'), '');
+    assert.match(logs[0].error, /another repository/);
+    assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+  });
+
+  it('Codex CLI: stages nothing when the file gained a filter during the wait', () => {
+    const f = fixture('a.txt');
+    fs.writeFileSync(f.lock, '');
+    const logs = run(hosts['Codex CLI'], f, { RELEASE: '1', DURING: 'echo "a.txt filter=probe" > .gitattributes' });
+    assert.deepStrictEqual(f.staged(), []);
+    assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts, l.error]), [['ERROR', 1, 'Filtered files require manual staging']]);
+  });
+
+  it('Codex CLI: also switches off a filter driver configured during the wait', () => {
+    const f = fixture('a.txt');
+    fs.writeFileSync(f.lock, '');
+    run(hosts['Codex CLI'], f, { RELEASE: '1', DURING: 'git config filter.late.clean cat' });
+    assert.deepStrictEqual(f.staged(), ['a.txt']);
+    assert.match(fs.readFileSync(f.env.CALLS, 'utf8').trim().split('\n').at(-1), /-c filter\.late\.clean= /);
+  });
+
+  for (const [whose, lockPath] of [['another repository', () => '/elsewhere/.git/index.lock'], ['this repository', (f) => f.lock]]) {
+    it(`Claude Code: runs a failing clean filter once when it reports the lock of ${whose}`, () => {
+      const f = fixture('a.txt');
+      const text = path.join(f.home, 'text');
+      fs.writeFileSync(text, `fatal: Unable to create '${lockPath(f)}': File exists.\n\nAnother git process seems to be running\n`);
+      fs.writeFileSync(path.join(f.repo, '.gitattributes'), 'a.txt filter=probe\n');
+      git(f.repo, 'config', 'filter.probe.required', 'true');
+      git(f.repo, 'config', 'filter.probe.clean', `cat '${text}' >&2; exit 1`);
+      const logs = run(hosts['Claude Code'], f);
+      assert.match(logs[0].error, /clean filter 'probe' failed/);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.strictEqual(f.adds(), 1);
     });
   }
 

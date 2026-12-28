@@ -28,7 +28,8 @@
  * any later `git commit` in the same turn sees the index.
  *
  * Git lets one process write the index at a time. While another one holds
- * index.lock, staging is retried for up to 2 seconds. The lock is never removed.
+ * index.lock, staging is retried for up to 2 seconds. The lock is never removed,
+ * and a path that changed during the wait is not staged.
  */
 
 const fs = require('fs');
@@ -57,7 +58,7 @@ function isInGitRepo(filePath) {
 
 const LOCK_WAIT_MS = 2000;
 
-// The same locale with git's messages in English, so that isLockHeld can read
+// The same locale with git's messages in English, so that lockInError can read
 // them. LC_ALL would override LC_MESSAGES, so its value moves to LANG. A clean
 // filter that git starts keeps its character encoding.
 function gitEnv(env = process.env) {
@@ -71,27 +72,77 @@ function gitEnv(env = process.env) {
   return out;
 }
 
-// Only "File exists" means that another process holds the lock. A missing
-// folder or a denied permission names index.lock too, and waiting cannot help.
-function isLockHeld(error) {
-  return /^fatal: Unable to create '.*\.lock': File exists/m.test(String(error.stderr || ''));
+function git(dir, args) {
+  return execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe', env: gitEnv() });
 }
 
-// Calls run() until it returns, fails for another reason, or waitMs is used up.
+// The closest folder that exists. Deleting the last file can also remove its folder.
+function existingDir(file) {
+  let dir = path.dirname(file);
+  while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+  return dir;
+}
+
+function refuseDirectory(file) {
+  if (fs.existsSync(file) && fs.lstatSync(file).isDirectory()) throw new Error('Refusing to stage a directory');
+}
+
+// The index lock of the repository that holds the file.
+function indexLock(file, runGit) {
+  const dir = fs.realpathSync.native(existingDir(file));
+  const index = path.resolve(dir, runGit(dir, ['rev-parse', '--git-path', 'index']).replace(/\r?\n$/, ''));
+  return path.join(fs.realpathSync.native(path.dirname(index)), path.basename(index)) + '.lock';
+}
+
+// The lock that git names when "File exists" is what ended it, else undefined.
+// A missing folder or a denied permission names the lock too, and waiting cannot
+// help. After a clean filter's own output, git ends with another fatal line.
+// Plain searches: the text can be long, and the path can hold line breaks.
+function lockInError(error) {
+  if (error.status !== 128) return undefined;
+  const text = '\n' + String(error.stderr || '');
+  const start = "\nfatal: Unable to create '", end = "': File exists.\n";
+  const from = text.indexOf(start), to = text.lastIndexOf(end);
+  if (from < 0 || to < from + start.length || text.includes('\nfatal: ', to)) return undefined;
+  return text.slice(from + start.length, to);
+}
+
+function sameLock(named, lock) {
+  // Git prints control characters other than tab and line feed as "?".
+  if (named === lock.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '?')) return true;
+  try {
+    return path.join(fs.realpathSync.native(path.dirname(named)), path.basename(named)) === lock;
+  } catch {
+    return false;
+  }
+}
+
+// Calls add() until it returns, fails for another reason than the index lock of
+// the file's own repository, or waitMs is used up. The wait must not widen what
+// is staged: before each new try the path has to lead to the same repository,
+// and recheck() throws when the file may no longer be staged.
 // Synchronous, because the hook must not end before the file is staged.
 // codex.js uses it too. It lives here so that this file still works when copied alone.
-function retryWhileLocked(run, waitMs = LOCK_WAIT_MS) {
-  let attempts = 0, firstFailure;
+function retryWhileLocked({ file, git: runGit, recheck, add, waitMs = LOCK_WAIT_MS }) {
+  let attempts = 0, firstFailure, lock;
   const waitedMs = () => (firstFailure === undefined ? 0 : performance.now() - firstFailure);
   for (;;) {
-    attempts++;
     try {
-      run();
+      if (attempts) {
+        if (indexLock(file, runGit) !== lock) throw new Error('The path leads to another repository since the index was locked');
+        recheck();
+      }
+      attempts++;
+      add();
       return { success: true, attempts, waitedMs: waitedMs() };
     } catch (error) {
       firstFailure ??= performance.now();
       const left = waitMs - waitedMs();
-      if (!isLockHeld(error) || left <= 0) {
+      const named = left > 0 ? lockInError(error) : undefined;
+      if (named !== undefined && !lock) {
+        try { lock = indexLock(file, runGit); } catch {}
+      }
+      if (named === undefined || !lock || !sameLock(named, lock)) {
         return { success: false, error: error.message, attempts, waitedMs: waitedMs() };
       }
       // Random, so that hooks which met the lock together do not meet it again.
@@ -102,13 +153,16 @@ function retryWhileLocked(run, waitMs = LOCK_WAIT_MS) {
 }
 
 function stageFile(filePath, waitMs) {
-  const dir = path.dirname(filePath);
-  return retryWhileLocked(() => {
+  return retryWhileLocked({
+    file: filePath,
+    git,
+    waitMs,
+    recheck: () => refuseDirectory(filePath),
     // No shell: the path is passed as an argv element, so quotes, $(), and
     // backticks in a filename cannot break out. `--` stops a leading dash
     // from being read as a git option.
-    execFileSync('git', ['--literal-pathspecs', 'add', '--', filePath], { cwd: dir, stdio: 'pipe', env: gitEnv() });
-  }, waitMs);
+    add: () => git(path.dirname(filePath), ['--literal-pathspecs', 'add', '--', filePath]),
+  });
 }
 
 async function main() {
@@ -154,5 +208,5 @@ async function main() {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { LOCK_WAIT_MS, gitEnv, isInGitRepo, retryWhileLocked, stageFile, log };
+  module.exports = { LOCK_WAIT_MS, existingDir, gitEnv, isInGitRepo, lockInError, refuseDirectory, retryWhileLocked, stageFile, log };
 }
