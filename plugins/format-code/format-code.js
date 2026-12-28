@@ -36,7 +36,7 @@ const UV_RUN = ['uv', 'run', '--no-project', '--no-config', '--offline', '--no-p
 const FORMATTERS = {
   // Format only: lint fixes delete code, such as an import whose first use comes
   // in the next edit.
-  '.py': (fp) => [[...UV_RUN, 'ruff', 'format', '--no-cache', '--quiet', fp]],
+  '.py': (fp) => [[...UV_RUN, 'ruff', 'format', '--no-cache', fp]],
 };
 
 function prettierIgnoreArgs(file) {
@@ -69,6 +69,15 @@ function getFormatter(filePath) {
   return FORMATTERS[ext] || null;
 }
 
+function failure(command, result) {
+  if (result.error) {
+    return `Could not start ${command}: ${result.error.code === 'ENOENT' ? 'not found on PATH' : result.error.message}`;
+  }
+  if (result.status === 0) return null;
+  return result.stderr.toString().trim()
+    || (result.signal ? `${command} was stopped by ${result.signal}` : `${command} exited with code ${result.status}`);
+}
+
 function formatFile(filePath, cwd, sessionId) {
   const absPath = path.isAbsolute(filePath) ? filePath : path.join(cwd, filePath);
 
@@ -93,8 +102,8 @@ function formatFile(filePath, cwd, sessionId) {
   for (const args of getCommands(absPath)) {
     try {
       const result = spawnSync(args[0], args.slice(1), { cwd: dir, env, stdio: 'pipe' });
-      if (result.status !== 0) {
-        const msg = result.stderr?.toString().trim() || `Process exited with code ${result.status}`;
+      const msg = failure(args[0], result);
+      if (msg) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };
       }

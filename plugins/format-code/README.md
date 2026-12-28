@@ -19,17 +19,27 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 |-------|------|--------------|
 | PostToolUse (`Write\|Edit`) | sync | Formats the touched file in place with ruff (Python) or prettier (JS/TS/JSON/MD/YAML/HTML), then returns `{}` so the session continues either way. |
 
-If a formatter is missing, the hook logs the error and moves on without blocking.
+If a formatter is missing, the hook logs which one, leaves the file as it is and moves on without blocking.
 
-Python formatting needs `uv` (which runs `ruff`). The hook runs this command from the edited file's directory:
+### Python
+
+Install these yourself; the hook never downloads them:
+
+- `uv` 0.3.2 or newer, on your PATH.
+- `ruff`, in the project's `.venv` or on your PATH. The project's own copy is used first. `uv` does not bring `ruff` with it: `uv tool install ruff` installs it.
+- A Python that `uv` can find. `uv run` needs one even though `ruff` does not.
+
+The hook runs this command from the edited file's directory:
 
 ```
-uv run --no-project --no-config --offline --no-python-downloads --no-cache ruff format --no-cache --quiet <file>
+uv run --no-project --no-config --offline --no-python-downloads --no-cache ruff format --no-cache <file>
 ```
 
 It only formats. It runs no lint fixes, so it never deletes an import that the next edit is about to use, and it does not sort imports. Up to version 1.1.2 it also ran `ruff check --fix`. If you relied on that, run `ruff check --fix` yourself or in a pre-commit hook, once the code is complete.
 
 Your ruff settings apply, such as quote style and line length.
+
+### Everything else
 
 The other file types need `npx` (Node). `npx --yes` fetches prettier on first use if it is not already installed.
 

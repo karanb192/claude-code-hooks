@@ -154,10 +154,7 @@ describe('Unit: formatFile()', () => {
     const result = formatFile(fp, '/tmp', 'test-session');
     assert.strictEqual(result.success, false);
     assert.strictEqual(result.formatter, 'ruff');
-    // Ruff runs with --quiet and gives no reason, so show it was the syntax: a
-    // ruff that never ran would fail on the corrected file too.
-    fs.writeFileSync(fp, 'def fixed():\n    pass\n');
-    assert.strictEqual(formatFile(fp, '/tmp', 'test-session').success, true);
+    assert.match(result.error, /Failed to parse/);
   });
 
   it('formats .py files with ruff and fixes spacing', RUFF, () => {
@@ -370,6 +367,11 @@ function venv(dir, home) {
   assert.strictEqual(r.status, 0, r.stderr);
 }
 
+function onPath(command) {
+  const dir = process.env.PATH.split(path.delimiter).find((d) => fs.existsSync(path.join(d, command)));
+  return fs.realpathSync(path.join(dir, command));
+}
+
 describe('Integration: Python formatting', () => {
   it('keeps an import added one edit before the code that uses it', RUFF, async () => {
     const p = pyProject({ 'a.py': 'print(1)\n' });
@@ -441,6 +443,38 @@ describe('Integration: Python formatting', () => {
     await p.format('src/a.py', { VIRTUAL_ENV: active });
     assert.strictEqual(p.read('ran'), 'project\n');
   });
+
+  it('leaves invalid Python alone and logs why', RUFF, async () => {
+    const p = pyProject({ 'a.py': 'import json\ndef broken(\n' });
+    const entry = await p.format('a.py');
+    assert.strictEqual(p.read('a.py'), 'import json\ndef broken(\n');
+    assert.strictEqual(entry.level, 'ERROR');
+    assert.match(entry.error, /Failed to parse/);
+  });
+});
+
+describe('Integration: missing programs are named in the log', () => {
+  it('ruff, when only uv is installed', RUFF, async () => {
+    const p = pyProject({ 'a.py': 'x=1\n' });
+    // An empty virtualenv gives uv a Python whose folder cannot also hold a ruff.
+    venv(path.join(p.root, '.venv'), p.home);
+    const bin = tmpDir();
+    fs.symlinkSync(onPath('uv'), path.join(bin, 'uv'));
+    const entry = await p.format('a.py', { PATH: bin });
+    assert.strictEqual(p.read('a.py'), 'x=1\n');
+    assert.strictEqual(entry.level, 'ERROR');
+    assert.match(entry.error, /ruff/);
+  });
+
+  for (const [program, name, content] of [['uv', 'a.py', 'x=1\n'], ['npx', 'a.json', '{"a":1}']]) {
+    it(`${program}, when it is not installed`, async () => {
+      const p = pyProject({ [name]: content });
+      const entry = await p.format(name, { PATH: tmpDir() });
+      assert.strictEqual(p.read(name), content);
+      assert.strictEqual(entry.level, 'ERROR');
+      assert.strictEqual(entry.error, `Could not start ${program}: not found on PATH`);
+    });
+  }
 });
 
 // ----------------------------------------------------------------------------
