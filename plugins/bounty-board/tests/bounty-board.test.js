@@ -30,7 +30,9 @@ const {
   renderBoard,
   renderSideQuests,
   renderPayout,
-  reconcileFile,
+  applyEdit,
+  backAgain,
+  lineKey,
   scanRepo,
 } = mod;
 
@@ -255,101 +257,94 @@ describe('Unit: ageLabel()', () => {
   it('labels years', () => assert.strictEqual(ageLabel(730), '2.0y old'));
 });
 
-// ── Unit: reconcileFile (the verify-then-reward core) ────────────────────────
+// ── Unit: applyEdit (the verify-then-reward core) ────────────────────────────
 
-describe('Unit: reconcileFile()', () => {
-  const open = [
-    { id: '1', file: 'a.js', line: 2, rule: 'TODO', text: '// TODO x', xp: 100 },
-    { id: '2', file: 'a.js', line: 5, rule: 'FIXME', text: '// FIXME y', xp: 500 },
-    { id: '3', file: 'b.js', line: 1, rule: 'HACK', text: '// HACK z', xp: 350 },
-  ];
+describe('Unit: applyEdit()', () => {
+  const marker = (l, i) => ({ key: lineKey(l), text: l, line: i + 1, rule: classifyLine(l, Infinity)?.id });
+  const board = (texts, file = 'a.js') =>
+    texts.map(([text, xp], i) => ({ ...marker(text, i), path: `/r/${file}`, file, xp }));
+  /** Rewrite a file of nothing but the given lines, and apply the patch for it. */
+  const rewrite = (ledger, before, after, file = 'a.js', others = {}) => {
+    const kept = before.filter((l) => after.includes(l));
+    const only = (list) => list.map(marker).filter((m) => m.rule && !kept.includes(m.text));
+    const lines = new Map();
+    after.forEach((l, i) => lines.set(lineKey(l), [...(lines.get(lineKey(l)) || []), i + 1]));
+    const countOf = (p, key) => (p === `/r/${file}` ? (lines.get(key) || []).length : (others[p] || []).filter((l) => l === key).length);
+    applyEdit(ledger, { path: `/r/${file}`, file, removed: only(before), added: only(after), lines }, countOf);
+    return ledger;
+  };
+  const xp = (list) => list.map((b) => b.xp);
 
-  it('pays out a bounty whose text disappeared from the file', () => {
-    const { cleared, survived } = reconcileFile(open, 'a.js', 'const x = 1;\n// FIXME y\n');
-    assert.strictEqual(cleared.length, 1);
-    assert.strictEqual(cleared[0].id, '1');
-    // The untouched FIXME in a.js and the b.js bounty both survive.
-    assert.strictEqual(survived.length, 2);
+  it('clears a bounty whose line is removed, and no other', () => {
+    const l = { open: [...board([['// TODO x', 100], ['// FIXME y', 500]]), ...board([['// HACK z', 350]], 'b.js')], cleared: [] };
+    rewrite(l, ['// TODO x', '// FIXME y'], ['fixed();', '// FIXME y']);
+    assert.deepStrictEqual(xp(l.cleared), [100]);
+    assert.deepStrictEqual(xp(l.open), [500, 350]);
   });
 
-  it('does NOT pay out when the marker text still exists', () => {
-    const { cleared } = reconcileFile(open, 'a.js', '// TODO x\n// FIXME y\n');
-    assert.strictEqual(cleared.length, 0);
+  it('a reworded marker keeps its bounty and XP, and pays when it is removed later', () => {
+    const l = { open: board([['// TODO x', 400]]), cleared: [] };
+    rewrite(l, ['// TODO x'], ['// TODO: x, reworded']);
+    assert.deepStrictEqual(xp(l.cleared), []);
+    assert.strictEqual(l.open[0].text, '// TODO: x, reworded');
+    rewrite(l, ['// TODO: x, reworded'], ['clean();']);
+    assert.deepStrictEqual(xp(l.cleared), [400]);
   });
 
-  it('leaves bounties in other files untouched', () => {
-    const { survived } = reconcileFile(open, 'a.js', '');
-    // Clearing everything in a.js still keeps b.js's bounty.
-    assert.ok(survived.some((b) => b.file === 'b.js'));
+  it('fixing one marker while rewording another pays only one', () => {
+    const l = { open: board([['// TODO x', 400], ['// TODO y', 100]]), cleared: [] };
+    rewrite(l, ['// TODO x', '// TODO y'], ['// TODO y but reworded']);
+    assert.strictEqual(l.cleared.length, 1);
+    assert.strictEqual(l.open[0].text, '// TODO y but reworded');
   });
 
-  it('clears all matching bounties when the file is emptied', () => {
-    const { cleared, survived } = reconcileFile(open, 'a.js', '');
-    assert.strictEqual(cleared.length, 2);
-    assert.strictEqual(survived.length, 1);
+  it('an untouched marker is never swapped for a removed sibling', () => {
+    const l = { open: board([['// TODO x', 400], ['// TODO y', 100]]), cleared: [] };
+    rewrite(l, ['// TODO x', '// TODO y'], ['// TODO y']);
+    assert.deepStrictEqual(xp(l.cleared), [400]);
+    assert.strictEqual(l.open[0].line, 1, 'and its line number follows the file');
   });
 
-  it('treats null content as fully cleared for that file', () => {
-    const { cleared } = reconcileFile(open, 'b.js', null);
-    assert.strictEqual(cleared.length, 1);
-    assert.strictEqual(cleared[0].file, 'b.js');
-  });
-});
-
-// ── Unit: reconcileFile anti-gaming (reword / net-reduction) ─────────────────
-
-describe('Unit: reconcileFile() anti-gaming', () => {
-  const mk = () => [
-    { id: '1', file: 'a.js', line: 2, rule: 'TODO', text: '// TODO x', xp: 400 },
-    { id: '2', file: 'a.js', line: 5, rule: 'TODO', text: '// TODO y', xp: 100 },
-  ];
-
-  it('rewording a marker transfers the bounty instead of paying out', () => {
-    const { cleared, survived } = reconcileFile(mk().slice(0, 1), 'a.js', '// TODO x, reworded slightly\n');
-    assert.strictEqual(cleared.length, 0, 'reword must not pay');
-    assert.strictEqual(survived.length, 1);
-    assert.strictEqual(survived[0].text, '// TODO x, reworded slightly');
-    assert.strictEqual(survived[0].xp, 400, 'aged XP rides along on transfer');
+  it('a marker that is not on the board cannot make a reworded one look cleared', () => {
+    const l = { open: board([['// TODO x', 400]]), cleared: [] };
+    rewrite(l, ['// TODO x', '// TODO unlisted'], ['// TODO reworded']);
+    assert.deepStrictEqual(xp(l.cleared), []);
   });
 
-  it('case-tweaking the keyword does not pay either (marker count unchanged)', () => {
-    // "// todo x" no longer matches the TODO rule at all → 0 same-rule findings
-    // → this IS a net reduction. But "// TODO: x" (still a marker) is not.
-    const { cleared } = reconcileFile(mk().slice(0, 1), 'a.js', '// TODO: x\n');
-    assert.strictEqual(cleared.length, 0);
+  it('of two identical lines in one file, the removed one is paid', () => {
+    const twins = board([['// TODO x', 400], ['// TODO x', 100]]);
+    for (const [line, paid] of [[1, 400], [2, 100]]) {
+      const l = { open: twins.map((b) => ({ ...b })), cleared: [] };
+      const lines = new Map([['// TODO x', [1]]]);
+      applyEdit(l, { path: '/r/a.js', file: 'a.js', removed: [{ ...marker('// TODO x', 0), line }], added: [], lines }, () => 1);
+      assert.deepStrictEqual(xp(l.cleared), [paid]);
+    }
   });
 
-  it('pays exactly the net reduction when one of two markers is fixed', () => {
-    const { cleared, survived } = reconcileFile(mk(), 'a.js', 'fixed();\n// TODO y\n');
-    assert.strictEqual(cleared.length, 1);
-    assert.strictEqual(cleared[0].id, '1');
-    assert.strictEqual(survived.length, 1);
-    assert.strictEqual(survived[0].id, '2');
+  it('a bounty the shell took away does not stand in for one pasted there later', () => {
+    const [lost] = board([['// TODO x', 100]], 'b.js');
+    const l = { open: [lost, ...board([['// TODO x', 400]])], cleared: [] };
+    rewrite(l, ['// TODO x'], []);
+    rewrite(l, [], ['// TODO x'], 'b.js');
+    rewrite(l, ['// TODO x'], [], 'b.js');
+    assert.deepStrictEqual(xp(l.cleared), [400]);
   });
 
-  it('fixing one marker while rewording the other pays only one', () => {
-    const { cleared, survived } = reconcileFile(mk(), 'a.js', '// TODO y but reworded\n');
-    assert.strictEqual(cleared.length, 1);
-    assert.strictEqual(survived.length, 1);
-    assert.strictEqual(survived[0].text, '// TODO y but reworded');
+  it('of identical lines paid in one file, the one paid last is back first', () => {
+    const paid = board([['// TODO x', 400], ['// TODO x', 100]]).map((b) => ({ ...b, left: 0 }));
+    for (const [count, back] of [[0, []], [1, [100]], [2, [400, 100]]]) {
+      assert.deepStrictEqual(xp([...backAgain(paid, () => count)]), back);
+    }
   });
 
-  it('an exact survivor is never stolen by a reworded sibling', () => {
-    // Bounty '1' text vanished, bounty '2' text still present. The single
-    // remaining finding exactly matches '2': so '1' pays, '2' survives as-is.
-    const { cleared, survived } = reconcileFile(mk(), 'a.js', '// TODO y\n');
-    assert.strictEqual(cleared.length, 1);
-    assert.strictEqual(cleared[0].id, '1');
-    assert.strictEqual(survived[0].id, '2');
-    assert.strictEqual(survived[0].text, '// TODO y');
-  });
-
-  it('a transferred bounty pays out when the reworded marker is later removed', () => {
-    const first = reconcileFile(mk().slice(0, 1), 'a.js', '// TODO reworded\n');
-    assert.strictEqual(first.cleared.length, 0);
-    const second = reconcileFile(first.survived, 'a.js', 'all clean now\n');
-    assert.strictEqual(second.cleared.length, 1);
-    assert.strictEqual(second.cleared[0].xp, 400);
+  it('4,000 markers in one edit do not take quadratic time', () => {
+    const many = Array.from({ length: 4000 }, (_, i) => `// TODO item ${i}`);
+    const l = { open: board(many.map((t) => [t, 100])), cleared: [] };
+    const started = Date.now();
+    rewrite(l, many, []);
+    rewrite(l, [], many, 'b.js');
+    assert.strictEqual(l.open.length, 4000);
+    assert.ok(Date.now() - started < 1000, `took ${Date.now() - started}ms`);
   });
 });
 
@@ -733,14 +728,14 @@ describe('Integration: payout gaming', () => {
 function openSession({ sub = '' } = {}) {
   const home = mkTmp('cch-bounty-pay-home-');
   const repo = fs.realpathSync(mkTmp('cch-bounty-pay-'));
-  const cwd = path.join(repo, sub);
   const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
   const event = async (name, extra) =>
-    (await runHook({ hook_event_name: name, session_id: 's', cwd, ...extra }, home)).output;
+    (await runHook({ hook_event_name: name, session_id: 's', cwd: path.join(repo, s.sub), ...extra }, home)).output;
   const text = (output) => output.hookSpecificOutput?.additionalContext || '';
   const ledgerFile = path.join(home, '.claude', 'bounty-board', 's.json');
   const s = {
     repo,
+    sub, // where the session runs; a test may change it before a resume
     ledgerFile,
     sh: (cmd) => execFileSync('sh', ['-c', cmd], { cwd: repo, env, stdio: 'ignore' }),
     write: (file, content) => {
@@ -755,7 +750,7 @@ function openSession({ sub = '' } = {}) {
       return text(await event('PostToolUse', { tool_name: 'Bash', tool_input: { command: cmd } }));
     },
     /** Replace `from` with `to` as the Edit tool does; `response` overrides what the tool reports. */
-    edit: async (file, from, to, response) => {
+    edit: async (file, from, to, response, input = {}) => {
       const abs = path.resolve(repo, file);
       const old = fs.readFileSync(abs, 'utf-8');
       assert.ok(old.includes(from));
@@ -763,7 +758,7 @@ function openSession({ sub = '' } = {}) {
       const lines = (t) => (t ? t.split('\n') : []);
       const patch = patchOf(lines(from), lines(to), old.slice(0, old.indexOf(from)).split('\n').length);
       return text(
-        await event('PostToolUse', { tool_name: 'Edit', tool_input: { file_path: abs }, tool_response: response || patch })
+        await event('PostToolUse', { tool_name: 'Edit', tool_input: { file_path: abs }, tool_response: response || patch, ...input })
       );
     },
     ledger: () => JSON.parse(fs.readFileSync(ledgerFile, 'utf-8')),
@@ -888,9 +883,10 @@ describe('Integration: only a patch that removes the marker pays', { concurrency
     assert.match(await s.edit('twins.js', '// @ts-ignore\nlet b;', 'let b;'), /Session total: 400 XP/);
   });
 
-  scenario('a marker whose file was renamed since the scan', async (s) => {
+  scenario('a marker in a renamed file, once a scan has seen the new name', async (s) => {
     await s.start();
-    await s.bash('mkdir lib && mv new.js lib/renamed.js');
+    await s.bash('mkdir lib && git mv new.js lib/renamed.js');
+    await s.start('compact');
     assert.match(await s.edit('lib/renamed.js', '// HACK shim', 'let x;'), /HACK lib\/renamed\.js:1 \(\+350 XP\)/);
   });
 
@@ -906,7 +902,7 @@ describe('Integration: the total never counts a marker that is still in the code
   scenario('cut by one edit, pasted by the next, then really fixed', async (s) => {
     await s.start();
     assert.match(await s.edit('new.js', '// HACK shim', 'let x;'), /Session total: 350 XP/);
-    assert.match(await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;'), /off the total: HACK new\.js:1 \(-350 XP\)\. Session total: 0 XP/);
+    assert.match(await s.edit('old.js', 'let a = 1;', '// HACK shim\nlet a = 1;'), /off the total: HACK old\.js:3 \(-350 XP\)\. Session total: 0 XP/);
     assert.match(await s.edit('old.js', '// HACK shim', 'let y;'), /Session total: 350 XP/);
   });
 
@@ -944,7 +940,7 @@ describe('Integration: the total never counts a marker that is still in the code
     assert.match(card, /remaining on board: +2 /, 'FIXME, and the HACK that is back');
     fs.writeFileSync(s.ledgerFile, ledger);
     await s.start('resume');
-    assert.ok(s.where().includes('HACK new.js:1'), 'open again');
+    assert.match(await s.start('resume'), /HACK +new\.js:1/, 'open again');
     assert.match(await s.end(), /remaining on board: +2 /);
   });
 
@@ -967,6 +963,283 @@ describe('Integration: the total never counts a marker that is still in the code
     await s.edit('sub/keep.js', '// BUG here', '');
     assert.match(await s.edit('old.js', 'let a = 1;', '// BUG here'), /Session total: 0 XP/);
   }, { sub: 'sub' });
+});
+
+describe('Integration: each bounty is its own record', { concurrency: 4 }, () => {
+  /** The same marker text in two files, priced 400 XP (from 2020) and 100 XP (from now). */
+  const twoAges = (s) => {
+    s.write('aged.js', '// TODO same\nlet a;\n');
+    s.sh('git add -A && GIT_AUTHOR_DATE=2020-01-01T00:00:00Z git commit -qm aged');
+    s.write('recent.js', '// TODO same\nlet r;\n');
+    commitAll(s.repo, 'recent');
+  };
+
+  scenario('a restored 400 XP marker is not paid by clearing an identical 100 XP one', async (s) => {
+    twoAges(s);
+    await s.start();
+    assert.match(await s.edit('aged.js', '// TODO same', ''), /Session total: 400 XP/);
+    await s.bash('git checkout -- aged.js');
+    assert.match(
+      await s.edit('recent.js', '// TODO same', ''),
+      /cleared! TODO recent\.js:1 \(\+100 XP\)\. .*off the total: TODO aged\.js:1 \(-400 XP\)\. Session total: 100 XP/
+    );
+    assert.match(await s.edit('aged.js', '// TODO same', ''), /Session total: 500 XP/);
+  });
+
+  scenario('cut, pasted into another file, then reworded there', async (s) => {
+    await s.start();
+    await s.edit('old.js', '// TODO tidy', '');
+    await s.edit('new.js', '// HACK shim', '// HACK shim\n// TODO tidy');
+    assert.strictEqual(await s.edit('new.js', '// TODO tidy', '// TODO tidy this up'), '');
+    assert.strictEqual(s.ledger().earnedXp, 0);
+    assert.match(await s.edit('new.js', '// TODO tidy this up', ''), /TODO new\.js:2 \(\+100 XP\)\. Session total: 100 XP/);
+  });
+
+  scenario('a moved marker is one bounty after a compaction, at its old price', async (s) => {
+    twoAges(s);
+    await s.start();
+    await s.edit('aged.js', '// TODO same', '');
+    await s.edit('old.js', 'let a = 1;', '// TODO same');
+    const board = await s.start('compact');
+    assert.match(board, /TODO +old\.js:3 .* 400 XP║/);
+    assert.match(board, /5 open bounties/);
+    assert.match(await s.edit('old.js', '// TODO same', ''), /\(\+400 XP\)/);
+    assert.match(await s.end(), /remaining on board: +4 /);
+  });
+
+  scenario('moved into a new, untracked file, which no scan lists', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    s.write('fresh.js', 'let f;\n');
+    await s.edit('fresh.js', 'let f;', '// HACK shim');
+    assert.match(await s.start('compact'), /HACK +fresh\.js:1/);
+    assert.match(await s.edit('fresh.js', '// HACK shim', ''), /Session total: 350 XP/);
+  });
+
+  scenario('reworded onto a line longer than the scan reads', async (s) => {
+    await s.start();
+    const long = `// TODO tidy ${'and more '.repeat(50)}`;
+    assert.strictEqual(await s.edit('old.js', '// TODO tidy', long), '');
+    assert.strictEqual(s.ledger().earnedXp, 0);
+    await s.start('compact');
+    assert.match(await s.edit('old.js', long, ''), /\+100 XP/);
+  });
+
+  scenario('a marker after a long unchanged prefix', async (s) => {
+    const code = `let list = "${'x'.repeat(200)}";`;
+    s.write('prefix.js', `${code} // TODO split\n${code} // TODO sort\n`);
+    commitAll(s.repo, 'prefix');
+    await s.start();
+    assert.match(await s.edit('prefix.js', `${code} // TODO sort`, code), /TODO prefix\.js:2 \(\+100 XP\)\. Session total: 100 XP/);
+    await s.bash('git checkout -- prefix.js');
+    assert.match(await s.end(), /XP earned: +0 /);
+  });
+
+  scenario('a link into another repository changes nothing here; a link inside this one is the file', async (s) => {
+    const other = `${s.repo}-linked`;
+    s.write(`${other}/a.js`, 'let a;\n// FIXME fragile\n');
+    try {
+      s.sh(`git init -q "${other}" && ln -s "${other}/a.js" out.js && ln -s old.js in.js`);
+      await s.start();
+      await s.edit('new.js', '// HACK shim', '');
+      assert.strictEqual(await s.edit('out.js', 'let a;', '// HACK shim'), '');
+      assert.strictEqual(s.ledger().earnedXp, 350);
+      s.write(`${other}/old.js`, '// FIXME fragile\n');
+      assert.strictEqual(
+        await s.edit(`${other}/old.js`, '// FIXME fragile', '', undefined, { cwd: other, tool_input: { file_path: 'old.js' } }),
+        '',
+        'a relative path belongs to the folder the call ran in'
+      );
+      assert.strictEqual(s.ledger().earnedXp, 350);
+      assert.match(await s.edit('in.js', '// FIXME fragile', ''), /FIXME old\.js:1 \(\+500 XP\)\. Session total: 850 XP/);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  scenario('tracked links are not counted twice, nor followed out of the repository', async (s) => {
+    s.write(`${s.repo}-out/a.js`, '// BUG theirs\n');
+    try {
+      s.sh(`git init -q "${s.repo}-out" && ln -s new.js twin.js && ln -s "${s.repo}-out/a.js" theirs.js && git add -A && git commit -qm links`);
+      assert.match(await s.start(), /3 open bounties/);
+    } finally {
+      fs.rmSync(`${s.repo}-out`, { recursive: true, force: true });
+    }
+  });
+
+  scenario('a restored marker, after resuming from a subfolder', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', '');
+    await s.bash('git checkout -- new.js');
+    s.sub = 'sub';
+    assert.match(await s.start('resume'), /HACK +\.\.\/new\.js:1/);
+    assert.strictEqual(s.ledger().earnedXp, 0);
+    assert.match(await s.edit('new.js', '// HACK shim', ''), /HACK \.\.\/new\.js:1 \(\+350 XP\)/);
+    assert.strictEqual(s.ledger().earnedXp, 350);
+  });
+});
+
+// ── Model: random histories against a list of bounty records ─────────────────
+//
+// The model keeps the lines of every file as objects and one record per bounty:
+// its XP, the line that carries it, and the file an edit removed that line from.
+// The total must be the XP of the records that were removed and are not back.
+
+/** The hook's handlers with HOME set to `home`, in this process: a history has dozens of events. */
+function hookIn(home) {
+  const [file, real] = [require.resolve('../bounty-board.js'), process.env.HOME];
+  const cached = require.cache[file];
+  delete require.cache[file];
+  process.env.HOME = home;
+  try {
+    return require(file);
+  } finally {
+    process.env.HOME = real;
+    require.cache[file] = cached;
+  }
+}
+
+function randomHistory(seed, steps) {
+  let x = seed * 7919 + 17;
+  const rnd = (n) => ((x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff) >> 8) % n;
+  const pick = (list) => list[rnd(list.length)];
+  const home = mkTmp('cch-bounty-model-home-');
+  const root = fs.realpathSync(mkTmp('cch-bounty-model-'));
+  const [repo, other] = [path.join(root, 'repo'), path.join(root, 'other')];
+  const hook = hookIn(home);
+  const ledgerFile = path.join(home, '.claude', 'bounty-board', 'm.json');
+  const sh = (cmd, env) => execFileSync('sh', ['-c', cmd], { cwd: repo, stdio: 'ignore', env: { ...process.env, ...env } });
+
+  const texts = ['// TODO same', '// FIXME same', `let p = "${'y'.repeat(190)}"; // TODO same`];
+  const names = ['a.js', 'b.js', 'c.js', 'sub/d.js'];
+  const files = {};
+  const records = [];
+  const history = [];
+  let [cwd, serial, committed] = [repo, 0, {}];
+
+  const plain = () => ({ text: `let v${serial++};` });
+  const save = (f) => fs.writeFileSync(path.join(repo, f), files[f].map((l) => `${l.text}\n`).join(''));
+  const has = (lines, text) => lines.some((l) => l.text === text);
+  const isBack = (r) => files[r.removed].includes(r.line);
+  const holder = (f, line) => records.find((r) => r.line === line && (!r.removed || r.removed === f));
+
+  const send = (at, file_path, newStart, lines) =>
+    hook.handlePostToolUse({
+      session_id: 'm', cwd: at, tool_name: 'Edit', tool_input: { file_path }, tool_response: { structuredPatch: [{ newStart, lines }] },
+    });
+  /** Replace line `at` of `f` through the Edit tool, by one of the ways to name the file. */
+  const edit = (f, at, to) => {
+    const [from] = files[f].splice(at, 1, ...to);
+    save(f);
+    const abs = path.join(repo, f);
+    const [dir, name] = pick([[cwd, abs], [cwd, path.relative(cwd, abs)], [path.dirname(abs), path.basename(f)], [cwd, path.join(repo, 'link', f)]]);
+    send(dir, name, at + 1, [`-${from.text}`, ...to.map((l) => `+${l.text}`)]);
+  };
+  const scan = () => {
+    hook.handleSessionStart({ session_id: 'm', cwd, source: 'resume' });
+    const { open } = JSON.parse(fs.readFileSync(ledgerFile, 'utf-8'));
+    for (const f of names) {
+      files[f].forEach((line, i) => {
+        const listed = open.find((b) => b.path === path.join(repo, f) && b.key === lineKey(line.text));
+        const r = holder(f, line);
+        if (r && r.removed) return;
+        if (r && listed && r.moved) assert.strictEqual(listed.xp, r.xp, `a moved bounty was priced anew: ${history.join(', ')}`);
+        if (r && !listed) r.line = null; // outside the folder this scan covers
+        if (!r && listed) records.push({ line, xp: listed.xp, removed: null });
+      });
+    }
+  };
+  const clear = (r, f) => Object.assign(r, { removed: f, when: serial++ });
+  const move = (r, line) => Object.assign(r, { line, removed: null, moved: true });
+
+  try {
+    fs.mkdirSync(path.join(repo, 'sub'), { recursive: true });
+    fs.mkdirSync(other);
+    [repo, other].forEach(initGitRepo);
+    fs.writeFileSync(path.join(other, 'a.js'), '// TODO same\n');
+    sh('ln -s . link && ln -s ../other out && printf "link\\nout\\n" > .git/info/exclude');
+    names.forEach((f, i) => {
+      files[f] = [plain(), { text: texts[(seed + i) % (1 + (seed % 3))] }, plain(), { text: `// HACK only in ${f}` }, plain()];
+      save(f);
+      sh(`git add -A && git commit -q -m ${i}`, { GIT_AUTHOR_DATE: `${2020 + i * 2}-06-01T00:00:00Z` });
+      committed[f] = files[f].slice();
+    });
+    scan();
+    assert.strictEqual(records.length, 8);
+
+    for (let step = 0; step < steps; step++) {
+      const op = pick(['fix', 'fix', 'reword', 'long', 'cut, paste', 'cut, paste', 'paste, cut', 'restore', 'restore', 'commit', 'resume', 'elsewhere']);
+      const held = names.flatMap((f) => files[f].flatMap((line, at) => ({ f, at, line, r: holder(f, line) }))).filter((h) => h.r);
+      const { f, at, line, r } = held.length ? pick(held) : {};
+      history.push(`${op} ${f}:${at + 1} ${line && line.text.slice(-16)}`);
+      if (op === 'restore') {
+        const g = pick(names);
+        history[history.length - 1] = `restore ${g}`;
+        sh(`git checkout -- ${g}`);
+        files[g] = committed[g].slice();
+        // The line may be there from another bounty that passed through this file. Its text
+        // is all git gives back, so it stands for the one cleared here last.
+        for (const back of files[g].filter((l) => !holder(g, l))) {
+          const [last] = records.filter((c) => c.removed === g && c.line.text === back.text && !isBack(c)).sort((a, b) => b.when - a.when);
+          if (last) last.line = back;
+        }
+      } else if (op === 'commit') {
+        sh('git add -A && git commit -q --allow-empty -m c');
+        for (const g of names) committed[g] = files[g].slice();
+      } else if (op === 'resume') {
+        cwd = pick([repo, repo, path.join(repo, 'sub')]);
+        history[history.length - 1] = `resume in ${path.relative(root, cwd)}`;
+        scan();
+      } else if (op === 'elsewhere') {
+        for (const [dir, name] of [[repo, 'out/a.js'], [other, 'a.js']]) for (const sign of '-+') send(dir, name, 1, [sign + pick(texts)]);
+      } else if (!r) {
+        continue;
+      } else if (op === 'fix') {
+        edit(f, at, [plain()]);
+        clear(r, f);
+      } else if (op === 'reword' || op === 'long') {
+        const next = { text: `// ${classifyLine(line.text, Infinity).id} reworded ${serial++}${op === 'long' ? ' and more'.repeat(60) : ''}` };
+        edit(f, at, [next]);
+        move(r, next);
+      } else {
+        // One copy of a line per file: git does not say which of two came back.
+        const to = names.find((g) => g !== f && !has(files[g], line.text) && !has(committed[g], line.text));
+        if (!to) continue;
+        const copy = { text: line.text };
+        const paste = () => {
+          // A pasted line is the bounty cleared last with that line, unless that one is back.
+          const [last] = records.filter((c) => c.removed && c.line.text === line.text && !isBack(c)).sort((a, b) => b.when - a.when);
+          edit(to, 0, [copy, files[to][0]]);
+          if (last) move(last, copy);
+          return last;
+        };
+        if (op === 'cut, paste') {
+          edit(f, at, [plain()]);
+          clear(r, f);
+          assert.strictEqual(paste(), r);
+        } else {
+          const last = paste();
+          edit(f, files[f].indexOf(line), [plain()]);
+          if (last) clear(r, f);
+          else move(r, copy);
+        }
+      }
+      const ledger = fs.readFileSync(ledgerFile);
+      const card = hook.handleSessionEnd({ session_id: 'm' }).systemMessage;
+      fs.writeFileSync(ledgerFile, ledger);
+      const shown = Number(card.match(/XP earned: +([\d,]+)/)[1].replace(/,/g, ''));
+      const expected = records.filter((c) => c.removed && !isBack(c)).reduce((n, c) => n + c.xp, 0);
+      assert.strictEqual(shown, expected, `seed ${seed}:\n  ${history.join('\n  ')}`);
+    }
+  } finally {
+    [home, root].forEach((d) => fs.rmSync(d, { recursive: true, force: true }));
+  }
+}
+
+describe('Model: the total is the XP of the bounties removed by an edit and not back', () => {
+  // BOUNTY_MODEL_SEEDS=from-to runs more histories than the suite has time for.
+  const [from, to] = (process.env.BOUNTY_MODEL_SEEDS || '1-6').split('-').map(Number);
+  for (let seed = from; seed <= to; seed++) it(`random history ${seed}`, () => randomHistory(seed, 30));
 });
 
 // ── Integration: resume/compact must not reset session earnings ─────────────

@@ -11,8 +11,10 @@
  *   - PostToolUse (Edit|MultiEdit|Write|NotebookEdit): PAYS OUT a bounty when
  *     the edit's own patch removes its marker (verify-then-reward). Nothing else
  *     pays: a marker that is merely gone may be on another branch, in a stash or
- *     in a renamed file. Rewording transfers the bounty instead of paying, and
- *     an XP total never counts a marker that is back, or was pasted elsewhere.
+ *     in a renamed file. Each bounty is one record, known by its file and its
+ *     whole line. Rewording the marker, or cutting and pasting it into another
+ *     file, moves the record with its XP; a paid one whose line is back in its
+ *     file is off the total.
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -185,9 +187,14 @@ function priceBounty(severity, ageDays) {
 }
 
 /**
- * Extract bounties from file content. Pure: no fs/git. The cap keeps the board
- * readable; comparing an edit with the board needs every finding (Infinity).
+ * A marker line as records and patches compare it: all of it, with whitespace
+ * evened out because a patch can show tabs as spaces.
  */
+function lineKey(line) {
+  return line.trim().replace(/\s+/g, ' ');
+}
+
+/** Extract bounties from file content. Pure: no fs/git. Capped per file. */
 function extractBounties(relPath, content, max = MAX_BOUNTIES_PER_FILE) {
   const out = [];
   const lines = content.split('\n');
@@ -204,6 +211,7 @@ function extractBounties(relPath, content, max = MAX_BOUNTIES_PER_FILE) {
       severity: rule.severity,
       kind: rule.kind,
       text,
+      key: lineKey(lines[i]),
     });
   }
   return out;
@@ -355,9 +363,12 @@ function renderPayout(cleared, earnedXp, remaining) {
 
 // ── Impure helpers (git / fs), all defensive ─────────────────────────────────
 
+/** Links followed, and spelled as on disk where the filesystem ignores case. */
+const realPath = fs.realpathSync.native;
+
 /** Folder of the repository `dir` is in, or null outside one. */
 function repoRoot(dir) {
-  for (let d = fs.realpathSync(dir); ; d = path.dirname(d)) {
+  for (let d = realPath(dir); ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, '.git'))) return d;
     if (path.dirname(d) === d) return null;
   }
@@ -415,6 +426,9 @@ function scanRepo(cwd) {
   const files = (tracked || []).filter(
     (f) => SCAN_EXTS.has(path.extname(f).toLowerCase()) && !SKIP_PATH_RE.test(f)
   );
+  const base = realPath(cwd);
+  const root = repoRoot(cwd);
+  const seen = new Set();
   const raw = [];
   let scannedFiles = 0;
   const coverage = { listFailed: tracked === null, read: 0, unread: 0, tooLarge: 0, longLines: 0, overFileCap: 0, boardFull: false };
@@ -440,8 +454,13 @@ function scanRepo(cwd) {
       continue;
     }
     let content;
+    let real;
     try {
-      content = fs.readFileSync(abs, 'utf-8');
+      real = realPath(abs);
+      // A tracked link: its target is either on the board itself or not this repo's debt.
+      if (seen.has(real) || (real !== path.join(base, rel) && repoRoot(path.dirname(real)) !== root)) continue;
+      seen.add(real);
+      content = fs.readFileSync(real, 'utf-8');
     } catch {
       coverage.unread++;
       continue;
@@ -458,6 +477,7 @@ function scanRepo(cwd) {
         coverage.boardFull = true;
         break;
       }
+      b.path = real;
       raw.push(b);
     }
   }
@@ -477,7 +497,7 @@ function scanRepo(cwd) {
     b.ageDays = age;
     b.xp = priceBounty(b.severity, age);
   }
-  return { bounties: raw, scannedFiles, coverage, elapsedMs: Date.now() - started };
+  return { bounties: raw, root, scannedFiles, coverage, elapsedMs: Date.now() - started };
 }
 
 // ── Session state (ledger) ───────────────────────────────────────────────────
@@ -507,63 +527,158 @@ function saveSession(sessionId, state) {
   } catch {}
 }
 
+function groupBy(list, keyOf) {
+  const groups = new Map();
+  for (const x of list) {
+    const k = keyOf(x);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(x);
+  }
+  return groups;
+}
+
+const spotOf = (b) => `${b.path}\u0000${b.key}`;
+
 /**
- * Given the previous board and current file content, decide which bounties in
- * that file are now cleared. Pure: takes content in. Returns { cleared, survived }.
- *
- * Anti-gaming: a bounty only pays out on a NET reduction of same-rule findings
- * in the file. Rewording a marker (`// TODO x` → `// todo, x`) removes its
- * exact text but leaves a same-rule finding behind: the bounty transfers to
- * the new marker (text/line/id updated, aged XP kept) instead of paying out.
+ * The paid bounties whose line is back in its file. `left` is how many identical
+ * lines the last edit there left behind; of any above that, the latest paid came
+ * back first, as after a commit in between. Pure: countOf(path, key) says how often a line is in a file now.
  */
-function reconcileFile(openBounties, relPath, content) {
-  const cleared = [];
-  const survived = [];
-  const inFile = [];
-  for (const b of openBounties) (b.file === relPath ? inFile : survived).push(b);
-  if (inFile.length === 0) return { cleared, survived };
+function backAgain(cleared, countOf) {
+  const back = new Set();
+  // A payout without a key is from a version that kept none: it stands.
+  for (const paid of groupBy(cleared.filter((c) => c.key), spotOf).values()) {
+    const extra = countOf(paid[0].path, paid[0].key) - paid[0].left;
+    if (extra > 0) for (const c of paid.slice(-extra)) back.add(c);
+  }
+  return back;
+}
 
-  // Re-extract findings from the current content (multiset of texts per rule).
-  const text = content == null ? '' : content;
-  const findings = extractBounties(relPath, text, Infinity);
-  // Lines too long to classify can still hold the marker (a joined or minified line).
-  const longLines = text.split('\n').filter((l) => l.length > MAX_LINE_LEN);
-  const byRule = new Map();
-  for (const f of findings) {
-    if (!byRule.has(f.rule)) byRule.set(f.rule, []);
-    byRule.get(f.rule).push(f);
+/** Move a bounty to another line, or another file, with its XP. */
+function moveBounty(b, { path: to, file, line, rule, text, key }) {
+  Object.assign(b, { path: to, file, line, rule, text, key, id: bountyId(file, rule, text), moved: true });
+}
+
+/**
+ * Apply one edit to the ledger ({ open, cleared }). Pure. `edit` has the edited
+ * file (path, and file for display), the marker lines its patch removed and
+ * added, and `lines`: Map(key → line numbers) of the file after the edit.
+ *
+ *  1. A removed line is matched to its own bounty in that file.
+ *  2. An added line that repeats a bounty paid earlier takes that bounty back:
+ *     it was cut there and pasted here.
+ *  3. A removed marker and an added one of the same rule are a rewording.
+ *  4. What is left over is new debt (kept without XP, so that a later cut of the
+ *     same line elsewhere is seen as a move) or a bounty that is cleared.
+ */
+function applyEdit(ledger, edit, countOf) {
+  const here = (b) => b.path === edit.path;
+  const now = (key) => edit.lines.get(key) || [];
+  const removed = groupBy(edit.removed, (l) => l.key);
+  const added = groupBy(edit.added, (l) => l.key);
+  const size = (groups, key) => (groups.get(key) || []).length;
+  const touched = new Set([...removed.keys(), ...added.keys()]);
+
+  // Paid bounties whose line was back before this edit are open again.
+  const paidHere = ledger.cleared.filter((c) => here(c) && touched.has(c.key));
+  const before = (_, key) => now(key).length + size(removed, key) - size(added, key);
+  const reopened = backAgain(paidHere, before);
+  const open = new Set([...ledger.open, ...reopened]);
+  const cleared = new Set(ledger.cleared.filter((c) => !reopened.has(c)));
+  const place = (b, to) => {
+    open.delete(b);
+    moveBounty(b, to);
+    open.add(b); // last, so that `open` lists the lines of a file in the order they came
+  };
+
+  // 1. Identical lines in one file keep their order, which tells them apart.
+  const openHere = groupBy([...open].filter(here), (b) => b.key);
+  const taken = [];
+  for (const key of new Set([...touched, ...openHere.keys()])) {
+    // More bounties than lines: a shell command took the newest away unseen.
+    const listed = openHere.get(key) || [];
+    for (const b of listed.splice(before(null, key))) open.delete(b);
+    const known = listed.sort((a, b) => a.line - b.line);
+    const pasted = new Set((added.get(key) || []).map((l) => l.line));
+    const kept = now(key).filter((n) => !pasted.has(n));
+    const gone = new Set();
+    let above = 0;
+    (removed.get(key) || []).forEach((l, i) => {
+      while (above < kept.length && kept[above] < l.line) above++;
+      const b = known[above + i];
+      gone.add(b);
+      taken.push({ rule: l.rule, b });
+    });
+    const stay = known.filter((b) => !gone.has(b));
+    if (stay.length === kept.length) stay.forEach((b, i) => (b.line = kept[i]));
   }
 
-  // Pass 1: consume exact survivors first, so a reworded bounty can never
-  // "steal" a finding that still exactly matches another open bounty.
-  const pending = [];
-  for (const b of inFile) {
-    const pool = byRule.get(b.rule) || [];
-    const exact = pool.findIndex((f) => f.text === b.text);
-    if (exact !== -1) {
-      pool.splice(exact, 1);
-      survived.push(b);
-    } else if (longLines.some((l) => l.includes(b.text))) {
-      survived.push(b);
-    } else {
-      pending.push(b);
+  // 2.
+  const paid = [...cleared].filter((c) => added.has(c.key));
+  const back = backAgain(paid.filter((c) => !here(c)), countOf);
+  const cut = groupBy(paid.filter((c) => !back.has(c)), (c) => c.key);
+  const fresh = edit.added.filter((l) => {
+    const c = (cut.get(l.key) || []).pop();
+    if (!c) return true;
+    cleared.delete(c);
+    place(c, { ...l, path: edit.path, file: edit.file });
+    return false;
+  });
+
+  // 3. Bounties first: an unlisted marker must not make a reworded one look cleared.
+  const reworded = groupBy(fresh.reverse(), (l) => l.rule);
+  const pasted = groupBy([...open].filter((b) => b.added), (b) => b.key);
+  for (const { rule, b } of [...taken.filter((t) => t.b), ...taken.filter((t) => !t.b)]) {
+    const to = (reworded.get(rule) || []).pop();
+    if (to) {
+      if (b) place(b, { ...to, path: edit.path, file: edit.file });
+      continue;
     }
-  }
-  // Pass 2: leftover same-rule findings are rewordings → transfer, no payout.
-  // Only a NET reduction of same-rule findings pays out.
-  for (const b of pending) {
-    const pool = byRule.get(b.rule) || [];
-    if (pool.length > 0) {
-      const f = pool.shift();
-      b.text = f.text;
-      b.line = f.line;
-      b.id = f.id;
-      survived.push(b);
-    } else {
-      cleared.push(b);
+    if (!b) continue;
+    // 4.
+    const copies = pasted.get(b.key) || [];
+    let copy = copies.pop();
+    while (copy && (copy === b || !open.has(copy) || copy.key !== b.key || !countOf(copy.path, copy.key))) copy = copies.pop();
+    if (copy) {
+      open.delete(copy);
+      place(b, copy);
+      continue;
     }
+    open.delete(b);
+    if (b.xp) cleared.add(b);
   }
-  return { cleared, survived };
+  for (const l of [...reworded.values()].flat()) {
+    open.add({ ...l, path: edit.path, file: edit.file, xp: 0, added: true });
+  }
+
+  for (const c of cleared) if (here(c) && touched.has(c.key)) c.left = now(c.key).length;
+  ledger.open = [...open];
+  ledger.cleared = [...cleared];
+}
+
+/** Read each file once → countOf(path, key), with the line numbers per key at countOf.lines(path). */
+function lineCounter() {
+  const files = new Map();
+  const lines = (file) => {
+    if (!files.has(file)) {
+      let content = '';
+      try {
+        content = fs.readFileSync(file, 'utf-8');
+      } catch (e) {
+        if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') content = null;
+      }
+      files.set(file, content === null ? null : groupBy(content.split('\n').map((l, i) => ({ key: lineKey(l), n: i + 1 })), (l) => l.key));
+    }
+    return files.get(file);
+  };
+  // A file that cannot be read may still hold the line.
+  const countOf = (file, key) => (lines(file) ? (lines(file).get(key) || []).length : Infinity);
+  countOf.lines = (file) => new Map([...(lines(file) || [])].map(([key, list]) => [key, list.map((l) => l.n)]));
+  return countOf;
+}
+
+function sumXp(list) {
+  return list.reduce((s, b) => s + (b.xp || 0), 0);
 }
 
 // ── Event handlers ────────────────────────────────────────────────────────────
@@ -571,179 +686,143 @@ function reconcileFile(openBounties, relPath, content) {
 function handleSessionStart(data) {
   const cwd = data.cwd || process.cwd();
   const sessionId = data.session_id;
-  const { bounties: open, scannedFiles, coverage, elapsedMs } = scanRepo(cwd);
+  const { bounties, root, scannedFiles, coverage, elapsedMs } = scanRepo(cwd);
 
   // SessionStart also fires on resume/compact/clear for the SAME session id.
   // Preserve earnings already banked in this session instead of resetting to 0.
-  // The board is whatever this scan finds: a paid marker that is back is open again.
+  // The board is what this scan finds, but a bounty this session moved, or paid
+  // and finds back, stays the same record: its XP is not priced anew.
   const prev = loadSession(sessionId) || {};
-  const state = {
-    cwd,
-    startedAt: prev.startedAt || new Date().toISOString(),
-    open,
-    initialCount: prev.initialCount === undefined ? open.length : prev.initialCount,
-    cleared: prev.cleared || [],
-    touched: prev.touched || {},
+  const cleared = prev.cleared || [];
+  const countOf = lineCounter();
+  const inRepo = (b) => root && b.path && b.path.startsWith(root + path.sep);
+  const back = [...backAgain(cleared, countOf)];
+  const open = new Set(bounties);
+  const found = groupBy(bounties, spotOf);
+  const next = (b) => {
+    const same = found.get(spotOf(b)) || [];
+    return same.splice(Math.max(0, same.findIndex((o) => o.line === b.line)), 1)[0];
   };
-  state.earnedXp = sumXp(countedClears(state));
+  // The scan skips untracked files and long lines: a bounty there is kept while
+  // its file has more of these lines than bounties that stand for them.
+  const claims = new Map([...found].map(([spot, same]) => [spot, same.length]));
+  const unscanned = (b) => {
+    const claimed = claims.get(spotOf(b)) || 0;
+    claims.set(spotOf(b), claimed + 1);
+    return countOf(b.path, b.key) > claimed;
+  };
+  for (const c of back) {
+    if (!open.delete(next(c))) unscanned(c);
+    c.told = undefined; // this board shows it as open again
+  }
+  for (const b of (prev.open || []).filter((o) => (o.moved || o.added) && inRepo(o))) {
+    const same = next(b);
+    if (!same) {
+      if (unscanned(b)) open.add(b);
+    } else if (b.xp) Object.assign(same, { xp: b.xp, ageDays: b.ageDays, moved: true });
+    else same.added = true;
+  }
+  const board = [...open].filter((b) => b.xp).concat(back.filter(inRepo));
+  const state = {
+    cwd: root ? realPath(cwd) : cwd,
+    root,
+    startedAt: prev.startedAt || new Date().toISOString(),
+    open: [...open],
+    initialCount: prev.initialCount === undefined ? board.length : prev.initialCount,
+    cleared,
+    earnedXp: sumXp(cleared.filter((c) => !back.includes(c))),
+  };
+  for (const b of [...open, ...cleared]) if (b.path) b.file = shownPath(state.cwd, b.path);
   saveSession(sessionId, state);
 
-  log({ event: 'SessionStart', session_id: sessionId, cwd, source: data.source, bounties: open.length, scannedFiles, partial: coverageNotes(coverage).length > 0, elapsedMs });
+  log({ event: 'SessionStart', session_id: sessionId, cwd, source: data.source, bounties: board.length, scannedFiles, partial: coverageNotes(coverage).length > 0, elapsedMs });
 
-  if (open.length === 0 && coverageNotes(coverage).length === 0) return {};
+  if (board.length === 0 && coverageNotes(coverage).length === 0) return {};
 
-  const board = renderBoard(open, path.basename(cwd), coverage);
-  const quests = renderSideQuests(open);
+  const card = renderBoard(board, path.basename(cwd), coverage);
+  const quests = renderSideQuests(board);
   return {
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
-      additionalContext: quests ? `${board}\n\n${quests}` : board,
+      additionalContext: quests ? `${card}\n\n${quests}` : card,
     },
   };
 }
 
-/** Marker text as compared between a file and a patch, which may turn tabs into spaces. */
-function markerKey(line) {
-  return line.trim().slice(0, 160).replace(/\s+/g, ' ');
+/** A file as the board shows it. */
+function shownPath(cwd, file) {
+  return path.relative(cwd, file).split(path.sep).join('/');
 }
 
-/** How often a marker stands in a file now; a missing file holds none. */
-function countInFile(cwd, rel, key) {
+/** Real path of the edited file, or null when it is not in the repository that was scanned. */
+function editedFile(data, state) {
+  const input = data.tool_input || {};
   try {
-    return fs.readFileSync(path.join(cwd, rel), 'utf-8').split('\n').filter((l) => markerKey(l) === key).length;
-  } catch (e) {
-    return e.code === 'ENOENT' ? 0 : Infinity;
-  }
-}
-
-function sumOf(list, value) {
-  return list.reduce((n, x) => n + value(x), 0);
-}
-
-function sumXp(list) {
-  return sumOf(list, (b) => b.xp || 0);
-}
-
-/**
- * The payouts that hold right now. `touched` keeps, per marker and edited file,
- * how often it stood there before the first edit (had) and how many the edits
- * took out (net, below zero for a paste). No more payouts count than edits took
- * out in total, and a marker git put back in its file is off the total too.
- */
-function countedClears(state) {
-  const fewer = new Map();
-  return state.cleared.filter((c) => {
-    const key = markerKey(c.text);
-    const files = (state.touched || {})[key];
-    if (!files) return true; // paid by a version that kept no counts
-    if (!fewer.has(key)) {
-      fewer.set(key, sumOf(Object.entries(files), ([file, t]) => Math.min(t.net, t.had - countInFile(state.cwd, file, key))));
-    }
-    const left = fewer.get(key);
-    fewer.set(key, left - 1);
-    return left >= 1;
-  });
-}
-
-/** Path of an edited file as the board names it, or null when it is in another repository. */
-function pathInRepo(cwd, file) {
-  try {
-    const base = fs.realpathSync(cwd);
-    const abs = path.resolve(base, file);
-    const dir = fs.realpathSync(path.dirname(abs));
-    if (repoRoot(dir) !== repoRoot(base)) return null;
-    return path.relative(base, path.join(dir, path.basename(abs))).split(path.sep).join('/');
+    const real = realPath(path.resolve(data.cwd || state.cwd, input.file_path || input.notebook_path));
+    return repoRoot(path.dirname(real)) === state.root ? real : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Marker lines an edit tool reports it removed and added, leaving out those it
- * put back in the same call. `added` is indexed by line number. Null without a
+ * Marker lines an edit tool reports it removed and added, with their line number
+ * after the edit, leaving out those it put back in the same call. Null without a
  * patch: that the tool ran does not show what it changed.
  */
 function patchedMarkers(data) {
   const r = data.tool_response;
   if (data.tool_name === 'Bash' || !r || !Array.isArray(r.structuredPatch)) return null;
-  const added = r.type === 'create' && typeof r.content === 'string' ? r.content.split('\n') : [];
-  let removed = [];
+  const removed = [];
+  const added = [];
+  const note = (list, raw, line) => {
+    const rule = classifyLine(raw, Infinity);
+    if (rule) list.push({ key: lineKey(raw), text: raw.trim().slice(0, 160), line, rule: rule.id });
+  };
+  if (r.type === 'create' && typeof r.content === 'string') r.content.split('\n').forEach((l, i) => note(added, l, i + 1));
   for (const hunk of r.structuredPatch) {
-    let at = (hunk.newStart || 1) - 1;
+    let at = hunk.newStart || 1;
     for (const line of hunk.lines || []) {
-      if (line[0] === '-') removed.push(line.slice(1));
-      else if (line[0] === '+') added[at++] = line.slice(1);
+      if (line[0] === '-') note(removed, line.slice(1), at);
+      else if (line[0] === '+') note(added, line.slice(1), at++);
       else if (line[0] === ' ') at++;
     }
   }
-  removed = removed.filter((line) => {
-    if (!classifyLine(line)) return false;
-    const same = added.findIndex((l) => l !== undefined && markerKey(l) === markerKey(line));
-    if (same === -1) return true;
-    added[same] = '';
-    return false;
-  });
-  return { removed, added: Array.from(added, (l) => l || '') };
+  const without = (list, others) => {
+    const spare = groupBy(others, (l) => l.key);
+    return list.filter((l) => !(spare.get(l.key) || []).pop());
+  };
+  return { removed: without(removed, added), added: without(added, removed) };
 }
 
 function handlePostToolUse(data) {
   const patch = patchedMarkers(data);
-  if (!patch) return {};
-  const newMarkers = patch.added.filter((l) => classifyLine(l));
-  if (patch.removed.length + newMarkers.length === 0) return {};
+  if (!patch || patch.removed.length + patch.added.length === 0) return {};
   const sessionId = data.session_id;
   const state = loadSession(sessionId);
-  if (!state || !Array.isArray(state.open)) return {};
-  const input = data.tool_input || {};
-  const file = pathInRepo(state.cwd, input.file_path || input.notebook_path || '');
+  if (!state || !state.root || !Array.isArray(state.open)) return {};
+  const file = editedFile(data, state);
   if (!file) return {};
 
-  state.cleared = state.cleared || [];
-  state.touched = state.touched || {};
-  const times = (lines, key) => lines.filter((l) => markerKey(l) === key).length;
-  for (const key of new Set([...patch.removed, ...newMarkers].map(markerKey))) {
-    const files = (state.touched[key] = state.touched[key] || {});
-    const net = times(patch.removed, key) - times(newMarkers, key);
-    files[file] = files[file] || { had: countInFile(state.cwd, file, key) + net, net: 0 };
-    files[file].net += net;
-  }
+  const countOf = lineCounter();
+  if (countOf(file, '') === Infinity) return {};
+  applyEdit(state, { ...patch, path: file, file: shownPath(state.cwd, file), lines: countOf.lines(file) }, countOf);
 
-  // The bounty each removed line belongs to. One the board has elsewhere, in a
-  // file that no longer holds it, came here with a rename since the scan.
-  const hit = new Map();
-  for (const line of patch.removed) {
-    const key = markerKey(line);
-    const open = state.open.filter((b) => !hit.has(b) && markerKey(b.text) === key);
-    const b = open.find((o) => o.file === file) || open.find((o) => countInFile(state.cwd, o.file, key) === 0);
-    if (!b) continue;
-    hit.set(b, key);
-    b.file = file;
-  }
-  const { cleared, survived } = reconcileFile([...hit.keys()], file, patch.added.join('\n'));
-  for (const b of survived) {
-    // Reworded: the new text stands for debt that was there before the edits.
-    const [was, is] = [hit.get(b), markerKey(b.text)];
-    if (was === is || !(is in state.touched)) continue;
-    const [from, to] = [state.touched[was][file], state.touched[is][file]];
-    from.had--, from.net--, to.had++, to.net++;
-  }
-  state.open = state.open.filter((b) => !hit.has(b)).concat(survived);
-  state.cleared.push(...cleared);
-
-  const counted = new Set(countedClears(state));
-  const fresh = state.cleared.filter((c) => counted.has(c) && !c.told);
-  const back = state.cleared.filter((c) => !counted.has(c) && c.told);
-  for (const c of state.cleared) c.told = counted.has(c);
+  const back = backAgain(state.cleared, countOf);
+  const counted = new Set(state.cleared.filter((c) => !back.has(c)));
+  const fresh = [...counted].filter((c) => !c.told);
+  const off = [...state.open, ...back].filter((b) => b.told);
+  for (const b of [...state.open, ...state.cleared]) b.told = counted.has(b) || undefined;
   state.earnedXp = sumXp([...counted]);
   saveSession(sessionId, state);
-  if (fresh.length + back.length === 0) return {};
+  if (fresh.length + off.length === 0) return {};
 
   log({
     event: 'PostToolUse',
     session_id: sessionId,
     tool: data.tool_name,
     clearedNow: fresh.length,
-    gainedXp: sumXp(fresh) - sumXp(back),
+    gainedXp: sumXp(fresh) - sumXp(off),
     totalXp: state.earnedXp,
   });
 
@@ -753,7 +832,7 @@ function handlePostToolUse(data) {
       .join(', ');
   const notes = [];
   if (fresh.length) notes.push(`🏆 Bounty cleared! ${names(fresh, '+')}.`);
-  if (back.length) notes.push(`↩️ Still in the code, so off the total: ${names(back, '-')}.`);
+  if (off.length) notes.push(`↩️ Still in the code, so off the total: ${names(off, '-')}.`);
   return {
     hookSpecificOutput: {
       hookEventName: 'PostToolUse',
@@ -767,12 +846,10 @@ function handleSessionEnd(data) {
   const state = loadSession(sessionId);
   if (!state) return {};
 
-  const cleared = countedClears({ ...state, cleared: state.cleared || [] });
+  const back = backAgain(state.cleared || [], lineCounter());
+  const cleared = (state.cleared || []).filter((c) => !back.has(c));
   const earned = sumXp(cleared);
-  const open = Array.isArray(state.open) ? state.open : [];
-  const listed = new Set(open.map((b) => b.text));
-  const back = (state.cleared || []).filter((c) => !cleared.includes(c) && !listed.has(c.text));
-  const remaining = open.length + back.length;
+  const remaining = (state.open || []).filter((b) => b.xp).length + back.size;
 
   log({ event: 'SessionEnd', session_id: sessionId, cleared: cleared.length, earnedXp: earned, remaining });
 
@@ -854,7 +931,9 @@ if (require.main === module) {
     renderBoard,
     renderSideQuests,
     renderPayout,
-    reconcileFile,
+    lineKey,
+    applyEdit,
+    backAgain,
     scanRepo,
     handleSessionStart,
     handlePostToolUse,

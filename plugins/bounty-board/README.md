@@ -25,20 +25,20 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 ## What pays
 
-An edit by Claude pays when its patch removes a marker's line and does not put the marker back. Nothing else does: a marker that is merely gone may be on another branch, in a stash or in a renamed file.
+Each bounty is one record, known by its file and its whole line, with its own XP. An edit by Claude pays it when the patch removes that line from that file and does not put the marker back. Nothing else does: a marker that is merely gone may be on another branch, in a stash or in a renamed file.
 
 | What happened | Result |
 | --- | --- |
 | Claude's edit fixes or deletes the marker | Paid |
 | Claude's edit rewords the marker | Not paid; the bounty and its XP go to the new text |
-| Claude moves the marker to another file with two edits, in either order | Not in the total |
+| Claude moves the marker to another file with two edits, in either order | Not in the total; the bounty and its XP go to the new place |
 | A shell command removes it: `git switch`, `git stash`, `mv`, but also `sed` or `rm` | Not paid |
 | You remove it in your own editor | Not paid |
 | The marker is back in the file it was cleared from | Off the total for as long as it is there |
 
 The board is what a scan finds, at session start, on resume or compaction, and in `/bounty-board:board`. A marker that was renamed, stashed or left on another branch is on the board again when a scan sees it.
 
-Two limits. A marker that an edit cuts and a shell command then pastes into another file is paid, because no edit shows the paste. And because the total follows the files on disk, a fix committed on one branch is off the total while a branch without the fix is checked out.
+Limits: a marker that an edit cuts and a shell command then pastes into another file is paid, because no edit shows the paste. An edit that adds a line identical to one cleared earlier in the session counts as moving it, so that payout goes off the total. Because the total follows the files on disk, a fix committed on one branch is off the total while a branch without the fix is checked out.
 
 ## Configuration
 
