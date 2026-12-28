@@ -32,12 +32,12 @@ Install these yourself; the hook never downloads them:
 The hook runs this command from the edited file's directory:
 
 ```
-uv run --no-project --no-config --offline --no-python-downloads --no-cache ruff format --no-cache --force-exclude <file>
+uv run --no-project --no-config --offline --no-python-downloads --no-cache ruff format --no-cache <file>
 ```
 
 It only formats. It runs no lint fixes, so it never deletes an import that the next edit is about to use, and it does not sort imports. Up to version 1.1.2 it also ran `ruff check --fix`. If you relied on that, run `ruff check --fix` yourself or in a pre-commit hook, once the code is complete.
 
-Your ruff settings apply, such as quote style and line length. A file that ruff's `exclude`, `extend-exclude` or `format.exclude` covers is left alone and logged as SKIP. In a project with a ruff configuration, that includes the folders ruff excludes by default, such as `dist`, `venv` and `node_modules`.
+Your ruff settings apply, such as quote style and line length.
 
 ### Everything else
 

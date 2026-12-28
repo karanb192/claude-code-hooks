@@ -35,9 +35,8 @@ const UV_RUN = ['uv', 'run', '--no-project', '--no-config', '--offline', '--no-p
 
 const FORMATTERS = {
   // Format only: lint fixes delete code, such as an import whose first use comes
-  // in the next edit. Ruff ignores its exclusions for a path it is given unless
-  // told to enforce them.
-  '.py': (fp) => [[...UV_RUN, 'ruff', 'format', '--no-cache', '--force-exclude', fp]],
+  // in the next edit.
+  '.py': (fp) => [[...UV_RUN, 'ruff', 'format', '--no-cache', fp]],
 };
 
 function prettierIgnoreArgs(file) {
@@ -107,12 +106,6 @@ function formatFile(filePath, cwd, sessionId) {
       if (msg) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };
-      }
-      // Ruff reports every file it handles, so silence means it left this one out.
-      if (formatterName === 'ruff' && !result.stdout.toString().trim()) {
-        const reason = "excluded by ruff's settings for this path";
-        log({ level: 'SKIP', reason, formatter: formatterName, file: absPath, session_id: sessionId });
-        return { success: false, error: reason, formatter: formatterName };
       }
     } catch (e) {
       log({ level: 'ERROR', formatter: formatterName, file: absPath, error: e.message, session_id: sessionId });
