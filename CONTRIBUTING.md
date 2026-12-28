@@ -219,9 +219,12 @@ env -u CCH_SLA_WEBHOOK npm test
 
 ## Testing
 
+`npm test` preloads `tests/test-home.js` to give each test process a temporary
+home before hooks load. Use the same preload when running a single file.
+
 ```bash
 env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before merging)
-node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
+node --require ./tests/test-home.js --test plugins/<name>/tests/<name>.test.js
 ```
 
 ## Changing a guard
