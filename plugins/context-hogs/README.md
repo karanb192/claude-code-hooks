@@ -29,8 +29,8 @@ Claude counts an image by its width and height, not its file size: [one token pe
 | On the card | Meaning |
 |-------------|---------|
 | `~625 tok` | The image fits the model's limits, so its patches are counted as they are. |
-| `up to ~1.6K tok` | The image is over the model's limits (1,568 px and 1,568 tokens; 2,576 px and 4,784 tokens from Claude 4.7 on), or over the smaller limits when the model id is not recognised (the larger limits then apply). The API shrinks a larger image before counting it, so this is the most it can cost, rounded up. |
-| `image cost unknown in 1 read` | The width and height could not be found. The image adds nothing to the totals, so a figure next to this text covers only what could be measured. The image is not suggested for an ignore rule because of its cost. |
+| `up to ~1.6K tok` | The image is over the model's limits (1,568 px and 1,568 tokens; 2,576 px and 4,784 tokens from Claude 4.7 on), or over the smaller limits when the model id is not one the plugin knows (the larger limits then apply). The API shrinks a larger image before counting it, so this is the most it can cost, rounded up. |
+| `image cost unknown in 1 read` | The width and height could not be found. The image adds nothing to the totals, so a figure next to this text covers only what could be measured. The image is not suggested for an ignore rule because of its cost. The totals line says `in 1 result`: a result shared by several files counts once there. |
 
 **Upgrading from 1.0.5 or earlier.** Those versions counted an image's encoded file as text, which could be hundreds of times too high. The width and height were not recorded, so the old count cannot be corrected: `Read` rows for `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files now show as `image cost unknown`, and the ignore block rebuilt at the next SessionEnd no longer lists them because of that count. Old rows for images in notebooks, PDF pages or `Bash` output look like any other row and keep their old count. To drop them too, delete the repo's `ledger.jsonl` (path below); that clears the whole leaderboard for the repo.
 
