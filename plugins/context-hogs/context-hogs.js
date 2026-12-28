@@ -9,8 +9,9 @@
  * auto-generated CLAUDE.md ignore/summarize block for the top offenders.
  *
  * Events:
- *   PostToolUse (matcher: Read|Grep|Glob|Bash) - measures tool_response bytes,
- *     resolves the file path(s) the result belongs to, appends a ledger row.
+ *   PostToolUse (matcher: Read|Grep|Glob|Bash) - measures the tool_response (text
+ *     in bytes, images by width and height), resolves the file path(s) the result
+ *     belongs to, appends a ledger row.
  *   SessionEnd - aggregates the whole ledger and renders the leaderboard card
  *     (surfaced via systemMessage) + writes suggested-claude-md.txt for the repo.
  *
@@ -18,9 +19,10 @@
  * Meaningful events also log to ~/.claude/hooks-logs/<date>.jsonl
  *
  * COST DATA CAVEAT (verified, GitHub issue #11008): hooks do NOT receive
- * token/cost numbers in their input. We estimate tokens from response bytes
- * (~4 bytes/token) and dollars from a configurable input-token rate. No fake
- * numbers are ever fabricated: everything is derived from measured bytes.
+ * token/cost numbers in their input. We estimate text tokens from response bytes
+ * (~4 bytes/token), image tokens from the image's width and height, and dollars
+ * from a configurable input-token rate. No fake numbers are ever fabricated: an
+ * image whose size is not known is reported as unknown, not guessed.
  *
  * Setup in .claude/settings.json:
  * {
@@ -58,6 +60,14 @@ const TOP_N = Number(process.env.CONTEXT_HOGS_TOP_N) || 10;
 // down to the most recent LEDGER_CAP rows, so disk usage stays bounded too.
 const LEDGER_CAP = Number(process.env.CONTEXT_HOGS_LEDGER_CAP) || 50000;
 
+// How Claude counts an image: one token per 28x28 patch, after shrinking it to fit
+// the model's limits. https://platform.claude.com/docs/en/build-with-claude/vision
+const IMAGE_PATCH_PX = 28;
+const IMAGE_LIMITS = {
+  high: { edge: 2576, tokens: 4784 },     // Claude 4.7 and later
+  standard: { edge: 1568, tokens: 1568 }, // all other models
+};
+
 // Repeat-offender heuristics: filename/path patterns that are chronic context hogs.
 const OFFENDER_PATTERNS = [
   { id: 'lockfile', label: 'lockfile', regex: /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.lock|composer\.lock|Gemfile\.lock|go\.sum)$/i },
@@ -87,7 +97,7 @@ function estimateTokens(bytes) {
 
 function estimateDollars(tokens, usdPerMTok = DOLLARS_PER_MTOK) {
   if (!tokens || tokens < 0) return 0;
-  return (tokens / 1e6) * usdPerMTok;
+  return (tokens * usdPerMTok) / 1e6; // one rounding, so whole cents stay whole
 }
 
 /** A stable, filesystem-safe key for a repo/cwd so ledgers are per-project. */
@@ -120,38 +130,164 @@ function normalizePath(p, cwd) {
   return s;
 }
 
+// The model ids from Claude 3 to 4.6. Only these get the lower image limits: an id
+// that is not listed could be a newer model, and a bound has to hold for that too.
+const STANDARD_MODELS = new Set([
+  'claude-3-haiku-20240307', 'claude-3-sonnet-20240229', 'claude-3-opus-20240229',
+  'claude-3-5-sonnet-20240620', 'claude-3-5-sonnet-20241022', 'claude-3-5-haiku-20241022',
+  'claude-3-7-sonnet-20250219',
+  'claude-sonnet-4-0', 'claude-sonnet-4-20250514', 'claude-opus-4-0', 'claude-opus-4-20250514',
+  'claude-opus-4-1', 'claude-opus-4-1-20250805', 'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929',
+  'claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-5', 'claude-opus-4-5-20251101',
+  'claude-opus-4-6', 'claude-sonnet-4-6',
+]);
+
+/** Which IMAGE_LIMITS entry a model id falls under; null when it cannot be told. */
+function imageTier(model) {
+  // cloud platforms wrap the id: us.anthropic.<id>-v1:0, <id>@<date>; [1m] is a context size
+  const id = String(model || '').toLowerCase()
+    .replace(/^(?:[a-z]+\.)?anthropic\./, '').replace(/\[1m\]$/, '').replace(/-v\d+(?::\d+)?$/, '').replace('@', '-');
+  if (STANDARD_MODELS.has(id)) return 'standard';
+  const m = /^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?$/.exec(id);
+  if (!m) return null;
+  return Number(m[1]) > 4 || (Number(m[1]) === 4 && Number(m[2] || 0) >= 7) ? 'high' : null;
+}
+
 /**
- * Measure the byte size of a tool_response. Responses come in several shapes:
- *  - Read: { type:'text', file:{ content, numLines, ... } } or a plain string
- *  - Grep/Glob/Bash: string, or { stdout, stderr }, or { content:[{type,text}] }
- *  - some tools return a bare array of content blocks: [{ type:'text', text }]
+ * Tokens for one image. Within the model's limits the count is exact. A larger
+ * image is shrunk first by a rule we do not reproduce, and an unknown model could
+ * be on either tier, so both give the most it can cost (upperBound).
  */
+function imageTokens({ width, height }, model) {
+  const patches = Math.ceil(width / IMAGE_PATCH_PX) * Math.ceil(height / IMAGE_PATCH_PX);
+  const tier = imageTier(model);
+  const fits = IMAGE_LIMITS[tier || 'standard'];
+  if (Math.max(width, height) <= fits.edge && patches <= fits.tokens) return { tokens: patches, upperBound: false };
+  return { tokens: Math.min(patches, IMAGE_LIMITS[tier || 'high'].tokens), upperBound: true };
+}
+
+/** Width and height from the header of a PNG, GIF, WebP or JPEG; null otherwise. */
+function readImageSize(buf) {
+  const size = (width, height) => (width > 0 && height > 0 ? { width, height } : null);
+  const ascii = (from, to) => buf.toString('latin1', from, to);
+  try {
+    if (ascii(1, 4) === 'PNG' && ascii(12, 16) === 'IHDR') return size(buf.readUInt32BE(16), buf.readUInt32BE(20));
+    if (ascii(0, 4) === 'GIF8') return size(buf.readUInt16LE(6), buf.readUInt16LE(8));
+    if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+      const kind = ascii(12, 16);
+      if (kind === 'VP8 ') return size(buf.readUInt16LE(26) & 0x3fff, buf.readUInt16LE(28) & 0x3fff);
+      if (kind === 'VP8X') return size(buf.readUIntLE(24, 3) + 1, buf.readUIntLE(27, 3) + 1);
+      if (kind === 'VP8L') {
+        const bits = buf.readUInt32LE(21);
+        return size((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
+      }
+      return null;
+    }
+    if (buf.readUInt16BE(0) === 0xffd8) {
+      let i = 2;
+      while (buf[i] === 0xff) {
+        const marker = buf[i + 1];
+        if (marker === 0xff) { i += 1; continue; } // fill byte
+        // SOF0-SOF15 hold the size; C4, C8 and CC share the range but are other segments
+        if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+          return size(buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5));
+        }
+        i += 2 + buf.readUInt16BE(i + 2);
+      }
+    }
+  } catch {} // truncated header
+  return null;
+}
+
+const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const IMAGE_MIME = /^image\/(?!svg)/; // an SVG is sent as text
+const IMAGE_DATA_KEYS = ['base64', 'data', 'image_data', 'blob', 'url'];
+// Strings that name or locate a result and are not part of what it says.
+const LABEL_KEY = /(?:^|_)(?:type|id|mode|language|path|dir|uri|url)$|(?:Type|Id|Mode|Language|Path|Dir|Uri|Url)$/;
+
+const mimeOf = (v) => [v.mediaType, v.media_type, v.mimeType, v.type].find((m) => /^\w+\//.test(String(m || ''))) || '';
+
+/**
+ * If an object is an image, list the objects that may hold its data; else null.
+ *  - Read: { type:'image', file:{ base64, type:'image/png', dimensions } }
+ *  - content block: { type:'image', source:{ data } } or { type:'image', data }
+ *  - PDF page: { base64, mediaType:'image/jpeg' }
+ *  - notebook output: { image_data, media_type:'image/png' }
+ *  - embedded resource: { blob, mimeType:'image/png' }
+ *  - Bash: { stdout:'data:image/png;base64,...', isImage:true }
+ */
+function imageHolders(v) {
+  const printed = v.isImage === true && typeof v.stdout === 'string' ? [{ data: v.stdout }] : [];
+  if (v.type === 'image') return [v.file, v.source, v, ...printed].filter(isObject);
+  if (IMAGE_MIME.test(mimeOf(v))) return [v, ...printed];
+  return printed.length ? printed : null;
+}
+
+/** The size of the image that was sent: as reported by Read, else from its header. */
+function holderSize(h) {
+  const { displayWidth: width, displayHeight: height } = h.dimensions || {};
+  if (width > 0 && height > 0) return { width, height };
+  const data = IMAGE_DATA_KEYS.map((k) => h[k]).find((d) => typeof d === 'string');
+  return data ? readImageSize(Buffer.from(data.replace(/^\s*data:[^,]*,/, ''), 'base64')) : null;
+}
+
+/** Is this field encoded bytes (an image, a PDF) and not text? */
+function isEncoded(v, key, inImage) {
+  if (key === 'base64' || key === 'image_data') return true;
+  if (inImage) return IMAGE_DATA_KEYS.includes(key) || (key === 'stdout' && v.isImage === true);
+  return (key === 'data' || key === 'blob') && /^(?:image|audio|video)\/|^application\/(?:pdf|octet-stream)/.test(mimeOf(v));
+}
+
+/**
+ * Split a tool_response into its text bytes and its images: one { width, height } per
+ * image, or null where the size is unknown. Responses come in many shapes (a string,
+ * { stdout, stderr }, { file:{ content } }, content blocks, notebook cells, PDF pages) and
+ * nest, so one walk visits every value once and the wrapper around it makes no difference:
+ * an object that is an image counts as an image, and any other string is text unless it
+ * is encoded data or a label.
+ */
+function splitResponse(toolResponse) {
+  const images = [];
+  let bytes = 0;
+  // holdsImage: v is the data of an image its parent already counted
+  const visit = (v, holdsImage) => {
+    if (typeof v === 'string') { bytes += Buffer.byteLength(v, 'utf8'); return; }
+    if (Array.isArray(v)) { for (const item of v) visit(item, false); return; }
+    if (!isObject(v)) return;
+    const holders = holdsImage ? null : imageHolders(v);
+    if (holders) images.push(holders.map(holderSize).find(Boolean) || null);
+    for (const [key, child] of Object.entries(v)) {
+      if (IMAGE_MIME.test(key)) { // a notebook's own format: { 'image/png': '<base64>' }
+        images.push(holderSize({ data: [].concat(child).join('') }));
+      } else if (typeof child !== 'string' || !(LABEL_KEY.test(key) || isEncoded(v, key, holdsImage || !!holders))) {
+        visit(child, !!holders && holders.includes(child));
+      }
+    }
+  };
+  visit(toolResponse, false);
+  if (bytes === 0 && images.length === 0 && toolResponse != null && typeof toolResponse !== 'string') {
+    // last resort: nothing to read in it, so measure the result as it came (bounded)
+    try { bytes = Buffer.byteLength(JSON.stringify(toolResponse).slice(0, 2_000_000), 'utf8'); } catch {}
+  }
+  return { bytes, images };
+}
+
+/** Text bytes of a tool_response. Images are not included: see measureResponse(). */
 function responseBytes(toolResponse) {
-  if (toolResponse == null) return 0;
-  if (typeof toolResponse === 'string') return Buffer.byteLength(toolResponse, 'utf8');
-  let total = 0;
-  const blockText = (c) => (c && typeof c.text === 'string' ? Buffer.byteLength(c.text, 'utf8') : 0);
-  if (Array.isArray(toolResponse)) {
-    for (const c of toolResponse) total += blockText(c);
-    if (total > 0) return total;
+  return splitResponse(toolResponse).bytes;
+}
+
+/** Estimate a tool_response: text from its bytes, each image from its size. */
+function measureResponse(toolResponse, model) {
+  const { bytes, images } = splitResponse(toolResponse);
+  const m = { bytes, tokens: estimateTokens(bytes), images: images.length, unknownImages: 0, upperBound: false };
+  for (const size of images) {
+    if (!size) { m.unknownImages += 1; continue; }
+    const t = imageTokens(size, model);
+    m.tokens += t.tokens;
+    m.upperBound = m.upperBound || t.upperBound;
   }
-  const tr = toolResponse;
-  if (typeof tr.stdout === 'string') total += Buffer.byteLength(tr.stdout, 'utf8');
-  if (typeof tr.stderr === 'string') total += Buffer.byteLength(tr.stderr, 'utf8');
-  if (typeof tr.content === 'string') total += Buffer.byteLength(tr.content, 'utf8');
-  if (Array.isArray(tr.content)) {
-    for (const c of tr.content) total += blockText(c);
-  }
-  if (typeof tr.text === 'string') total += Buffer.byteLength(tr.text, 'utf8');
-  // Read tool shape: { type:'text', file:{ content: '...' } }
-  if (tr.file && typeof tr.file === 'object' && typeof tr.file.content === 'string') {
-    total += Buffer.byteLength(tr.file.content, 'utf8');
-  }
-  if (total === 0) {
-    // last resort: serialize whatever we got (bounded)
-    try { total = Buffer.byteLength(JSON.stringify(tr).slice(0, 2_000_000), 'utf8'); } catch {}
-  }
-  return total;
+  return m;
 }
 
 /**
@@ -221,10 +357,25 @@ function offenderLabel(p) {
   return null;
 }
 
+/** Split a whole number into n whole parts that add up to it. */
+function splitEvenly(total, n) {
+  return Array.from({ length: n }, (_, i) => Math.floor(total / n) + (i < total % n ? 1 : 0));
+}
+
+/**
+ * A Read of an image recorded before rows carried an `images` count. Its tokens
+ * were estimated from the encoded file and its width and height were not kept.
+ */
+function isOldImageRow(r) {
+  return r.images === undefined && r.tool === 'Read' && /\.(png|jpe?g|gif|webp)$/i.test(r.path);
+}
+
 /**
  * Aggregate ledger rows into a sorted leaderboard.
- * rows: [{ path, bytes, tokens, tool }]
- * Returns { rows: [...sorted], totals }
+ * rows: [{ path, bytes, tokens, tool, images, unknown_images?, unknown_cost?, upper_bound? }]
+ * Returns { rows: [...sorted], totals }. unknownReads counts the reads holding an
+ * image of unknown cost: that image adds nothing to tokens or dollars. In the totals
+ * a result shared by several files (same result_id) counts once.
  */
 function aggregate(rows, opts = {}) {
   const usd = opts.usdPerMTok != null ? opts.usdPerMTok : DOLLARS_PER_MTOK;
@@ -233,18 +384,27 @@ function aggregate(rows, opts = {}) {
   let totalTokens = 0;
   let totalBytes = 0;
   let totalReads = 0;
+  const unknownResults = new Set();
+  let anyUpperBound = false;
   for (const r of rows) {
     if (!r || !r.path) continue;
     totalReads += 1;
-    const bytes = Number(r.bytes) || 0;
-    const tokens = Number(r.tokens) || estimateTokens(bytes);
+    const old = isOldImageRow(r);
+    const unknown = old || r.unknown_cost === true;
+    const bytes = old ? 0 : Number(r.bytes) || 0;
+    // a recorded 0 stands (an image of unknown cost); only a missing count is derived
+    const tokens = r.tokens != null && !old ? Number(r.tokens) || 0 : estimateTokens(bytes);
     totalTokens += tokens;
     totalBytes += bytes;
+    if (unknown) unknownResults.add(r.result_id ? `${r.session_id}:${r.result_id}` : totalReads);
+    if (r.upper_bound) anyUpperBound = true;
     let e = byPath.get(r.path);
-    if (!e) { e = { path: r.path, reads: 0, bytes: 0, tokens: 0, tools: {} }; byPath.set(r.path, e); }
+    if (!e) { e = { path: r.path, reads: 0, bytes: 0, tokens: 0, unknownReads: 0, upperBound: false, tools: {} }; byPath.set(r.path, e); }
     e.reads += 1;
     e.bytes += bytes;
     e.tokens += tokens;
+    if (unknown) e.unknownReads += 1;
+    if (r.upper_bound) e.upperBound = true;
     if (r.tool) e.tools[r.tool] = (e.tools[r.tool] || 0) + 1;
   }
   const list = [...byPath.values()].map((e) => ({
@@ -262,6 +422,8 @@ function aggregate(rows, opts = {}) {
       tokens: totalTokens,
       bytes: totalBytes,
       dollars: estimateDollars(totalTokens, usd),
+      unknownReads: unknownResults.size,
+      upperBound: anyUpperBound,
     },
   };
 }
@@ -270,18 +432,23 @@ function fmtInt(n) {
   return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-function fmtTokens(t) {
-  if (t >= 1e6) return (t / 1e6).toFixed(1) + 'M';
-  if (t >= 1e3) return (t / 1e3).toFixed(1) + 'K';
-  return String(Math.round(t));
+/** toFixed(), but never below the figure when it is a bound. */
+function fixed(n, decimals, up) {
+  const text = n.toFixed(decimals);
+  return up && Number(text) < n ? (Number(text) + 10 ** -decimals).toFixed(decimals) : text;
 }
 
-function fmtDollars(d) {
-  // These are ~4-bytes-per-token estimates: round honestly instead of
-  // printing fabricated cent-level precision on large numbers.
-  if (d >= 10) return '$' + Math.round(d);
-  if (d >= 0.01) return '$' + d.toFixed(2);
-  return '$' + d.toFixed(4);
+function fmtTokens(t, up = false) {
+  if (t >= 1e6) return fixed(t / 1e6, 1, up) + 'M';
+  if (t >= 1e3) return fixed(t / 1e3, 1, up) + 'K';
+  return fixed(t, 0, up);
+}
+
+function fmtDollars(d, up = false) {
+  // These are estimates: round honestly instead of printing fabricated
+  // cent-level precision on large numbers.
+  if (d >= 10) return '$' + fixed(d, 0, up);
+  return '$' + fixed(d, d >= 0.01 ? 2 : 4, up);
 }
 
 function truncatePath(p, max = 42) {
@@ -289,12 +456,25 @@ function truncatePath(p, max = 42) {
   return '…' + p.slice(-(max - 1));
 }
 
+function fmtUnknown(e, noun = 'read') {
+  return `image cost unknown in ${fmtInt(e.unknownReads)} ${noun}${e.unknownReads === 1 ? '' : 's'}`;
+}
+
+/** The cost part of a card line: a file's row or the totals. */
+function fmtCost(e, unit, suffix = '', noun = 'read') {
+  const upTo = e.upperBound ? 'up to ' : '';
+  const known = `${upTo}~${fmtTokens(e.tokens, e.upperBound)} ${unit} · ${upTo}~${fmtDollars(e.dollars, e.upperBound)}${suffix}`;
+  if (!e.unknownReads) return known;
+  const unknown = fmtUnknown(e, noun);
+  return e.tokens > 0 ? `${known} · ${unknown}` : unknown;
+}
+
 /** Render the shareable leaderboard card as plain text. */
 function renderCard(agg, meta = {}) {
   const lines = [];
   lines.push('🐷 Context Hogs: most expensive files' + (meta.repo ? ` · ${meta.repo}` : ''));
   const t = agg.totals;
-  lines.push(`   ${fmtInt(t.files)} files · ${fmtInt(t.reads)} reads · ~${fmtTokens(t.tokens)} tokens · ~${fmtDollars(t.dollars)} est`);
+  lines.push(`   ${fmtInt(t.files)} files · ${fmtInt(t.reads)} reads · ${fmtCost(t, 'tokens', ' est', 'result')}`);
   lines.push('');
   if (agg.rows.length === 0) {
     lines.push('   (no attributable reads recorded yet)');
@@ -304,15 +484,19 @@ function renderCard(agg, meta = {}) {
   agg.rows.forEach((r, i) => {
     const flag = r.offender ? `  ⚑ ${r.offender}` : '';
     lines.push(`   ${rank(i)}. ${truncatePath(r.path)}`);
-    lines.push(`       read ${fmtInt(r.reads)}× · ~${fmtTokens(r.tokens)} tok · ~${fmtDollars(r.dollars)}${flag}`);
+    lines.push(`       read ${fmtInt(r.reads)}× · ${fmtCost(r, 'tok')}${flag}`);
   });
+  if (t.unknownReads) {
+    lines.push('');
+    lines.push('   Image cost unknown: width and height were not recorded, so those images are not in the totals.');
+  }
   return lines.join('\n');
 }
 
 /** Build a suggested CLAUDE.md ignore/summarize block for the worst offenders. */
 function suggestClaudeMdBlock(agg) {
   const flagged = agg.allRows.filter((r) => r.offender);
-  const bulk = agg.rows.filter((r) => !r.offender).slice(0, 3);
+  const bulk = agg.rows.filter((r) => !r.offender && r.tokens > 0).slice(0, 3); // no known cost, no advice
   const picks = [...flagged, ...bulk];
   if (picks.length === 0) return '';
   const seen = new Set();
@@ -325,8 +509,11 @@ function suggestClaudeMdBlock(agg) {
     if (seen.has(r.path)) continue;
     seen.add(r.path);
     listed.push(r.path);
-    const why = r.offender ? r.offender : `${fmtDollars(r.dollars)} est over ${fmtInt(r.reads)} reads`;
-    lines.push(`- \`${r.path}\` (${why})`);
+    const est = `${r.upperBound ? 'up to ' : ''}${fmtDollars(r.dollars, r.upperBound)} est`;
+    const cost = r.unknownReads
+      ? `${est} for the measured part of ${fmtInt(r.reads)} reads; ${fmtUnknown(r)}`
+      : `${est} over ${fmtInt(r.reads)} reads`;
+    lines.push(`- \`${r.path}\` (${r.offender || cost})`);
   }
   lines.push('');
   lines.push('To hard-block instead of just discouraging, add permission deny rules to .claude/settings.json:');
@@ -384,28 +571,37 @@ function compactLedger(cwd, rows) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function handlePostToolUse(data) {
-  const { tool_name, tool_input, tool_response, cwd, session_id } = data;
+  const { tool_name, tool_input, tool_response, tool_use_id, cwd, session_id, model } = data;
   const paths = attributePaths(tool_name, tool_input, cwd);
   if (paths.length === 0) return {}; // nothing attributable → no-op
 
-  const bytes = responseBytes(tool_response);
-  if (bytes <= 0) return {}; // empty result → don't pollute the ledger
+  const { bytes, tokens, images, unknownImages, upperBound } = measureResponse(tool_response, model);
+  if (bytes <= 0 && images === 0) return {}; // empty result → don't pollute the ledger
 
-  const tokens = estimateTokens(bytes);
-  // split the weight across the paths it touched
-  const perPathBytes = Math.round(bytes / paths.length);
-  const perPathTokens = Math.round(tokens / paths.length);
-  for (const p of paths) {
+  // Counts are divided across the paths the result touched, so they still add up.
+  // The two flags say how sure a row's own numbers are, so every row carries them.
+  const flags = {
+    ...(unknownImages ? { unknown_cost: true } : {}),
+    ...(upperBound ? { upper_bound: true } : {}),
+  };
+  const shared = paths.length > 1 ? { result_id: tool_use_id || `${Date.now()}-${process.pid}` } : {};
+  const share = (total) => splitEvenly(total, paths.length);
+  const [perBytes, perTokens, perImages, perUnknown] = [bytes, tokens, images, unknownImages].map(share);
+  paths.forEach((p, i) => {
     appendLedger(cwd, {
       ts: new Date().toISOString(),
       path: p,
       tool: tool_name,
-      bytes: perPathBytes,
-      tokens: perPathTokens,
+      bytes: perBytes[i],
+      tokens: perTokens[i],
+      images: perImages[i],
+      ...(unknownImages ? { unknown_images: perUnknown[i] } : {}),
+      ...flags,
+      ...shared,
       session_id: session_id || null,
     });
-  }
-  log({ level: 'ATTRIBUTED', tool: tool_name, paths, bytes, tokens, session_id });
+  });
+  log({ level: 'ATTRIBUTED', tool: tool_name, paths, bytes, tokens, images, ...(unknownImages ? { unknown_images: unknownImages } : {}), ...flags, session_id });
   return {};
 }
 
@@ -422,16 +618,24 @@ function handleSessionEnd(data) {
   // Persist the suggested CLAUDE.md block for this repo.
   try {
     const block = suggestClaudeMdBlock(agg);
-    if (block) fs.writeFileSync(path.join(stateDir(cwd), 'suggested-claude-md.txt'), block + '\n');
+    const file = path.join(stateDir(cwd), 'suggested-claude-md.txt');
+    if (block) fs.writeFileSync(file, block + '\n');
+    else fs.rmSync(file, { force: true }); // an earlier suggestion that no longer holds
   } catch {}
 
+  // dollars and tokens leave out images of unknown cost, so say when there were any
+  const certainty = (e) => ({
+    ...(e.unknownReads ? { unknown_cost: true, unknown_reads: e.unknownReads } : {}),
+    ...(e.upperBound ? { upper_bound: true } : {}),
+  });
   log({
     level: 'LEADERBOARD',
     session_id,
     files: agg.totals.files,
     tokens: agg.totals.tokens,
-    dollars: Number(agg.totals.dollars.toFixed(4)),
-    top: agg.rows.slice(0, 3).map((r) => ({ path: r.path, reads: r.reads, tokens: r.tokens })),
+    dollars: Number(fixed(agg.totals.dollars, 4, agg.totals.upperBound)),
+    ...certainty(agg.totals),
+    top: agg.rows.slice(0, 3).map((r) => ({ path: r.path, reads: r.reads, tokens: r.tokens, ...certainty(r) })),
   });
 
   // NOTE: at SessionEnd, additionalContext is NOT honored by Claude Code
@@ -510,6 +714,10 @@ if (require.main === module) {
     repoKey,
     normalizePath,
     responseBytes,
+    measureResponse,
+    imageTokens,
+    imageTier,
+    readImageSize,
     attributePaths,
     offenderLabel,
     aggregate,
