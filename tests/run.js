@@ -6,16 +6,19 @@
  * That folder is a new, empty one, so a test file that forgets isolate.js is
  * caught here and still cannot reach the contributor's own home.
  *
- * Options go before the files: npm test -- --test-name-pattern=ledger
+ * More options or files can follow: npm test -- --test-name-pattern ledger
  */
 require('./isolate.js');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
+// npm adds the caller's arguments after the files, and node reads an option only
+// before them. The arguments move as one block, so an option keeps its value.
 const args = process.argv.slice(2);
-const isOption = (arg) => arg.startsWith('-');
-const run = spawnSync(process.execPath, ['--test', ...args.filter(isOption), ...args.filter((arg) => !isOption(arg))], { stdio: 'inherit' });
+const firstOption = args.findIndex((arg) => arg.startsWith('-'));
+const files = firstOption < 0 ? args : args.slice(0, firstOption);
+const run = spawnSync(process.execPath, ['--test', ...args.slice(files.length), ...files], { stdio: 'inherit' });
 if (run.error) throw run.error;
 
 function contents(dir) {
