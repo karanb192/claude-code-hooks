@@ -130,12 +130,24 @@ function normalizePath(p, cwd) {
   return s;
 }
 
-/** Which IMAGE_LIMITS entry a model id falls under; null when it cannot be told. */
+// The whole id has to match: claude-opus-4-7, claude-opus-4.7, claude-3-5-sonnet-20241022,
+// us.anthropic.claude-opus-4-7-v1:0, claude-opus-5-6[1m].
+const MODEL_VERSION = '(\\d{1,2})(?:[-.](\\d{1,2}))?';
+const MODEL_ID = new RegExp(
+  '^(?:(?:[a-z]+\\.)?anthropic\\.)?claude-(?:[a-z]+-' + MODEL_VERSION + '|' + MODEL_VERSION + '-[a-z]+)' +
+  '([-@]\\d{8}|-latest)?(?:-v\\d+(?::\\d+)?)?(?:\\[1m\\])?$', 'i');
+
+/**
+ * Which IMAGE_LIMITS entry a model id falls under; null when it cannot be told.
+ * A bare "claude-opus-4" does not say which 4.x it is, so it is null as well.
+ */
 function imageTier(model) {
-  const m = /claude-(?:[a-z]+-)?(\d{1,2})(?:-(\d{1,2}))?(?!\d)/i.exec(String(model || ''));
+  const m = MODEL_ID.exec(String(model || ''));
   if (!m) return null;
-  const major = Number(m[1]);
-  return major > 4 || (major === 4 && Number(m[2] || 0) >= 7) ? 'high' : 'standard';
+  const major = Number(m[1] || m[3]);
+  const minor = m[2] || m[4];
+  if (major === 4 && minor === undefined && !m[5]) return null;
+  return major > 4 || (major === 4 && Number(minor || 0) >= 7) ? 'high' : 'standard';
 }
 
 /**
@@ -206,34 +218,56 @@ function payloadSize(p) {
   return data ? readImageSize(Buffer.from(data, 'base64')) : null;
 }
 
+/** A notebook or a set of extracted PDF pages: its text is spread over many fields. */
+function isBundle(v) {
+  return [v.cells, v.pages, v.file && v.file.cells].some(Array.isArray);
+}
+
 /**
  * Split a tool_response into its text bytes and its images. Text comes in several shapes:
  *  - Read: { type:'text', file:{ content, numLines, ... } } or a plain string
  *  - Grep/Glob/Bash: string, or { stdout, stderr }, or { content:[{type,text}] }
  *  - some tools return a bare array of content blocks: [{ type:'text', text }]
- * images holds one { width, height } per image, or null where the size is unknown.
+ *  - a notebook or PDF pages, alone or inside any of these: serialized without its images
+ * Images are collected at any depth, whatever text is beside them: one { width, height }
+ * per image, or null where the size is unknown.
  */
 function splitResponse(toolResponse) {
   const images = [];
   let bytes = 0;
   const addText = (t) => { if (typeof t === 'string') bytes += Buffer.byteLength(t, 'utf8'); };
-  const takeImage = (v) => {
-    const p = imagePayload(v);
-    if (p) images.push(payloadSize(p));
-    return !!p;
+  const serialize = (v) => {
+    try { addText(JSON.stringify(v, (k, x) => (imagePayload(x) ? undefined : x)).slice(0, 2_000_000)); } catch {}
   };
-  const addBlocks = (blocks) => { for (const c of blocks) if (!takeImage(c)) addText(c && c.text); };
+  const walk = (v, inBundle) => {
+    if (!v || typeof v !== 'object') return;
+    const p = imagePayload(v);
+    if (p) { images.push(payloadSize(p)); return; }
+    const bundle = !inBundle && isBundle(v);
+    if (bundle) serialize(v);
+    for (const child of Object.values(v)) walk(child, inBundle || bundle);
+  };
 
   if (toolResponse == null) return { bytes, images };
   if (typeof toolResponse === 'string') { addText(toolResponse); return { bytes, images }; }
   const tr = toolResponse;
+  walk(tr, false);
+
+  let imageOnly = !!imagePayload(tr); // the result itself, or a block of it, is an image
+  const addBlocks = (blocks) => {
+    for (const c of blocks) {
+      if (imagePayload(c)) imageOnly = true;
+      else if (c && !isBundle(c)) addText(c.text);
+    }
+  };
   if (Array.isArray(tr)) {
     addBlocks(tr);
-  } else if (!takeImage(tr)) {
+  } else if (!imageOnly && !isBundle(tr)) {
     if (tr.isImage === true) {
       // Bash hands over an image as a data URI on stdout
       const m = /^\s*data:image\/[^,]*;base64,/.exec(String(tr.stdout || ''));
       images.push(m ? payloadSize({ data: tr.stdout.slice(m[0].length) }) : null);
+      imageOnly = true;
     } else {
       addText(tr.stdout);
     }
@@ -244,11 +278,7 @@ function splitResponse(toolResponse) {
     // Read tool shape: { type:'text', file:{ content: '...' } }
     if (tr.file && typeof tr.file === 'object') addText(tr.file.content);
   }
-  if (bytes === 0 && images.length === 0) {
-    // last resort: serialize whatever we got (bounded), with any image inside it
-    // (a notebook output, a PDF page) taken out and measured as an image
-    try { addText(JSON.stringify(tr, (k, v) => (takeImage(v) ? undefined : v)).slice(0, 2_000_000)); } catch {}
-  }
+  if (bytes === 0 && !imageOnly) serialize(tr); // last resort: whatever we got (bounded)
   return { bytes, images };
 }
 
@@ -337,6 +367,11 @@ function offenderLabel(p) {
   return null;
 }
 
+/** Split a whole number into n whole parts that add up to it. */
+function splitEvenly(total, n) {
+  return Array.from({ length: n }, (_, i) => Math.floor(total / n) + (i < total % n ? 1 : 0));
+}
+
 /**
  * A Read of an image recorded before rows carried an `images` count. Its tokens
  * were estimated from the encoded file and its width and height were not kept.
@@ -347,7 +382,7 @@ function isOldImageRow(r) {
 
 /**
  * Aggregate ledger rows into a sorted leaderboard.
- * rows: [{ path, bytes, tokens, tool, images, unknown_images?, upper_bound? }]
+ * rows: [{ path, bytes, tokens, tool, images, unknown_images?, unknown_cost?, upper_bound? }]
  * Returns { rows: [...sorted], totals }. unknownReads counts the reads holding an
  * image of unknown cost: that image adds nothing to tokens or dollars.
  */
@@ -364,7 +399,7 @@ function aggregate(rows, opts = {}) {
     if (!r || !r.path) continue;
     totalReads += 1;
     const old = isOldImageRow(r);
-    const unknown = old || Number(r.unknown_images) > 0;
+    const unknown = old || r.unknown_cost === true;
     const bytes = old ? 0 : Number(r.bytes) || 0;
     // a recorded 0 stands (an image of unknown cost); only a missing count is derived
     const tokens = r.tokens != null && !old ? Number(r.tokens) || 0 : estimateTokens(bytes);
@@ -406,18 +441,25 @@ function fmtInt(n) {
   return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-function fmtTokens(t) {
-  if (t >= 1e6) return (t / 1e6).toFixed(1) + 'M';
-  if (t >= 1e3) return (t / 1e3).toFixed(1) + 'K';
+/** toFixed(), but upward when the figure is a bound: rounded down it would not be one. */
+function fixed(n, decimals, up) {
+  if (!up) return n.toFixed(decimals);
+  const scale = 10 ** decimals;
+  // the small allowance keeps float noise (0.07 * 100) from adding a unit
+  return (Math.ceil(n * scale - 1e-6) / scale).toFixed(decimals);
+}
+
+function fmtTokens(t, up = false) {
+  if (t >= 1e6) return fixed(t / 1e6, 1, up) + 'M';
+  if (t >= 1e3) return fixed(t / 1e3, 1, up) + 'K';
   return String(Math.round(t));
 }
 
-function fmtDollars(d) {
-  // These are ~4-bytes-per-token estimates: round honestly instead of
-  // printing fabricated cent-level precision on large numbers.
-  if (d >= 10) return '$' + Math.round(d);
-  if (d >= 0.01) return '$' + d.toFixed(2);
-  return '$' + d.toFixed(4);
+function fmtDollars(d, up = false) {
+  // These are estimates: round honestly instead of printing fabricated
+  // cent-level precision on large numbers.
+  if (d >= 10) return '$' + fixed(d, 0, up);
+  return '$' + fixed(d, d >= 0.01 ? 2 : 4, up);
 }
 
 function truncatePath(p, max = 42) {
@@ -425,12 +467,16 @@ function truncatePath(p, max = 42) {
   return '…' + p.slice(-(max - 1));
 }
 
+function fmtUnknown(e) {
+  return `image cost unknown in ${fmtInt(e.unknownReads)} ${e.unknownReads === 1 ? 'read' : 'reads'}`;
+}
+
 /** The cost part of a card line: a file's row or the totals. */
 function fmtCost(e, unit, suffix = '') {
   const upTo = e.upperBound ? 'up to ' : '';
-  const known = `${upTo}~${fmtTokens(e.tokens)} ${unit} · ${upTo}~${fmtDollars(e.dollars)}${suffix}`;
+  const known = `${upTo}~${fmtTokens(e.tokens, e.upperBound)} ${unit} · ${upTo}~${fmtDollars(e.dollars, e.upperBound)}${suffix}`;
   if (!e.unknownReads) return known;
-  const unknown = `image cost unknown in ${fmtInt(e.unknownReads)} ${e.unknownReads === 1 ? 'read' : 'reads'}`;
+  const unknown = fmtUnknown(e);
   return e.tokens > 0 ? `${known} · ${unknown}` : unknown;
 }
 
@@ -474,8 +520,11 @@ function suggestClaudeMdBlock(agg) {
     if (seen.has(r.path)) continue;
     seen.add(r.path);
     listed.push(r.path);
-    const why = r.offender ? r.offender : `${r.upperBound ? 'up to ' : ''}${fmtDollars(r.dollars)} est over ${fmtInt(r.reads)} reads`;
-    lines.push(`- \`${r.path}\` (${why})`);
+    const est = `${r.upperBound ? 'up to ' : ''}${fmtDollars(r.dollars, r.upperBound)} est`;
+    const cost = r.unknownReads
+      ? `${est} for the measured part of ${fmtInt(r.reads)} reads; ${fmtUnknown(r)}`
+      : `${est} over ${fmtInt(r.reads)} reads`;
+    lines.push(`- \`${r.path}\` (${r.offender || cost})`);
   }
   lines.push('');
   lines.push('To hard-block instead of just discouraging, add permission deny rules to .claude/settings.json:');
@@ -540,26 +589,28 @@ function handlePostToolUse(data) {
   const { bytes, tokens, images, unknownImages, upperBound } = measureResponse(tool_response, model);
   if (bytes <= 0 && images === 0) return {}; // empty result → don't pollute the ledger
 
-  const imageFields = {
-    images,
-    ...(unknownImages ? { unknown_images: unknownImages } : {}),
+  // Counts are divided across the paths the result touched, so they still add up.
+  // The two flags say how sure a row's own numbers are, so every row carries them.
+  const flags = {
+    ...(unknownImages ? { unknown_cost: true } : {}),
     ...(upperBound ? { upper_bound: true } : {}),
   };
-  // split the weight across the paths it touched
-  const perPathBytes = Math.round(bytes / paths.length);
-  const perPathTokens = Math.round(tokens / paths.length);
-  for (const p of paths) {
+  const share = (total) => splitEvenly(total, paths.length);
+  const [perBytes, perTokens, perImages, perUnknown] = [bytes, tokens, images, unknownImages].map(share);
+  paths.forEach((p, i) => {
     appendLedger(cwd, {
       ts: new Date().toISOString(),
       path: p,
       tool: tool_name,
-      bytes: perPathBytes,
-      tokens: perPathTokens,
-      ...imageFields,
+      bytes: perBytes[i],
+      tokens: perTokens[i],
+      images: perImages[i],
+      ...(unknownImages ? { unknown_images: perUnknown[i] } : {}),
+      ...flags,
       session_id: session_id || null,
     });
-  }
-  log({ level: 'ATTRIBUTED', tool: tool_name, paths, bytes, tokens, ...imageFields, session_id });
+  });
+  log({ level: 'ATTRIBUTED', tool: tool_name, paths, bytes, tokens, images, ...(unknownImages ? { unknown_images: unknownImages } : {}), ...flags, session_id });
   return {};
 }
 
@@ -581,13 +632,19 @@ function handleSessionEnd(data) {
     else fs.rmSync(file, { force: true }); // an earlier suggestion that no longer holds
   } catch {}
 
+  // dollars and tokens leave out images of unknown cost, so say when there were any
+  const certainty = (e) => ({
+    ...(e.unknownReads ? { unknown_cost: true, unknown_reads: e.unknownReads } : {}),
+    ...(e.upperBound ? { upper_bound: true } : {}),
+  });
   log({
     level: 'LEADERBOARD',
     session_id,
     files: agg.totals.files,
     tokens: agg.totals.tokens,
-    dollars: Number(agg.totals.dollars.toFixed(4)),
-    top: agg.rows.slice(0, 3).map((r) => ({ path: r.path, reads: r.reads, tokens: r.tokens })),
+    dollars: Number(fixed(agg.totals.dollars, 4, agg.totals.upperBound)),
+    ...certainty(agg.totals),
+    top: agg.rows.slice(0, 3).map((r) => ({ path: r.path, reads: r.reads, tokens: r.tokens, ...certainty(r) })),
   });
 
   // NOTE: at SessionEnd, additionalContext is NOT honored by Claude Code

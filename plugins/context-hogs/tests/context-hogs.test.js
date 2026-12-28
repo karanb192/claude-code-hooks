@@ -239,6 +239,17 @@ describe('Unit: imageTokens() / imageTier()', () => {
     for (const m of standard) assert.strictEqual(imageTier(m), 'standard', m);
     for (const m of [undefined, '', 'opus', 'some-other-model-9']) assert.strictEqual(imageTier(m), null, String(m));
   });
+  it('a dotted version is read as that version, not cut off at the dot', () => {
+    assert.strictEqual(imageTier('claude-opus-4.7'), 'high');
+    assert.strictEqual(imageTier('claude-opus-4.6'), 'standard');
+    assert.deepStrictEqual(imageTokens({ width: 1920, height: 1080 }, 'claude-opus-4.7'), { tokens: 2691, upperBound: false });
+  });
+  it('an id that is not fully recognised never gets the lower ceiling', () => {
+    for (const m of ['claude-opus-4', 'claude-opus-4-x7', 'claude-opus-4_7', 'claude-opus-4-6-custom', 'my-claude-3-opus', 'claude-3']) {
+      assert.strictEqual(imageTier(m), null, m);
+      assert.deepStrictEqual(imageTokens({ width: 1920, height: 1080 }, m), { tokens: 2691, upperBound: true }, m);
+    }
+  });
 });
 
 describe('Unit: readImageSize()', () => {
@@ -302,6 +313,24 @@ describe('Unit: measureResponse() with images', () => {
     assert.deepStrictEqual(m(notebook({ image: { image_data: png64(700, 700), media_type: 'image/png' } })), exact(625 + estimateTokens(bytes), bytes));
     const pages = m({ type: 'parts', pages: [{ base64: png64(700, 700), mediaType: 'image/jpeg' }] });
     assert.deepStrictEqual(pages, exact(625 + 8, 31));
+  });
+  it('nested images are found whatever text is beside them', () => {
+    const image = { image_data: png64(700, 700), media_type: 'image/png' };
+    const notebook = (withImage, extra = {}) => ({
+      type: 'notebook', ...extra,
+      file: { cells: [{ source: 'plot()', outputs: [{ text: '<Figure>', ...(withImage ? { image } : {}) }] }] },
+    });
+    const size = (v) => Buffer.byteLength(JSON.stringify(v), 'utf8');
+    const expected = (bytes) => exact(625 + Math.ceil(bytes / 4), bytes);
+
+    const text = { text: 'abcd' };
+    assert.deepStrictEqual(m(notebook(true, text)), expected(size(notebook(false, text))));
+    const beside = expected(4 + size(notebook(false)));
+    assert.deepStrictEqual(m([{ type: 'text', text: 'abcd' }, notebook(true)]), beside);
+    assert.deepStrictEqual(m({ content: [{ type: 'text', text: 'abcd' }, notebook(true)] }), beside);
+    assert.deepStrictEqual(m({ stdout: 'abcd', result: notebook(true) }), beside);
+    assert.deepStrictEqual(m({ text: 'abcd', extra: { image } }), exact(626, 4));
+    assert.deepStrictEqual(m([imageBlock(png64(200, 200)), notebook(true)]), { ...expected(size(notebook(false))), tokens: 64 + 625 + Math.ceil(size(notebook(false)) / 4), images: 2 });
   });
   it('an image with no readable size is unknown, and adds no tokens', () => {
     const unknown = (tokens, bytes) => ({ bytes, tokens, images: 1, unknownImages: 1, upperBound: false });
@@ -456,7 +485,7 @@ describe('Unit: aggregate()', () => {
   });
 
   it('a recorded zero is not turned back into a byte estimate', () => {
-    const agg = aggregate([{ path: 'a.png', bytes: 4000, tokens: 0, tool: 'Read', images: 1, unknown_images: 1 }]);
+    const agg = aggregate([{ path: 'a.png', bytes: 4000, tokens: 0, tool: 'Read', images: 1, unknown_images: 1, unknown_cost: true }]);
     assert.strictEqual(agg.allRows[0].tokens, 0);
     assert.strictEqual(agg.allRows[0].unknownReads, 1);
   });
@@ -535,9 +564,17 @@ describe('Unit: renderCard()', () => {
 
   it('says "up to" for a bounded image', () => {
     assert.deepStrictEqual(card([{ ...image, tokens: 1568, upper_bound: true }]), [
-      '   1 files · 1 reads · up to ~1.6K tokens · up to ~$0.0047 est', '',
+      '   1 files · 1 reads · up to ~1.6K tokens · up to ~$0.0048 est', '',
       '    1. shot.png',
-      '       read 1× · up to ~1.6K tok · up to ~$0.0047',
+      '       read 1× · up to ~1.6K tok · up to ~$0.0048',
+    ]);
+  });
+
+  it('a bound is not rounded below what it bounds', () => {
+    assert.deepStrictEqual(card([{ ...image, tokens: 4784, upper_bound: true }]), [
+      '   1 files · 1 reads · up to ~4.8K tokens · up to ~$0.02 est', '',
+      '    1. shot.png',
+      '       read 1× · up to ~4.8K tok · up to ~$0.02',
     ]);
   });
 
@@ -592,6 +629,21 @@ describe('Unit: suggestClaudeMdBlock()', () => {
     assert.ok(!block.includes('shot.png'));
   });
 
+  it('rounds a bounded cost up', () => {
+    const rows = [{ path: 'shot.png', bytes: 0, tokens: 4784, tool: 'Read', images: 1, upper_bound: true }];
+    const block = suggestClaudeMdBlock(aggregate(rows, { usdPerMTok: 3 }));
+    assert.ok(block.includes('- `shot.png` (up to $0.02 est over 1 reads)'), block);
+  });
+
+  it('a cost that leaves out unknown images says which reads it covers', () => {
+    const rows = [
+      { path: 'shot.png', bytes: 0, tokens: 4784, tool: 'Read', images: 1, upper_bound: true },
+      { path: 'shot.png', bytes: 654725, tokens: 163682, tool: 'Read' },
+    ];
+    const block = suggestClaudeMdBlock(aggregate(rows, { usdPerMTok: 3 }));
+    assert.ok(block.includes('- `shot.png` (up to $0.02 est for the measured part of 2 reads; image cost unknown in 1 read)'), block);
+  });
+
   it('includes an actionable permissions deny-rule snippet', () => {
     const agg = aggregate([{ path: 'package-lock.json', bytes: 40000, tokens: 10000, tool: 'Read' }]);
     const block = suggestClaudeMdBlock(agg);
@@ -612,6 +664,15 @@ describe('Unit: formatters', () => {
     assert.strictEqual(fmtDollars(6.3), '$6.30');
     assert.strictEqual(fmtDollars(0.05), '$0.05');
     assert.strictEqual(fmtDollars(0.0012), '$0.0012');
+  });
+  it('rounds a bound up, never below the figure it stands for', () => {
+    assert.strictEqual(fmtDollars(0.014352, true), '$0.02');
+    assert.strictEqual(fmtDollars(0.004704, true), '$0.0048');
+    assert.strictEqual(fmtDollars(10.2, true), '$11');
+    assert.strictEqual(fmtTokens(2612, true), '2.7K');
+    assert.strictEqual(fmtTokens(2_110_000, true), '2.2M');
+    assert.strictEqual(fmtDollars(0.07, true), '$0.07'); // already exact at two decimals
+    assert.strictEqual(fmtTokens(1100, true), '1.1K');
   });
   it('a 2.1M-token file at $3/MTok is ~$6.30', () => {
     assert.strictEqual(fmtDollars(estimateDollars(2_100_000, 3)), '$6.30');
@@ -755,9 +816,65 @@ describe('Integration: hook flow', () => {
     assert.deepStrictEqual(rows, [
       { ...row, path: 'shot.png', tokens: 625 },
       { ...row, path: 'big.png', tokens: 1568, upper_bound: true },
-      { ...row, path: 'odd.png', tokens: 0, unknown_images: 1 },
+      { ...row, path: 'odd.png', tokens: 0, unknown_images: 1, unknown_cost: true },
     ]);
     try { fs.rmSync(iCwd, { recursive: true, force: true }); } catch {}
+  });
+
+  it('one result split across paths still adds up: tokens, bytes and image counts', async () => {
+    const sCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-split-image-repo-'));
+    const ledger = path.join(home, '.claude', 'context-hogs', repoKey(sCwd), 'ledger.jsonl');
+    const cat = async (files, tool_response) => {
+      fs.rmSync(ledger, { force: true });
+      await runHook({
+        hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'cat ' + files },
+        tool_response, model: HIGH, cwd: sCwd, session_id: 's5',
+      }, home);
+      return fs.readFileSync(ledger, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    };
+    const image = (w, h) => ({ stdout: 'data:image/png;base64,' + png64(w, h), stderr: '', isImage: true });
+    const col = (rows, k) => rows.map((r) => r[k]);
+
+    const two = await cat('a.png b.png', image(700, 700));
+    assert.deepStrictEqual(col(two, 'tokens'), [313, 312]);
+    assert.deepStrictEqual(col(two, 'images'), [1, 0]);
+    const three = await cat('a.png b.png c.png', image(20, 20));
+    assert.deepStrictEqual(col(three, 'tokens'), [1, 0, 0]);
+    assert.deepStrictEqual(col(await cat('a.txt b.txt c.txt', { stdout: 'x'.repeat(4001) }), 'bytes'), [1334, 1334, 1333]);
+
+    // the count is not repeated, but neither row claims a known cost of zero
+    const unknown = await cat('a.png b.png', { stdout: '', stderr: '', isImage: true });
+    assert.deepStrictEqual(col(unknown, 'unknown_images'), [1, 0]);
+    assert.deepStrictEqual(aggregate(unknown).allRows.map((r) => [r.tokens, r.unknownReads]), [[0, 1], [0, 1]]);
+    try { fs.rmSync(sCwd, { recursive: true, force: true }); } catch {}
+  });
+
+  it('SessionEnd logs that a total is a bound or leaves out an unknown cost', async () => {
+    const logHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-log-home-'));
+    const cwd = path.join(logHome, 'repo');
+    const dir = path.join(logHome, '.claude', 'context-hogs', repoKey(cwd));
+    fs.mkdirSync(dir, { recursive: true });
+    const rows = [
+      { path: 'big.png', tool: 'Read', bytes: 0, tokens: 4784, images: 1, upper_bound: true },
+      { path: 'a.ts', tool: 'Read', bytes: 400, tokens: 100, images: 0 },
+      { path: 'old.png', tool: 'Read', bytes: 654725, tokens: 163682 },
+    ];
+    fs.writeFileSync(path.join(dir, 'ledger.jsonl'), rows.map((r) => JSON.stringify(r) + '\n').join(''));
+    await runHook({ hook_event_name: 'SessionEnd', cwd, session_id: 's6' }, logHome);
+    const logs = path.join(logHome, '.claude', 'hooks-logs');
+    const entry = fs.readdirSync(logs).flatMap((n) => fs.readFileSync(path.join(logs, n), 'utf8').trim().split('\n'))
+      .map((l) => JSON.parse(l)).find((e) => e.level === 'LEADERBOARD');
+    const { ts, ...rest } = entry;
+    assert.deepStrictEqual(rest, {
+      hook: 'context-hogs', level: 'LEADERBOARD', session_id: 's6', files: 3, tokens: 4884, dollars: 0.0147,
+      unknown_cost: true, unknown_reads: 1, upper_bound: true,
+      top: [
+        { path: 'big.png', reads: 1, tokens: 4784, upper_bound: true },
+        { path: 'a.ts', reads: 1, tokens: 100 },
+        { path: 'old.png', reads: 1, tokens: 0, unknown_cost: true, unknown_reads: 1 },
+      ],
+    });
+    try { fs.rmSync(logHome, { recursive: true, force: true }); } catch {}
   });
 
   it('SessionEnd removes a saved suggestion that only rested on an old image row', async () => {
