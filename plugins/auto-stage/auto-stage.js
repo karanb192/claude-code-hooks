@@ -5,8 +5,8 @@
  * Logs to: ~/.claude/hooks-logs/
  *
  * Benefit: review starts from the index, where the files Claude modified
- * normally already are. An ignored file, or an index that stays locked, is
- * left unstaged and logged.
+ * normally already are. For an ignored file, or an index that stays locked,
+ * the edit is not staged and the log says so.
  *
  * `git add` stages the whole file, including edits of your own that were
  * already in it. Review `git diff --cached` before committing.
