@@ -76,7 +76,7 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
-The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line is a plain list of commands joined by `;`, `&&`, `||` or line breaks, the reason says to retry the original commands as separate calls, keeping their order, conditions, pipelines, working directory and variables, and never to run text that was only an argument. Each call is judged again. A line that groups, defers or nests commands (a function, a loop, a `case`, parentheses or braces, `$(...)`, a heredoc, a comment, a backslash) keeps the plain reason, and so does a single pipeline.
+The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.
 
 ### What it does not catch
 

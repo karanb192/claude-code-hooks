@@ -1441,29 +1441,12 @@ function reducedPaths(text) {
 }
 
 // The rm rules read the whole line, so the path they name may be an argument of
-// another command on it. Each call is judged on its own, so the reason says to
-// retry the original commands separately. The advice must not change what
-// runs: the rm may be only quoted text, `||` and `&&` carry conditions, a pipe
-// carries data, and a name set on this line is gone in the next call.
-// It is given only for a plain list of commands. Anything that groups, defers
-// or nests (a function body, a loop, a case, a subshell, a substitution, a
-// heredoc, a comment, an escape) keeps the reason as it was, because there the
-// parts are not calls that can be retried one by one.
-// This only words the refusal: no verdict depends on it, and an error here
-// leaves the reason as it was.
-const SPLIT_HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, pipelines, working directory and variables. Never run text that was only an argument.';
-// A word such as for or if opens a compound command only where a command can start.
-const NOT_A_PLAIN_LIST = /[(){}`#\\]|<<|\[\[|(?:^|[;&|\n])\s*(?:case|function|for|while|until|if|select|time|coproc)(?![\w.\/-])/;
-function withSplitHint(p, cmd) {
-  if (!p.id.startsWith('rm-') || NOT_A_PLAIN_LIST.test(cmd)) return p;
-  try {
-    // A pipeline stays whole: only ; && || and a line break separate calls.
-    // A part that only sets names is not a call of its own.
-    const calls = maskQuotedSeparators(cmd).split(/&&|\|\||;|\n/).filter((part) => part.trim() && !/^\s*(?:[A-Za-z_]\w*=\S*\s*)+$/.test(part));
-    return calls.length > 1 ? { ...p, reason: `${p.reason}. ${SPLIT_HINT}` } : p;
-  } catch {
-    return p;
-  }
+// another command on it. The reason says so when the line has a separator. It
+// states the cause and gives no advice: what is safe to retry depends on the
+// shell's control flow, which a sentence cannot carry. No verdict depends on it.
+const WHOLE_LINE_NOTE = 'This rule reads the whole line, so a path that belongs to another command on the line can trigger it.';
+function withWholeLineNote(p, cmd) {
+  return p.id.startsWith('rm-') && /[;&|\n]/.test(cmd) ? { ...p, reason: `${p.reason}. ${WHOLE_LINE_NOTE}` } : p;
 }
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
@@ -1491,7 +1474,7 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
       if (reduced === undefined) reduced = { views: reduce(views), globViews: reduce(globViews) };
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
-    if (found) return { blocked: true, pattern: withSplitHint(p, cmd) };
+    if (found) return { blocked: true, pattern: withWholeLineNote(p, cmd) };
   }
   return { blocked: false, pattern: null };
 }

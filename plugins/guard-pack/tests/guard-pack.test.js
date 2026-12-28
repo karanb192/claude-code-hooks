@@ -112,8 +112,8 @@ describe('Integration: verdicts through the pack', () => {
     assert.match(reasonOf(output), /^🚨 \[rm-home\] rm targeting home directory \(via guard-pack\)$/);
   });
 
-  it('block-dangerous-commands: an rm refusal on a line with another command says to split it', async () => {
-    const hint = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, pipelines, working directory and variables. Never run text that was only an argument.';
+  it('block-dangerous-commands: an rm refusal on a line with another command says the rule reads the whole line', async () => {
+    const hint = 'This rule reads the whole line, so a path that belongs to another command on the line can trigger it.';
     for (const [command, start] of [
       ['rm -f a.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
       ['rm -rf dist && cd ..', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
