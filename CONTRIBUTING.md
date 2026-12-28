@@ -247,6 +247,8 @@ Plugin versions are independent of the repo `package.json` version and independe
 
 The `Plugin versions` job checks this on every pull request, against the branch it will merge into. It counts every file in the plugin's folder as shipped, both manifests included, except the plugin's own `README.md` and its `tests/`: a change to those alone needs no bump. The new version must be higher than the one on the base branch, so if another pull request has taken your number in the meantime, take the next one. `cache-tax` is the one exception: its versions are released in pull requests of their own, so its files may change without a bump, but its version still may not go back.
 
+The job knows a plugin by its name in `.claude-plugin/marketplace.json`, the name people install, not by its folder. A plugin that moves to another folder, or gets a new name through the marketplace's `renames` map, keeps counting from its old version. The name in the plugin's manifest has to match the marketplace, and a plugin with a Codex manifest carries the same version in both.
+
 To run the check yourself, commit your change and run `node tests/version-bumps.js`. It compares with `origin/main`; in a fork, fetch this repository and name its branch instead (`node tests/version-bumps.js upstream/main`). `npm test` does not run it.
 
 ## Pull Request Process

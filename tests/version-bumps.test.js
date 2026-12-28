@@ -37,12 +37,20 @@ function put(file, text) {
   fs.mkdirSync(path.dirname(full), { recursive: true });
   fs.writeFileSync(full, typeof text === 'string' ? text : JSON.stringify(text));
 }
-const version = (name, v, extra = {}) => put(`plugins/${name}/.claude-plugin/plugin.json`, { name, version: v, ...extra });
+const version = (folder, v, extra = {}) => put(`plugins/${folder}/.claude-plugin/plugin.json`, { name: folder, version: v, ...extra });
 function plugin(name, v) {
   version(name, v);
   put(`plugins/${name}/${name}.js`, `// ${name}\n`);
   put(`plugins/${name}/README.md`, `${name}\n`);
   put(`plugins/${name}/tests/${name}.test.js`, '// test\n');
+}
+const entry = (name, source = `./plugins/${name}`) => ({ name, source });
+const list = (plugins, extra = {}) => put('.claude-plugin/marketplace.json', { plugins, ...extra });
+const LISTED = ['alpha', 'beta', 'cache-tax'].map((name) => entry(name));
+function move(name, to) {
+  fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true });
+  fs.renameSync(path.join(dir, 'plugins', name), path.join(dir, to));
+  list(LISTED.map((e) => (e.name === name ? entry(name, `./${to}`) : e)));
 }
 function commit() {
   git('add', '-A');
@@ -74,6 +82,7 @@ describe('plugin version check', () => {
     plugin('alpha', '1.2.9');
     plugin('beta', '2.0.0');
     plugin('cache-tax', '1.1.5');
+    list(LISTED);
     commit();
     git('checkout', '-q', '-b', 'topic');
   });
@@ -134,13 +143,132 @@ describe('plugin version check', () => {
     });
   }
 
-  for (const bad of ['1.3', 'v1.3.0', '1.3.0-beta', '1.03.0', undefined]) {
-    it(`fails the version ${bad}`, () => {
+  for (const bad of ['1.3', 'v1.3.0', '1.3.0-beta', '1.03.0', undefined, ['1.3.0'], [['1.3.0']], 1.3]) {
+    it(`fails the version ${JSON.stringify(bad)}, on a plugin that exists and on a new one`, () => {
       version('alpha', bad);
+      plugin('gamma', bad);
+      list([...LISTED, entry('gamma')]);
       commit();
       fails(/^alpha: its manifest has no version of the form 1\.2\.3$/m);
+      fails(/^gamma: its manifest has no version of the form 1\.2\.3$/m);
     });
   }
+
+  it('fails when the version on the base cannot be read, instead of calling the plugin new', () => {
+    git('checkout', '-q', 'main');
+    version('alpha', ['1.2.9']);
+    commit();
+    git('checkout', '-q', '-B', 'topic');
+    version('alpha', '1.0.0');
+    commit();
+    fails(/^alpha: its version on the base cannot be read/m);
+  });
+
+  it('compares numbers too large for a double exactly, in every place', () => {
+    const [low, high] = ['9007199254740992', '9007199254740993'];
+    for (const [from, to] of [[`${high}.0.0`, `${low}.0.1`], [`1.${high}.0`, `1.${low}.1`], [`1.0.${high}`, `1.0.${low}`]]) {
+      git('checkout', '-q', '-B', 'topic', 'main');
+      version('alpha', from);
+      commit();
+      const base = git('rev-parse', 'HEAD');
+      version('alpha', to);
+      commit();
+      fails(/^alpha: version .* is lower than /m, base);
+    }
+  });
+
+  describe('follows a plugin by its installed name', () => {
+    for (const to of ['plugins/tax', 'extras/cache-tax']) {
+      it(`fails a move to ${to} with a lower version`, () => {
+        move('cache-tax', to);
+        put(`${to}/.claude-plugin/plugin.json`, { name: 'cache-tax', version: '1.0.1' });
+        commit();
+        fails(/^cache-tax: version 1\.0\.1 is lower than 1\.1\.5, the version on the base$/m);
+      });
+    }
+
+    it('fails a lower version when the old folder stays behind', () => {
+      put('plugins/tax/.claude-plugin/plugin.json', { name: 'cache-tax', version: '1.0.1' });
+      list(LISTED.map((e) => (e.name === 'cache-tax' ? entry('cache-tax', './plugins/tax') : e)));
+      commit();
+      fails(/^cache-tax: version 1\.0\.1 is lower than 1\.1\.5/m);
+    });
+
+    it('passes a move that changes no shipped file, and asks for a version when one changes', () => {
+      move('alpha', 'plugins/first');
+      commit();
+      passes(/^alpha: moved to plugins\/first, unchanged at 1\.2\.9$/m);
+      put('plugins/first/alpha.js', '// new\n');
+      commit();
+      const out = fails(/^alpha: shipped files changed, but the version is 1\.2\.9/m);
+      assert.match(out, /^ {4}plugins\/first\/alpha\.js\n {2}Set "version" to a number above 1\.2\.9 in plugins\/first\/\.claude-plugin\/plugin\.json\.$/m);
+      put('plugins/first/.claude-plugin/plugin.json', { name: 'alpha', version: '1.2.10' });
+      commit();
+      passes(/^alpha: 1\.2\.9 to 1\.2\.10$/m);
+    });
+
+    it('fails two plugins that swap folders, each on its own history', () => {
+      list([entry('alpha', './plugins/beta'), entry('beta', './plugins/alpha'), entry('cache-tax')]);
+      version('beta', '2.0.1', { name: 'alpha' });
+      version('alpha', '1.3.0', { name: 'beta' });
+      commit();
+      assert.match(fails(/^beta: version 1\.3\.0 is lower than 2\.0\.0/m), /^alpha: 1\.2\.9 to 2\.0\.1$/m);
+    });
+
+    it('fails a manifest name that differs from the listed one', () => {
+      version('alpha', '1.3.0', { name: 'other' });
+      commit();
+      fails(/^alpha: its manifest and the marketplace give it different names$/m);
+    });
+
+    it('fails a plugin listed twice, or with a source outside this repository', () => {
+      list([...LISTED, entry('alpha', './plugins/beta')]);
+      commit();
+      fails(/^alpha: the marketplace does not list it once, with a folder of this repository$/m);
+      list(LISTED.map((e) => (e.name === 'alpha' ? entry('alpha', { source: 'github', repo: 'a/b' }) : e)));
+      commit();
+      fails(/^alpha: the marketplace does not list it once/m);
+    });
+
+    it('still follows a plugin that is not listed', () => {
+      move('cache-tax', 'plugins/tax');
+      list(LISTED.filter((e) => e.name !== 'cache-tax'));
+      version('tax', '1.0.1', { name: 'cache-tax' });
+      commit();
+      fails(/^cache-tax: version 1\.0\.1 is lower than 1\.1\.5/m);
+    });
+
+    it('keeps the version moving forward through the renames map', () => {
+      fs.renameSync(path.join(dir, 'plugins/alpha'), path.join(dir, 'plugins/gamma'));
+      version('gamma', '1.0.0');
+      list([entry('beta'), entry('cache-tax'), entry('gamma')], { renames: { alpha: 'middle', middle: 'gamma' } });
+      commit();
+      assert.match(fails(/^gamma: version 1\.0\.0 is lower than 1\.2\.9/m), /^alpha: renamed to gamma$/m);
+      version('gamma', '1.3.0');
+      commit();
+      passes(/^gamma: 1\.2\.9 to 1\.3\.0$/m);
+    });
+
+    it('ends on a renames map that goes round in a circle', () => {
+      fs.rmSync(path.join(dir, 'plugins/beta'), { recursive: true });
+      list([entry('alpha'), entry('cache-tax')], { renames: { beta: 'other', other: 'beta' } });
+      commit();
+      passes(/^beta: removed$/m);
+    });
+
+    it('cannot compare when the marketplace file cannot be read', () => {
+      put('.claude-plugin/marketplace.json', '{');
+      commit();
+      fails(/could not compare: \.claude-plugin\/marketplace\.json of HEAD has no readable list of plugins/);
+    });
+  });
+
+  it('fails when the two manifests of a plugin carry different versions', () => {
+    version('alpha', '1.3.0');
+    put('plugins/alpha/.codex-plugin/plugin.json', { name: 'alpha', version: '1.2.8' });
+    commit();
+    fails(/^alpha: its two manifests do not carry the same version, 1\.3\.0$/m);
+  });
 
   it('fails when a manifest is gone but the plugin is not', () => {
     fs.rmSync(path.join(dir, 'plugins/alpha/.claude-plugin'), { recursive: true });
@@ -161,6 +289,7 @@ describe('plugin version check', () => {
     version('alpha', '1.3.0');
     plugin('gamma', '1.0.0');
     fs.rmSync(path.join(dir, 'plugins/beta'), { recursive: true });
+    list([entry('alpha'), entry('cache-tax'), entry('gamma')]);
     commit();
     passes(/^alpha: 1\.2\.9 to 1\.3\.0\nbeta: removed\ngamma: 1\.0\.0, no earlier version on the base$/m);
   });
@@ -224,7 +353,7 @@ describe('plugin version check', () => {
 
   it('says that uncommitted plugin changes were not checked', () => {
     put('plugins/alpha/alpha.js', '// new\n');
-    passes(/Uncommitted changes under plugins\/ were not checked/);
+    passes(/Uncommitted changes under plugins\/ and \.claude-plugin\/ were not checked/);
   });
 
   it('says that it did not run without a base, and exits 0', () => {
@@ -236,6 +365,15 @@ describe('plugin version check', () => {
       assert.match(r.out, /^Plugin version check did not run/);
       assert.doesNotMatch(r.out, /passed/);
     }
+  });
+
+  it('fails, rather than not running, when origin/main is there but cannot be compared', () => {
+    git('checkout', '-q', '--orphan', 'unrelated');
+    commit();
+    git('update-ref', 'refs/remotes/origin/main', 'main');
+    fails(/could not compare: origin\/main and HEAD have no common commit/, null);
+    fs.writeFileSync(path.join(dir, '.git/refs/remotes/origin/main'), 'broken\n');
+    fails(/could not compare: origin\/main: .*broken/, null);
   });
 
   it('fails when the base it was given cannot be read', () => {
