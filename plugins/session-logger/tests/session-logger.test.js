@@ -275,6 +275,59 @@ describe('Integration: SessionEnd', () => {
     assert.strictEqual(matches.length, 1, 'Session End section should appear exactly once');
   });
 
+  it('records a new end time and git status when a resumed session ends', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'session-logger-repo-'));
+    try {
+      execSync('git init -q', { cwd: repo, stdio: 'pipe' });
+      const sid = 'sess-iiii9999';
+      const send = (hook_event_name, extra) => runHook({ hook_event_name, session_id: sid, cwd: repo, ...extra });
+      const note = () => fs.readFileSync(findExistingFile(sid), 'utf8');
+      const endedLine = () => note().match(/^ended:.*$/m)[0];
+
+      await send('SessionStart', { source: 'startup' });
+      fs.writeFileSync(path.join(repo, 'first.txt'), '');
+      await send('SessionEnd');
+      const firstEnd = endedLine();
+      assert.match(firstEnd, /^ended: \d{4}-/);
+
+      await send('SessionStart', { source: 'resume' });
+      assert.strictEqual(endedLine(), 'ended:', 'a resumed session has not ended yet');
+
+      fs.writeFileSync(path.join(repo, 'second.txt'), '');
+      await send('SessionEnd');
+      await send('SessionEnd'); // a duplicate is still a no-op
+
+      assert.match(endedLine(), /^ended: \d{4}-/);
+      assert.notStrictEqual(endedLine(), firstEnd);
+      const [, first, second, ...rest] = note().split('## Session End');
+      assert.strictEqual(rest.length, 0, 'one Session End section per real ending');
+      assert.ok(first.includes('?? first.txt') && !first.includes('second.txt'));
+      assert.ok(second.includes('?? first.txt') && second.includes('?? second.txt'));
+      assert.ok(second.includes(`**Ended:** ${endedLine().slice('ended: '.length)}`));
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the leading space of the first git status line', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'session-logger-repo-'));
+    try {
+      const git = args => execSync(`git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false ${args}`, { cwd: repo, stdio: 'pipe' });
+      git('init -q');
+      fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+      git('add a.txt');
+      git('commit -q -m init');
+      fs.writeFileSync(path.join(repo, 'a.txt'), 'changed\n');
+
+      await runHook({ hook_event_name: 'SessionStart', session_id: 'sess-jjjj0000', cwd: repo });
+      await runHook({ hook_event_name: 'SessionEnd', session_id: 'sess-jjjj0000', cwd: repo });
+      const body = fs.readFileSync(findExistingFile('sess-jjjj0000'), 'utf8');
+      assert.ok(body.includes('```\n M a.txt\n```'), 'an unstaged change must not read as staged');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it('ignores Stop events (fires per-turn, not per-session)', async () => {
     await runHook({ hook_event_name: 'SessionStart', session_id: 'sess-hhhh8888', cwd: '/tmp' });
     await runHook({ hook_event_name: 'Stop', session_id: 'sess-hhhh8888', cwd: '/tmp' });

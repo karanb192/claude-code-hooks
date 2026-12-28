@@ -190,8 +190,12 @@ function handleSessionStart(data) {
 
   const existing = findExistingFile(session_id);
   if (existing) {
-    // Session resumed: append a resume marker, don't overwrite.
-    fs.appendFileSync(existing, `\n## Resumed at ${started}\n`);
+    // Session resumed: append a resume marker, don't overwrite. Empty a filled
+    // `ended:` line too, or the next SessionEnd looks like a duplicate and skips.
+    withLock(existing, () => {
+      const body = fs.readFileSync(existing, 'utf8').replace(/^ended:.*$/m, 'ended:');
+      fs.writeFileSync(existing, `${body}\n## Resumed at ${started}\n`);
+    });
     log({ level: 'RESUME', session_id, file: existing });
     return;
   }
@@ -295,18 +299,20 @@ function handleSessionEnd(data) {
   const ended = new Date().toISOString();
 
   // Capture final git status (short) outside the lock: no need to hold it
-  // during a subprocess call.
+  // during a subprocess call. trimEnd, not trim: a leading space is the empty
+  // "staged" column of the first file.
   let gitStatus = '';
   try {
-    gitStatus = execSync('git status --short', { cwd: cwd || process.cwd(), stdio: 'pipe' }).toString().trim();
+    gitStatus = execSync('git status --short', { cwd: cwd || process.cwd(), stdio: 'pipe' }).toString().trimEnd();
   } catch {}
 
   withLock(filePath, () => {
     // Idempotent: skip if already finalized (defensive: protects against the
     // user accidentally registering against Stop, which fires every turn).
     // The frontmatter is seeded with a literal "ended:" line; once we fill it,
-    // this regex no longer matches and we skip. The check + write are inside the
-    // lock so a duplicate SessionEnd can't race past the guard.
+    // this regex no longer matches and we skip, until a resume empties the line
+    // again. The check + write are inside the lock so a duplicate SessionEnd
+    // can't race past the guard.
     let body = fs.readFileSync(filePath, 'utf8');
     if (!/^ended:[ \t]*$/m.test(body)) {
       log({ level: 'SKIP', reason: 'already finalized', session_id });
