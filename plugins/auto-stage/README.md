@@ -1,8 +1,8 @@
 # auto-stage
 
-> Automatically git stages files after Claude modifies them, so `git status` always shows exactly what Claude touched.
+> Runs `git add` on each file Claude edits or writes, so its changes are normally in the index when you review.
 
-A `PostToolUse` hook fires after every `Edit` and `Write` call, resolves the modified file's path (relative paths are resolved against the session's cwd), checks that it lives inside a git repo, and runs `git add` on it. Review becomes trivial: the staged set IS Claude's change set, and nothing needs manual staging before you commit. The hook stays synchronous on purpose: staging must complete before any later `git commit` in the same turn sees the index.
+A `PostToolUse` hook fires after every `Edit` and `Write` call, resolves the modified file's path (relative paths are resolved against the session's cwd), checks that it lives inside a git repo, and runs `git add` on it. The hook runs once per edit and is not a guarantee: for an ignored file, a file outside a git repo, or an index that stays locked for more than 2 seconds, that edit is not staged, and the log says so. `git add` stages the whole file, so the staged set can also hold more than Claude's change (see [What ends up staged](#what-ends-up-staged)). The hook stays synchronous on purpose: staging must complete before any later `git commit` in the same turn sees the index.
 
 ## Install
 
@@ -27,7 +27,12 @@ Git lets one process write the index at a time. Two sessions in one checkout, or
 
 Each try starts from scratch and keeps nothing from the one before, so it does what the hook would do if it started at that moment. A path that has become a folder is not staged. In Codex CLI, a file that has gained a Git filter or now lies outside the session's repository is not staged either.
 
-If the lock is still there after 2 seconds, the file stays unstaged and the log gets one `ERROR` line for it. `attempts` in the log says how often `git add` ran. The hook never removes the lock. A lock left behind by a crashed git therefore delays every edit by about 2 seconds until you remove it.
+If the lock is still there after 2 seconds, this edit is not staged (a version staged earlier stays in the index) and the log gets one `ERROR` line for it. `attempts` in the log says how often `git add` ran. The hook never removes the lock. A lock left behind by a crashed git therefore delays every edit by about 2 seconds until you remove it.
+
+## What ends up staged
+
+- **The whole file, not only Claude's lines.** If the file already held edits of your own that you had not staged, they are staged together with Claude's change. A selection you made by hand in that file, for example with `git add -p`, is replaced by the whole file. Review `git diff --cached` before you commit.
+- **With `format-code` installed, possibly the version from before formatting.** Both plugins react to the same edit, and Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks), so the order is not guaranteed. When git reads the file before the formatter has finished with it, the index holds the unformatted version and the formatting is left as an unstaged change. Look at `git diff --cached` and `git diff` for the file, then run `git add` on it again; that stages the whole file too.
 
 ## Configuration
 
@@ -35,7 +40,7 @@ None. The hook has no tunables, no safety levels, and no ask mode. The only envi
 
 ## Safety notes
 
-- **.gitignore is your guard.** Ignored files (`.env`, keys, etc.) fail `git add` and the failure is logged; nothing is ever force-added.
+- **.gitignore is your guard, for files git does not track yet.** Ignored untracked files (`.env`, keys, etc.) fail `git add` and the failure is logged; nothing is ever force-added. A file that is already tracked is staged even when an ignore rule matches it, as with `git add` by hand.
 - **Shell-free staging.** The path is passed as an argv element via `execFileSync`, so quotes, `$()`, and backticks in a filename cannot break out, and `--` stops a leading dash from being read as a git option.
 - **No network calls.** The script only uses `fs`, `path`, and `child_process` (for git), so everything stays on your local machine.
 

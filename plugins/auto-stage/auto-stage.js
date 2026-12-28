@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
  * Auto Stage - PostToolUse Hook for Edit|Write
- * Automatically stages files after Claude Code modifies them.
+ * Runs `git add` on each file after Claude Code modifies it.
  * Logs to: ~/.claude/hooks-logs/
  *
- * Benefits:
- *   - `git status` shows exactly what Claude modified
- *   - Easy to review changes before committing
- *   - No manual staging needed
+ * Benefit: review starts from the index, where the files Claude modified
+ * normally already are. For an ignored file, or an index that stays locked,
+ * the edit is not staged and the log says so.
+ *
+ * `git add` stages the whole file, including edits of your own that were
+ * already in it. Review `git diff --cached` before committing.
  *
  * Note: Relies on .gitignore to exclude sensitive files (.env, keys, etc.)
  *
