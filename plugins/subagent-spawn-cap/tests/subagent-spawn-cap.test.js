@@ -9,6 +9,7 @@
  * prune stamp never leak between tests or into the real ~/.claude.
  */
 
+require('../../../tests/isolate.js');
 const { test, describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');

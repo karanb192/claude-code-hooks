@@ -17,6 +17,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 
+require('../../../tests/isolate.js');
 const mod = require('../dead-rules-audit.js');
 const {
   parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition,

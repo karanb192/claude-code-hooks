@@ -160,12 +160,23 @@ any commands.
 
 ### Tests
 
-Put them in **`plugins/<name>/tests/<name>.test.js`** and keep them **hermetic**:
-spawn the script with a fresh temp `HOME` (`fs.mkdtempSync(...)` + `HOME`/`USERPROFILE`
-in `env`), and strip any env vars your hook reads (`HOOK_SAFETY_LEVEL`, `HOOK_ASK_*`,
-your own vars) from the spawned environment, so a run never touches the real home dir
-or flips on ambient shell state. Resolve paths via `__dirname` so the suite passes
-from any cwd.
+Put them in **`plugins/<name>/tests/<name>.test.js`** and keep them **hermetic**. Load
+[`tests/isolate.js`](tests/isolate.js) before anything else of ours:
+
+```js
+require('../../../tests/isolate.js');
+```
+
+It gives the test process, and every process it starts, an empty temp `HOME` and
+`USERPROFILE`, no settings from the shell (`HOOK_*`, `CLAUDE_*`, `GIT_*` and the rest of
+the list in that file) and no global or system git config. So a run never touches the
+real home dir or flips on ambient shell state, also when you start one file with
+`node --test`. It has to come first because the scripts read `HOME` and their settings
+when they load. If your hook reads variables with a new prefix, add the prefix there
+([`tests/isolation.test.js`](tests/isolation.test.js) fails until you do). Set `HOME` or
+a setting yourself only where a test is about it. `npm test` also fails if any test wrote
+to the home folder it was given. Resolve paths via `__dirname` so the suite passes from
+any cwd.
 
 The `npm test` glob (`plugins/**/tests/*.test.js`) picks the file up automatically,
 **as long as it sits exactly one level under `plugins/<name>/tests/`**. The meta guard
@@ -202,7 +213,7 @@ claude plugin validate ./plugins/<name>
 echo 'not json {{{' | node plugins/<name>/<name>.js   # → {}
 
 # 4. Full suite green
-env -u CCH_SLA_WEBHOOK npm test
+npm test
 ```
 
 ---
@@ -220,7 +231,7 @@ env -u CCH_SLA_WEBHOOK npm test
 ## Testing
 
 ```bash
-env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before merging)
+npm test                                     # whole suite (must be green before merging)
 node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 ```
 
@@ -248,7 +259,7 @@ Plugin versions are independent of the repo `package.json` version and independe
 2. Create a feature branch (`git checkout -b feat/my-plugin`)
 3. Add your work + tests: the `plugins/<name>/` bundle + tests + all three
    registration touchpoints, plus a `version` bump if you touch an existing plugin
-4. Run `env -u CCH_SLA_WEBHOOK npm test` to ensure all tests pass
+4. Run `npm test` to ensure all tests pass
 5. Submit a PR with a clear description (call out any plugin `version` bump)
 
 ## Hook & plugin ideas

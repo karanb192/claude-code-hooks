@@ -9,6 +9,7 @@
  * integration tests get a temp HOME. No ambient env, no real ~/.claude writes.
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
