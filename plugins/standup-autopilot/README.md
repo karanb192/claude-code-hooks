@@ -23,6 +23,8 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install standup-auto
 
 The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card; `/standup-autopilot:standup` shows it again at any time. A ledger that cannot be read does not use up the day.
 
+`/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
+
 ### What counts as a failing test or a blocker
 
 The card reports what the session shows at its end.
@@ -33,9 +35,13 @@ The card reports what the session shows at its end.
 - **Sessions on the same day** share a test's state when they ran it in the same directory and on the same branch.
 - **Any other error** is a blocker until the same command succeeds or a later tool result is clean. A passing test does not clear it.
 
-Ledgers written before 1.0.5 list every test run. When they are shown, only the last run of each command counts, and if a failed test passed later, the record's other error lines are left out as well, because they may be that test's output. No ledger is ever changed or deleted.
+### Which PRs are listed
 
-`/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
+A PR is listed when this session created it and the output of that call proves it: `gh pr create` (or `gh pr new`) ran, did not fail, and printed the address of the new PR, or a GitHub MCP server's `create_pull_request` tool returned it. A PR that was read, listed or mentioned is not listed, nor is a failed or `--dry-run` attempt. When one call leaves doubt, for example `gh pr create || gh pr view`, the PR is left out. Merge requests created with `glab` and PRs created with `gh api` or in the browser are not recorded.
+
+### Ledgers of earlier versions
+
+Ledgers written before 1.0.5 list every test run and every PR number that came up. When they are shown, no PRs are listed, because those numbers do not prove that a PR was created. Only the last run of each command counts, and if a failed test passed later, the record's other error lines are left out too, because they may be that test's output. No ledger is ever changed or deleted.
 
 ## Configuration
 

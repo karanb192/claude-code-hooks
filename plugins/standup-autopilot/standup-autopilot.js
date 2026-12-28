@@ -408,8 +408,6 @@ function commandKey(command, cwd) {
 }
 
 const TEST_CMD_RE = /\b(npm (run )?test|npx (jest|vitest|mocha)|pytest|jest|vitest|go test|cargo test|mocha|node --test|rspec|phpunit)\b/i;
-const PR_URL_RE = /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/g;
-const PR_HASH_RE = /\bPR\s*#(\d+)\b/gi;
 // Broad error-word match: used only to decide whether a LATER result looks
 // clean enough to consider an earlier error resolved (conservative on purpose).
 const ERROR_RE = /\b(error|failed|failure|exception|traceback|cannot|not found|ENOENT|refused|timed out|flaky)\b/i;
@@ -471,6 +469,57 @@ function judgeTestRun(command, input, result, counts) {
   return counts && counts.passed > 0 && !filtered ? 'pass' : 'unknown';
 }
 
+// gh prints the address of a new pull request alone on a line.
+const PR_LINE_RE = /^[ \t]*https?:\/\/[^\s/]+\/[\w.-]+\/[\w.-]+\/pull\/(\d+)[ \t]*$/gm;
+// `gh pr create` or its alias `gh pr new`, run as a command: also after VAR=x, in ( )
+// and in VAR=$( ).
+const PR_CREATE_RE = /^(?:[({\s]|[A-Za-z_]\w*=\$\(|[A-Za-z_]\w*=(?!\$\()\S*\s)*(?:\S*\/)?gh\s+(?:(?:-R|--repo)[=\s]\s*\S+\s+)?pr\s+(?:(?:-R|--repo)[=\s]\s*\S+\s+)?(?:create|new)(?=[\s)]|$)/;
+const PR_NOT_CREATED_RE = /^(?:.*\balready exists:|.*pull request create failed|.*no pull request was created|aborted:|Would have created a Pull Request)/m;
+// gh's words for "created, but a label or reviewer could not be added".
+const PR_CREATED_ANYWAY_RE = /^pull request update failed:/m;
+const PR_TOOL_RE = /^mcp__.+__create_pull_request$/;
+
+// The pull requests this one call created, as ['#12'], judged by its own result only.
+// When the result leaves room for doubt, none.
+function createdPrs(use, result) {
+  const text = result.text || '';
+  if (PR_TOOL_RE.test(use.name || '')) {
+    if (result.is_error) return [];
+    try {
+      const pr = JSON.parse(text);
+      const m = /\/pull\/(\d+)$/.exec(pr.html_url || pr.url || '');
+      return m ? ['#' + m[1]] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  const command = commandOf(use);
+  const segments = shellSegments(command);
+  const creates = segments.filter((s) => PR_CREATE_RE.test(s.bare));
+  if (!creates.length || creates.some((s) => /\s--(?:dry-run|help)\b/.test(s.bare))) return [];
+  if (PR_NOT_CREATED_RE.test(text) || (result.is_error && !PR_CREATED_ANYWAY_RE.test(text))) return [];
+
+  const first = segments.indexOf(creates[0]);
+  const whole = segments.map((s) => s.op + s.bare).join(' ');
+  // Another command in the same call can print the address of an older pull request.
+  // That matters when the creation may have failed or its own output is not shown.
+  const others = segments.some((s) => !creates.includes(s) && /(?:^|[\s(/])(?:gh|hub|curl)\s/.test(s.bare));
+  const outputHidden = creates.some((s) => /=\$\(|(?:^|[^2])>(?!&)/.test(s.bare));
+  const certain = statusCovers(segments, first);
+  if (others && (!certain || outputHidden)) return [];
+  // On failure gh names the existing pull request on the last of two lines, so a filter
+  // on both streams can drop the line that says so.
+  const errorsPiped = /2>&1\s*\||\|&/.test(whole);
+  if (!certain && (outputFiltered(segments, first) || (errorsPiped && /\btail\s+(?:-n\s*)?-?1\b/.test(whole)))) return [];
+
+  // Nobody can write the address of a pull request into the command that creates it.
+  const found = new Map([...text.matchAll(PR_LINE_RE)]
+    .map((m) => [m[0].trim(), '#' + m[1]])
+    .filter(([url]) => !command.includes(url)));
+  return found.size <= creates.length ? [...found.values()] : [];
+}
+
 function failingLine(t) {
   return `tests failing: ${t.command}${t.failed ? ` (${t.failed} failed)` : ''}`;
 }
@@ -483,7 +532,8 @@ function storedKey(key) {
   return redactSecrets(key) === key ? createHash('sha256').update(key).digest('hex').slice(0, 16) : undefined;
 }
 
-// Ledger records without this number come from versions that listed every test run.
+// Ledger records without this number come from versions that listed every test run and
+// every PR that was mentioned.
 const LEDGER_FORMAT = 2;
 
 /**
@@ -548,16 +598,7 @@ function buildDigest(messages, ctx = {}) {
   }
   const tests = [...latest.values()].map((run) => run.entry);
 
-  // PRs: scan all text for PR urls / #numbers.
-  const prSet = new Set();
-  const allText = messages.map(messageText).join('\n') + '\n' +
-    toolEvents.filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
-  let m;
-  PR_URL_RE.lastIndex = 0;
-  while ((m = PR_URL_RE.exec(allText))) prSet.add('#' + m[1]);
-  PR_HASH_RE.lastIndex = 0;
-  while ((m = PR_HASH_RE.exec(allText))) prSet.add('#' + m[1]);
-  const prs = [...prSet];
+  const prs = [...new Set([...results].flatMap(([use, result]) => createdPrs(use, result)))];
 
   // Blockers: unresolved errors: tool_results flagged is_error, or result
   // text with a STRONG error signature (error:/traceback/ENOENT/…) that was
@@ -720,7 +761,8 @@ function testSummary(tests) {
 // A record of an earlier version lists every test run, and its error lines do not say
 // which command they came from. Keep the last run of each command, drop the blockers of
 // the runs before it, and when a failed test passed later, drop the other error lines
-// too: they may be that test's output. The ledger file itself is never rewritten.
+// too: they may be that test's output. Its PR numbers can come from any text, so none
+// is shown. The ledger file itself is never rewritten.
 function readOldRecord(r) {
   const last = new Map();
   const replaced = new Set();
@@ -738,7 +780,7 @@ function readOldRecord(r) {
   for (const t of tests) if (isFailing(t)) replaced.delete(failingLine(t));
   const blockers = (r.blockers || []).filter((b) =>
     (String(b).startsWith('tests failing: ') ? !replaced.has(b) : !fixed));
-  return { ...r, tests, blockers };
+  return { ...r, prs: [], tests, blockers };
 }
 
 // Two sessions can run the same test command in the same directory and branch. The

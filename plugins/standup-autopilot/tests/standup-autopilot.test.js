@@ -457,13 +457,11 @@ describe('Unit: buildDigest', () => {
     assert.ok(d.blockers.some((b) => /tests failing/.test(b)), `blockers: ${JSON.stringify(d.blockers)}`);
   });
 
-  it('extracts PR numbers from urls and #refs', () => {
+  it('takes no PR numbers from urls and #refs in text', () => {
     const msgs = [
       assistantText('Opened https://github.com/acme/app/pull/412 and referenced PR #77.'),
     ];
-    const d = buildDigest(msgs, { session_id: 's5' });
-    assert.ok(d.prs.includes('#412'));
-    assert.ok(d.prs.includes('#77'));
+    assert.deepStrictEqual(buildDigest(msgs, { session_id: 's5' }).prs, []);
   });
 
   it('captures an unresolved error as a blocker', () => {
@@ -752,6 +750,82 @@ describe('Unit: the same test in two sessions of one day', () => {
   });
 });
 
+describe('Unit: a PR is listed when its own result shows that this session created it', () => {
+  const url = (n) => `https://github.com/acme/app/pull/${n}`;
+  const prsOf = (...args) => digestOf(call(...args)).prs;
+  const EXISTS = `a pull request for branch "feat/x" into branch "main" already exists:\n${url(5)}`;
+  const BODY = `gh pr create --title "Fix it" --body "$(cat <<'EOF'
+## What
+It's "done" | see ${url(3)}; gh pr create || gh pr view
+EOF
+)"`;
+
+  for (const [command, text] of [
+    ['gh pr create --fill', url(12)],
+    ['gh pr new --fill', url(12)],
+    ['gh pr create --repo acme/app --draft --fill', `Warning: 2 uncommitted changes\n${url(12)}\n`],
+    ['gh -R acme/app pr create --fill', url(12)],
+    [BODY, url(12)],
+    [`git push -u origin feat/x 2>&1 | tail -1\nGH_HOST=ghe.example.com gh pr create --fill`, `branch pushed\nhttps://ghe.example.com/acme/app/pull/12`],
+    ['git push && gh pr create --fill && gh pr view --json url -q .url', `remote:   https://github.com/acme/app/pull/new/feat/x\n${url(12)}\n${url(12)}`],
+    ['gh pr create --fill 2>&1 | tail -3', `Warning: 1 uncommitted change\n${url(12)}`],
+    ['gh pr create --fill; git status --short', `${url(12)}\n M a.js`],
+    ['PR=$(gh pr create --fill)\necho "$PR"', url(12)],
+  ]) {
+    it(`lists it: ${JSON.stringify(command).slice(0, 90)}`, () => assert.deepStrictEqual(prsOf(command, text), ['#12']));
+  }
+
+  it('lists a PR that was created although a label could not be added', () => {
+    assert.deepStrictEqual(prsOf('gh pr create --fill --label x', `Exit code 1\n${url(12)}\npull request update failed: not found`, { error: true }), ['#12']);
+  });
+
+  it('lists both PRs of one call that creates two', () => {
+    assert.deepStrictEqual(prsOf('gh pr create --head a --fill && gh pr create --head b --fill', `${url(12)}\n${url(13)}`), ['#12', '#13']);
+  });
+
+  for (const [what, command, text, opts] of [
+    ['a list', "gh pr list --json url -q '.[].url'", `${url(1)}\n${url(2)}`],
+    ['one PR that was viewed', 'gh pr view 1 --json url -q .url', url(1)],
+    ['an issue text', 'gh issue view 9', `See PR #977\n${url(977)}`],
+    ['the command in quotes', 'echo "gh pr create --fill"; cat links.txt', url(1)],
+    ['the command in a file that is written', `cat > notes.md <<'EOF'\ngh pr create --fill\nEOF\ncat links.txt`, url(1)],
+    ['the command in a search', 'grep -rn gh pr create docs', url(1)],
+    ['a failed attempt: the PR exists', 'gh pr create --fill', `Exit code 1\n${EXISTS}`, { error: true }],
+    ['a failed attempt that hides its status', 'gh pr create --fill || true', EXISTS],
+    ['a failed attempt cut to its last line', 'gh pr create --fill 2>&1 | tail -1', url(5)],
+    ['a failed attempt cut by a filter', 'gh pr create --fill 2>&1 | grep http', url(5)],
+    ['create or else view', 'gh pr create --fill 2>/dev/null || gh pr view --json url -q .url', url(5)],
+    ['create or else echo', `gh pr create --fill 2>/dev/null || echo ${url(5)}`, url(5)],
+    ['a creation without output, then a view', 'gh pr create --fill > /dev/null && gh pr view 3 --json url -q .url', url(3)],
+    ['a dry run', 'gh pr create --fill --dry-run', `Would have created a Pull Request with:\nbody:\n${url(3)}`],
+    ['a creation next to a list', 'gh pr create --fill && gh pr list --json url', `${url(12)}\n${url(1)}`],
+    ['an address inside a sentence', 'gh pr create --web', `Follow-up of ${url(3)} in your browser.`],
+    ['a refused call', 'gh pr create --fill', `Permission to use Bash has been denied.\n${url(3)}`, { error: true }],
+  ]) {
+    it(`lists nothing for ${what}`, () => assert.deepStrictEqual(prsOf(command, text, opts), []));
+  }
+
+  it('an unfinished creation does not get the address printed by the next command', () => {
+    assert.deepStrictEqual(digestOf(call('gh pr create --fill', '').slice(0, 1), call('cat links.txt', url(1))).prs, []);
+  });
+
+  it('lists the PR that a GitHub MCP server created, not the ones it read', () => {
+    const tool = (name, text, error = false) => {
+      const [use, result] = call('', text, { error });
+      Object.assign(use.message.content[0], { name, input: { title: 'Fix' } });
+      return [use, result];
+    };
+    const made = JSON.stringify({ id: '1', url: url(12) });
+    assert.deepStrictEqual(digestOf(tool('mcp__github__create_pull_request', made)).prs, ['#12']);
+    assert.deepStrictEqual(digestOf(
+      tool('mcp__github__create_pull_request', made, true),
+      tool('mcp__github__create_pull_request', `failed, see ${url(12)}`),
+      tool('mcp__github__list_pull_requests', JSON.stringify([{ html_url: url(1) }])),
+      tool('mcp__github__pull_request_read', made)
+    ).prs, []);
+  });
+});
+
 describe('Unit: records of earlier versions', () => {
   const old = (over) => ({ session_id: 'o', repo: 'api', task: 'Fixed the bug', prs: [], blockers: [], tests: [], ...over });
   const red = { command: 'npm test', exitError: true, passed: 9, failed: 1 };
@@ -761,6 +835,26 @@ describe('Unit: records of earlier versions', () => {
     const rows = [old({ tests: [red, green], blockers: ['9 passed, 1 failed', FAIL_LINE] })];
     assert.strictEqual(summarizeDay(rows)[0].tests, 'tests 10/10');
     assert.strictEqual(renderResumeContext(rows), '');
+  });
+  it('PR numbers are not shown, whatever text they came from', () => {
+    const rows = [old({ prs: ['#1', '#977'] })];
+    for (const card of [renderCard(rows, '2026-06-18'), renderSlack(rows, '2026-06-18')]) assert.doesNotMatch(card, /PR|#/);
+  });
+  it('showing an old ledger leaves the file as it was', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-old-'));
+    try {
+      const file = path.join(home, '.claude', 'standup', `${mod.shiftDate(mod.today(), -1)}.jsonl`);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const text = JSON.stringify(old({ prs: ['#1'], tests: [red, green], blockers: [FAIL_LINE] })) + '\n';
+      fs.writeFileSync(file, text);
+      const { stdout } = await runHook({ hook_event_name: 'SessionStart', session_id: 'n', source: 'startup' }, [], home);
+      const out = JSON.parse(stdout);
+      assert.ok(out.systemMessage.endsWith('  • [api] Fixed the bug: tests 10/10\nBlocked on: nothing 🎉'), out.systemMessage);
+      assert.strictEqual(out.hookSpecificOutput, undefined);
+      assert.strictEqual(fs.readFileSync(file, 'utf-8'), text);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
   it('a failure with no later pass is shown', () => {
     const rows = [old({ tests: [green, red], blockers: ['Error: region is locked', FAIL_LINE] })];
@@ -824,7 +918,7 @@ describe('Unit: testSummary', () => {
 
 describe('Unit: summarizeDay / renderCard / renderSlack', () => {
   const rows = [
-    { repo: 'app', task: 'shipped auth refactor', prs: ['#412'], blockers: [], tests: [{ passed: 14, failed: 0 }] },
+    { format: 2, repo: 'app', task: 'shipped auth refactor', prs: ['#412'], blockers: [], tests: [{ passed: 14, failed: 0 }] },
     { repo: 'payments', task: 'debugged CI', prs: [], blockers: ['flaky CI in payments'], tests: [] },
   ];
 
@@ -992,7 +1086,8 @@ describe('Integration: spawn with temp HOME', () => {
       userMsg('refactor the login flow'),
       toolUse('Bash', { command: 'npm test' }),
       toolResult('14 passing\n0 failing'),
-      assistantText('Login flow refactored, opened https://github.com/acme/app/pull/412'),
+      ...call('gh pr create --fill', 'https://github.com/acme/app/pull/412'),
+      assistantText('Login flow refactored and the PR is open.'),
     ].map((m) => JSON.stringify(m));
     fs.writeFileSync(tp, lines.join('\n') + '\n');
 
@@ -1105,7 +1200,7 @@ describe('Integration: spawn with temp HOME', () => {
       fs.writeFileSync(inStandup(`${date}.jsonl`), text);
     }
     function seed(date, blockers, task = 'debug CI') {
-      const row = { session_id: 'p', repo: 'payments', task, prs: ['#7'], blockers, tests: [{ passed: 3, failed: 0 }] };
+      const row = { format: 2, session_id: 'p', repo: 'payments', task, prs: ['#7'], blockers, tests: [{ passed: 3, failed: 0 }] };
       seedRaw(date, JSON.stringify(row) + '\n');
     }
     async function start() {
@@ -1282,6 +1377,27 @@ describe('Integration: spawn with temp HOME', () => {
     });
   });
 
+  it('next morning, PRs that were only read are not listed', async () => {
+    const out = await workThenNextMorning([
+      userMsg('what is waiting for review?'),
+      ...call('gh pr list --json number,url', '[{"number":1,"url":"https://github.com/acme/api/pull/1"},{"number":2,"url":"https://github.com/acme/api/pull/2"}]'),
+      ...call('gh issue view 976', 'Crash on start\nPR #977 fixes this.'),
+      assistantText('Two pull requests are waiting for review.'),
+    ]);
+    assert.deepStrictEqual(out, {
+      card: ['Yesterday:', '  • [api] Two pull requests are waiting for review.', 'Blocked on: nothing 🎉'],
+      context: undefined,
+    });
+  });
+
+  it('next morning, a PR that the session opened is listed', async () => {
+    const out = await workThenNextMorning([
+      ...call('gh pr create --fill', 'https://github.com/acme/api/pull/12'),
+      assistantText('Opened the pull request for the parser fix.'),
+    ]);
+    assert.strictEqual(out.card[1], '  • [api] Opened the pull request for the parser fix.: PR #12');
+  });
+
   it('next morning, a test that still fails is on the card and in the context', async () => {
     const out = await workThenNextMorning([
       ...call('npm test', FAILED, { error: true }),
@@ -1301,7 +1417,7 @@ describe('Integration: spawn with temp HOME', () => {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(
         path.join(dir, '2026-06-18.jsonl'),
-        JSON.stringify({ session_id: 'q', repo: 'app', task: 'shipped auth', prs: ['#412'], blockers: [], tests: [{ passed: 14, failed: 0 }] }) + '\n'
+        JSON.stringify({ format: 2, session_id: 'q', repo: 'app', task: 'shipped auth', prs: ['#412'], blockers: [], tests: [{ passed: 14, failed: 0 }] }) + '\n'
       );
       const { code, stdout } = await runHook(null, ['--card', '2026-06-18'], home);
       assert.strictEqual(code, 0);
@@ -1454,7 +1570,8 @@ describe('Integration: --card render CLI', () => {
       const tp = path.join(home, 'transcript.jsonl');
       fs.writeFileSync(tp, [
         userMsg('refactor the billing service'),
-        assistantText('Refactored billing and opened https://github.com/acme/app/pull/900'),
+        ...call('gh pr create --fill', 'https://github.com/acme/app/pull/900'),
+        assistantText('Refactored billing and opened the PR.'),
       ].map((m) => JSON.stringify(m)).join('\n') + '\n');
 
       const rec = await runHook({
