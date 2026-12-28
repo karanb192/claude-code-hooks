@@ -27,23 +27,30 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-end-reg
 
 ## What counts as a dead end
 
-A sentence must say that an approach was walked back. A word such as "undo", "revert" or "ruled out" is not enough.
+A sentence must report, in one of a few fixed forms, that an approach was walked back. When the evidence is not there, the plugin does the harmless thing: it stores nothing.
 
 | Stored | Not stored |
 |--------|------------|
 | "I reverted the worker threads change because it leaked memory." | "Add an undo button to the toolbar." |
-| "Revert that change, it is slower." (you, after Claude has worked on it) | "How does git revert differ from git reset --hard?" |
-| "I ruled out the worker threads approach." | "I ruled out a network problem." |
-| "Worker threads didn't work, switching to a queue." (Claude) | "The login button didn't work because the handler was missing." |
+| "The benchmark got slower, so I reverted the worker pool change." | "If it gets slower, I'll revert the worker pool change." |
+| "I ruled out the worker threads image approach." | "I ruled out a network problem." |
+| "The worker threads pipeline didn't work, switching to a queue." (Claude only) | "The login button didn't work because the handler was missing." |
 
 - **No edit is needed.** An approach that was only discussed and then dropped is stored too.
-- **Not read as statements:** questions, conditions ("if it fails, I'll revert it"), denials, quoted text, code blocks, and a change taken out for a moment to check a test.
-- **A code snapshot is stored only when it belongs to the approach:** the edit went through, and either the transcript shows it being undone or the statement names it. Without a snapshot the entry can still warn on a prompt, but never asks about an edit.
-- The rules read English and go by wording, so an unusual phrasing can be missed.
+- **Not read as a report:** questions, conditions, denials, somebody else's words, quoted text, code, and a line or list that a line ending in a colon introduces.
+- **A request from you** ("revert that") is worded like a feature request ("undo the last stroke"), so it counts only when an edit made before it is reversed after it.
+- **The later warning goes by the words of that sentence**, not by what else the session was about. A sentence with fewer than three telling words borrows from the edit it abandoned or from the sentence before it on the same subject. One that is still too short is not stored.
+- **A code snapshot is stored only with proof.** The edit's result shows it went through, and a later edit or a plain `git restore <file>` or `git checkout -- <file>` put the file back. "I am reverting X" is also enough for an edit that the sentence names. Without a snapshot the entry can still warn on a prompt, but never asks about an edit.
+- The forms are English and deliberately few. Other wordings of a real dead end are missed.
 
-**Entries stored by 1.0.3 or earlier** are checked against these rules when they are read. Those that do not pass stop warning at once and are deleted from the file the next time a session in that project stops or compacts. The rest keep warning on prompts, but lose their code snapshot, because nothing in the entry shows that the saved edit was the reverted one.
+### Entries stored by 1.0.3 or earlier
 
-To remove an entry yourself, delete its line from the project's file under `~/.claude/dead-end-registry/`. A session that still contains the statement stores it again when it next stops.
+Nothing is deleted. Each old entry is read by the same rules:
+
+- If its text reports a walk-back, it keeps warning on prompts, by the words of that text. Its code snapshot is no longer used, because nothing in the entry shows that the saved edit was the reverted one.
+- If not, it no longer warns. `/dead-end-registry:dead-ends` still lists it, marked "no longer warns".
+
+To clear entries, delete their lines from the project's file under `~/.claude/dead-end-registry/`, or delete the file to clear them all. Entries older than 60 days are ignored as before.
 
 ## Configuration
 
