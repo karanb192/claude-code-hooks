@@ -19,7 +19,7 @@ delete process.env.HOOK_SAFETY_LEVEL;
 const SCRIPT_PATH = path.join(__dirname, '../block-dangerous-commands.js');
 const { PATTERNS, checkCommand } = require(SCRIPT_PATH);
 
-const HINT = 'If that path belongs to another command on this line, run the rm and the other command as two separate calls, each with the cd and variables it needs.';
+const HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, working directory and variables. Never run text that was only an argument.';
 
 const TMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-split-hint-'));
 after(() => fs.rmSync(TMP_HOME, { recursive: true, force: true }));
@@ -84,9 +84,19 @@ describe('which refusals say to split', () => {
     shouldHint('echo start\nrm -rf ~', 'rm-home');
     shouldHint('for d in a b; do rm -rf $d; done; ls ~', 'rm-home');
   });
+  it('words the advice so that it cannot add a delete or drop a condition', () => {
+    // The rm here is only text given to grep, and the second line runs cp only when rm fails.
+    shouldHint('grep -F "rm -rf build" Makefile && git add .', 'rm-cwd');
+    shouldHint('rm -f stale.pid || cp /etc/app/defaults.conf app.conf', 'rm-system');
+    assert.match(HINT, /retry the original commands as separate calls/);
+    assert.match(HINT, /keeping their order, conditions, working directory and variables/);
+    assert.match(HINT, /Never run text that was only an argument/);
+  });
   it('not one command, whatever it is written with', () => {
     for (const c of ['rm -rf ~', 'rm -rf ~;', 'rm -rf ~ &', 'rm -rf ~\n', '(rm -rf ~)', '{ rm -rf ~; }', 'sudo rm -rf ~', 'rm -rf ~ 2>/dev/null', 'rm -rf ~ # tidy; then ls', "rm -rf 'a;b' ~", 'rm -rf \\\n ~']) shouldNotHint(c, 'rm-home');
     shouldNotHint('for i in 1 2; do rm -rf ~; done', 'rm-home');
+    shouldNotHint('for ((i = 0; i < 2; i++)); do rm -rf ~; done', 'rm-home');
+    shouldNotHint('rm -rf ~ @(cache|build)', 'rm-home');
     shouldNotHint('case $x in a) rm -rf ~;; esac', 'rm-home');
     shouldNotHint('git rm -r --cached .', 'rm-cwd');
     shouldNotHint('docker run --rm -e A=1 caddy:2 caddy validate --config /etc/caddy/Caddyfile', 'rm-system');

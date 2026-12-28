@@ -1442,13 +1442,17 @@ function reducedPaths(text) {
 
 // The rm rules read the whole line, so the path they name may be an argument of
 // another command on it. Each call is judged on its own, so the reason says to
-// split such a line. A name set on this line is gone in the next call, so the
-// advice keeps a command together with the cd and variables it needs.
+// retry the original commands separately. The advice must not change what
+// runs: the rm may be only quoted text, `||` and `&&` carry conditions, and a
+// name set on this line is gone in the next call.
 // This only words the refusal: no verdict depends on it, and an error here
 // leaves the reason as it was.
-const SPLIT_HINT = 'If that path belongs to another command on this line, run the rm and the other command as two separate calls, each with the cd and variables it needs.';
+const SPLIT_HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, working directory and variables. Never run text that was only an argument.';
 function withSplitHint(p, cmd) {
   if (!p.id.startsWith('rm-')) return p;
+  // An extended glob or an arithmetic loop holds | and ; that are not command
+  // boundaries, so the count below cannot be trusted there.
+  if (/[@!+?*]\(|\(\(/.test(cmd)) return p;
   // A loop or case header is not a command of its own.
   try {
     const programs = readShell(cmd).top.cmds.map(argv).filter((words) => commandIndex(words) < words.length && !/^(?:for|select|case|esac)$/.test(words[0].value));

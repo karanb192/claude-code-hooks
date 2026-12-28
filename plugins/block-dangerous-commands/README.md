@@ -76,7 +76,7 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
-The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line holds more than one command, the reason says to run the `rm` and the other command as two separate calls, each with the `cd` and variables it needs, and each call is judged again.
+The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the guard sees more than one command at the top level of the line, the reason says to retry the original commands as separate calls, keeping their order, conditions, working directory and variables, and never to run text that was only an argument. Each call is judged again. A line wrapped in `bash -c` or `$(...)` does not get the sentence.
 
 ### What it does not catch
 
