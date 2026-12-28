@@ -426,6 +426,18 @@ describe('Integration: Python formatting', () => {
     assert.strictEqual(p.read('src/a.py'), "x = 'a'\n");
   });
 
+  for (const [setting, config] of [['exclude', 'extend-exclude = ["gen"]\n'], ['format.exclude', 'format.exclude = ["gen/*.py"]\n']]) {
+    it(`leaves a file alone that ruff's ${setting} names, and logs that`, RUFF, async () => {
+      const p = pyProject({ 'ruff.toml': config, 'gen/a.py': 'x=1\n', 'b.py': 'x=1\n' });
+      const entry = await p.format('gen/a.py');
+      assert.strictEqual(p.read('gen/a.py'), 'x=1\n');
+      assert.strictEqual(entry.level, 'SKIP');
+      assert.match(entry.reason, /excluded/);
+      assert.strictEqual((await p.format('b.py')).level, 'FORMATTED');
+      assert.strictEqual(p.read('b.py'), 'x = 1\n');
+    });
+  }
+
   it('formats whatever uv version or Python version the project pins', RUFF, async () => {
     const p = pyProject({ '.python-version': '3.99\n', 'uv.toml': 'required-version = ">=999"\n', 'a.py': 'x=1\n' });
     const entry = await p.format('a.py');
