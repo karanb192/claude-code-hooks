@@ -30,12 +30,14 @@ The card appears once per local calendar day, the first time a session starts th
 The card reports what the session shows at its end. Every failure belongs to the test, command or file whose call failed, and only a later call for the same one changes its state.
 
 - **A test's state is its latest conclusive run.** A test that failed and then passed counts once, as passed, and leaves no blocker. A test that still fails at its last run is a blocker, also when another test passes.
+- **A test** is a test runner that Claude Code's shell tool (`Bash` or `PowerShell`) runs as a command. The name of a runner among the arguments of another command (`grep pytest`, `echo npm test`, a commit message) is none, and neither is a `command` given to another tool.
 - **The same test** means the same test command with the same arguments, in the same directory. A leading `cd` into that directory, a build step before it (`npm run build && npm test`) and the way its output is shown (`2>&1`, `| tail -5`, `> out.log`) make no difference. `npm test` passing does not clear a failed `npm test -- login.test.js`.
+- **A `cd` in the call** counts when it is known to have worked. After `cd web && npm test`, success or test output shows that. After `cd web; npm test` only the transcript can show it, and only when the call succeeded; otherwise the call proves nothing about the test in `web`.
 - **The branch does not matter within a session.** A test that fails on `main` and passes on the branch made to fix it is fixed. This also means that a pass after switching to another existing branch clears the earlier failure.
 - **A run is conclusive** when its own exit status or the runner's own summary says how it ended. A run that was refused, interrupted, sent to the background or cut off proves nothing. Neither does a pass in a call where something else follows, as in `npm test; echo $?`, `npm test || true` or `npm test | grep passing`.
-- **Sessions of one day** share a test's state only when directory and branch are the same, because two sessions on two branches are two pieces of work.
-- **Any other command, edit or tool call that failed** is a blocker until the very same one succeeds in that session. For a command that means the same command line and directory.
-- **No blockers:** a look-up that found nothing (`grep`, `ls`, `cat`, reading a file) and a call that never ran.
+- **Sessions of one day** share a test's state only when directory and branch are the same, because two sessions on two branches are two pieces of work. The branch is kept per repository. Where it is not certain, for example right after a `cd` into another repository, the later run does not count for the earlier session.
+- **Any other command, edit or tool call that failed** is a blocker until the very same one succeeds in that session. For a command that means the same command line and directory, for an edit the same file.
+- **No blockers:** a look-up that found nothing (`grep`, `ls`, `cat`, reading a file) and a call that never ran, such as the rest of `cd missing && make`.
 
 A session stores up to five blocker lines: failing tests first, then the latest errors.
 

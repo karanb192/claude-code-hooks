@@ -856,6 +856,31 @@ describe('Unit: branches within a session, and between sessions', () => {
     const named = call('ls', 'a.js', { branch: 'feat/x', at: AT[2] });
     assert.deepStrictEqual(dayOf([red('feat/x')], [quiet, green('main'), named]).blockers, []);
   });
+  it('a checkout in another repository says nothing about this one', () => {
+    const lib = (command, text) => call(command, text, { branch: 'main', cwd: '/work/lib', at: AT[0] });
+    const elsewhere = [
+      [lib('git switch feat/x', "Switched to branch 'feat/x'")],
+      [git('cd ../lib && git switch feat/x', "Switched to branch 'feat/x'")],
+      [git('git -C ../lib switch feat/x', "Switched to branch 'feat/x'")],
+    ];
+    for (const work of elsewhere) {
+      assert.deepStrictEqual(dayOf([red('main')], [git('ls', 'a.js'), ...work, green('main')]).blockers, []);
+      assert.deepStrictEqual(dayOf([red('feat/x')], [git('ls', 'a.js'), ...work, green('main')]).blockers, [FAIL_LINE]);
+    }
+  });
+  it('a checkout in an unknown repository leaves every branch unknown', () => {
+    for (const command of ['cd ../lib; git switch feat/x', 'git -C "$LIB" switch feat/x', 'pushd ../lib && git switch feat/x']) {
+      const work = [git('ls', 'a.js'), git(command, "Switched to branch 'feat/x'"), green('main')];
+      for (const branch of ['main', 'feat/x']) assert.deepStrictEqual(dayOf([red(branch)], work).blockers, [FAIL_LINE], command);
+    }
+  });
+  it('the rows name the branch of another repository only when it changes there', () => {
+    const there = (branch, at) => call('npm test', PASSED, { branch, at, cwd: '/work/lib' });
+    const failed = (branch) => call('npm test', FAILED, { error: true, branch, at: AT[0], cwd: '/work/lib' });
+    // Right after the cd the row still names the branch of the first repository.
+    assert.deepStrictEqual(dayOf([failed('main')], [git('cd ../lib'), there('main', AT[1])]).blockers, [FAIL_LINE]);
+    assert.deepStrictEqual(dayOf([failed('dev')], [git('cd ../lib'), there('main', AT[1]), call('ls', '', { branch: 'dev', cwd: '/work/lib' })]).blockers, []);
+  });
   it('there and back again is the same branch', () => {
     const back = [git('git switch feat/x', "Switched to branch 'feat/x'"), git('git switch main', "Switched to branch 'main'"), green('main')];
     assert.deepStrictEqual(dayOf([red('main')], back).blockers, []);
@@ -870,6 +895,84 @@ describe('Unit: branches within a session, and between sessions', () => {
     assert.deepStrictEqual(dayOf([red('main')], [green('main'), green('feat/x', AT[2])]).blockers, []);
     const s = dayOf([red('main')], [red('main', AT[1]), green('feat/x', AT[2])]);
     assert.deepStrictEqual(s.blockers, [FAIL_LINE]);
+  });
+});
+
+// One call of a tool that is no shell.
+function tool(name, input, text, { error = false, cwd = '/work/api' } = {}) {
+  const [use, result] = call('', text, { error, cwd });
+  Object.assign(use.message.content[0], { name, input });
+  return [use, result];
+}
+
+describe('Unit: evidence is the right tool, a command that ran, and the right place', () => {
+  const red = (opts) => call('npm test', FAILED, { error: true, ...opts });
+
+  it('only a shell tool runs shell commands', () => {
+    const preview = (command, text) => tool('mcp__preview__run', { command }, text);
+    const d = digestOf(red(), preview('npm test', PASSED), preview('gh pr create --fill', 'https://github.com/acme/app/pull/9'));
+    assert.deepStrictEqual(d.blockers, [FAIL_LINE]);
+    assert.deepStrictEqual(d.prs, []);
+    assert.deepStrictEqual(digestOf(preview('npm test', FAILED)).tests, []);
+    assert.strictEqual(digestOf(tool('PowerShell', { command: 'npm test' }, PASSED)).tests[0].passed, 10);
+  });
+
+  for (const command of ['grep -n pytest README.md', 'echo npm test', 'which jest', 'command -v pytest', 'npm install jest', 'yarn add vitest', 'pip install pytest', 'git commit -m npm test', 'ls node_modules/jest', 'node build.js jest', 'sh -c "echo npm test"']) {
+    it(`the name of a test runner as an argument is no test: ${command}`, () => {
+      assert.deepStrictEqual(digestOf(call(command, '10 passing')).tests, []);
+      assert.ok(!summaryOf(call(command, 'Exit code 1', { error: true })).blockers.some((b) => b.startsWith('tests failing')));
+    });
+  }
+  it('a look-up for the name of a test runner that finds nothing is no blocker', () => {
+    assert.deepStrictEqual(summaryOf(call('grep -n pytest README.md', 'Exit code 1', { error: true })).blockers, []);
+  });
+  for (const command of ['CI=1 npm test', 'npm run test:unit', 'npx --yes jest a.test.js', 'python3 -m pytest -q', 'poetry run pytest', 'timeout 60 go test ./...', './node_modules/.bin/vitest run', 'node node_modules/jest/bin/jest.js',
+    'node --test-reporter=spec --test', 'bundle exec rspec', 'docker compose exec app pytest', "bash -lc 'cd app && npm test'", '(cargo test)', 'npm run build && npm test']) {
+    it(`a test runner that is run is a test: ${command}`, () => {
+      const s = summaryOf(call(command, FAILED, { error: true }));
+      assert.strictEqual(s.tests, 'tests 9/10 (failing)');
+      assert.deepStrictEqual(s.blockers, [`tests failing: ${command} (1 failed)`]);
+    });
+  }
+
+  it('the same relative path in two directories is two files', () => {
+    for (const [name, key] of [['Edit', 'file_path'], ['NotebookEdit', 'notebook_path']]) {
+      const change = (cwd, error, file = 'a.js') => tool(name, { [key]: file }, error ? 'Error: file is locked' : 'updated', { error, cwd });
+      assert.deepStrictEqual(summaryOf(change('/work/api', true), change('/work/web', false)).blockers, ['Error: file is locked']);
+      assert.deepStrictEqual(summaryOf(change('/work/api', true), change('/work/web', false, '../api/a.js')).blockers, []);
+    }
+  });
+
+  describe('a cd that failed', () => {
+    const inSub = call('cd sub && npm test', FAILED, { error: true });
+    for (const message of ['(eval):cd:1: no such file or directory: sub', '/bin/bash: line 1: cd: sub: No such file or directory']) {
+      it(`is no failed test and changes nothing: ${message}`, () => {
+        const missed = call('cd sub && npm test', `Exit code 1\n${message}`, { error: true });
+        assert.deepStrictEqual(digestOf(missed).tests, []);
+        assert.deepStrictEqual(digestOf(missed).blockers, []);
+        assert.deepStrictEqual(summaryOf(inSub, missed).blockers, ['tests failing: cd sub && npm test (1 failed)']);
+        assert.deepStrictEqual(summaryOf(inSub, call('cd sub; npm test', `${message}\n${PASSED}`)).blockers, ['tests failing: cd sub && npm test (1 failed)']);
+        assert.deepStrictEqual(summaryOf(red(), call('cd sub; npm test', `${message}\n${PASSED}`)).blockers, [FAIL_LINE]);
+      });
+    }
+    it('after ";" only the directory in the row of the result shows that it worked', () => {
+      const [use, result] = call('cd sub; npm test', PASSED);
+      assert.strictEqual(summaryOf(inSub, [use, result]).blockers.length, 1);
+      assert.deepStrictEqual(summaryOf(inSub, [use, { ...result, cwd: '/work/api/sub' }]).blockers, []);
+    });
+    it('a test that failed after it, unproven, is an error of that call', () => {
+      const s = summaryOf(call('cd sub; npm test', FAILED, { error: true }));
+      assert.strictEqual(s.tests, '');
+      assert.strictEqual(s.blockers.length, 1);
+    });
+    it('a cd error that the test itself prints does not hide the failed test', () => {
+      const s = summaryOf(call('cd sub && npm test', 'Exit code 1\n> test\nsh: line 0: cd: dist: No such file or directory', { error: true }));
+      assert.strictEqual(s.tests, 'tests failed');
+    });
+    it('counts further on in the call as well', () => {
+      assert.deepStrictEqual(digestOf(call('npm ci; cd sub; npm test', PASSED)).tests.map((t) => t.passed), [null]);
+      assert.deepStrictEqual(digestOf(call('npm ci && cd sub && npm test', PASSED)).tests.map((t) => t.passed), [10]);
+    });
   });
 });
 
@@ -1556,6 +1659,52 @@ describe('Integration: spawn with temp HOME', () => {
       card: ['Yesterday:', '  • [api] Fixed the bug, all 10 tests pass now.: tests 10/10', 'Blocked on: nothing 🎉'],
       context: undefined,
     });
+  });
+
+  it('next morning, calls that only look like the test leave its failure on the card and in the context', async () => {
+    const out = await workThenNextMorning([
+      ...call('npm test', FAILED, { error: true }),
+      ...call('cd sub && npm test', 'Exit code 1\n(eval):cd:1: no such file or directory: sub', { error: true }),
+      ...call('cd sub; npm test', `(eval):cd:1: no such file or directory: sub\n${PASSED}`),
+      ...call('grep -n pytest README.md', 'Exit code 1', { error: true }),
+      ...call('echo npm test', 'npm test\n10 passing'),
+      ...tool('mcp__preview__run', { command: 'npm test' }, PASSED),
+      ...tool('mcp__preview__run', { command: 'gh pr create --fill' }, 'https://github.com/acme/api/pull/9'),
+      ...tool('Edit', { file_path: 'a.js' }, 'Error: file is locked', { error: true }),
+      ...tool('Edit', { file_path: 'a.js' }, 'updated', { cwd: '/work/web' }),
+      assistantText('Looked around, the test is still red.'),
+    ]);
+    assert.deepStrictEqual(out.card.slice(1), [
+      '  • [api] Looked around, the test is still red.: tests 9/10 (failing)', 'Blocked on:', `  ⚠ [api] ${FAIL_LINE}`, '  ⚠ [api] Error: file is locked',
+    ]);
+    assert.ok(out.context.includes(`- [api] ${FAIL_LINE}\n- [api] Error: file is locked\n`), out.context);
+  });
+
+  it('two repositories on disk: a checkout in the nested one is not taken for this one', { skip: !hasGit() }, async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'standup-repos-')));
+    try {
+      const [api, lib, web] = ['api', 'api/lib', 'api/web'].map((d) => path.join(home, d));
+      for (const d of [lib, web]) fs.mkdirSync(d, { recursive: true });
+      for (const d of [api, lib]) require('node:child_process').execFileSync('git', ['init', '-q', d], { stdio: 'pipe' });
+      const row = (cwd, at) => ({ cwd, at, branch: 'main' });
+      const switched = "Switched to branch 'feat/x'";
+      const stop = async (id, ...calls) => {
+        const file = path.join(home, `${id}.jsonl`);
+        fs.writeFileSync(file, calls.flat().map((m) => JSON.stringify(m)).join('\n'));
+        await runHook({ hook_event_name: 'Stop', session_id: id, cwd: api, transcript_path: file }, [], home);
+      };
+      const AT = ['2026-06-17T10:00:00.000Z', '2026-06-17T11:00:00.000Z'];
+      await stop('red', call('npm test', FAILED, { ...row(web, AT[0]), error: true }));
+      await stop('lib', call('ls', 'a.js', row(api, AT[1])), call('cd lib && git switch feat/x', switched, row(api, AT[1])), call('cd web && npm test', PASSED, row(api, AT[1])));
+      const dir = path.join(home, '.claude', 'standup');
+      const day = () => fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.deepStrictEqual(summarizeDay(day()).flatMap((s) => s.blockers), []);
+      await stop('lib', call('ls', 'a.js', row(api, AT[1])), call('git switch feat/x', switched, row(api, AT[1])), call('cd web && npm test', PASSED, row(api, AT[1])));
+      const rows = day();
+      assert.deepStrictEqual(summarizeDay([rows[0], rows[rows.length - 1]]).flatMap((s) => s.blockers), [FAIL_LINE]);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('next morning, PRs that were only read are not listed', async () => {
