@@ -23,6 +23,18 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install standup-auto
 
 The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card; `/standup-autopilot:standup` shows it again at any time. A ledger that cannot be read does not use up the day.
 
+### What counts as a failing test or a blocker
+
+The card reports what the session shows at its end.
+
+- **A test command's state is its latest conclusive run.** A test that failed and then passed counts once, as passed, and leaves no blocker. A test that still fails at its last run is a blocker, also when another test command passes.
+- **Two runs are the same test** when the directory and the command line are the same. How the output is shown (`2>&1`, `| tail -5`, `> out.log`, `; echo $?`) and a leading `cd` into that directory make no difference. Other arguments do: `npm test` passing does not clear a failed `npm test -- login.test.js`.
+- **A run is conclusive** when its exit status or its output says how it ended. A run that was refused, interrupted, sent to the background, or cut off before its result proves nothing, and neither does `npm test | grep passing`.
+- **Sessions on the same day** share a test's state when they ran it in the same directory and on the same branch.
+- **Any other error** is a blocker until the same command succeeds or a later tool result is clean. A passing test does not clear it.
+
+Ledgers written before 1.0.5 list every test run. When they are shown, only the last run of each command counts, and if a failed test passed later, the record's other error lines are left out as well, because they may be that test's output. No ledger is ever changed or deleted.
+
 `/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
 
 ## Configuration
@@ -31,7 +43,7 @@ No configuration needed. State lives in `~/.claude/standup/<YYYY-MM-DD>.jsonl` (
 
 ## Data & privacy
 
-Recorded: task summaries, git branch/diffstat, test commands and exit codes, PR references, and blocker snippets, all derived from your local session transcripts, with credential-shaped strings redacted before write and again on display. Everything stays on your machine; the plugin makes no network calls, ever.
+Recorded: task summaries, git branch/diffstat, test commands and exit codes with the time of the last run and a hash of the directory and command line, PR references, and blocker snippets, all derived from your local session transcripts, with credential-shaped strings redacted before write and again on display. Everything stays on your machine; the plugin makes no network calls, ever.
 
 ## Uninstall
 
