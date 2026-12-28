@@ -1265,7 +1265,7 @@ describe('Unit: handlePreToolUse()', () => {
     // Documented schema: updatedInput under hookSpecificOutput with "ask",
     // which shows the rewritten command instead of auto-approving it.
     assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'ask');
-    // In a headless run this reason is all Claude gets back, as an error.
+    // In an unattended run this reason is all Claude gets back, as an error.
     const reason = out.hookSpecificOutput.permissionDecisionReason;
     assert.match(reason, /needs your approval/);
     assert.match(reason, /did not run/);
