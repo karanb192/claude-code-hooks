@@ -284,7 +284,7 @@ describe('Integration: stdin/stdout hook flow', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 // Webhook delivery, against servers on 127.0.0.1
 // ─────────────────────────────────────────────────────────────────────────────
-const SECRET = 'T000/B000/made-up-secret-token';
+const SECRET = 'T000/B000/made-up-secret-token-0123456789abcdef';
 const NOTIFICATION = {
   hook_event_name: 'Notification',
   notification_type: 'permission_prompt',
@@ -301,16 +301,28 @@ async function listen(server) {
   return server.address().port;
 }
 
+// Answers like Slack and keeps what it was sent.
+function recordingServer() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => { requests.push({ method: req.method, url: req.url, body }); res.end('ok'); });
+  });
+  server.on('connect', (req, socket) => { requests.push({ method: req.method, url: req.url }); socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); });
+  return { server, requests };
+}
+
 // Resolves once every client has disconnected, which includes a process left behind.
 const closed = (server) => new Promise((resolve) => server.close(resolve));
 
-async function notify(webhook, deadline, { env, message, stuckLookup, args } = {}) {
+async function notify(webhook, deadline, { env, fields, stuckLookup, args } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
   const preload = path.join(dir, 'preload.js');
   const record = path.join(dir, 'processes.jsonl');
   fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, stuckLookup, record })});`);
   try {
-    const run = await runScript(JSON.stringify({ ...NOTIFICATION, ...(message && { message }) }), {
+    const run = await runScript(JSON.stringify({ ...NOTIFICATION, ...fields }), {
       CCH_SLA_WEBHOOK: webhook,
       OTHER_CREDENTIAL: 'made-up-credential',
       NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
@@ -323,7 +335,7 @@ async function notify(webhook, deadline, { env, message, stuckLookup, args } = {
   }
 }
 
-const MARKERS = ['made-up-secret', 'made-up-credential', 'T000', '127.0.0.1', 'localhost', 'hooks.example'];
+const MARKERS = ['made-up-secret', 'secret-token', 'made-up-credential', 'T000', '127.0.0.1', 'localhost', 'hooks.example'];
 
 // The address belongs in the request and nowhere else.
 function assertNothingLeaked(run) {
@@ -352,12 +364,7 @@ const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
 describe('Webhook: every outcome ends the hook and is logged as what it was', { timeout: 10 * HUNG_AFTER_MS }, () => {
   it('logs SENT when the server accepts the alert', async () => {
-    const requests = [];
-    const server = http.createServer((req, res) => {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => { requests.push({ method: req.method, url: req.url, body }); res.end('ok'); });
-    });
+    const { server, requests } = recordingServer();
     const port = await listen(server);
     const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS);
     await closed(server);
@@ -472,19 +479,6 @@ describe('Webhook: the address stays out of output, log and process descriptions
     }
   }
 
-  it('the posting process gets proxy settings, but not a proxy password', async () => {
-    const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
-    const port = await listen(server);
-    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS, {
-      env: { HTTPS_PROXY: 'http://proxy.example:8080', https_proxy: 'http://user:made-up-credential@proxy.example:8080' },
-    });
-    await closed(server);
-    assertOutcome(run, 'SENT');
-    assert.strictEqual(run.senders.length, 1);
-    assert.strictEqual(run.senders[0].env.HTTPS_PROXY, 'http://proxy.example:8080');
-    assert.strictEqual(run.senders[0].env.https_proxy, undefined);
-  });
-
   it('a program that imports the hook is not run again by the posting process', async () => {
     const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
     const port = await listen(server);
@@ -495,30 +489,66 @@ describe('Webhook: the address stays out of output, log and process descriptions
     assert.deepStrictEqual(run.senders.map((p) => [p.execArgv, p.argv.slice(1)]), [[[], [SCRIPT_PATH, '--post']]]);
   });
 
-  for (const [what, quote] of [
-    ['whole', (address) => address],
-    ['cut off', (address) => address.slice(0, -8)],
-    ['in capitals', (address) => address.toUpperCase()],
+  for (const [what, quote, shown = '[webhook]'] of [
+    ['whole', (address) => address, 'http://[webhook]'],
+    ['cut off', (address) => address.slice(0, -8), 'http://[webhook]'],
+    ['in capitals', (address) => address.toUpperCase(), 'HTTP://[webhook]'],
     ['as its path', () => `/${SECRET}`],
-    ['as its token', () => 'made-up-secret-token'],
+    ['as its token', () => SECRET.split('/')[2]],
+    ['as 20 characters from inside the token', () => SECRET.slice(-30, -10)],
+    ['as 20 characters from inside the path', () => SECRET.slice(2, 22)],
   ]) {
-    it(`a notification that quotes the address ${what} is logged without it`, async () => {
-      const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
+    it(`a notification that quotes the address ${what} is logged and posted without it`, async () => {
+      const { server, requests } = recordingServer();
       const port = await listen(server);
-      const address = `http://127.0.0.1:${port}/${SECRET}`;
-      const run = await notify(address, LONG_DEADLINE_MS, { message: `Run curl ${quote(address)} now?` });
+      const quoted = quote(`http://127.0.0.1:${port}/${SECRET}`);
+      const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS, {
+        fields: { message: `Run curl ${quoted} now?`, cwd: `/tmp/${quoted}`, session_id: quoted },
+      });
       await closed(server);
       assertOutcome(run, 'SENT');
-      assert.ok(!run.logText.toLowerCase().includes('made-up'), run.logText);
-      assert.match(run.log[0].message, /^Run curl (http:\/\/)?\[webhook\] now\?$/i);
+      assert.strictEqual(run.log[0].message, `Run curl ${shown} now?`);
+      assert.strictEqual(requests.length, 1);
+      const card = requests[0].body;
+      for (const text of [run.logText, card]) {
+        for (const marker of [...MARKERS, quoted]) {
+          assert.ok(!text.toLowerCase().includes(marker.toLowerCase()), `${marker} appears in: ${text}`);
+        }
+      }
+      assert.ok(card.includes(`Run curl ${shown} now?`), card);
     });
   }
 
-  it('a notification that quotes an address the hook cannot use is logged without it', async () => {
-    const run = await notify(`hooks.example/${SECRET}`, LONG_DEADLINE_MS, { message: `see hooks.example/${SECRET}` });
-    assertOutcome(run, 'NONE', 'bad webhook address');
-    assert.strictEqual(run.log[0].message, 'see [webhook]');
+  it('an address at the point where the message is cut leaves no part of itself in the alert', async () => {
+    const { server, requests } = recordingServer();
+    const port = await listen(server);
+    const address = `http://127.0.0.1:${port}/${SECRET}`;
+    const run = await notify(address, LONG_DEADLINE_MS, { fields: { message: `${'x'.repeat(170)} ${address}` } });
+    await closed(server);
+    assertOutcome(run, 'SENT');
+    assert.ok(requests[0].body.includes('[webhook]'), requests[0].body);
+    assert.ok(!requests[0].body.includes('127.0.0.1'), requests[0].body);
   });
+
+  it('a short webhook path does not change ordinary text in the alert', async () => {
+    const { server, requests } = recordingServer();
+    const port = await listen(server);
+    const run = await notify(`http://127.0.0.1:${port}/api`, LONG_DEADLINE_MS, { fields: { message: 'Read /src/api/index.js', cwd: '/src/api' } });
+    await closed(server);
+    assertOutcome(run, 'SENT');
+    assert.ok(!requests[0].body.includes('[webhook]'), requests[0].body);
+  });
+
+  for (const [address, quoted, shown] of [
+    [`hooks.example/${SECRET}`, `see hooks.example/${SECRET}`, 'see [webhook]'],
+    ['https://user:made-up-secret@hooks.example/a', 'see https://user:made-up-secret@hooks.example/a', 'see https://[webhook]'],
+  ]) {
+    it(`a notification that quotes an address the hook cannot use is logged without it: ${shown}`, async () => {
+      const run = await notify(address, LONG_DEADLINE_MS, { fields: { message: quoted } });
+      assertOutcome(run, 'NONE', 'bad webhook address');
+      assert.strictEqual(run.log[0].message, shown);
+    });
+  }
 
   it('input that is not JSON is not quoted in the log', async () => {
     const run = await runScript(`made-up-secret-token`, { CCH_SLA_WEBHOOK: `http://127.0.0.1:49151/${SECRET}` });
@@ -534,6 +564,63 @@ describe('Webhook: the address stays out of output, log and process descriptions
     assert.strictEqual(run.stdout, '{}');
     assert.strictEqual(run.log[run.log.length - 1].level, 'ERROR');
     assert.ok(!run.logText.includes('made-up'), run.logText);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The request goes only where the network settings say
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Webhook: a configured proxy is used or nothing is sent', { timeout: 20 * HUNG_AFTER_MS }, () => {
+  const FLAG = '--use-env-proxy';
+  const needsFlag = { skip: !process.allowedNodeEnvironmentFlags.has(FLAG) && 'this Node cannot take its proxy from the environment' };
+  const withPassword = (address) => address.replace('//', '//user:made-up-credential@');
+
+  // Without the preload of notify(): preloaded code is one of the conditions here.
+  async function send(settings, args) {
+    const target = recordingServer();
+    const proxy = recordingServer();
+    const webhook = `http://127.0.0.1:${await listen(target.server)}/${SECRET}`;
+    const address = `http://127.0.0.1:${await listen(proxy.server)}`;
+    const run = await runScript(JSON.stringify(NOTIFICATION), { CCH_SLA_WEBHOOK: webhook, NODE_DEBUG: 'child_process', ...settings(address) }, args);
+    await Promise.all([closed(target.server), closed(proxy.server)]);
+    return { ...run, senders: [], direct: target.requests.length, proxied: proxy.requests.length };
+  }
+
+  for (const [what, settings, options = {}, args] of [
+    ['HTTP_PROXY', (p) => ({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: withPassword(p) })],
+    ['http_proxy', (p) => ({ NODE_USE_ENV_PROXY: '1', http_proxy: withPassword(p) })],
+    // A redirect can lead to the other protocol.
+    ['HTTPS_PROXY only', (p) => ({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: p, HTTPS_PROXY: withPassword(p) })],
+    [`${FLAG} in NODE_OPTIONS`, (p) => ({ NODE_OPTIONS: FLAG, HTTP_PROXY: withPassword(p) }), needsFlag],
+    [`${FLAG} on the command line`, (p) => ({ HTTP_PROXY: withPassword(p) }), needsFlag, [FLAG, SCRIPT_PATH]],
+    ['preloaded code', (p) => ({ NODE_OPTIONS: '--require fs', GLOBAL_AGENT_HTTP_PROXY: withPassword(p) })],
+  ]) {
+    it(`sends nothing when the proxy has a password: ${what}`, options, async () => {
+      const run = await send(settings, args);
+      assert.deepStrictEqual({ direct: run.direct, proxied: run.proxied }, { direct: 0, proxied: 0 });
+      assertOutcome(run, 'NONE', 'proxy with credentials is not supported');
+    });
+  }
+
+  for (const [what, settings, args] of [
+    ['NODE_USE_ENV_PROXY', (p) => ({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: p })],
+    [`${FLAG} in NODE_OPTIONS`, (p) => ({ NODE_OPTIONS: FLAG, HTTP_PROXY: p })],
+    [`${FLAG} on the command line`, (p) => ({ HTTP_PROXY: p }), [FLAG, SCRIPT_PATH]],
+  ]) {
+    it(`uses a proxy without a password: ${what}`, needsFlag, async () => {
+      const run = await send(settings, args);
+      // Only the route is checked: some Node versions ask for a tunnel, which this proxy refuses.
+      assert.deepStrictEqual({ direct: run.direct, proxied: run.proxied }, { direct: 0, proxied: 1 });
+      assert.strictEqual(run.stdout, '{}');
+      // The proxy is no secret and is on the same host as the webhook here.
+      assertNothingLeaked({ ...run, stderr: run.stderr.replaceAll('http://127.0.0.1', '') });
+    });
+  }
+
+  it('ignores a proxy that Node was not told to use, and does not print its password', async () => {
+    const run = await send((p) => ({ HTTP_PROXY: withPassword(p) }));
+    assert.deepStrictEqual({ direct: run.direct, proxied: run.proxied }, { direct: 1, proxied: 0 });
+    assertOutcome(run, 'SENT');
   });
 });
 

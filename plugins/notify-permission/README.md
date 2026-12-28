@@ -31,10 +31,16 @@ What the log says about each alert:
 | `NONE`, `connection refused` | Nothing is listening at that address. |
 | `NONE`, `request failed (<code>)` | Another network error, for example `ENOTFOUND` for an unknown host name. |
 | `NONE`, `bad webhook address` | `CCH_SLA_WEBHOOK` is not a usable `http` or `https` URL, or it carries a user name and password. Nothing was sent. |
+| `NONE`, `proxy with credentials is not supported` | Node was told to use a proxy that has a user name or password. Nothing was sent, see [Limits](#limits). |
 | `NONE`, `could not run the sender` | The hook posts from a second Node process, and that process did not start or crashed. |
 | `NONE`, no failure | `CCH_SLA_WEBHOOK` is not set. |
 
-The hook does not write the webhook address to the log or to its output. When the text of a notification contains it, the log shows `[webhook]` in its place: any URL on the webhook's host, the path, and any part of the address of 16 characters or more. An address that is encoded or otherwise rewritten in the text is not recognised.
+The hook does not write the webhook address to the log, to its output or into the alert. When a notification contains it, `[webhook]` stands in its place. That covers:
+
+- a URL on the webhook's host, with everything up to the next space or quote, and the host name on its own (a one-word host such as `localhost` only inside a URL)
+- any run of 16 or more characters taken from the path or query of the address
+
+Shorter pieces of the path, and an address that is encoded or otherwise rewritten, are not recognised.
 
 ## Configuration
 
@@ -49,7 +55,8 @@ No safety levels, no ask mode; this is a notifier, not a guard. Discord and Tele
 ## Limits
 
 - **Redirects are followed.** When the webhook answers with a 307 or 308, the whole alert is sent again to the address it points to, which can be another server. After a 301, 302 or 303 the hook asks for the new address without the alert, and a 200 from there is still logged as `SENT`.
-- **A proxy address with a user name or password in it is not used.** The other proxy and certificate settings that Node reads from the environment, `NODE_OPTIONS` included, still apply. Options given to `node` on the hook's own command line do not reach the request.
+- **A proxy with a user name or password is not supported.** The hook does not go around it: when Node is told to take its proxy from the environment (`NODE_USE_ENV_PROXY=1` or `--use-env-proxy`), or `NODE_OPTIONS` loads other code, and any proxy variable carries a user name or password, nothing is sent and the log says so. This holds even when `NO_PROXY` lists the webhook's host. A proxy without a password is used when your Node version supports it; older versions ignore the setting and connect directly. A proxy variable that Node was not told to use is ignored, as Node itself does.
+- **Options given to `node` on the hook's own command line do not reach the request**, except `--use-env-proxy`. `NODE_OPTIONS` and the certificate settings that Node reads from the environment do.
 
 ## Data & privacy
 

@@ -41,33 +41,66 @@ function log(data) {
   } catch {}
 }
 
-// Matches any URL on the webhook's host, its path, and any part long enough to be a
-// token. A notification can quote the address whole, cut off, or without its host.
-function webhookPattern(address) {
-  const [, authority, tail] = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)(.*)$/is.exec(address.trim());
-  const at = authority.lastIndexOf('@');
-  const host = authority.slice(at + 1).replace(/:[^:\]]*$/, '');
-  const literal = (text) => text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-  const parts = [
-    authority.slice(0, Math.max(at, 0)),
-    tail,
-    tail.replace(/[?#].*$/s, '').replace(/\/+$/, ''),
-    ...address.split(/[\s/?&=#:@]+/).filter((part) => part.length >= 16),
-  ]
-    .filter((part) => part.length > 1)
-    .sort((a, b) => b.length - a.length)
-    .map(literal);
-  if (host) parts.unshift(`${literal(host)}(?:[:/?#][^\\s"'<>]*)?`);
-  return parts.length ? new RegExp(parts.join('|'), 'gi') : null;
+// Long enough not to occur in ordinary text, short enough that what is left of a cut
+// off token is of no use.
+const FRAGMENT = 16;
+
+// Only A to Z: toLowerCase() can change the length of other text, and positions in the
+// result have to match the original.
+const lowerCase = (text) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
+function describeWebhook(address) {
+  const [, authority, tail] = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)(.*)$/s.exec(lowerCase(address.trim()));
+  const fragments = new Set();
+  for (let i = 0; i + FRAGMENT <= tail.length; i++) fragments.add(tail.slice(i, i + FRAGMENT));
+  return { host: authority.slice(authority.lastIndexOf('@') + 1).replace(/:[^:\]]*$/, ''), fragments };
 }
 
-const WEBHOOK_PATTERN = webhookPattern(SLACK_WEBHOOK);
+const WEBHOOK = describeWebhook(SLACK_WEBHOOK);
 
-// For values that come from the notification.
-function loggable(value) {
-  if (value === undefined) return undefined;
+function hostSpans(text, host) {
+  const spans = [];
+  let previousEnd = 0;
+  for (let at = text.indexOf(host); host && at !== -1; at = text.indexOf(host, at + host.length)) {
+    let start = at;
+    let end = at + host.length;
+    // A one-word host such as "localhost" or "chat" can also be a word or a folder name.
+    if (!/[.:]/.test(host) && !/(?:\/\/|@)$/.test(text.slice(Math.max(0, at - 2), at))) continue;
+    if (/[:/?#]/.test(text.charAt(end))) {
+      while (end < text.length && !/[\s"'<>]/.test(text[end])) end++;
+    } else if (/[\w-]/.test(text.charAt(end)) || /[\w.-]/.test(text.charAt(at - 1))) {
+      continue;
+    }
+    if (text[at - 1] === '@') {
+      while (start > previousEnd && !/[\s/]/.test(text[start - 1])) start--;
+    }
+    spans.push([start, end]);
+    previousEnd = end;
+    at = end - host.length;
+  }
+  return spans;
+}
+
+// For every value that comes from the notification: a notification can quote the webhook
+// address, which must not reach the log or the alert.
+function redact(value) {
+  if (value === undefined || value === null) return value;
   if (typeof value !== 'string') return `[${typeof value}]`;
-  return WEBHOOK_PATTERN ? value.replace(WEBHOOK_PATTERN, '[webhook]') : value;
+
+  const text = lowerCase(value);
+  const spans = hostSpans(text, WEBHOOK.host);
+  for (let i = 0; WEBHOOK.fragments.size && i + FRAGMENT <= text.length; i++) {
+    if (WEBHOOK.fragments.has(text.slice(i, i + FRAGMENT))) spans.push([i, i + FRAGMENT]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+
+  let result = '';
+  let done = 0;
+  for (const [start, end] of spans) {
+    if (start >= done) result += `${value.slice(done, start)}[webhook]`;
+    done = Math.max(done, end);
+  }
+  return result + value.slice(done);
 }
 
 function getNotificationType(data) {
@@ -164,14 +197,28 @@ const SENDER_ENV = [
   'HOME', 'USERPROFILE', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS',
   'NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA', 'NODE_TLS_REJECT_UNAUTHORIZED',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'OPENSSL_CONF',
-  'NODE_USE_ENV_PROXY', 'NO_PROXY', 'no_proxy',
 ];
-const SENDER_PROXIES = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'];
+const isProxySetting = (name) => /proxy$/i.test(name);
+// An '@' in a proxy address means it carries a user name or password.
+const hasCredentials = (name) => isProxySetting(name) && process.env[name].includes('@');
+
+const USE_ENV_PROXY = /^--use[-_]env[-_]proxy$/;
+const nodeOptions = () => (process.env.NODE_OPTIONS || '').split(/\s+/);
+const usesEnvProxy = () => process.env.NODE_USE_ENV_PROXY === '1'
+  || [...process.execArgv, ...nodeOptions()].some((option) => USE_ENV_PROXY.test(option));
+// Code loaded this way can route requests through a proxy that it reads from the environment.
+const preloadsCode = () => nodeOptions().some((option) => /^(?:-r|--require|--import)(?:=|$)/.test(option));
+
+// The sender would not see such a proxy and would go around it.
+function needsProxyCredentials() {
+  return (usesEnvProxy() || preloadsCode()) && Object.keys(process.env).some(hasCredentials);
+}
 
 function senderEnv() {
-  // An '@' in a proxy address means it carries a user name or password.
-  const names = [...SENDER_ENV, ...SENDER_PROXIES.filter((name) => !process.env[name]?.includes('@'))];
-  return Object.fromEntries(names.filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
+  const names = Object.keys(process.env).filter((name) => SENDER_ENV.includes(name) || (isProxySetting(name) && !hasCredentials(name)));
+  const env = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  // The option may have been given on the command line, which the sender does not get.
+  return usesEnvProxy() ? { ...env, NODE_USE_ENV_PROXY: '1' } : env;
 }
 
 // A separate process because an abort signal is not enough: Node cannot cancel a name
@@ -207,6 +254,12 @@ function postWithDeadline(payload) {
 async function sendSlack(data, type) {
   if (!SLACK_WEBHOOK) return { channel: 'slack', sent: false, reason: 'no webhook' };
   if (!isWebhookAddress(SLACK_WEBHOOK)) return { channel: 'slack', sent: false, error: 'bad webhook address' };
+  if (needsProxyCredentials()) return { channel: 'slack', sent: false, error: 'proxy with credentials is not supported' };
+
+  // Before anything is cut to length, so that no part of an address is left at the cut.
+  const message = redact(data.message);
+  const cwd = redact(data.cwd);
+  const sessionId = redact(data.session_id);
 
   const payload = {
     blocks: [
@@ -217,18 +270,18 @@ async function sendSlack(data, type) {
       {
         type: 'section',
         fields: [
-          { type: 'mrkdwn', text: `*Project:*\n\`${getProjectName(data.cwd)}\`` },
-          { type: 'mrkdwn', text: `*Session:*\n\`${getShortSessionId(data.session_id)}\`` },
+          { type: 'mrkdwn', text: `*Project:*\n\`${getProjectName(cwd)}\`` },
+          { type: 'mrkdwn', text: `*Session:*\n\`${getShortSessionId(sessionId)}\`` },
         ],
       },
       {
         type: 'section',
-        text: { type: 'mrkdwn', text: `*Details:*\n${formatMessage(data.message)}` },
+        text: { type: 'mrkdwn', text: `*Details:*\n${formatMessage(message)}` },
       },
       {
         type: 'context',
         elements: [
-          { type: 'mrkdwn', text: `📁 \`${data.cwd || 'unknown'}\`` },
+          { type: 'mrkdwn', text: `📁 \`${cwd || 'unknown'}\`` },
           { type: 'mrkdwn', text: `🕐 ${new Date().toLocaleTimeString()}` },
         ],
       },
@@ -249,8 +302,8 @@ async function main() {
     const data = JSON.parse(input);
     if (data.hook_event_name !== 'Notification') return console.log('{}');
 
-    const session_id = loggable(data.session_id);
-    log({ level: 'INPUT', notification_type: loggable(data.notification_type), message: loggable(data.message), session_id });
+    const session_id = redact(data.session_id);
+    log({ level: 'INPUT', notification_type: redact(data.notification_type), message: redact(data.message), session_id });
 
     const type = getNotificationType(data);
     const results = await sendAll(data, type);
@@ -258,7 +311,7 @@ async function main() {
     const sent = results.filter(r => r.sent).map(r => r.channel);
     const failed = results.filter(r => !r.sent && r.error);
 
-    log({ level: sent.length ? 'SENT' : 'NONE', type: loggable(type), sent, failed, session_id });
+    log({ level: sent.length ? 'SENT' : 'NONE', type: redact(type), sent, failed, session_id });
     console.log('{}');
   } catch (e) {
     // The message of an error can quote the input, so only its kind is logged.
