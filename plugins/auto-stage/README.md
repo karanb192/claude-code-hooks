@@ -1,8 +1,8 @@
 # auto-stage
 
-> Automatically git stages every file Claude edits or writes, so those files are already in the index when you review.
+> Runs `git add` on each file Claude edits or writes, so its changes are normally in the index when you review.
 
-A `PostToolUse` hook fires after every `Edit` and `Write` call, resolves the modified file's path (relative paths are resolved against the session's cwd), checks that it lives inside a git repo, and runs `git add` on it. Every file Claude touched is staged without a manual step. `git add` stages the whole file, so the staged set can hold more than Claude's change (see [What ends up staged](#what-ends-up-staged)). The hook stays synchronous on purpose: staging must complete before any later `git commit` in the same turn sees the index.
+A `PostToolUse` hook fires after every `Edit` and `Write` call, resolves the modified file's path (relative paths are resolved against the session's cwd), checks that it lives inside a git repo, and runs `git add` on it. It is one attempt per edit, not a guarantee: an ignored file, a file outside a git repo, or an index that stays locked is left unstaged, and the log says so. `git add` stages the whole file, so the staged set can also hold more than Claude's change (see [What ends up staged](#what-ends-up-staged)). The hook stays synchronous on purpose: staging must complete before any later `git commit` in the same turn sees the index.
 
 ## Install
 
@@ -32,7 +32,7 @@ If the lock is still there after 2 seconds, the file stays unstaged and the log 
 ## What ends up staged
 
 - **The whole file, not only Claude's lines.** If the file already held edits of your own that you had not staged, they are staged together with Claude's change. A selection you made by hand in that file, for example with `git add -p`, is replaced by the whole file. Review `git diff --cached` before you commit.
-- **With `format-code` installed, possibly the version from before formatting.** Both plugins react to the same edit, and Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks), so the order is not guaranteed. When `git add` finishes first, the index holds the unformatted version and the formatting is left as an unstaged change. Run `git add` on the file again after you have looked at the formatted result.
+- **With `format-code` installed, possibly the version from before formatting.** Both plugins react to the same edit, and Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks), so the order is not guaranteed. When git reads the file before the formatter has finished with it, the index holds the unformatted version and the formatting is left as an unstaged change. Look at `git diff --cached` and `git diff` for the file, then run `git add` on it again; that stages the whole file too.
 
 ## Configuration
 
