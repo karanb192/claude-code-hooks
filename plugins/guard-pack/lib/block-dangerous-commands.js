@@ -1443,20 +1443,24 @@ function reducedPaths(text) {
 // The rm rules read the whole line, so the path they name may be an argument of
 // another command on it. Each call is judged on its own, so the reason says to
 // retry the original commands separately. The advice must not change what
-// runs: the rm may be only quoted text, `||` and `&&` carry conditions, and a
-// name set on this line is gone in the next call.
+// runs: the rm may be only quoted text, `||` and `&&` carry conditions, a pipe
+// carries data, and a name set on this line is gone in the next call.
+// It is given only for a plain list of commands. Anything that groups, defers
+// or nests (a function body, a loop, a case, a subshell, a substitution, a
+// heredoc, a comment, an escape) keeps the reason as it was, because there the
+// parts are not calls that can be retried one by one.
 // This only words the refusal: no verdict depends on it, and an error here
 // leaves the reason as it was.
-const SPLIT_HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, working directory and variables. Never run text that was only an argument.';
+const SPLIT_HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, pipelines, working directory and variables. Never run text that was only an argument.';
+// A word such as for or if opens a compound command only where a command can start.
+const NOT_A_PLAIN_LIST = /[(){}`#\\]|<<|\[\[|(?:^|[;&|\n])\s*(?:case|function|for|while|until|if|select|time|coproc)(?![\w.\/-])/;
 function withSplitHint(p, cmd) {
-  if (!p.id.startsWith('rm-')) return p;
-  // An extended glob or an arithmetic loop holds | and ; that are not command
-  // boundaries, so the count below cannot be trusted there.
-  if (/[@!+?*]\(|\(\(/.test(cmd)) return p;
-  // A loop or case header is not a command of its own.
+  if (!p.id.startsWith('rm-') || NOT_A_PLAIN_LIST.test(cmd)) return p;
   try {
-    const programs = readShell(cmd).top.cmds.map(argv).filter((words) => commandIndex(words) < words.length && !/^(?:for|select|case|esac)$/.test(words[0].value));
-    return programs.length > 1 ? { ...p, reason: `${p.reason}. ${SPLIT_HINT}` } : p;
+    // A pipeline stays whole: only ; && || and a line break separate calls.
+    // A part that only sets names is not a call of its own.
+    const calls = maskQuotedSeparators(cmd).split(/&&|\|\||;|\n/).filter((part) => part.trim() && !/^\s*(?:[A-Za-z_]\w*=\S*\s*)+$/.test(part));
+    return calls.length > 1 ? { ...p, reason: `${p.reason}. ${SPLIT_HINT}` } : p;
   } catch {
     return p;
   }

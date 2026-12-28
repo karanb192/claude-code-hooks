@@ -19,7 +19,7 @@ delete process.env.HOOK_SAFETY_LEVEL;
 const SCRIPT_PATH = path.join(__dirname, '../block-dangerous-commands.js');
 const { PATTERNS, checkCommand } = require(SCRIPT_PATH);
 
-const HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, working directory and variables. Never run text that was only an argument.';
+const HINT = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, pipelines, working directory and variables. Never run text that was only an argument.';
 
 const TMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-split-hint-'));
 after(() => fs.rmSync(TMP_HOME, { recursive: true, force: true }));
@@ -78,18 +78,18 @@ describe('which refusals say to split', () => {
     shouldHint('rm a.txt && du -sh ~', 'rm-home-trailing');
     shouldHint('rm -rf out && cp -r build /home/me/', 'rm-home-abs');
     shouldHint('rm -rf out; ls /', 'rm-root');
-    shouldHint('rm -rf out | tee /dev/null', 'rm-system');
+    shouldHint('rm -rf out; cat /etc/hosts | head -1', 'rm-system');
+    shouldHint('rm -rf build && cp -r src build && echo done for now > /dev/null', 'rm-system');
     shouldHint('rm -rf out && git add .', 'rm-cwd');
     shouldHint('rm -rf out || cd ..', 'rm-parent');
     shouldHint('echo start\nrm -rf ~', 'rm-home');
-    shouldHint('for d in a b; do rm -rf $d; done; ls ~', 'rm-home');
   });
   it('words the advice so that it cannot add a delete or drop a condition', () => {
     // The rm here is only text given to grep, and the second line runs cp only when rm fails.
     shouldHint('grep -F "rm -rf build" Makefile && git add .', 'rm-cwd');
     shouldHint('rm -f stale.pid || cp /etc/app/defaults.conf app.conf', 'rm-system');
     assert.match(HINT, /retry the original commands as separate calls/);
-    assert.match(HINT, /keeping their order, conditions, working directory and variables/);
+    assert.match(HINT, /keeping their order, conditions, pipelines, working directory and variables/);
     assert.match(HINT, /Never run text that was only an argument/);
   });
   it('not one command, whatever it is written with', () => {
@@ -100,6 +100,20 @@ describe('which refusals say to split', () => {
     shouldNotHint('case $x in a) rm -rf ~;; esac', 'rm-home');
     shouldNotHint('git rm -r --cached .', 'rm-cwd');
     shouldNotHint('docker run --rm -e A=1 caddy:2 caddy validate --config /etc/caddy/Caddyfile', 'rm-system');
+  });
+  it('not a line whose parts cannot be retried one by one', () => {
+    // Defining a function runs nothing, a pipe carries data, and a loop or a case groups its body.
+    shouldNotHint('cleanup() { rm -rf build; ls /etc; }', 'rm-system');
+    shouldNotHint('function cleanup { rm -rf build; ls /etc; }', 'rm-system');
+    shouldNotHint('rm -rf out | tee /dev/null', 'rm-system');
+    shouldNotHint('rm -v old |& tee /dev/null > cleanup.log', 'rm-system');
+    shouldNotHint('for d in a b; do rm -rf $d; done; ls ~', 'rm-home');
+    shouldNotHint('echo a; if true; then rm -rf out; fi; ls ~', 'rm-home');
+    shouldNotHint('echo a && while false; do rm -rf out; done; ls ~', 'rm-home');
+    shouldNotHint('case "$env" in dev|test|ci) rm -rf ~;; esac', 'rm-home');
+    shouldNotHint('[[ -d a || -d b ]] && rm -rf ~', 'rm-home');
+    shouldNotHint('rm -rf out; ls / # see the list', 'rm-root');
+    shouldNotHint('rm -rf out; ls / <<EOF\nx\nEOF', 'rm-root');
   });
   it('not commands that only fill in or run the text of one command', () => {
     shouldNotHint('rm -rf ~ $(ls a | head -1)', 'rm-home');

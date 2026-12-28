@@ -113,7 +113,7 @@ describe('Integration: verdicts through the pack', () => {
   });
 
   it('block-dangerous-commands: an rm refusal on a line with another command says to split it', async () => {
-    const hint = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, working directory and variables. Never run text that was only an argument.';
+    const hint = 'A path from another command on this line may have triggered this rule. If it is safe, retry the original commands as separate calls, keeping their order, conditions, pipelines, working directory and variables. Never run text that was only an argument.';
     for (const [command, start] of [
       ['rm -f a.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
       ['rm -rf dist && cd ..', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
