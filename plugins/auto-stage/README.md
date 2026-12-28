@@ -23,11 +23,11 @@ Every outcome (`STAGED`, `SKIP`, `ERROR`) is appended to `~/.claude/hooks-logs/<
 
 ### When another process holds the index
 
-Git lets one process write the index at a time. Two sessions in one checkout, or a commit running beside an edit, can hold `.git/index.lock` at the moment a file should be staged. The hook then tries again, with short random pauses, for up to 2 seconds. Only the index lock of the file's own repository counts. Other failures, such as an ignored file, a denied permission or a failing clean filter, are not retried.
+Git lets one process write the index at a time. Two sessions in one checkout, or a commit running beside an edit, can hold `.git/index.lock` at the moment a file should be staged. The hook then tries again, with short random pauses, for up to 2 seconds. Other failures, such as an ignored file, a denied permission or a failing clean filter, are not retried.
 
-Waiting never widens what is staged. Before each new try the hook checks that the path is still a file in the same repository. In Codex CLI it also checks again that no Git filter applies to it. If something changed, nothing is staged and the log says why.
+Each try starts from scratch and keeps nothing from the one before, so it does what the hook would do if it started at that moment. A path that has become a folder is not staged. In Codex CLI, a file that has gained a Git filter or now lies outside the session's repository is not staged either.
 
-If the lock is still there after that, the file stays unstaged and the log gets one `ERROR` line for it. `attempts` in the log says how often `git add` ran. The hook never removes the lock. A lock left behind by a crashed git therefore delays every edit by about 2 seconds until you remove it.
+If the lock is still there after 2 seconds, the file stays unstaged and the log gets one `ERROR` line for it. `attempts` in the log says how often `git add` ran. The hook never removes the lock. A lock left behind by a crashed git therefore delays every edit by about 2 seconds until you remove it.
 
 ## Configuration
 
