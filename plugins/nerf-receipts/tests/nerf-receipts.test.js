@@ -118,6 +118,8 @@ describe('Unit: isToolFailure()', () => {
   it('leaves an MCP tool\'s own fields alone', () => {
     const data = { success: false, error: 'last deploy failed', status: 500, exit_code: 2 };
     assert.strictEqual(isToolFailure(data, 'mcp__deploys__last'), false);
+    assert.strictEqual(isToolFailure({ is_error: true }, 'mcp__deploys__last'), false);
+    assert.strictEqual(isToolFailure({ isError: true }, 'mcp__deploys__last'), false);
     assert.strictEqual(isToolFailure([{ type: 'text', text: '0 failed, permission denied: none' }], 'mcp__deploys__last'), false);
   });
   it('detects success:false from a built-in tool', () => {
@@ -137,9 +139,9 @@ describe('Unit: isToolFailure()', () => {
     assert.strictEqual(isToolFailure({ error: '' }, 'NotebookEdit'), false);
     assert.strictEqual(isToolFailure({ error: null }, 'NotebookEdit'), false);
   });
-  it('detects is_error / isError', () => {
+  it('detects is_error / isError from a built-in tool', () => {
     assert.strictEqual(isToolFailure({ is_error: true }, 'Bash'), true);
-    assert.strictEqual(isToolFailure({ isError: true }, 'mcp__checks__run'), true);
+    assert.strictEqual(isToolFailure({ isError: true }, 'Bash'), true);
   });
   it('detects a non-zero exit_code from a shell tool only', () => {
     assert.strictEqual(isToolFailure({ exit_code: 1 }, 'Bash'), true);
@@ -226,9 +228,9 @@ describe('Unit: applyToolEvent() and churn', () => {
 describe('Unit: foldState()', () => {
   it('folds tool/stop/meta events preserving churn order', () => {
     const state = foldState([
-      { t: 'tool', failed: true, target: '/a' },
-      { t: 'tool', failed: false, target: '/a' }, // re-edit after fail => +1 churn
-      { t: 'tool', failed: false, target: null },
+      { t: 'tool', counting: COUNTING, failed: true, target: '/a' },
+      { t: 'tool', counting: COUNTING, failed: false, target: '/a' }, // re-edit after fail => +1 churn
+      { t: 'tool', counting: COUNTING, failed: false, target: null },
       { t: 'stop' },
       { t: 'meta', model: 'claude-m', cc_version: '2.0.1' },
     ]);
@@ -241,7 +243,7 @@ describe('Unit: foldState()', () => {
   });
 
   it('skips junk events without throwing', () => {
-    const state = foldState([null, 42, { t: 'wat' }, { t: 'tool', failed: false, target: 7 }]);
+    const state = foldState([null, 42, { t: 'wat' }, { t: 'tool', counting: COUNTING, failed: false, target: 7 }]);
     assert.strictEqual(state.toolCalls, 1);
     assert.strictEqual(totalChurn(state), 0);
   });
@@ -249,8 +251,8 @@ describe('Unit: foldState()', () => {
   it('counts one call when both events arrive for the same tool_use_id', () => {
     for (const order of [[true, false], [false, true]]) {
       const state = foldState([
-        ...order.map((failed) => ({ t: 'tool', id: 'toolu_1', failed, target: '/a' })),
-        { t: 'tool', id: 'toolu_2', failed: false, target: '/a' },
+        ...order.map((failed) => ({ t: 'tool', counting: COUNTING, id: 'toolu_1', failed, target: '/a' })),
+        { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: '/a' },
       ]);
       assert.strictEqual(state.toolCalls, 2);
       assert.strictEqual(state.toolFailures, 1);
@@ -258,8 +260,37 @@ describe('Unit: foldState()', () => {
     }
   });
 
+  it('merges the targets of both events for one call, in either order', () => {
+    const next = { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: '/a' };
+    const pairs = [
+      [{ failed: true, target: '/a' }, { failed: false, target: null }],
+      [{ failed: true, target: null }, { failed: false, target: '/a' }],
+      [{ failed: true, target: '/a' }, { failed: false, target: '/b' }],
+    ];
+    for (const pair of pairs) {
+      for (const order of [pair, [...pair].reverse()]) {
+        const state = foldState([...order.map((e) => ({ t: 'tool', counting: COUNTING, id: 'toolu_1', ...e })), next]);
+        assert.strictEqual(state.toolCalls, 2, JSON.stringify(order));
+        assert.strictEqual(state.toolFailures, 1, JSON.stringify(order));
+        assert.strictEqual(totalChurn(state), 1, JSON.stringify(order));
+      }
+    }
+  });
+
+  it('leaves out tool events an older version classified', () => {
+    const state = foldState([
+      { t: 'tool', failed: true, target: '/a' },
+      { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: '/a' },
+      { t: 'stop' },
+    ]);
+    assert.strictEqual(state.oldCounting, true);
+    assert.strictEqual(state.toolFailures, 0);
+    assert.strictEqual(totalChurn(state), 0);
+    assert.strictEqual(state.stopEvents, 1);
+  });
+
   it('keeps counting events that carry no id', () => {
-    const state = foldState([{ t: 'tool', failed: true }, { t: 'tool', failed: true }]);
+    const state = foldState([{ t: 'tool', counting: COUNTING, failed: true }, { t: 'tool', counting: COUNTING, failed: true }]);
     assert.strictEqual(state.toolCalls, 2);
     assert.strictEqual(state.toolFailures, 2);
   });
@@ -397,21 +428,31 @@ describe('Unit: parseTranscript()', () => {
       [human, [{ type: 'text', text: '<ide_opened_file>a.js</ide_opened_file>' }, { type: 'text', text: 'fix this' }]],
     ];
     const notPrompts = [
-      [{ origin: { kind: 'task-notification' } }, '<task-notification>\n<task-id>b1</task-id>'],
-      [{}, '<task-notification>\n<task-id>b1</task-id>'],
+      [{ origin: { kind: 'task-notification' } }, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
+      [{}, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
       [{ origin: { kind: 'peer', from: 'x' } }, 'from another agent'],
       [{ isCompactSummary: true, isVisibleInTranscriptOnly: true }, 'This session is being continued'],
-      [{}, '<command-name>/compact</command-name>\n            <command-message>compact</command-message>'],
+      [{}, '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>'],
       [{}, '<local-command-stdout>Compacted</local-command-stdout>'],
       [{}, '<bash-input>echo shell</bash-input>'],
       [{}, '<bash-stdout>shell</bash-stdout><bash-stderr></bash-stderr>'],
       [{ interruptedMessageId: 'msg_3' }, [{ type: 'text', text: '[Request interrupted by user for tool use]' }]],
+      [{}, '[Request interrupted by user]'],
       [{}, ''],
       [{}, '  \n'],
       [{}, []],
       [{}, [{ type: 'text', text: '' }]],
       [{}, undefined],
     ];
+    prompts.push(
+      [{}, '[Request interrupted by user] sorry, use the other file'],
+      [{}, '[Request interrupted by user for tool use]\nwhy did that happen?'],
+      [{}, '<task-notification> is showing up in my logs, why?'],
+      [{}, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>\nwhat does this mean?'],
+      [{}, '<bash-stdout>shell</bash-stdout> is what I got'],
+      [human, '[Request interrupted by user]'],
+      [human, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
+    );
     for (const p of prompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 1, JSON.stringify(p));
     for (const p of notPrompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 0, JSON.stringify(p));
     assert.strictEqual(parseTranscript(rows([...prompts, ...notPrompts])).userPrompts, prompts.length);
@@ -919,6 +960,28 @@ describe('Integration: event routing', () => {
     const rec = readLedgerFile(home)[0];
     assert.strictEqual(rec.tool_calls, 1);
     assert.strictEqual(rec.tool_failures, 1);
+  });
+
+  it('leaves the tool figures blank when an older version counted part of the session', async () => {
+    const home = makeTempHome();
+    const sid = 'int-upgrade';
+    const transcript = path.join(home, 'transcript.jsonl');
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'go' } }),
+      JSON.stringify({ type: 'assistant', message: { id: 'a', model: 'claude-x', usage: { input_tokens: 900, output_tokens: 100 } } }),
+    ].join('\n'));
+    const stateFile = path.join(home, '.claude', 'nerf-receipts', 'sessions', `${sid}.jsonl`);
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({ t: 'tool', failed: true, target: null }) + '\n');
+    await runHook({ hook_event_name: 'PostToolUse', session_id: sid, tool_use_id: 'toolu_2', tool_name: 'Bash', tool_input: { command: 'x' }, tool_response: { stdout: 'ok' } }, home);
+    await runHook({ hook_event_name: 'SessionEnd', session_id: sid, transcript_path: transcript }, home);
+    const rec = readLedgerFile(home)[0];
+    assert.strictEqual(rec.counting, COUNTING);
+    assert.deepStrictEqual([rec.tool_calls, rec.tool_failures, rec.failure_rate, rec.edit_churn], [null, null, null, null]);
+    assert.strictEqual(rec.tokens_per_task, 1000);
+
+    const clean = Array.from({ length: MIN_SESSIONS_FOR_TREND }, () => sess('claude-x', 0.10, 1000));
+    assert.ok(renderTrendCard([...clean, rec]).includes('avg 10.0%'), 'the session is not a failure-rate sample');
   });
 
   it('does not lose events when PostToolUse hooks fire concurrently', async () => {

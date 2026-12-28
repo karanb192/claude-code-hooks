@@ -80,8 +80,9 @@ const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const MIN_SESSIONS_FOR_TREND = 6;
 // Trend card considers at most this many recent sessions.
 const TREND_WINDOW = 200;
-// Stamped on every record. Records up to 1.0.4 have none: their failure and
-// prompt counts ran high, so next to newer ones they would show a false shift.
+// Stamped on every record and in-flight tool event. Those up to 1.0.4 have none:
+// their failure and prompt counts ran high, so next to newer ones they would
+// show a false shift.
 const COUNTING = 2;
 
 function log(data) {
@@ -109,8 +110,8 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
  */
 function isToolFailure(toolResponse, toolName) {
   if (!toolResponse || typeof toolResponse !== 'object') return false;
-  if (toolResponse.is_error === true || toolResponse.isError === true) return true;
   if (String(toolName || '').startsWith('mcp__')) return false;
+  if (toolResponse.is_error === true || toolResponse.isError === true) return true;
   if (toolResponse.success === false) return true;
   if (typeof toolResponse.error === 'string' && toolResponse.error.trim()) return true;
   return SHELL_TOOLS.has(toolName) &&
@@ -160,19 +161,28 @@ function applyToolEvent(state, toolName, toolInput, toolResponse) {
 /**
  * Fold an append-only event log (see appendStateEvent) into a session state.
  * Hooks from managed settings can get PostToolUse for a failed call as well as
- * PostToolUseFailure, so events sharing a tool_use_id are one call, failed if
- * either says so.
+ * PostToolUseFailure, so events sharing a tool_use_id are one call: failed if
+ * either says so, with the target of whichever event has one. Tool events an
+ * older version classified are not folded, only noted in `oldCounting`.
  */
 function foldState(events) {
   const state = { toolCalls: 0, toolFailures: 0, fileEdits: {}, stopEvents: 0 };
-  const failedIds = new Set((events || []).filter((ev) => ev && ev.id && ev.failed).map((ev) => ev.id));
-  const seenIds = new Set();
+  const calls = [];
+  const byId = new Map();
   for (const ev of events || []) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.t === 'tool') {
-      if (ev.id && seenIds.has(ev.id)) continue;
-      if (ev.id) seenIds.add(ev.id);
-      applyFoldedTool(state, !!ev.failed || failedIds.has(ev.id), typeof ev.target === 'string' && ev.target ? ev.target : null);
+      if (ev.counting !== COUNTING) { state.oldCounting = true; continue; }
+      const failed = !!ev.failed;
+      const target = typeof ev.target === 'string' && ev.target ? ev.target : null;
+      const call = ev.id ? byId.get(ev.id) : null;
+      if (call) {
+        call.target = failed && !call.failed ? target || call.target : call.target || target;
+        call.failed = call.failed || failed;
+      } else {
+        calls.push({ failed, target });
+        if (ev.id) byId.set(ev.id, calls[calls.length - 1]);
+      }
     } else if (ev.t === 'stop') {
       state.stopEvents += 1;
     } else if (ev.t === 'meta') {
@@ -180,6 +190,7 @@ function foldState(events) {
       if (typeof ev.cc_version === 'string' && ev.cc_version) state.cc_version = ev.cc_version;
     }
   }
+  for (const call of calls) applyFoldedTool(state, call.failed, call.target);
   return state;
 }
 
@@ -197,17 +208,22 @@ const EMPTY_TRANSCRIPT_STATS = Object.freeze({
 
 // User rows Claude Code writes itself: `!` shell input and output, built-in
 // commands such as /compact (a custom command starts with <command-message>),
-// background-task notices and interrupt markers.
-const HARNESS_TEXT = /^\s*(<(bash-(input|stdout|stderr)|local-command-[a-z]+|command-name|task-notification)>|\[Request interrupted by user)/;
+// background-task notices and interrupt markers. Only a text that is nothing but
+// the marker matches, so a prompt that starts by quoting one still counts.
+const HARNESS_TEXT = new RegExp('^(?:' +
+  '<(?:bash-(?:input|stdout|stderr)|local-command-[a-z]+|command-name|task-notification)>[\\s\\S]*' +
+  '</(?:bash-(?:input|stdout|stderr)|local-command-[a-z]+|command-(?:name|message|args)|task-notification)>' +
+  '|\\[Request interrupted by user(?: for tool use)?\\])$');
 // Who can start a task. Rows without an origin come from `claude -p` and older
 // versions; the other kinds (task-notification, peer, ...) are not a person.
 const PROMPT_ORIGINS = new Set(['human', 'channel']);
 
-function hasPromptContent(content) {
+function hasPromptContent(content, sentByPerson) {
   const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
   if (!Array.isArray(blocks)) return false;
   return blocks.some((b) => b && (b.type === 'image' || b.type === 'document' ||
-    (b.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '' && !HARNESS_TEXT.test(b.text))));
+    (b.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '' &&
+      (sentByPerson || !HARNESS_TEXT.test(b.text.trim())))));
 }
 
 /**
@@ -220,8 +236,9 @@ function isPromptRow(row) {
     row.attachment.commandMode === 'prompt' ? row.attachment : null;
   if (row.type !== 'user' && !queued) return false;
   const origin = queued ? queued.origin : row.origin;
-  if (origin && origin.kind && !PROMPT_ORIGINS.has(origin.kind)) return false;
-  return hasPromptContent(queued ? queued.prompt : (row.message && row.message.content) || row.content);
+  const kind = origin && origin.kind;
+  if (kind && !PROMPT_ORIGINS.has(kind)) return false;
+  return hasPromptContent(queued ? queued.prompt : (row.message && row.message.content) || row.content, !!kind);
 }
 
 /**
@@ -336,6 +353,9 @@ function buildSessionRecord(state, transcriptStats, meta) {
   const toolCalls = state.toolCalls || 0;
   const toolFailures = state.toolFailures || 0;
   const churn = totalChurn(state);
+  // Part of the session was counted by an older version: its tool figures are
+  // unknown, while stops and transcript figures still hold.
+  const counted = !state.oldCounting;
   const stopEvents = state.stopEvents || 0;
   const tokens = transcriptStats && transcriptStats.totalTokens;
   const prompts = (transcriptStats && transcriptStats.userPrompts) || 0;
@@ -352,10 +372,10 @@ function buildSessionRecord(state, transcriptStats, meta) {
     model,
     cc_version: ccVersion,
     cwd: meta.cwd || null,
-    tool_calls: toolCalls,
-    tool_failures: toolFailures,
-    failure_rate: toolCalls > 0 ? +(toolFailures / toolCalls).toFixed(4) : 0,
-    edit_churn: churn,
+    tool_calls: counted ? toolCalls : null,
+    tool_failures: counted ? toolFailures : null,
+    failure_rate: !counted ? null : toolCalls > 0 ? +(toolFailures / toolCalls).toFixed(4) : 0,
+    edit_churn: counted ? churn : null,
     stop_events: stopEvents,
     total_tokens: tokens != null ? tokens : null,
     prompts,
@@ -586,7 +606,7 @@ function statePath(sessionId) {
  * Append one event to the per-session in-flight log. Append-only JSONL: safe
  * under concurrent hook invocations (parallel tool calls), unlike a
  * read-modify-write state blob which would drop events.
- * Events: {t:'tool', id, failed, target} | {t:'stop'} | {t:'meta', model?, cc_version?}
+ * Events: {t:'tool', counting, id, failed, target} | {t:'stop'} | {t:'meta', model?, cc_version?}
  */
 function appendStateEvent(sessionId, event) {
   try {
@@ -642,7 +662,7 @@ function handlePostToolUse(data, forceFailed = false) {
   const target = editTargetPath(data.tool_name, data.tool_input);
   // Only the call id, failure bit + edit target path are persisted: never tool
   // inputs/commands (which can contain secrets).
-  appendStateEvent(data.session_id, { t: 'tool', id: data.tool_use_id, failed, target });
+  appendStateEvent(data.session_id, { t: 'tool', counting: COUNTING, id: data.tool_use_id, failed, target });
   return '{}';
 }
 

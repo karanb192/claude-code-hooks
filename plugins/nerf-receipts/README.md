@@ -48,7 +48,7 @@ A session without a prompt or without token data has no tokens-per-task figure, 
 
 ### Sessions recorded before 1.0.5
 
-Versions up to 1.0.4 counted some successful calls as failures and some transcript rows as prompts, so their failure rate and edit churn can be too high and their tokens per task too low. The error differs per session and cannot be worked out from the ledger. Comparing those sessions with newer ones could show a shift no model caused, so the trend card leaves them out and says how many. The records stay in the ledger. After an update the card returns once 6 new sessions are recorded.
+Versions up to 1.0.4 counted some successful calls as failures and some transcript rows as prompts, so their failure rate and edit churn can be too high and their tokens per task too low. The error differs per session and cannot be worked out from the ledger. Comparing those sessions with newer ones could show a shift no model caused, so the trend card leaves them out and says how many. The records stay in the ledger. After an update the card returns once 6 new sessions are recorded. A session that was already open during the update keeps its token figures, but its failure rate and edit churn are left blank.
 
 ## Configuration
 
