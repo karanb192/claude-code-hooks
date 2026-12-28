@@ -21,7 +21,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 
 // Channel webhooks (Discord/Telegram coming soon)
 const SLACK_WEBHOOK = process.env.CCH_SLA_WEBHOOK || '';
@@ -39,6 +39,35 @@ function log(data) {
     const file = path.join(LOG_DIR, `${new Date().toISOString().slice(0, 10)}.jsonl`);
     fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), hook: 'notify-permission', ...data }) + '\n');
   } catch {}
+}
+
+// Matches any URL on the webhook's host, its path, and any part long enough to be a
+// token. A notification can quote the address whole, cut off, or without its host.
+function webhookPattern(address) {
+  const [, authority, tail] = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)(.*)$/is.exec(address.trim());
+  const at = authority.lastIndexOf('@');
+  const host = authority.slice(at + 1).replace(/:[^:\]]*$/, '');
+  const literal = (text) => text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+  const parts = [
+    authority.slice(0, Math.max(at, 0)),
+    tail,
+    tail.replace(/[?#].*$/s, '').replace(/\/+$/, ''),
+    ...address.split(/[\s/?&=#:@]+/).filter((part) => part.length >= 16),
+  ]
+    .filter((part) => part.length > 1)
+    .sort((a, b) => b.length - a.length)
+    .map(literal);
+  if (host) parts.unshift(`${literal(host)}(?:[:/?#][^\\s"'<>]*)?`);
+  return parts.length ? new RegExp(parts.join('|'), 'gi') : null;
+}
+
+const WEBHOOK_PATTERN = webhookPattern(SLACK_WEBHOOK);
+
+// For values that come from the notification.
+function loggable(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return `[${typeof value}]`;
+  return WEBHOOK_PATTERN ? value.replace(WEBHOOK_PATTERN, '[webhook]') : value;
 }
 
 function getNotificationType(data) {
@@ -108,15 +137,16 @@ async function readStdin() {
   return input;
 }
 
-// Runs in the process that postWithDeadline starts: posts stdin, prints the outcome.
+// Runs in the process that postWithDeadline starts: posts what stdin asks for and
+// prints the outcome.
 async function postStdin() {
-  const body = await readStdin();
   let outcome;
   try {
-    const res = await fetch(SLACK_WEBHOOK, {
+    const { webhook, payload } = JSON.parse(await readStdin());
+    const res = await fetch(webhook, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body,
+      body: JSON.stringify(payload),
       // Ends this process too when the hook that started it was killed.
       signal: AbortSignal.timeout(WEBHOOK_DEADLINE_MS),
     });
@@ -128,19 +158,50 @@ async function postStdin() {
   process.stdout.write(JSON.stringify(outcome), () => process.exit(0));
 }
 
+// What decides whether and how Node reaches a server. The rest of the environment can
+// hold credentials, and Node prints a child's whole environment under NODE_DEBUG.
+const SENDER_ENV = [
+  'HOME', 'USERPROFILE', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA', 'NODE_TLS_REJECT_UNAUTHORIZED',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'OPENSSL_CONF',
+  'NODE_USE_ENV_PROXY', 'NO_PROXY', 'no_proxy',
+];
+const SENDER_PROXIES = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'];
+
+function senderEnv() {
+  // An '@' in a proxy address means it carries a user name or password.
+  const names = [...SENDER_ENV, ...SENDER_PROXIES.filter((name) => !process.env[name]?.includes('@'))];
+  return Object.fromEntries(names.filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
+}
+
 // A separate process because an abort signal is not enough: Node cannot cancel a name
 // lookup, and even process.exit() waits for one that is stuck. Killing a process works.
+// The address travels through the pipe only. Arguments, environment and spawnSync's
+// input option are all things Node prints when it describes a child.
 function postWithDeadline(payload) {
-  const run = spawnSync(process.execPath, [...process.execArgv, __filename, '--post'], {
-    input: JSON.stringify(payload),
-    stdio: ['pipe', 'pipe', 'ignore'],
-    encoding: 'utf8',
-    timeout: WEBHOOK_DEADLINE_MS,
-    killSignal: 'SIGKILL',
-    windowsHide: true,
+  return new Promise((resolve) => {
+    const notRun = { sent: false, error: 'could not run the sender' };
+    const child = spawn(process.execPath, [__filename, '--post'], {
+      env: senderEnv(),
+      stdio: ['pipe', 'pipe', 'ignore'],
+      timeout: WEBHOOK_DEADLINE_MS,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+    });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.on('error', () => resolve(notRun));
+    child.on('close', () => {
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        resolve(child.killed ? { sent: false, error: TIMED_OUT } : notRun);
+      }
+    });
+    // Writing to a sender that already ended fails here; 'close' reports the outcome.
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ webhook: SLACK_WEBHOOK, payload }));
   });
-  if (run.stdout) return JSON.parse(run.stdout);
-  return { sent: false, error: run.error?.code === 'ETIMEDOUT' ? TIMED_OUT : 'could not run the sender' };
 }
 
 async function sendSlack(data, type) {
@@ -174,7 +235,7 @@ async function sendSlack(data, type) {
     ],
   };
 
-  return { channel: 'slack', ...postWithDeadline(payload) };
+  return { channel: 'slack', ...(await postWithDeadline(payload)) };
 }
 
 async function sendAll(data, type) {
@@ -188,7 +249,8 @@ async function main() {
     const data = JSON.parse(input);
     if (data.hook_event_name !== 'Notification') return console.log('{}');
 
-    log({ level: 'INPUT', notification_type: data.notification_type, message: data.message, session_id: data.session_id });
+    const session_id = loggable(data.session_id);
+    log({ level: 'INPUT', notification_type: loggable(data.notification_type), message: loggable(data.message), session_id });
 
     const type = getNotificationType(data);
     const results = await sendAll(data, type);
@@ -196,10 +258,11 @@ async function main() {
     const sent = results.filter(r => r.sent).map(r => r.channel);
     const failed = results.filter(r => !r.sent && r.error);
 
-    log({ level: sent.length ? 'SENT' : 'NONE', type, sent, failed, session_id: data.session_id });
+    log({ level: sent.length ? 'SENT' : 'NONE', type: loggable(type), sent, failed, session_id });
     console.log('{}');
   } catch (e) {
-    log({ level: 'ERROR', error: e.message });
+    // The message of an error can quote the input, so only its kind is logged.
+    log({ level: 'ERROR', error: e instanceof SyntaxError ? 'input is not valid JSON' : `could not handle the notification (${e.name})` });
     console.log('{}');
   }
 }

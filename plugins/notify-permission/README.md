@@ -31,9 +31,10 @@ What the log says about each alert:
 | `NONE`, `connection refused` | Nothing is listening at that address. |
 | `NONE`, `request failed (<code>)` | Another network error, for example `ENOTFOUND` for an unknown host name. |
 | `NONE`, `bad webhook address` | `CCH_SLA_WEBHOOK` is not a usable `http` or `https` URL, or it carries a user name and password. Nothing was sent. |
+| `NONE`, `could not run the sender` | The hook posts from a second Node process, and that process did not start or crashed. |
 | `NONE`, no failure | `CCH_SLA_WEBHOOK` is not set. |
 
-The webhook address is never written to the log.
+The hook does not write the webhook address to the log or to its output. When the text of a notification contains it, the log shows `[webhook]` in its place: any URL on the webhook's host, the path, and any part of the address of 16 characters or more. An address that is encoded or otherwise rewritten in the text is not recognised.
 
 ## Configuration
 
@@ -44,6 +45,11 @@ One environment variable:
 | `CCH_SLA_WEBHOOK` | unset | Slack Incoming Webhook URL the alert card is posted to. Unset means the hook sends nothing and logs a `NONE` entry (nothing sent, no error). |
 
 No safety levels, no ask mode; this is a notifier, not a guard. Discord and Telegram channels are planned but not wired up yet: today the hook sends to Slack only.
+
+## Limits
+
+- **Redirects are followed.** When the webhook answers with a 307 or 308, the whole alert is sent again to the address it points to, which can be another server. After a 301, 302 or 303 the hook asks for the new address without the alert, and a 200 from there is still logged as `SENT`.
+- **A proxy address with a user name or password in it is not used.** The other proxy and certificate settings that Node reads from the environment, `NODE_OPTIONS` included, still apply. Options given to `node` on the hook's own command line do not reach the request.
 
 ## Data & privacy
 

@@ -45,11 +45,11 @@ const SHORT_DEADLINE_MS = 1000;
 
 // The environment is built from nothing: a real webhook, a proxy or NODE_OPTIONS in
 // the developer's shell must not reach the hook.
-function runScript(input, env = {}) {
+function runScript(input, env = {}, args = [SCRIPT_PATH]) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-'));
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [SCRIPT_PATH], {
+    const child = spawn(process.execPath, args, {
       env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, ...env },
     });
     let stdout = '';
@@ -284,7 +284,7 @@ describe('Integration: stdin/stdout hook flow', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 // Webhook delivery, against servers on 127.0.0.1
 // ─────────────────────────────────────────────────────────────────────────────
-const SECRET = 'T000/B000/made-up-secret';
+const SECRET = 'T000/B000/made-up-secret-token';
 const NOTIFICATION = {
   hook_event_name: 'Notification',
   notification_type: 'permission_prompt',
@@ -304,12 +304,37 @@ async function listen(server) {
 // Resolves once every client has disconnected, which includes a process left behind.
 const closed = (server) => new Promise((resolve) => server.close(resolve));
 
-const notify = (webhook, deadline, env) => runScript(JSON.stringify(NOTIFICATION), {
-  CCH_SLA_WEBHOOK: webhook,
-  NODE_OPTIONS: `--require ${JSON.stringify(CONDITIONS_PATH)}`,
-  TEST_DEADLINE_MS: String(deadline),
-  ...env,
-});
+async function notify(webhook, deadline, { env, message, stuckLookup, args } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
+  const preload = path.join(dir, 'preload.js');
+  const record = path.join(dir, 'processes.jsonl');
+  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, stuckLookup, record })});`);
+  try {
+    const run = await runScript(JSON.stringify({ ...NOTIFICATION, ...(message && { message }) }), {
+      CCH_SLA_WEBHOOK: webhook,
+      OTHER_CREDENTIAL: 'made-up-credential',
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      ...env,
+    }, args);
+    const processes = fs.readFileSync(record, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    return { ...run, senders: processes.filter((p) => p.argv.includes('--post')) };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const MARKERS = ['made-up-secret', 'made-up-credential', 'T000', '127.0.0.1', 'localhost', 'hooks.example'];
+
+// The address belongs in the request and nowhere else.
+function assertNothingLeaked(run) {
+  const places = { stdout: run.stdout, stderr: run.stderr, log: run.logText, sender: JSON.stringify(run.senders) };
+  for (const [place, text] of Object.entries(places)) {
+    for (const marker of MARKERS) {
+      const at = text.indexOf(marker);
+      assert.ok(at === -1, `${marker} appears in ${place}: ${text.slice(Math.max(0, at - 80), at + 80)}`);
+    }
+  }
+}
 
 function assertOutcome(run, level, failure) {
   assert.ok(!run.hung, 'the hook was still running and had to be killed');
@@ -320,12 +345,7 @@ function assertOutcome(run, level, failure) {
   assert.strictEqual(outcome.level, level);
   assert.deepStrictEqual(outcome.sent, level === 'SENT' ? ['slack'] : []);
   assert.deepStrictEqual(outcome.failed.map((f) => f.error), failure ? [failure] : []);
-
-  for (const text of [run.logText, run.stderr]) {
-    for (const part of ['made-up-secret', 'T000', '127.0.0.1', 'localhost', 'hooks.example']) {
-      assert.ok(!text.includes(part), `the webhook address leaked: ${text}`);
-    }
-  }
+  assertNothingLeaked(run);
 }
 
 const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
@@ -393,7 +413,7 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', { 
     const fifo = path.join(dir, 'fifo');
     execFileSync('mkfifo', [fifo]);
     try {
-      const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { TEST_STUCK_LOOKUP: fifo });
+      const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo });
       assertOutcome(run, 'NONE', TIMED_OUT);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -410,6 +430,111 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', { 
       assertOutcome(await notify(address, LONG_DEADLINE_MS), 'NONE', 'bad webhook address');
     });
   }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The webhook address appears in the request and nowhere else
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Webhook: the address stays out of output, log and process descriptions', { timeout: 20 * HUNG_AFTER_MS }, () => {
+  const DEBUG_SETTINGS = {
+    'NODE_DEBUG=child_process': { NODE_DEBUG: 'child_process' },
+    'every NODE_DEBUG section': { NODE_DEBUG: '*', NODE_DEBUG_NATIVE: 'SPAWNSYNC,PROCESSWRAP,PIPEWRAP,STREAM' },
+  };
+  const CASES = {
+    accepted: { level: 'SENT', server: () => http.createServer((req, res) => { req.resume(); res.end('ok'); }) },
+    refused: { level: 'NONE', failure: 'HTTP 404', server: () => http.createServer((req, res) => { req.resume(); res.statusCode = 404; res.end(); }) },
+    'connection refused': { level: 'NONE', failure: 'connection refused' },
+    'never answered': {
+      level: 'NONE',
+      failure: TIMED_OUT,
+      deadline: SHORT_DEADLINE_MS,
+      server: () => net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); }),
+    },
+    'answered without an end': {
+      level: 'SENT',
+      server: () => http.createServer((req, res) => { req.resume(); res.writeHead(200, { 'Content-Length': '100' }); res.write('partial'); }),
+    },
+    'a bad address': { level: 'NONE', failure: 'bad webhook address', address: `hooks.example/${SECRET}` },
+  };
+
+  for (const [setting, env] of Object.entries(DEBUG_SETTINGS)) {
+    for (const [name, { level, failure, server, address, deadline = LONG_DEADLINE_MS }] of Object.entries(CASES)) {
+      it(`with ${setting}, alert: ${name}`, async () => {
+        const target = server ? server() : net.createServer();
+        const port = await listen(target);
+        if (!server) await closed(target);
+        const run = await notify(address || `http://127.0.0.1:${port}/${SECRET}`, deadline, { env });
+        if (server) await closed(target);
+        // Proves that Node did describe the child, so that the absence below means something.
+        if (!address) assert.match(run.stderr, /CHILD_PROCESS/);
+        assertOutcome(run, level, failure);
+      });
+    }
+  }
+
+  it('the posting process gets proxy settings, but not a proxy password', async () => {
+    const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
+    const port = await listen(server);
+    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS, {
+      env: { HTTPS_PROXY: 'http://proxy.example:8080', https_proxy: 'http://user:made-up-credential@proxy.example:8080' },
+    });
+    await closed(server);
+    assertOutcome(run, 'SENT');
+    assert.strictEqual(run.senders.length, 1);
+    assert.strictEqual(run.senders[0].env.HTTPS_PROXY, 'http://proxy.example:8080');
+    assert.strictEqual(run.senders[0].env.https_proxy, undefined);
+  });
+
+  it('a program that imports the hook is not run again by the posting process', async () => {
+    const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
+    const port = await listen(server);
+    const program = `require(${JSON.stringify(SCRIPT_PATH)}).sendSlack({ message: 'x' }, 'permission_prompt').then((r) => console.log(JSON.stringify(r)))`;
+    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS, { args: ['-e', program] });
+    await closed(server);
+    assert.strictEqual(run.stdout, '{"channel":"slack","sent":true}');
+    assert.deepStrictEqual(run.senders.map((p) => [p.execArgv, p.argv.slice(1)]), [[[], [SCRIPT_PATH, '--post']]]);
+  });
+
+  for (const [what, quote] of [
+    ['whole', (address) => address],
+    ['cut off', (address) => address.slice(0, -8)],
+    ['in capitals', (address) => address.toUpperCase()],
+    ['as its path', () => `/${SECRET}`],
+    ['as its token', () => 'made-up-secret-token'],
+  ]) {
+    it(`a notification that quotes the address ${what} is logged without it`, async () => {
+      const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
+      const port = await listen(server);
+      const address = `http://127.0.0.1:${port}/${SECRET}`;
+      const run = await notify(address, LONG_DEADLINE_MS, { message: `Run curl ${quote(address)} now?` });
+      await closed(server);
+      assertOutcome(run, 'SENT');
+      assert.ok(!run.logText.toLowerCase().includes('made-up'), run.logText);
+      assert.match(run.log[0].message, /^Run curl (http:\/\/)?\[webhook\] now\?$/i);
+    });
+  }
+
+  it('a notification that quotes an address the hook cannot use is logged without it', async () => {
+    const run = await notify(`hooks.example/${SECRET}`, LONG_DEADLINE_MS, { message: `see hooks.example/${SECRET}` });
+    assertOutcome(run, 'NONE', 'bad webhook address');
+    assert.strictEqual(run.log[0].message, 'see [webhook]');
+  });
+
+  it('input that is not JSON is not quoted in the log', async () => {
+    const run = await runScript(`made-up-secret-token`, { CCH_SLA_WEBHOOK: `http://127.0.0.1:49151/${SECRET}` });
+    assert.strictEqual(run.stdout, '{}');
+    assert.deepStrictEqual(run.log.map((l) => [l.level, l.error]), [['ERROR', 'input is not valid JSON']]);
+    assert.ok(!run.logText.includes('made-up'), run.logText);
+  });
+
+  it('a notification of the wrong shape is not quoted in the log', async () => {
+    const run = await runScript(JSON.stringify({ ...NOTIFICATION, cwd: { path: 'made-up-secret-token' }, message: { text: 'made-up-secret-token' } }), {
+      CCH_SLA_WEBHOOK: `http://127.0.0.1:49151/${SECRET}`,
+    });
+    assert.strictEqual(run.stdout, '{}');
+    assert.strictEqual(run.log[run.log.length - 1].level, 'ERROR');
+    assert.ok(!run.logText.includes('made-up'), run.logText);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
