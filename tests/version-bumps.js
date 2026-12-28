@@ -4,6 +4,10 @@
  * Claude Code caches an installed plugin by version, so under an unchanged
  * number the new files never reach anyone who already has the plugin.
  *
+ * A plugin is its folder, plugins/<name>. That holds only while the marketplace
+ * and the manifests use the same name, so any other layout fails: a move or a
+ * rename is for a maintainer to compare, not for this script to follow.
+ *
  * Run: node tests/version-bumps.js [base]
  *
  * Compares the last commit with the base, by default origin/main. CI runs it
@@ -13,7 +17,6 @@
  * checking nothing.
  */
 const { spawnSync } = require('node:child_process');
-const path = require('node:path').posix;
 
 // Its versions are released by version-only pull requests, so its files may
 // change without one. Its version still never moves back.
@@ -21,11 +24,10 @@ const RELEASED_SEPARATELY = new Set(['cache-tax']);
 
 // Everything in the plugin's folder counts, so a new kind of file is covered
 // from the day it is added. These two do not need a release of their own.
-const NOT_SHIPPED = /^(README\.md$|tests\/)/;
+const NOT_SHIPPED = /^plugins\/[^/]+\/(README\.md$|tests\/)/;
 
 const MARKETPLACE = '.claude-plugin/marketplace.json';
-const MANIFEST = '.claude-plugin/plugin.json';
-const CODEX_MANIFEST = '.codex-plugin/plugin.json';
+const MANIFESTS = ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
 
 function tryGit(...args) {
   // git's messages are matched below, so they must not be translated.
@@ -39,78 +41,49 @@ function git(...args) {
   return r.stdout;
 }
 
-/**
- * The plugins of one commit by the name people install them under, which is
- * the name of the marketplace entry. The folder is only where that entry points
- * today: keyed by folder, a moved plugin would look like a new one and could
- * restart its version.
- */
+const inPlugins = (output) => output.split('\0').filter((f) => /^plugins\/[^/]+\//.test(f));
+const pluginOf = (file) => file.split('/')[1];
+const unique = (list) => [...new Set(list)].sort();
+
 function snapshot(commit) {
-  const blobs = new Map();
-  for (const line of git('ls-tree', '-r', '-z', '--full-tree', commit).split('\0').filter(Boolean)) {
-    const tab = line.indexOf('\t');
-    blobs.set(line.slice(tab + 1), line.slice(0, tab));
-  }
-  function manifest(file) {
-    if (!blobs.has(file)) return {};
+  const files = inPlugins(git('ls-tree', '-r', '-z', '--full-tree', '--name-only', commit));
+  const manifests = (name) => MANIFESTS.map((m) => `plugins/${name}/${m}`).filter((f) => files.includes(f));
+  // A file that is missing or broken has no fields, and every caller refuses that.
+  const read = (file) => {
     try {
       return JSON.parse(git('cat-file', 'blob', `${commit}:${file}`)) || {};
-    } catch (e) {
-      if (e instanceof SyntaxError) return {};
-      throw e;
+    } catch {
+      return {};
     }
-  }
-
-  const folders = new Map();
-  const renames = new Map();
-  if (blobs.has(MARKETPLACE)) {
-    const { plugins, renames: renamed } = manifest(MARKETPLACE);
-    for (const [from, to] of Object.entries(renamed || {})) renames.set(from, to);
-    if (!Array.isArray(plugins)) throw new Error(`${MARKETPLACE} of ${commit} has no readable list of plugins`);
-    for (const { name, source } of plugins) {
-      const local = typeof source === 'string' && source.startsWith('./') && !folders.has(name);
-      folders.set(name, local ? path.join(source, '.') : null);
-    }
-  }
-  // A plugin that is not listed, or not listed any more, goes by its manifest.
-  for (const file of blobs.keys()) {
-    const [, folder, dir] = file.match(/^(plugins\/([^/]+))\/\.claude-plugin\/plugin\.json$/) || [];
-    if (!folder || [...folders.values()].includes(folder)) continue;
-    const { name } = manifest(file);
-    const known = typeof name === 'string' ? name : dir;
-    if (!folders.has(known)) folders.set(known, folder);
-  }
-
-  return {
-    names: [...folders.keys()],
-    has: (name) => folders.has(name),
-    // Claude Code moves installs along this map, so a renamed plugin is still
-    // the one people have.
-    successor(name) {
-      const seen = new Set();
-      while (!folders.has(name) && renames.has(name) && !seen.has(name)) {
-        seen.add(name);
-        name = renames.get(name);
-      }
-      return folders.has(name) ? name : null;
-    },
-    folder: (name) => folders.get(name),
-    shipped(name) {
-      const folder = folders.get(name);
-      const files = new Map();
-      if (!folder) return files;
-      for (const [file, blob] of blobs) {
-        const inside = file.startsWith(`${folder}/`) && file.slice(folder.length + 1);
-        if (inside && !NOT_SHIPPED.test(inside)) files.set(inside, blob);
-      }
-      return files;
-    },
-    manifest: (name, file) => manifest(`${folders.get(name)}/${file}`),
-    version(name, file = MANIFEST) {
-      const { version } = manifest(`${folders.get(name)}/${file}`);
-      return typeof version === 'string' && /^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version) ? version : null;
-    },
   };
+  const version = (file) => {
+    const { version: v } = read(file);
+    return typeof v === 'string' && /^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(v) ? v : null;
+  };
+  return { plugins: unique(files.map(pluginOf)), manifests, read, versions: (name) => manifests(name).map(version) };
+}
+
+// What keeps a folder from being the plugin that people install by that name.
+function layoutProblems({ plugins, manifests, read }) {
+  const { plugins: entries, renames } = read(MARKETPLACE);
+  if (!Array.isArray(entries)) return [`${MARKETPLACE} has no readable list of plugins`];
+  const problems = renames === undefined ? [] : [`${MARKETPLACE} has a "renames" map`];
+  for (const name of unique([...plugins, ...entries.map((e) => e?.name)])) {
+    if (!plugins.includes(name)) {
+      problems.push(`${MARKETPLACE} lists ${JSON.stringify(name)}, which has no folder plugins/${name}`);
+      continue;
+    }
+    const source = `./plugins/${name}`;
+    const sources = entries.filter((e) => e?.name === name).map((e) => e.source);
+    if (sources.length !== 1 || sources[0] !== source) {
+      problems.push(`${MARKETPLACE} should list "${name}" once, with the source "${source}"; it has ${sources.map((s) => JSON.stringify(s)).join(' and ') || 'no entry'}`);
+    }
+    for (const file of unique([`plugins/${name}/${MANIFESTS[0]}`, ...manifests(name)])) {
+      const { name: own } = read(file);
+      if (own !== name) problems.push(`${file} should have the name "${name}"; it has ${JSON.stringify(own) || 'none'}`);
+    }
+  }
+  return problems;
 }
 
 function isHigher(a, b) {
@@ -118,47 +91,39 @@ function isHigher(a, b) {
   const i = x.findIndex((n, k) => n !== y[k]);
   return i >= 0 && x[i] > y[i];
 }
+// null when there is no version, or one that cannot be read.
+const highest = (versions) => (versions.length && !versions.includes(null) ? versions.reduce((a, b) => (isHigher(b, a) ? b : a)) : null);
 
 function check(base, fork) {
-  const [before, current, next] = [fork, base, 'HEAD'].map(snapshot);
+  const next = snapshot('HEAD');
+  const problems = layoutProblems(next);
+  if (problems.length) {
+    throw new Error(`it knows a plugin by its folder and cannot follow this layout.\n${problems.map((p) => `    ${p}`).join('\n')}\n  If a plugin was moved or renamed on purpose, a maintainer has to look and compare its version by hand.`);
+  }
+
+  const [before, current] = [fork, base].map(snapshot);
+  const changed = inPlugins(git('diff-tree', '-r', '-z', '--no-renames', '--name-only', fork, 'HEAD')).filter((f) => !NOT_SHIPPED.test(f));
   const passed = [];
   const failed = [];
-
-  for (const name of [...new Set([...before.names, ...next.names])].sort()) {
-    if (!next.has(name)) {
-      const successor = next.successor(name);
-      passed.push(successor ? `${name}: renamed to ${successor}` : `${name}: removed`);
+  for (const name of unique(changed.map(pluginOf))) {
+    if (!next.plugins.includes(name)) {
+      passed.push(`${name}: removed`);
       continue;
     }
-    const [old, shipped] = [before, next].map((s) => s.shipped(name));
-    const files = [...new Set([...old.keys(), ...shipped.keys()])].filter((f) => old.get(f) !== shipped.get(f)).sort();
-    const folder = next.folder(name);
-    if (before.has(name) && before.folder(name) === folder && !files.length) continue;
+    const versions = next.versions(name);
+    const [to, now, was] = [versions[0], highest(current.versions(name)), highest(before.versions(name))];
+    const manifests = next.manifests(name).join(' and ');
+    const files = changed.filter((f) => pluginOf(f) === name);
+    const fail = (problem, fix) => failed.push([`${name}: ${problem}`, ...files.map((f) => `    ${f}`), `  ${fix}`].join('\n'));
 
-    const [was, to] = [before, next].map((s) => s.version(name));
-    const earlier = current.names.filter((n) => next.successor(n) === name).map((n) => current.version(n));
-    const now = earlier.reduce((a, b) => (a && b && isHigher(b, a) ? b : a && b && a), earlier[0]);
-    const manifests = [MANIFEST, CODEX_MANIFEST].filter((f) => shipped.has(f)).map((f) => `${folder}/${f}`).join(' and ');
-    const fail = (problem, fix) => failed.push([
-      `${name}: ${problem}`,
-      ...files.map((f) => `    ${shipped.has(f) ? folder : before.folder(name)}/${f}`),
-      `  ${fix}`,
-    ].join('\n'));
-
-    if (!folder) {
-      fail('the marketplace does not list it once, with a folder of this repository', `Give it one entry in ${MARKETPLACE} with a "source" such as "./plugins/${name}".`);
-    } else if (!to) {
-      fail('its manifest has no version of the form 1.2.3', `Set "version" in ${folder}/${MANIFEST} to a string such as "1.0.0".`);
-    } else if (next.manifest(name, MANIFEST).name !== name) {
-      fail('its manifest and the marketplace give it different names', `Set "name" to "${name}" in ${folder}/${MANIFEST}, or list the plugin under the manifest's name.`);
-    } else if (shipped.has(CODEX_MANIFEST) && next.version(name, CODEX_MANIFEST) !== to) {
-      fail(`its two manifests do not carry the same version, ${to}`, `Set the same "version" in ${manifests}.`);
-    } else if (!earlier.length) {
+    if (versions.some((v) => !v || v !== to)) {
+      fail('its manifests do not carry one version of the form 1.2.3', `Set the same "version" in ${manifests}, a string such as "1.0.0".`);
+    } else if (!current.plugins.includes(name)) {
       passed.push(`${name}: ${to}, no earlier version on the base`);
     } else if (!now) {
-      fail('its version on the base cannot be read, so nothing shows that this one is higher', 'Compare it with the last version released and say so in the pull request.');
-    } else if (to === was && (!files.length || RELEASED_SEPARATELY.has(name))) {
-      passed.push(files.length ? `${name}: changed, still ${to}; its versions are released in their own pull requests` : `${name}: moved to ${folder}, unchanged at ${to}`);
+      fail('its version on the base cannot be read, so nothing shows that this one is higher', 'A maintainer has to compare it with the last version released.');
+    } else if (to === was && RELEASED_SEPARATELY.has(name)) {
+      passed.push(`${name}: changed, still ${to}; its versions are released in their own pull requests`);
     } else if (isHigher(to, now)) {
       passed.push(`${name}: ${now} to ${to}`);
     } else {

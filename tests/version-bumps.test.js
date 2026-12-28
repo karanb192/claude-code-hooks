@@ -47,11 +47,9 @@ function plugin(name, v) {
 const entry = (name, source = `./plugins/${name}`) => ({ name, source });
 const list = (plugins, extra = {}) => put('.claude-plugin/marketplace.json', { plugins, ...extra });
 const LISTED = ['alpha', 'beta', 'cache-tax'].map((name) => entry(name));
-function move(name, to) {
-  fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true });
-  fs.renameSync(path.join(dir, 'plugins', name), path.join(dir, to));
-  list(LISTED.map((e) => (e.name === name ? entry(name, `./${to}`) : e)));
-}
+const codex = (folder, v, name = folder) => put(`plugins/${folder}/.codex-plugin/plugin.json`, { name, version: v });
+const rename = (from, to) => fs.renameSync(path.join(dir, from), path.join(dir, to));
+const remove = (folder) => fs.rmSync(path.join(dir, folder), { recursive: true });
 function commit() {
   git('add', '-A');
   git('commit', '-q', '-m', 'change');
@@ -116,7 +114,7 @@ describe('plugin version check', () => {
   });
 
   it('names every plugin that missed its bump, its files and each manifest to edit', () => {
-    put('plugins/alpha/.codex-plugin/plugin.json', { name: 'alpha', version: '1.2.9' });
+    codex('alpha', '1.2.9');
     put('plugins/beta/beta.js', '// new\n');
     commit();
     const out = fails(/^alpha: shipped files changed/m);
@@ -149,8 +147,8 @@ describe('plugin version check', () => {
       plugin('gamma', bad);
       list([...LISTED, entry('gamma')]);
       commit();
-      fails(/^alpha: its manifest has no version of the form 1\.2\.3$/m);
-      fails(/^gamma: its manifest has no version of the form 1\.2\.3$/m);
+      fails(/^alpha: its manifests do not carry one version of the form 1\.2\.3$/m);
+      fails(/^gamma: its manifests do not carry one version of the form 1\.2\.3$/m);
     });
   }
 
@@ -177,103 +175,118 @@ describe('plugin version check', () => {
     }
   });
 
-  describe('follows a plugin by its installed name', () => {
-    for (const to of ['plugins/tax', 'extras/cache-tax']) {
-      it(`fails a move to ${to} with a lower version`, () => {
-        move('cache-tax', to);
-        put(`${to}/.claude-plugin/plugin.json`, { name: 'cache-tax', version: '1.0.1' });
-        commit();
-        fails(/^cache-tax: version 1\.0\.1 is lower than 1\.1\.5, the version on the base$/m);
-      });
+  describe('compares both manifests', () => {
+    // The base of a case: alpha with these two versions.
+    function onMain(claude, other) {
+      git('checkout', '-q', 'main');
+      version('alpha', claude);
+      codex('alpha', other);
+      commit();
+      git('checkout', '-q', '-B', 'topic');
     }
 
-    it('fails a lower version when the old folder stays behind', () => {
-      put('plugins/tax/.claude-plugin/plugin.json', { name: 'cache-tax', version: '1.0.1' });
-      list(LISTED.map((e) => (e.name === 'cache-tax' ? entry('cache-tax', './plugins/tax') : e)));
+    it('fails when they carry different versions', () => {
+      version('alpha', '1.3.0');
+      codex('alpha', '1.2.8');
       commit();
-      fails(/^cache-tax: version 1\.0\.1 is lower than 1\.1\.5/m);
+      fails(/^alpha: its manifests do not carry one version/m);
     });
 
-    it('passes a move that changes no shipped file, and asks for a version when one changes', () => {
-      move('alpha', 'plugins/first');
+    it('fails a version that is not above the higher one on the base', () => {
+      onMain('1.0.0', '2.0.0');
+      version('alpha', '1.2.0');
+      codex('alpha', '1.2.0');
       commit();
-      passes(/^alpha: moved to plugins\/first, unchanged at 1\.2\.9$/m);
-      put('plugins/first/alpha.js', '// new\n');
-      commit();
-      const out = fails(/^alpha: shipped files changed, but the version is 1\.2\.9/m);
-      assert.match(out, /^ {4}plugins\/first\/alpha\.js\n {2}Set "version" to a number above 1\.2\.9 in plugins\/first\/\.claude-plugin\/plugin\.json\.$/m);
-      put('plugins/first/.claude-plugin/plugin.json', { name: 'alpha', version: '1.2.10' });
-      commit();
-      passes(/^alpha: 1\.2\.9 to 1\.2\.10$/m);
+      fails(/^alpha: version 1\.2\.0 is lower than 2\.0\.0, the version on the base$/m);
     });
 
-    it('fails two plugins that swap folders, each on its own history', () => {
-      list([entry('alpha', './plugins/beta'), entry('beta', './plugins/alpha'), entry('cache-tax')]);
-      version('beta', '2.0.1', { name: 'alpha' });
-      version('alpha', '1.3.0', { name: 'beta' });
+    it('fails when the Codex version on the base cannot be read', () => {
+      onMain('1.0.0', ['2.0.0']);
+      version('alpha', '1.2.0');
+      codex('alpha', '1.2.0');
       commit();
-      assert.match(fails(/^beta: version 1\.3\.0 is lower than 2\.0\.0/m), /^alpha: 1\.2\.9 to 2\.0\.1$/m);
+      fails(/^alpha: its version on the base cannot be read/m);
+    });
+  });
+
+  describe('refuses a layout it cannot compare by folder', () => {
+    function refuses(...problems) {
+      commit();
+      const out = fails(/could not compare: it knows a plugin by its folder and cannot follow this layout/);
+      assert.match(out, /a maintainer has to look/);
+      for (const problem of problems) assert.ok(out.includes(`\n    ${problem}\n`), out);
+    }
+
+    it('a renamed plugin whose old folder stays behind', () => {
+      plugin('tax', '1.0.0');
+      list([entry('alpha'), entry('beta'), entry('tax')], { renames: { 'cache-tax': 'tax' } });
+      refuses('.claude-plugin/marketplace.json has a "renames" map', '.claude-plugin/marketplace.json should list "cache-tax" once, with the source "./plugins/cache-tax"; it has no entry');
     });
 
-    it('fails a manifest name that differs from the listed one', () => {
-      version('alpha', '1.3.0', { name: 'other' });
-      commit();
-      fails(/^alpha: its manifest and the marketplace give it different names$/m);
+    it('a plugin renamed into an existing one that does not change', () => {
+      remove('plugins/beta');
+      list([entry('alpha'), entry('cache-tax')], { renames: { beta: 'alpha' } });
+      refuses('.claude-plugin/marketplace.json has a "renames" map');
     });
 
-    it('fails a plugin listed twice, or with a source outside this repository', () => {
-      list([...LISTED, entry('alpha', './plugins/beta')]);
-      commit();
-      fails(/^alpha: the marketplace does not list it once, with a folder of this repository$/m);
-      list(LISTED.map((e) => (e.name === 'alpha' ? entry('alpha', { source: 'github', repo: 'a/b' }) : e)));
-      commit();
-      fails(/^alpha: the marketplace does not list it once/m);
+    it('a plugin renamed into one that moves unchanged', () => {
+      remove('plugins/beta');
+      rename('plugins/alpha', 'plugins/first');
+      list([entry('alpha', './plugins/first'), entry('cache-tax')], { renames: { beta: 'alpha' } });
+      refuses('.claude-plugin/marketplace.json has a "renames" map', '.claude-plugin/marketplace.json lists "alpha", which has no folder plugins/alpha', 'plugins/first/.claude-plugin/plugin.json should have the name "first"; it has "alpha"');
     });
 
-    it('still follows a plugin that is not listed', () => {
-      move('cache-tax', 'plugins/tax');
-      list(LISTED.filter((e) => e.name !== 'cache-tax'));
+    it('a plugin renamed into one that needs no bump', () => {
+      remove('plugins/beta');
+      put('plugins/cache-tax/cache-tax.js', '// new\n');
+      list([entry('alpha'), entry('cache-tax')], { renames: { beta: 'cache-tax' } });
+      refuses('.claude-plugin/marketplace.json has a "renames" map');
+    });
+
+    it('a Codex manifest with the name of another plugin', () => {
+      version('alpha', '1.3.0');
+      codex('alpha', '1.3.0', 'beta');
+      refuses('plugins/alpha/.codex-plugin/plugin.json should have the name "alpha"; it has "beta"');
+    });
+
+    it('a source outside plugins/, with or without uncommitted changes there', () => {
+      fs.mkdirSync(path.join(dir, 'extras'));
+      rename('plugins/beta', 'extras/beta');
+      put('extras/beta/.claude-plugin/plugin.json', { name: 'beta', version: '2.0.1' });
+      list([entry('alpha'), entry('beta', './extras/beta'), entry('cache-tax')]);
+      commit();
+      put('extras/beta/beta.js', '// uncommitted\n');
+      fails(/^ {4}\.claude-plugin\/marketplace\.json lists "beta", which has no folder plugins\/beta$/m);
+    });
+
+    it('a plugin moved to another folder', () => {
+      rename('plugins/cache-tax', 'plugins/tax');
       version('tax', '1.0.1', { name: 'cache-tax' });
-      commit();
-      fails(/^cache-tax: version 1\.0\.1 is lower than 1\.1\.5/m);
+      list([entry('alpha'), entry('beta'), entry('cache-tax', './plugins/tax')]);
+      refuses('.claude-plugin/marketplace.json lists "cache-tax", which has no folder plugins/cache-tax', '.claude-plugin/marketplace.json should list "tax" once, with the source "./plugins/tax"; it has no entry');
     });
 
-    it('keeps the version moving forward through the renames map', () => {
-      fs.renameSync(path.join(dir, 'plugins/alpha'), path.join(dir, 'plugins/gamma'));
-      version('gamma', '1.0.0');
-      list([entry('beta'), entry('cache-tax'), entry('gamma')], { renames: { alpha: 'middle', middle: 'gamma' } });
-      commit();
-      assert.match(fails(/^gamma: version 1\.0\.0 is lower than 1\.2\.9/m), /^alpha: renamed to gamma$/m);
-      version('gamma', '1.3.0');
-      commit();
-      passes(/^gamma: 1\.2\.9 to 1\.3\.0$/m);
+    it('a source that is another folder', () => {
+      list([entry('alpha', './plugins/beta'), entry('beta'), entry('cache-tax')]);
+      refuses('.claude-plugin/marketplace.json should list "alpha" once, with the source "./plugins/alpha"; it has "./plugins/beta"');
     });
 
-    it('ends on a renames map that goes round in a circle', () => {
-      fs.rmSync(path.join(dir, 'plugins/beta'), { recursive: true });
-      list([entry('alpha'), entry('cache-tax')], { renames: { beta: 'other', other: 'beta' } });
-      commit();
-      passes(/^beta: removed$/m);
+    it('a plugin listed twice', () => {
+      list([...LISTED, entry('alpha')]);
+      refuses('.claude-plugin/marketplace.json should list "alpha" once, with the source "./plugins/alpha"; it has "./plugins/alpha" and "./plugins/alpha"');
     });
 
-    it('cannot compare when the marketplace file cannot be read', () => {
+    it('a folder without a Claude manifest', () => {
+      remove('plugins/alpha/.claude-plugin');
+      refuses('plugins/alpha/.claude-plugin/plugin.json should have the name "alpha"; it has none');
+    });
+
+    it('a marketplace file that cannot be read, or is gone', () => {
       put('.claude-plugin/marketplace.json', '{');
-      commit();
-      fails(/could not compare: \.claude-plugin\/marketplace\.json of HEAD has no readable list of plugins/);
+      refuses('.claude-plugin/marketplace.json has no readable list of plugins');
+      remove('.claude-plugin');
+      refuses('.claude-plugin/marketplace.json has no readable list of plugins');
     });
-  });
-
-  it('fails when the two manifests of a plugin carry different versions', () => {
-    version('alpha', '1.3.0');
-    put('plugins/alpha/.codex-plugin/plugin.json', { name: 'alpha', version: '1.2.8' });
-    commit();
-    fails(/^alpha: its two manifests do not carry the same version, 1\.3\.0$/m);
-  });
-
-  it('fails when a manifest is gone but the plugin is not', () => {
-    fs.rmSync(path.join(dir, 'plugins/alpha/.claude-plugin'), { recursive: true });
-    commit();
-    fails(/^alpha: its manifest has no version/m);
   });
 
   it('passes README, test and repository changes without a version', () => {
@@ -288,7 +301,7 @@ describe('plugin version check', () => {
   it('passes a version-only change, a new plugin and a removed one', () => {
     version('alpha', '1.3.0');
     plugin('gamma', '1.0.0');
-    fs.rmSync(path.join(dir, 'plugins/beta'), { recursive: true });
+    remove('plugins/beta');
     list([entry('alpha'), entry('cache-tax'), entry('gamma')]);
     commit();
     passes(/^alpha: 1\.2\.9 to 1\.3\.0\nbeta: removed\ngamma: 1\.0\.0, no earlier version on the base$/m);
