@@ -28,10 +28,15 @@ const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require
 
 const PRETTIER_EXTS = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
+// uv only finds ruff here: the project's .venv first, then PATH. Without these
+// flags it would create a .venv and uv.lock, install the project's dependencies,
+// download a Python, or stop on a uv or Python version the project pins.
+const UV_RUN = ['uv', 'run', '--no-project', '--no-config', '--offline', '--no-python-downloads', '--no-cache'];
+
 const FORMATTERS = {
   // Format only: lint fixes delete code, such as an import whose first use comes
   // in the next edit.
-  '.py': (fp) => [['uv', 'run', 'ruff', 'format', '--quiet', fp]],
+  '.py': (fp) => [[...UV_RUN, 'ruff', 'format', '--no-cache', '--quiet', fp]],
 };
 
 function prettierIgnoreArgs(file) {
@@ -81,10 +86,13 @@ function formatFile(filePath, cwd, sessionId) {
 
   const formatterName = PRETTIER_EXTS.has(ext) ? 'prettier' : 'ruff';
   const dir = path.dirname(absPath);
+  // uv prefers an active virtualenv to the project's .venv. One that is active is
+  // on PATH too, so its ruff is still found when the project has none.
+  const env = formatterName === 'ruff' ? { ...process.env, VIRTUAL_ENV: undefined } : process.env;
 
   for (const args of getCommands(absPath)) {
     try {
-      const result = spawnSync(args[0], args.slice(1), { cwd: dir, stdio: 'pipe' });
+      const result = spawnSync(args[0], args.slice(1), { cwd: dir, env, stdio: 'pipe' });
       if (result.status !== 0) {
         const msg = result.stderr?.toString().trim() || `Process exited with code ${result.status}`;
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });

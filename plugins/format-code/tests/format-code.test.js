@@ -25,7 +25,7 @@ const TEST_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hook-te
 // Asked the way the hook runs them, from a folder outside any project. The hook's
 // `npx --yes` would download a missing Prettier; a test run should not.
 const probe = { env: { ...process.env, HOME: TEST_HOME }, cwd: TEST_HOME };
-const RUFF = needs('uv and ruff', ['uv', 'run', 'ruff'], probe);
+const RUFF = needs('uv and ruff', ['uv', 'run', '--offline', '--no-python-downloads', '--no-project', 'ruff'], probe);
 const PRETTIER = needs('Prettier 3', ['npx', '--no-install', 'prettier'], { ...probe, version: /^3\./ });
 
 // ----------------------------------------------------------------------------
@@ -363,6 +363,13 @@ function pyProject(files) {
   return { root, home, read, format };
 }
 
+function venv(dir, home) {
+  const r = spawnSync('uv', ['venv', '--quiet', '--no-cache', '--offline', '--no-python-downloads', '--no-config', dir], {
+    encoding: 'utf8', cwd: home, env: { ...process.env, HOME: home },
+  });
+  assert.strictEqual(r.status, 0, r.stderr);
+}
+
 describe('Integration: Python formatting', () => {
   it('keeps an import added one edit before the code that uses it', RUFF, async () => {
     const p = pyProject({ 'a.py': 'print(1)\n' });
@@ -387,10 +394,52 @@ describe('Integration: Python formatting', () => {
     assert.strictEqual(p.read('pkg/__init__.py'), `${source}z = 1\n`);
   });
 
+  for (const [title, dependencies] of [['one dependency', '["a-dependency-that-is-not-installed"]'], ['no dependencies', '[]']]) {
+    it(`changes only the edited file in a project with ${title}`, RUFF, async () => {
+      const files = {
+        'pyproject.toml': `[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.8"\ndependencies = ${dependencies}\n`,
+        '.gitignore': '.venv\n',
+      };
+      const p = pyProject({ ...files, 'a.py': 'x=1\n' });
+      spawnSync('git', ['init', '--quiet'], { cwd: p.root });
+      const before = fs.readdirSync(p.root, { recursive: true }).sort();
+      await p.format('a.py');
+      assert.deepStrictEqual(fs.readdirSync(p.root, { recursive: true }).sort(), before);
+      for (const [name, content] of Object.entries(files)) assert.strictEqual(p.read(name), content);
+      assert.strictEqual(p.read('a.py'), 'x = 1\n');
+      assert.deepStrictEqual(fs.readdirSync(p.home), ['.claude']);
+    });
+  }
+
+  it('never lets uv use the network', () => {
+    // Everything above also passes with downloads allowed, on a machine that needs none.
+    for (const args of FORMATTERS['.py']('a.py')) {
+      for (const flag of ['--offline', '--no-python-downloads']) assert.ok(args.includes(flag), flag);
+    }
+  });
+
   it("follows the project's quote style", RUFF, async () => {
     const p = pyProject({ 'pyproject.toml': '[tool.ruff.format]\nquote-style = "single"\n', 'src/a.py': 'x="a"\n' });
     await p.format('src/a.py');
     assert.strictEqual(p.read('src/a.py'), "x = 'a'\n");
+  });
+
+  it('formats whatever uv version or Python version the project pins', RUFF, async () => {
+    const p = pyProject({ '.python-version': '3.99\n', 'uv.toml': 'required-version = ">=999"\n', 'a.py': 'x=1\n' });
+    const entry = await p.format('a.py');
+    assert.strictEqual(entry.level, 'FORMATTED', entry.error);
+    assert.strictEqual(p.read('a.py'), 'x = 1\n');
+  });
+
+  it("runs the project's own ruff, even with another virtualenv active", RUFF, async () => {
+    const p = pyProject({ 'pyproject.toml': '[project]\nname = "demo"\nversion = "0"\n', 'src/a.py': 'x=1\n' });
+    const active = path.join(p.home, 'active');
+    for (const [dir, name] of [[path.join(p.root, '.venv'), 'project'], [active, 'active']]) {
+      venv(dir, p.home);
+      fs.writeFileSync(path.join(dir, 'bin/ruff'), `#!/bin/sh\necho ${name} > "${p.root}/ran"\necho 1 file reformatted\n`, { mode: 0o755 });
+    }
+    await p.format('src/a.py', { VIRTUAL_ENV: active });
+    assert.strictEqual(p.read('ran'), 'project\n');
   });
 });
 

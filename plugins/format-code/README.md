@@ -24,7 +24,7 @@ If a formatter is missing, the hook logs the error and moves on without blocking
 Python formatting needs `uv` (which runs `ruff`). The hook runs this command from the edited file's directory:
 
 ```
-uv run ruff format --quiet <file>
+uv run --no-project --no-config --offline --no-python-downloads --no-cache ruff format --no-cache --quiet <file>
 ```
 
 It only formats. It runs no lint fixes, so it never deletes an import that the next edit is about to use, and it does not sort imports. Up to version 1.1.2 it also ran `ruff check --fix`. If you relied on that, run `ruff check --fix` yourself or in a pre-commit hook, once the code is complete.
@@ -41,7 +41,7 @@ No configuration needed, and no environment variables to set. Logs go to `~/.cla
 
 ## Data & privacy
 
-Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. The hook itself makes no network calls; the one indirect exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
+Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. Formatting Python changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
 
 ## Codex CLI
 
