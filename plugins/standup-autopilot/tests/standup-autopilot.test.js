@@ -820,36 +820,56 @@ describe('Unit: the same test in two sessions of one day', () => {
   }
 });
 
-describe('Unit: a test is tied to the branch it ran on', () => {
-  const red = (branch) => call('npm test', FAILED, { error: true, branch });
-  const green = (branch) => call('npm test', PASSED, { branch });
+describe('Unit: branches within a session, and between sessions', () => {
+  const AT = ['2026-06-17T10:00:00.000Z', '2026-06-17T11:00:00.000Z', '2026-06-17T12:00:00.000Z'];
+  const red = (branch, at = AT[0]) => call('npm test', FAILED, { error: true, branch, at });
+  const green = (branch, at = AT[1]) => call('npm test', PASSED, { branch, at });
+  const git = (command, text = '') => call(command, text, { branch: 'main', at: AT[0] });
+  const dayOf = (...sessions) => summarizeDay(sessions.map((calls, i) => buildDigest(calls.flat(), { session_id: `s${i}`, cwd: '/work/api' })))[0];
 
-  it('a pass on another branch does not clear the failure, one on the same branch does', () => {
-    assert.deepStrictEqual(summaryOf(red('main'), green('feat/x')).blockers, [FAIL_LINE]);
-    assert.deepStrictEqual(summaryOf(red('main'), green('feat/x'), green('main')).blockers, []);
-  });
-  it('a checkout counts at once, also while the rows still name the old branch', () => {
+  it('a test fixed on a new branch is fixed', () => {
     const s = summarizeDay([buildDigest(recorded('branch-switched'), { session_id: 's', cwd: '/work/api' })])[0];
-    assert.strictEqual(s.tests, 'tests 19/20 (failing)');
-    assert.deepStrictEqual(s.blockers, [FAIL_LINE]);
-    for (const [command, text] of [['git checkout feat/x', "Switched to branch 'feat/x'"], ['git switch -c feat/x', "Switched to a new branch 'feat/x'"], ['git checkout -q feat/x', '']]) {
-      assert.deepStrictEqual(summaryOf(red('main'), call(command, text, { branch: 'main' }), green('main')).blockers, [FAIL_LINE], command);
-      assert.deepStrictEqual(summaryOf(red('main'), call(`${command} && npm test`, `${text}\n${PASSED}`, { branch: 'main' })).blockers, [FAIL_LINE], command);
-    }
-  });
-  it('a branch that is named only later, by the rows, is one branch', () => {
-    const quiet = call('git checkout -q feat/x', '', { branch: 'main' });
-    assert.deepStrictEqual(summaryOf(quiet, red('main'), green('feat/x')).blockers, []);
-    assert.deepStrictEqual(summaryOf(red('main'), quiet, green('main'), green('feat/x')).blockers, [FAIL_LINE]);
-  });
-  it('there and back again is the same branch', () => {
-    const s = summaryOf(red('main'), call('git switch feat/x', "Switched to branch 'feat/x'", { branch: 'main' }), call('git switch main', "Switched to branch 'main'", { branch: 'main' }), green('main'));
+    assert.strictEqual(s.tests, 'tests 10/10');
     assert.deepStrictEqual(s.blockers, []);
   });
-  it('restoring a file or a checkout that failed is no switch', () => {
-    for (const other of [call('git checkout -- a.js', ''), call('git checkout a.js', 'Updated 1 path from the index'), call('git checkout nope', "Exit code 1\nerror: pathspec 'nope' did not match", { error: true })]) {
-      assert.ok(!summaryOf(red(), other, green()).blockers.includes(FAIL_LINE));
+  it('within a session the latest run counts, on whatever branch', () => {
+    assert.deepStrictEqual(summaryOf(red('main'), green('feat/x')).blockers, []);
+    const s = summaryOf(green('main'), red('feat/x'));
+    assert.strictEqual(s.tests, 'tests 9/10 (failing)');
+    assert.deepStrictEqual(s.blockers, [FAIL_LINE]);
+  });
+  it('the same holds for any other command', () => {
+    const boom = call('node deploy.js', 'Exit code 1', { error: true, branch: 'main' });
+    assert.deepStrictEqual(summaryOf(boom, call('node deploy.js', 'done', { branch: 'feat/x' })).blockers, []);
+  });
+  it('a pass in another session counts for the branch that was checked out, also while the rows still name the old one', () => {
+    for (const [command, text] of [['git checkout feat/x', "Switched to branch 'feat/x'"], ['git switch -c feat/x', "Switched to a new branch 'feat/x'"]]) {
+      for (const work of [[git(command, text), green('main')], [call(`${command} && npm test`, `${text}\n${PASSED}`, { branch: 'main', at: AT[1] })]]) {
+        assert.deepStrictEqual(dayOf([red('main')], work).blockers, [FAIL_LINE], command);
+        assert.deepStrictEqual(dayOf([red('feat/x')], work).blockers, [], command);
+      }
     }
+  });
+  it('a checkout that does not name the branch leaves it unknown until the rows do', () => {
+    const quiet = git('git checkout -q feat/x');
+    for (const branch of ['main', 'feat/x']) assert.deepStrictEqual(dayOf([red(branch)], [quiet, green('main')]).blockers, [FAIL_LINE]);
+    const named = call('ls', 'a.js', { branch: 'feat/x', at: AT[2] });
+    assert.deepStrictEqual(dayOf([red('feat/x')], [quiet, green('main'), named]).blockers, []);
+  });
+  it('there and back again is the same branch', () => {
+    const back = [git('git switch feat/x', "Switched to branch 'feat/x'"), git('git switch main', "Switched to branch 'main'"), green('main')];
+    assert.deepStrictEqual(dayOf([red('main')], back).blockers, []);
+  });
+  it('restoring a file or a checkout that failed is no switch', () => {
+    for (const other of [git('git checkout -- a.js'), git('git checkout a.js', 'Updated 1 path from the index'),
+      call('git checkout nope', "Exit code 1\nerror: pathspec 'nope' did not match", { error: true, branch: 'main' })]) {
+      assert.ok(!dayOf([red('main')], [other, green('main')]).blockers.includes(FAIL_LINE));
+    }
+  });
+  it('a pass on a branch that the later session left again still counts for that branch', () => {
+    assert.deepStrictEqual(dayOf([red('main')], [green('main'), green('feat/x', AT[2])]).blockers, []);
+    const s = dayOf([red('main')], [red('main', AT[1]), green('feat/x', AT[2])]);
+    assert.deepStrictEqual(s.blockers, [FAIL_LINE]);
   });
 });
 
@@ -1561,6 +1581,21 @@ describe('Integration: spawn with temp HOME', () => {
 
   it('next morning, the same in a recorded session that repeats its results', async () => {
     assert.deepStrictEqual(await workThenNextMorning(recorded('fixed-test-repeated-rows')), {
+      card: ['Yesterday:', '  • [api] Fixed the bug, all 10 tests pass now.: tests 10/10', 'Blocked on: nothing 🎉'],
+      context: undefined,
+    });
+  });
+
+  it('next morning, a test that failed on main and passed on the branch made to fix it is no blocker', async () => {
+    const out = await workThenNextMorning([
+      userMsg('fix the failing test'),
+      ...call('npm test', FAILED, { error: true, branch: 'main', at: '2026-06-17T10:00:00.000Z' }),
+      ...call('git checkout -b fix/adds', "Switched to a new branch 'fix/adds'", { branch: 'main', at: '2026-06-17T10:01:00.000Z' }),
+      ...edit(),
+      ...call('npm test', PASSED, { branch: 'fix/adds', at: '2026-06-17T10:05:00.000Z' }),
+      assistantText('Fixed the bug, all 10 tests pass now.'),
+    ]);
+    assert.deepStrictEqual(out, {
       card: ['Yesterday:', '  • [api] Fixed the bug, all 10 tests pass now.: tests 10/10', 'Blocked on: nothing 🎉'],
       context: undefined,
     });

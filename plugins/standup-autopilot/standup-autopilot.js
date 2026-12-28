@@ -644,8 +644,8 @@ function buildDigest(allMessages, ctx = {}) {
   const prs = [...new Set([...results].flatMap(([use, result]) => createdPrs(use, result)))];
 
   // Every failure belongs to the test, command or file whose call failed, and only a
-  // later call for the same one changes its state. Same means the same directory and
-  // branch too.
+  // later call for the same one in the same directory changes its state. The branch does
+  // not matter here: a branch made to fix a test is part of the session's work.
   const testRuns = new Map(); // owner -> latest conclusive run, or an unknown one if there is none
   const errors = new Map(); // owner -> output of its latest run, while that failed
   for (const [use, result] of [...results].sort((x, y) => position.get(x[1]) - position.get(y[1]))) {
@@ -664,8 +664,7 @@ function buildDigest(allMessages, ctx = {}) {
 
     const read = readCommand(command, use.cwd || ctx.cwd, ctx.realpath);
     const branch = branches.get(use).name;
-    const place = `${read.dir}\n${branch}`;
-    const lineOwner = `command\n${place}\n${read.line}`;
+    const lineOwner = `command\n${read.dir}\n${read.line}`;
     const background = inBackground(use, result);
     if (read.test === -1) {
       if (!background) setError(lineOwner, judgeCommand(read, result));
@@ -673,8 +672,16 @@ function buildDigest(allMessages, ctx = {}) {
     }
     const counts = parseTestCounts(result.text);
     const state = background ? 'unknown' : judgeTestRun(read, result, counts);
-    const owner = `test\n${place}\n${read.item}`;
-    if (state !== 'unknown' || !testRuns.has(owner)) testRuns.set(owner, { command, state, counts, result, branch });
+    const owner = `test\n${read.dir}\n${read.item}`;
+    // Two sessions on two branches are two pieces of work, so what they compare holds the
+    // branch. Only a certain branch and time can be compared.
+    const certain = state !== 'unknown' && result.at && branch && branch !== 'HEAD' && branch[0] !== '?';
+    const stamp = certain ? { key: storedKey(`${branch}\n${owner}`), at: result.at } : {};
+    if (state !== 'unknown' || !testRuns.has(owner)) {
+      const byBranch = new Map(testRuns.has(owner) ? testRuns.get(owner).byBranch : []);
+      if (stamp.key) byBranch.set(stamp.key, { ...stamp, state });
+      testRuns.set(owner, { command, state, counts, result, stamp, byBranch });
+    }
     if (state !== 'unknown') errors.delete(lineOwner);
     else if (!background) setError(lineOwner, judgeCommand(read, result) && result.is_error);
   }
@@ -682,17 +689,18 @@ function buildDigest(allMessages, ctx = {}) {
   const tests = [];
   const found = []; // { text, owner }
   const snippetOf = (text) => redactSecrets((text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
-  for (const [owner, run] of testRuns) {
+  for (const run of testRuns.values()) {
     const counts = run.state === 'unknown' ? null : run.counts;
     const entry = {
       command: redactSecrets(run.command).slice(0, 120),
       exitError: run.state === 'fail' && (run.result.is_error || !(counts && counts.failed)),
       passed: counts ? counts.passed : null,
       failed: counts ? counts.failed : null,
+      ...run.stamp,
     };
-    // Another session can only be compared when branch and time are certain.
-    const certain = run.state !== 'unknown' && run.result.at && run.branch && run.branch !== 'HEAD' && run.branch[0] !== '?';
-    if (certain) Object.assign(entry, { key: storedKey(owner), at: run.result.at });
+    // Passes on branches this session left again. They still answer an earlier session.
+    const passed = [...run.byBranch.values()].filter((b) => b.state === 'pass' && b.key !== entry.key);
+    if (passed.length) entry.passed_before = passed.map(({ key, at }) => ({ key, at }));
     tests.push(entry);
     if (run.state !== 'fail') continue;
     found.push({ text: failingLine(entry), owner: entry.key || null });
@@ -854,7 +862,7 @@ function readOldRecord(r) {
 // blocker lines that no one else owns.
 function dropReplacedTests(rows) {
   const newest = new Map();
-  for (const t of rows.flatMap((r) => r.tests || [])) {
+  for (const t of rows.flatMap((r) => r.tests || []).flatMap((t) => [t, ...(t.passed_before || [])])) {
     if (t.key && t.at && !(newest.get(t.key) > t.at)) newest.set(t.key, t.at);
   }
   return rows.map((r) => {
