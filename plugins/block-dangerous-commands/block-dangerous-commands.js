@@ -1442,70 +1442,57 @@ function reducedPaths(text) {
 
 // The rm rules read a line as text, so the path they find can belong to another
 // command (rm -rf dist && cd ..), or the rm can be git rm --cached, which deletes
-// no file. The refusal is dropped only for a line this proves harmless: the shell
-// expands nothing in it but ~, and every command on it is one of the few below
-// with options named here. Anything else keeps the refusal, an error included.
-//
-// No $, backtick, brace, glob, backslash, parenthesis, # or !, so each word is what
-// it looks like and no word can turn into another option or a second one.
-const LITERAL_LINE = /^[\w@%+=:,./~ '"\t\n;&|<>-]*$/;
-// Commands that write no file, run no program and set no name, whatever their
-// options. ~ is one word for them. printf, test and stat can set a name in bash or zsh.
-const READS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'du', 'df', 'pwd', 'echo', 'grep', 'true', 'false']);
-// Commands that change files, limited to these options and to plain paths.
-const CHANGES = { rm: /^(?:-[rRfvdiI]+|--(?:recursive|force|verbose))$/, mkdir: /^-[pv]+$/, cp: /^-[rRafpv]+$/ };
-const GIT_ADD = /^(?:-[Auvn]+|--(?:all|update|verbose|dry-run))$/;
-const GIT_UNTRACK = /^(?:-[rfqn]+|--(?:cached|force|quiet|dry-run|ignore-unmatch))$/;
+// no file. The refusal is dropped only for a line that needs no reading: the
+// string as received holds no character outside PLAIN_LINE, so it splits at its
+// operators and spaces, and each command is one of the few below. Do not add a
+// quote, a backslash or a line break here: each needs a reader, and a reader that
+// differs from the shell once turns a refusal into an allow.
+const PLAIN_LINE = /^[A-Za-z0-9_.\/~ ;&|>-]+$/;
+const OPERATOR = /&&|\|\||[;|]/;
+// Output to /dev/null or to stdout, as whole words after the program.
+const TO_NULL = / (?:2?> ?\/dev\/null|2>&1)(?= |$)/g;
+const WORD = /^[A-Za-z0-9_.\/-]+$/;
+const HOME_WORD = /^~(?:\/[A-Za-z0-9_.\/-]*)?$/;
 // Below the cwd or below a directory in /tmp, with no .. and no hidden name.
-const PLAIN_PATH = /^(?:\/tmp\/)?[\w@][\w.@-]*(?:\/[\w@][\w.@-]*)*\/?$/;
+const PLAIN_PATH = /^(?:\/tmp\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*\/?$/;
+// Commands that write no file, run no program and set no name, whatever their options.
+const READS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'du', 'pwd', 'echo', 'grep', 'true']);
+const RM_OPTION = /^(?:-[rRfvdiI]+|--(?:recursive|force|verbose))$/;
+const CP_OPTION = /^-[rRafpv]+$/;
+const ADD_OPTION = /^(?:-[Auvn]+|--(?:all|update|verbose|dry-run))$/;
+const UNTRACK_OPTION = /^(?:-[rfqn]+|--(?:cached|force|quiet|dry-run|ignore-unmatch))$/;
 
-function provenHarmless(src) {
-  if (!LITERAL_LINE.test(src)) return false;
-  const read = readShell(src);
-  if (!read.sure) return false;
+function needsNoReading(raw) {
+  if (!PLAIN_LINE.test(raw)) return false;
   let moved = false;
   let copies = false;
-  let usesGit = false;
-  for (const c of read.top.cmds) {
-    // Not in the background, and not a ;; or the like.
-    if (!/^(?:\n|;|&&|\|\|?|\|&)?$/.test(c.op)) return false;
-    // Output may go to /dev/null or to another descriptor, and nowhere else.
-    for (let k = 0; k < c.words.length; k++) {
-      const w = c.words[k];
-      if (!w.op) continue;
-      const to = c.words[k + 1] ? c.words[k + 1].value : '';
-      if (!(/^(?:>|>>|&>|&>>)$/.test(w.op) && to === '/dev/null') && !(w.op === '>&' && /^[12]$/.test(to))) return false;
-    }
-    const [program, ...rest] = argv(c);
-    if (!program || program.spans.length) return false;
-    const name = program.value;
-    const args = rest.map((w) => w.value);
+  let git = false;
+  for (const part of raw.split(OPERATOR)) {
+    const [name, ...args] = part.trim().replace(TO_NULL, '').split(/ +/);
     if (READS.has(name) || name === 'cd') {
-      if (args.some((v) => /\brm\b/.test(v))) return false;
+      if (!args.every((v) => (WORD.test(v) || HOME_WORD.test(v)) && !/\brm\b/.test(v))) return false;
       moved = moved || name === 'cd';
       continue;
     }
     // After a cd a relative path no longer names what it seems to.
     if (moved) return false;
-    const git = name === 'git' ? args.shift() : '';
-    const stop = args.indexOf('--');
-    const options = args.filter((v, k) => v.startsWith('-') && (stop < 0 || k < stop));
-    const operands = args.filter((v, k) => k !== stop && !(v.startsWith('-') && (stop < 0 || k < stop)));
-    const only = (known, path) => options.every((v) => known.test(v)) && operands.every((v) => path.test(v));
-    if (Object.prototype.hasOwnProperty.call(CHANGES, name)) {
-      if (!only(CHANGES[name], PLAIN_PATH)) return false;
-      copies = copies || name === 'cp';
-    } else if (git === 'add') {
-      if (!args.every((v) => v === '.' || GIT_ADD.test(v) || PLAIN_PATH.test(v))) return false;
-      usesGit = true;
-    } else if (git === 'rm') {
-      // Only the index changes, so an operand may be any path, but not a ~ or =name.
-      if (!options.includes('--cached') || !only(GIT_UNTRACK, /^[\w@%+:,./-]+$/)) return false;
-      usesGit = true;
+    const all = (list, option, path) => list.every((v) => option.test(v) || path.test(v));
+    if (name === 'rm') {
+      if (!all(args, RM_OPTION, PLAIN_PATH)) return false;
+    } else if (name === 'cp') {
+      if (!all(args, CP_OPTION, PLAIN_PATH)) return false;
+      copies = true;
+    } else if (name === 'git' && args[0] === 'add') {
+      if (!args.slice(1).every((v) => v === '.' || ADD_OPTION.test(v) || PLAIN_PATH.test(v))) return false;
+      git = true;
+    } else if (name === 'git' && args[0] === 'rm') {
+      // Only the index changes, so an operand may be any path.
+      if (!args.includes('--cached') || !all(args.slice(1), UNTRACK_OPTION, /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/-]*$/)) return false;
+      git = true;
     } else return false;
   }
   // git runs hooks, and a file copied by the same line could be one.
-  return !(copies && usesGit);
+  return !(copies && git);
 }
 
 const RM_RULES = new Set(PATTERNS.filter((p) => p.id.startsWith('rm-')));
@@ -1537,16 +1524,19 @@ function ruleReader(cmd) {
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   const threshold = LEVELS[safetyLevel] || 2;
+  // The release below judges the string as received, never the joined copy.
+  const raw = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const matches = ruleReader(cmd);
   // A line another rule matches, at any level, keeps the refusal of its rm rule.
-  let harmless;
+  let release;
   const released = () => {
-    if (harmless === undefined) {
-      try { harmless = provenHarmless(cmd) && !PATTERNS.some((q) => !RM_RULES.has(q) && matches(q)); } catch { harmless = false; }
+    // An error keeps the refusal: thrown on, HOOK_FAIL_OPEN would make it an allow.
+    if (release === undefined) {
+      try { release = needsNoReading(raw) && !PATTERNS.some((q) => !RM_RULES.has(q) && matches(q)); } catch { release = false; }
     }
-    return harmless;
+    return release;
   };
   for (const p of PATTERNS) {
     if (LEVELS[p.level] > threshold || !matches(p) || (RM_RULES.has(p) && released())) continue;
