@@ -224,7 +224,7 @@ env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before
 node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 ```
 
-The formatting tests run the real tools: Prettier 3, `ruff` and `uv`. Where one is
+The formatting tests run the real tools: Prettier 3 and `ruff`. Where one is
 missing, its tests are skipped and say which tool they need; in CI they always run.
 
 ## Changing a guard

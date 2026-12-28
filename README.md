@@ -201,7 +201,7 @@ The agent needs Node 18 or later on its `PATH`: every plugin's hook is a Node sc
 | [subagent-spawn-cap](plugins/subagent-spawn-cap) | Per-session subagent spawn budget: counts every `Agent` call (nested spawns included) in an append-only ledger, asks at 20, 30, 40, 50 and denies at 60. The total cap Claude Code 2.1.224 removed, back under your control; the native concurrency and depth caps bound the rate, not the total. | `SPAWN_CAP_ASK` (default 20), `SPAWN_CAP_ASK_STEP` (default 10), `SPAWN_CAP_DENY` (default 60), `SPAWN_CAP_ALLOW=true` bypass while set; unattended runs: set ASK equal to DENY |
 | [config-watch](plugins/config-watch) | Makes every mid-session config change loudly visible (default) or blocks it outright, catching out-of-band settings.json writes like the CHAINDROP worm's persistence trick. | `CONFIG_WATCH_BLOCK=true` to block (exit 2); `policy_settings` always warns; or `/plugin install config-watch@claude-code-hooks` |
 | [auto-stage](plugins/auto-stage) | Automatically git stages files after Claude modifies them, so `git status` shows exactly what Claude touched | No config needed; `/plugin install auto-stage@claude-code-hooks`; logs to `~/.claude/hooks-logs/` |
-| [format-code](plugins/format-code) | Auto-formats Python (ruff) and JS/TS/HTML/JSON/MD/YAML (prettier) after every Write/Edit | `/plugin install format-code@claude-code-hooks`; needs `uv` and `npx` on PATH, no env vars |
+| [format-code](plugins/format-code) | Auto-formats Python (ruff) and JS/TS/HTML/JSON/MD/YAML (prettier) after every Write/Edit | `/plugin install format-code@claude-code-hooks`; needs `ruff` on PATH for Python and `npx` for the rest, no env vars |
 | [session-logger](plugins/session-logger) | Writes a durable markdown log of every session (cwd, git repo/branch, files touched, bash commands with best-effort secret redaction); `PostToolUse` runs async so logging never blocks Claude, and concurrent writes are serialized with a file lock. | `CC_SESSION_LOG_DIR` (point at an Obsidian vault for sync), `CC_SESSION_BASH_TRUNCATE`; `/plugin install session-logger@claude-code-hooks` |
 | [instructions-audit](plugins/instructions-audit) | Audits CLAUDE.md / `.claude/rules/*.md` (start-up files on the first prompt or tool call, later files as they load) and locks the session on hidden or hostile directives (invisible-Unicode smuggling, secret read/exfil, curl\|sh, decode-and-execute, hook/settings tampering); one install wires the detection arm plus both enforcement arms | `HOOK_AUDIT_LEVEL` tunes critical/high/strict; `HOOK_AUDIT_WARN_ONLY=true` warns without locking |
 | [notify-permission](plugins/notify-permission) | Sends Slack alerts when Claude needs input (permission, idle, or choice prompts): a rich card with project, session, and what needs approval | Requires `CCH_SLA_WEBHOOK` (Slack webhook URL); or `/plugin install notify-permission@claude-code-hooks` |
@@ -391,7 +391,7 @@ It also points agent-specific risks at the OWASP Top 10 for Agentic Applications
 
 ## 🧪 Testing
 
-Requires **Node ≥ 18** (no npm dependencies). The `format-code` tests exercise the real formatters, so install Prettier 3 (`npm install -g prettier@3`), `ruff`, and `uv` to run them all; a test whose formatter is missing is skipped and names it. CI installs all three and skips none. All hooks include comprehensive tests, run in CI on Node 18, 20, and 22:
+Requires **Node ≥ 18** (no npm dependencies). The `format-code` tests exercise the real formatters, so install Prettier 3 (`npm install -g prettier@3`) and `ruff` to run them all; a test whose formatter is missing is skipped and names it. CI installs both and skips none. All hooks include comprehensive tests, run in CI on Node 18, 20, and 22:
 
 ```bash
 # Run all tests
@@ -411,7 +411,7 @@ node --test plugins/block-dangerous-commands/tests/block-dangerous-commands.test
 
 ## ⚡ Performance
 
-A synchronous hook adds its full runtime to every matching tool call. Measured with a fresh Node process per call and a realistic event on stdin, every guard hook here holds a 34-38 ms median on an Apple M3 Pro (Node v26). The two PostToolUse hooks that spawn real subprocesses cost more: auto-stage 68 ms with two git calls, format-code 114 ms with two ruff runs. The harness and committed numbers for all seven hooks live in [`bench/`](bench/); reproduce with `node bench/run.mjs`.
+A synchronous hook adds its full runtime to every matching tool call. Measured with a fresh Node process per call and a realistic event on stdin, every guard hook here holds a 34-38 ms median on an Apple M3 Pro (Node v26). The two PostToolUse hooks that spawn real subprocesses cost more: auto-stage 68 ms with two git calls, format-code 114 ms, measured when it still ran ruff twice per edit through uv (now once, directly). The harness and committed numbers for all seven hooks live in [`bench/`](bench/); reproduce with `node bench/run.mjs`.
 
 ---
 
