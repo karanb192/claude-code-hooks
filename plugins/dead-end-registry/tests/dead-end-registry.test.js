@@ -516,6 +516,229 @@ describe('Unit: extractDeadEnds mining precision', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Unit: a dead end needs a statement that an approach was walked back
+// ─────────────────────────────────────────────────────────────────────────────
+
+const userSays = (text) => ({ type: 'user', message: { role: 'user', content: text } });
+const claudeSays = (text) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+
+const EARLIER_TURN = [userSays('please look at the project'), claudeSays('Looking at the module details.')];
+const minedFrom = (message) => extractDeadEnds([...EARLIER_TURN, message]);
+
+const UNDO_BUTTON_PROMPT = 'Add an undo button to the drawing canvas toolbar with keyboard shortcut';
+
+describe('Unit: ordinary messages are not dead ends', () => {
+  it('stores nothing for a session that adds an undo button', () => {
+    assert.deepStrictEqual(
+      extractDeadEnds([userSays(UNDO_BUTTON_PROMPT), claudeSays('Added the button and the shortcut.')]),
+      []
+    );
+  });
+
+  const fromUser = [
+    'How does git revert differ from git reset --hard when the branch is shared?',
+    'Fix the undo button on the drawing canvas toolbar',
+    'Undo/redo should work on the drawing canvas',
+    'Let users undo the last stroke on the drawing canvas',
+    'Add a cancel button and revert the form to its saved values',
+    'Revert the canvas to its first state when reset is pressed',
+    'the board should revert to the last saved position after a crash',
+    'the roll back migration fails on postgres with lock timeout',
+    'The app must abandon the upload after three failures',
+    'explain why hard deletes are a bad idea for invoices',
+    "the export button won't work in Safari, please fix it",
+    "don't revert the websocket reconnect change",
+    'Is the websocket approach a dead end?',
+    '<system-reminder>Reverted the websocket reconnect change</system-reminder> continue please',
+  ];
+  const fromClaude = [
+    'I ruled out a network problem, so the delay comes from the parser module.',
+    'I ruled out the retry approach as the cause of the delay in the parser.',
+    'Added the undo button and the redo shortcut to the toolbar.',
+    'I did not revert the websocket change in the client.',
+    'You can revert the websocket change with git revert HEAD.',
+    "If the tests fail, I'll revert the websocket change.",
+    'Should I revert the websocket reconnect change?',
+    'The transaction was rolled back when the insert failed.',
+    'The handler catches the error, reverting the optimistic update in the store.',
+    'I temporarily reverted the websocket fix to confirm the new test fails.',
+    'I accidentally reverted my websocket test edits.',
+    'The client gave up after three retries, so the request fails.',
+    'The email job handles abandoned carts and sends a reminder.',
+    'I fixed the broken link in the websocket documentation page.',
+    "The login button didn't work because the click handler was missing.",
+    "The --force option doesn't work on Windows because of path quoting.",
+    'The missing await caused a race condition in the parser module.',
+    'The worker change broke the image tests, so I updated the fixtures.',
+    'The settings page is a dead end for keyboard users.',
+    'The log says "I reverted the websocket reconnect change" in yellow.',
+    '```\nReverted the websocket reconnect change\n```\nThat is the sample output.',
+  ];
+  for (const text of fromUser) {
+    it(`user: ${JSON.stringify(text)}`, () => assert.deepStrictEqual(minedFrom(userSays(text)), []));
+  }
+  for (const text of fromClaude) {
+    it(`Claude: ${JSON.stringify(text)}`, () => assert.deepStrictEqual(minedFrom(claudeSays(text)), []));
+  }
+
+  it('ignores rows that nobody said: client notes, summaries and bookkeeping', () => {
+    const text = 'Reverted the websocket reconnect change';
+    assert.strictEqual(minedFrom(userSays(text)).length, 1, 'the same words count when the user writes them');
+    assert.deepStrictEqual(minedFrom({ ...userSays(text), isMeta: true }), []);
+    assert.deepStrictEqual(minedFrom({ ...userSays(text), isCompactSummary: true }), []);
+    assert.deepStrictEqual(minedFrom({ type: 'system', content: text }), []);
+  });
+});
+
+describe('Unit: abandoned approaches are still dead ends, with or without code', () => {
+  const fromClaude = [
+    ['reverted', 'I reverted the worker threads change because it leaked memory.'],
+    ['reverted', 'I tried worker threads for image processing, hit a race condition, and reverted it.'],
+    ['reverted', 'The websocket reconnect change has been rolled back.'],
+    ['reverted', 'Let me revert the websocket reconnect change and keep polling.'],
+    ['undo', "I'll undo the websocket reconnect change and keep polling."],
+    ['undo', 'I ran `git reset --hard` to drop the websocket reconnect attempt.'],
+    ['abandon', "I'm abandoning the worker threads approach for image processing."],
+    ['abandon', 'The virtualized list was abandoned because row heights are dynamic.'],
+    ['ruled-out', 'I ruled out the worker threads approach because the module is not thread safe.'],
+    ['ruled-out', 'Worker threads turned out to be a dead end for image processing.'],
+    ['ruled-out', "That approach won't work because worker threads cannot share the canvas."],
+    ['race-cond', 'Worker threads caused a deadlock in image processing, so I went back to the single thread.'],
+  ];
+  const fromUser = [
+    ['reverted', 'Revert the worker threads change, it is slower than before.'],
+    ['reverted', 'Can you revert the worker threads change?'],
+    ['reverted', 'Revert the pagination, the old table was faster'],
+    ['reverted', 'please revert to the previous sidebar layout'],
+    ['undo', 'please undo that websocket reconnect change'],
+    ['undo', 'git reset --hard to before the esbuild work please'],
+    ['abandon', "let's give up on virtual scrolling for the invoice table"],
+    ['ruled-out', 'this is the wrong approach for websocket reconnect'],
+  ];
+  for (const [signal, text] of fromClaude) {
+    it(`Claude: ${JSON.stringify(text)}`, () => assert.deepStrictEqual(minedFrom(claudeSays(text)).map((e) => e.signal), [signal]));
+  }
+  for (const [signal, text] of fromUser) {
+    it(`user: ${JSON.stringify(text)}`, () => assert.deepStrictEqual(minedFrom(userSays(text)).map((e) => e.signal), [signal]));
+  }
+
+  it('reads "did not work" like "didn\'t work"', () => {
+    for (const verb of ["didn't", 'did not']) {
+      const ends = minedFrom(claudeSays(`The worker threads image processing ${verb} work, switching to a queue instead.`));
+      assert.deepStrictEqual(ends.map((e) => e.reason), ["didn't work"], verb);
+    }
+  });
+
+  it('summarises with the sentence that reports the revert, not an earlier match', () => {
+    const [end] = minedFrom(claudeSays('The undo button is in place. I reverted the websocket reconnect change.'));
+    assert.strictEqual(end.summary, 'I reverted the websocket reconnect change.');
+  });
+
+  it('counts a request that names no earlier change only once an edit is undone', () => {
+    const edit = (id, oldString, newString) => ({ type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id, name: 'Edit', input: { file_path: 'src/canvas.js', old_string: oldString, new_string: newString } },
+    ] } });
+    const session = [userSays('make the canvas start blank'), edit('t1', 'draw(saved);', 'draw(blank);'), userSays('Revert the canvas to its first state')];
+    assert.deepStrictEqual(extractDeadEnds(session), []);
+    assert.strictEqual(extractDeadEnds([...session, edit('t2', 'draw(blank);', 'draw(saved);')]).length, 1);
+  });
+});
+
+describe('Unit: a code snapshot must belong to the abandoned approach', () => {
+  const WORKER = 'const worker = new Worker("./image-worker.js");\nworker.on("message", handleImage);\nworker.postMessage(imageJob);';
+  const INLINE = 'const image = resizeInline(imageJob);\nhandleImage(image);\nreturn image;';
+  const LOGIN = 'const form = buildLoginForm(user);\nform.validate(password);\nform.submit(session);';
+  const call = (id, name, input) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+  const edit = (id, file, oldString, newString) => call(id, 'Edit', { file_path: file, old_string: oldString, new_string: newString });
+  const result = (id, isError) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: 'result' }] } });
+  const REVERTED = claudeSays('I reverted the image worker change because it leaked memory.');
+  const snapshot = (...messages) => extractDeadEnds(messages).map((e) => e.code);
+
+  it('ignores a nearby edit the statement does not name', () => {
+    assert.deepStrictEqual(snapshot(edit('t1', 'src/login.js', 'old', LOGIN), result('t1', false), REVERTED), [undefined]);
+  });
+
+  it('ignores an edit that failed or was refused', () => {
+    assert.deepStrictEqual(snapshot(edit('t1', 'src/image.js', INLINE, WORKER), result('t1', true), REVERTED), [undefined]);
+    assert.deepStrictEqual(snapshot(edit('t1', 'src/image.js', INLINE, WORKER), result('t1', false), REVERTED), [WORKER]);
+  });
+
+  it('ignores edits made in the message that announces the revert', () => {
+    const restoring = claudeSays('I am reverting the image worker change because it leaked memory.');
+    restoring.message.content.push(...edit('t1', 'src/image.js', WORKER, INLINE).message.content);
+    assert.deepStrictEqual(snapshot(restoring), [undefined]);
+  });
+
+  it('takes the undone edit, not the edit that restored the old code', () => {
+    assert.deepStrictEqual(
+      snapshot(edit('t1', 'src/image.js', INLINE, WORKER), result('t1', false), edit('t2', 'src/image.js', WORKER, INLINE), result('t2', false), REVERTED),
+      [WORKER]
+    );
+  });
+
+  it('takes the edit whose file was restored with git over a later edit that stays', () => {
+    const kept = 'const imageQueue = createQueue("image worker");\nimageQueue.add(imageJob);\nimageQueue.start();';
+    assert.deepStrictEqual(
+      snapshot(edit('t1', 'src/image.js', INLINE, WORKER), call('t2', 'Bash', { command: 'git checkout -- src/image.js' }), edit('t3', 'src/worker-queue.js', 'x', kept), REVERTED),
+      [WORKER]
+    );
+  });
+
+  it('does not tie a long file to a statement by a few chance words', () => {
+    const report = Array.from({ length: 200 }, (_, i) => `const field${i} = "column ${i}";`).join('\n') + '\n// image worker leaked memory';
+    assert.deepStrictEqual(snapshot(call('t1', 'Write', { file_path: 'docs/report.js', content: report }), REVERTED), [undefined]);
+  });
+});
+
+describe('Unit: entries stored by earlier versions', () => {
+  let tmp;
+  before(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-de-old-')); });
+  after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} });
+
+  const stored = (fingerprint, signal, summary, extra = {}) => ({
+    id: fingerprint, ts: new Date().toISOString(), summary, reason: 'x', signal, keywords: ['a', 'b', 'c'], fingerprint, source_event: 'Stop', ...extra,
+  });
+  const seed = (name, entries) => {
+    const file = path.join(tmp, name);
+    fs.writeFileSync(file, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    return file;
+  };
+
+  it('stops using the false ones at once and keeps the real ones', () => {
+    const file = seed('review.jsonl', [
+      stored('button', 'undo', UNDO_BUTTON_PROMPT),
+      stored('question', 'undo', 'How does git revert differ from git reset --hard when the branch is shared?'),
+      stored('cause', 'ruled-out', 'I ruled out a network problem, so the delay comes from the parser module.'),
+      stored('worker', 'reverted', 'I am reverting the worker thread change now.'),
+      stored('request', 'reverted', 'Revert the worker threads change, it is slower than before.'),
+    ]);
+    assert.deepStrictEqual(readRegistry(file).map((e) => e.fingerprint), ['worker', 'request']);
+  });
+
+  it('drops a stored snapshot, because the entry cannot show that edit was reverted', () => {
+    const file = seed('code.jsonl', [stored('worker', 'reverted', 'I am reverting the worker thread change now.', { code: REVERTED_WORKER_CODE })]);
+    assert.strictEqual(matchEdit(REVERTED_WORKER_CODE, readRegistry(file)), null);
+  });
+
+  it('compactRegistry removes them from disk once, and leaves the result alone after that', () => {
+    const file = seed('compact.jsonl', [stored('button', 'undo', UNDO_BUTTON_PROMPT), stored('worker', 'reverted', 'I am reverting the worker thread change now.')]);
+    compactRegistry(file);
+    const first = fs.readFileSync(file, 'utf-8');
+    assert.deepStrictEqual(first.trim().split('\n').map((l) => JSON.parse(l).fingerprint), ['worker']);
+    const { ino } = fs.statSync(file);
+    compactRegistry(file);
+    assert.strictEqual(fs.statSync(file).ino, ino, 'a clean file is not rewritten');
+    assert.deepStrictEqual(fs.readdirSync(tmp).filter((f) => f.endsWith('.tmp')), []);
+  });
+
+  it('leaves hand-written entries alone', () => {
+    const file = seed('hand.jsonl', [{ fingerprint: 'mine', keywords: ['a', 'b', 'c'], summary: 'Undo button', code: 'x' }]);
+    compactRegistry(file);
+    assert.strictEqual(readRegistry(file)[0].code, 'x');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Unit: staleness + registry growth bounds
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -911,6 +1134,31 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.ok(output.hookSpecificOutput?.permissionDecisionReason.includes('DEAD END'));
     // The date is the mine date (today), not a fixture value: assert format only.
     assert.ok(/\d{4}-\d{2}-\d{2}/.test(output.hookSpecificOutput?.permissionDecisionReason));
+  });
+
+  it('an undo-button session stores nothing, and a later undo-button prompt gets no warning', async () => {
+    const cwd = path.join(home, 'proj-undo-button');
+    const { file } = withTranscript([userSays(UNDO_BUTTON_PROMPT), claudeSays('Added the button and the shortcut.')]);
+    await runHook({ hook_event_name: 'Stop', cwd, transcript_path: file, session_id: 'sess-undo' }, home);
+    assert.strictEqual(fs.existsSync(registryFileForHome(home, cwd)), false, 'nothing was stored');
+    const { output } = await runHook({ hook_event_name: 'UserPromptSubmit', cwd, prompt: 'Fix the undo button on the drawing canvas toolbar' }, home);
+    assert.deepStrictEqual(output, {});
+  });
+
+  it('a false entry already on disk neither warns nor survives the next Stop', async () => {
+    const cwd = path.join(home, 'proj-old-entry');
+    const regFile = registryFileForHome(home, cwd);
+    fs.mkdirSync(path.dirname(regFile), { recursive: true });
+    fs.writeFileSync(regFile, JSON.stringify({
+      id: 'old', date: new Date().toISOString().slice(0, 10), ts: new Date().toISOString(),
+      summary: UNDO_BUTTON_PROMPT, reason: 'undone', signal: 'undo', keywords: keywords(UNDO_BUTTON_PROMPT), fingerprint: 'old',
+    }) + '\n');
+    const { output } = await runHook({ hook_event_name: 'UserPromptSubmit', cwd, prompt: 'Fix the undo button on the drawing canvas toolbar' }, home);
+    assert.deepStrictEqual(output, {});
+
+    const { file } = withTranscript([userSays('add a hello world function'), claudeSays('Added it.')]);
+    await runHook({ hook_event_name: 'Stop', cwd, transcript_path: file, session_id: 'sess-old' }, home);
+    assert.strictEqual(fs.readFileSync(regFile, 'utf-8'), '');
   });
 
   it('PreToolUse is a no-op for a non-Edit/Write tool', async () => {
