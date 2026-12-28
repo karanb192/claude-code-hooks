@@ -42,19 +42,19 @@ The wording of a result is never read, so output such as "0 failed, no error fou
 
 ### What counts as a prompt
 
-Tokens per task is the session's tokens divided by its prompts. A prompt is a message you sent: typed, queued while Claude was working, passed to `claude -p`, arriving on a channel, or a custom slash command. These are not prompts: tool results, subagent and other agents' messages, background-task notices, compaction summaries, built-in commands such as `/compact`, `!` shell commands, interrupt markers, empty messages, and transcript rows that only repeat what was sent to the API.
+Tokens per task is the session's tokens divided by its prompts. A prompt is a message you sent: typed, queued while Claude was working, passed to `claude -p`, arriving on a channel, or a custom slash command. These are not prompts: tool results, subagent and other agents' messages, background-task notices, compaction summaries, built-in commands such as `/compact`, `!` shell commands, interrupt markers, empty messages, and transcript rows that only repeat what was sent to the API. A message that quotes such text next to your own words is a prompt.
 
-A session without a prompt or without token data has no tokens-per-task figure, and one without tool calls has no failure rate. Neither enters that metric's average.
+A session without a prompt or without token data has no tokens-per-task figure, and one without tool calls has no failure rate or edit churn. Neither enters that metric's average. Each average needs 6 sessions that measured it; until then the card says there is not enough data for it. It says the same when a model change has too few measured sessions to compare. A session that measured nothing takes no place on the card, which says how many it left out.
 
 ### Sessions recorded before 1.0.5
 
-Versions up to 1.0.4 counted some successful calls as failures and some transcript rows as prompts, so their failure rate and edit churn can be too high and their tokens per task too low. The error differs per session and cannot be worked out from the ledger. Comparing those sessions with newer ones could show a shift no model caused, so the trend card leaves them out and says how many. The records stay in the ledger. After an update the card returns once 6 new sessions are recorded. A session that was already open during the update keeps its token figures, but its failure rate and edit churn are left blank.
+Versions up to 1.0.4 counted some successful calls as failures and some transcript rows as prompts, so their failure rate and edit churn can be too high and their tokens per task too low. The error differs per session and cannot be worked out from the ledger. Comparing those sessions with newer ones could show a shift no model caused, so the trend card leaves them out and says how many. The records stay in the ledger. After an update the card returns once 6 new sessions have measured the same signal. If the earlier version had already counted tool calls in a session that was still open during the update, that session keeps its token figures and its failure rate and edit churn are left blank. Any other open session is measured in full.
 
 ## Configuration
 
 No environment variables. Tuning constants live at the top of `nerf-receipts.js`:
 
-- `MIN_SESSIONS_FOR_TREND` = 6: sessions required before a trend or shift is reported
+- `MIN_SESSIONS_FOR_TREND` = 6: sessions that must have measured a signal before its trend is reported
 - `TREND_WINDOW` = 200: most recent sessions the trend card considers
 - `MAX_TRANSCRIPT_LINES` = 20000 and `MAX_TRANSCRIPT_BYTES` = 16 MiB: caps on transcript parsing
 

@@ -76,7 +76,7 @@ const STATE_DIR = path.join(DATA_DIR, 'sessions'); // per-session in-flight even
 const MAX_TRANSCRIPT_LINES = 20000;
 // ...and never read more than this many bytes (tail window on huge transcripts).
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
-// Only tell a version/model story once we have at least this many sessions.
+// Only tell a version/model story once at least this many sessions measured it.
 const MIN_SESSIONS_FOR_TREND = 6;
 // Trend card considers at most this many recent sessions.
 const TREND_WINDOW = 200;
@@ -159,11 +159,22 @@ function applyToolEvent(state, toolName, toolInput, toolResponse) {
 }
 
 /**
+ * Of two events for one call, the one whose edit target counts: one that has a
+ * target, then the failed one, then the path that sorts first. Hooks run in
+ * parallel, so the choice must not depend on which event was logged first.
+ */
+function preferredTarget(a, b) {
+  if (!a.target || !b.target) return a.target ? a : b;
+  if (a.failed !== b.failed) return a.failed ? a : b;
+  return a.target <= b.target ? a : b;
+}
+
+/**
  * Fold an append-only event log (see appendStateEvent) into a session state.
  * Hooks from managed settings can get PostToolUse for a failed call as well as
  * PostToolUseFailure, so events sharing a tool_use_id are one call: failed if
- * either says so, with the target of whichever event has one. Tool events an
- * older version classified are not folded, only noted in `oldCounting`.
+ * either says so, with the target preferredTarget picks. Tool events an older
+ * version classified are not folded, only noted in `oldCounting`.
  */
 function foldState(events) {
   const state = { toolCalls: 0, toolFailures: 0, fileEdits: {}, stopEvents: 0 };
@@ -173,14 +184,13 @@ function foldState(events) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.t === 'tool') {
       if (ev.counting !== COUNTING) { state.oldCounting = true; continue; }
-      const failed = !!ev.failed;
-      const target = typeof ev.target === 'string' && ev.target ? ev.target : null;
+      const event = { failed: !!ev.failed, target: typeof ev.target === 'string' && ev.target ? ev.target : null };
       const call = ev.id ? byId.get(ev.id) : null;
       if (call) {
-        call.target = failed && !call.failed ? target || call.target : call.target || target;
-        call.failed = call.failed || failed;
+        call.failed = call.failed || event.failed;
+        call.source = preferredTarget(call.source, event);
       } else {
-        calls.push({ failed, target });
+        calls.push({ failed: event.failed, source: event });
         if (ev.id) byId.set(ev.id, calls[calls.length - 1]);
       }
     } else if (ev.t === 'stop') {
@@ -190,7 +200,7 @@ function foldState(events) {
       if (typeof ev.cc_version === 'string' && ev.cc_version) state.cc_version = ev.cc_version;
     }
   }
-  for (const call of calls) applyFoldedTool(state, call.failed, call.target);
+  for (const call of calls) applyFoldedTool(state, call.failed, call.source.target);
   return state;
 }
 
@@ -207,23 +217,52 @@ const EMPTY_TRANSCRIPT_STATS = Object.freeze({
 });
 
 // User rows Claude Code writes itself: `!` shell input and output, built-in
-// commands such as /compact (a custom command starts with <command-message>),
-// background-task notices and interrupt markers. Only a text that is nothing but
-// the marker matches, so a prompt that starts by quoting one still counts.
-const HARNESS_TEXT = new RegExp('^(?:' +
-  '<(?:bash-(?:input|stdout|stderr)|local-command-[a-z]+|command-name|task-notification)>[\\s\\S]*' +
-  '</(?:bash-(?:input|stdout|stderr)|local-command-[a-z]+|command-(?:name|message|args)|task-notification)>' +
-  '|\\[Request interrupted by user(?: for tool use)?\\])$');
+// commands such as /compact, background-task notices and interrupt markers.
+const GENERATED_TAG = /\s*<(bash-(?:input|stdout|stderr)|local-command-[a-z]+|command-(?:name|message|args)|task-notification)>/y;
+const INTERRUPT_MARKER = /\s*\[Request interrupted by user(?: for tool use)?\]/y;
 // Who can start a task. Rows without an origin come from `claude -p` and older
 // versions; the other kinds (task-notification, peer, ...) are not a person.
 const PROMPT_ORIGINS = new Set(['human', 'channel']);
+
+/**
+ * Whether a text is nothing but complete generated blocks. Each block has to end
+ * at its own closing tag, and anything else than whitespace around them makes the
+ * text a prompt that quotes them. <command-message> and <command-args> belong to
+ * the built-in command named before them: a custom command, which is a prompt,
+ * starts with <command-message>.
+ */
+function isGeneratedText(text) {
+  const end = text.trimEnd().length;
+  let at = 0;
+  let inCommand = false;
+  while (at < end) {
+    INTERRUPT_MARKER.lastIndex = at;
+    if (INTERRUPT_MARKER.test(text)) {
+      at = INTERRUPT_MARKER.lastIndex;
+      inCommand = false;
+      continue;
+    }
+    GENERATED_TAG.lastIndex = at;
+    const open = GENERATED_TAG.exec(text);
+    if (!open) return false;
+    const tag = open[1];
+    const commandPart = tag === 'command-message' || tag === 'command-args';
+    if (commandPart && !inCommand) return false;
+    inCommand = commandPart || tag === 'command-name';
+    const bodyStart = GENERATED_TAG.lastIndex;
+    const close = text.indexOf(`</${tag}>`, bodyStart);
+    if (close < 0 || text.slice(bodyStart, close).includes(`<${tag}>`)) return false;
+    at = close + tag.length + 3;
+  }
+  return true;
+}
 
 function hasPromptContent(content, sentByPerson) {
   const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
   if (!Array.isArray(blocks)) return false;
   return blocks.some((b) => b && (b.type === 'image' || b.type === 'document' ||
     (b.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '' &&
-      (sentByPerson || !HARNESS_TEXT.test(b.text.trim())))));
+      (sentByPerson || !isGeneratedText(b.text)))));
 }
 
 /**
@@ -406,13 +445,20 @@ function mean(arr) {
 
 /**
  * A session's value for one metric, or null when the session did not measure it.
- * A session without tool calls has no failure rate; its record says 0.
+ * A session without tool calls has no failure rate or edit churn; its record
+ * says 0.
  */
 function measured(record, key) {
-  if (key === 'failure_rate' && record.tool_calls === 0) return null;
+  if (key !== 'tokens_per_task' && record.tool_calls === 0) return null;
   const v = record[key];
   return typeof v === 'number' && isFinite(v) ? v : null;
 }
+
+const METRICS = [
+  { key: 'failure_rate', name: 'failure rate', format: (v) => `${(v * 100).toFixed(1)}%`, shiftLabel: 'retry/failure rate' },
+  { key: 'tokens_per_task', name: 'tokens/task', format: (v) => String(Math.round(v)), shiftLabel: 'tokens per task' },
+  { key: 'edit_churn', name: 'edit churn', format: (v) => v.toFixed(1) },
+];
 
 const SPARK_CHARS = '▁▂▃▄▅▆▇█';
 
@@ -435,16 +481,38 @@ function sparkline(series) {
 }
 
 /**
+ * What the ledger holds for a trend: the records that can be compared (see
+ * COUNTING) and measured something, the most recent of them, and how many of
+ * those measured each metric. A metric needs MIN_SESSIONS_FOR_TREND of them.
+ */
+function trendData(ledger) {
+  const counted = (ledger || []).filter((r) => r.counting === COUNTING);
+  const records = counted.filter((r) => METRICS.some((m) => measured(r, m.key) != null));
+  const recent = records.slice(-TREND_WINDOW);
+  const sessions = {};
+  for (const m of METRICS) sessions[m.key] = recent.filter((r) => measured(r, m.key) != null).length;
+  return {
+    records,
+    recent,
+    sessions,
+    mostSessions: Math.max(...Object.values(sessions)),
+    oldCount: (ledger || []).length - counted.length,
+    unmeasuredCount: counted.length - records.length,
+  };
+}
+
+/**
  * Compare the most-recent model run against the run just before it and report
  * shifts on failure_rate and tokens_per_task (>= threshold relative change in
  * the mean, both runs >= minPerGroup sessions that measured that metric). Runs
- * are CONTIGUOUS stretches
- * of the same model in chronological order: this keeps eras honest when a
- * user bounces between models (A, B, A never blames B for A's numbers), and n
- * is the number of sessions behind that metric's two means. Sessions with an
- * unknown model are never used to claim a shift.
+ * are CONTIGUOUS stretches of the same model in chronological order: this keeps
+ * eras honest when a user bounces between models (A, B, A never blames B for
+ * A's numbers), and n is the number of sessions behind that metric's two means.
+ * Sessions with an unknown model are never used to claim a shift.
+ * Returns { shifts, tooFew }: tooFew names the metrics a model change left
+ * without enough data to compare.
  */
-function detectShifts(records, opts = {}) {
+function compareRuns(records, opts = {}) {
   const minPerGroup = opts.minPerGroup !== undefined ? opts.minPerGroup : 3;
   const threshold = opts.threshold !== undefined ? opts.threshold : 0.25; // 25% relative change
 
@@ -455,21 +523,24 @@ function detectShifts(records, opts = {}) {
     if (last && last.model === key) last.records.push(r);
     else runs.push({ model: key, records: [r] });
   }
-  if (runs.length < 2) return [];
+  if (runs.length < 2) return { shifts: [], tooFew: [] };
 
   const curr = runs[runs.length - 1];
   const prev = runs[runs.length - 2];
-  if (curr.model === 'unknown' || prev.model === 'unknown') return [];
+  const shiftMetrics = METRICS.filter((m) => m.shiftLabel);
+  if (curr.model === 'unknown' || prev.model === 'unknown') {
+    return { shifts: [], tooFew: shiftMetrics.map((m) => m.name) };
+  }
 
   const shifts = [];
-  const metrics = [
-    { key: 'failure_rate', label: 'retry/failure rate', pct: true },
-    { key: 'tokens_per_task', label: 'tokens per task', pct: false },
-  ];
-  for (const m of metrics) {
+  const tooFew = [];
+  for (const m of shiftMetrics) {
     const beforeValues = prev.records.map((r) => measured(r, m.key)).filter((v) => v != null);
     const afterValues = curr.records.map((r) => measured(r, m.key)).filter((v) => v != null);
-    if (beforeValues.length < minPerGroup || afterValues.length < minPerGroup) continue;
+    if (beforeValues.length < minPerGroup || afterValues.length < minPerGroup) {
+      tooFew.push(m.name);
+      continue;
+    }
     const before = mean(beforeValues);
     const after = mean(afterValues);
     if (before == null || after == null || before === 0) continue;
@@ -477,7 +548,7 @@ function detectShifts(records, opts = {}) {
     if (Math.abs(rel) >= threshold) {
       shifts.push({
         metric: m.key,
-        label: m.label,
+        label: m.shiftLabel,
         before,
         after,
         relChange: rel,
@@ -488,7 +559,11 @@ function detectShifts(records, opts = {}) {
       });
     }
   }
-  return shifts;
+  return { shifts, tooFew };
+}
+
+function detectShifts(records, opts) {
+  return compareRuns(records, opts).shifts;
 }
 
 function pct(n) {
@@ -523,28 +598,12 @@ function wrapText(text, width, indent = '  ') {
 }
 
 /**
- * Records whose counts can be compared with each other (see COUNTING).
- */
-function comparable(records) {
-  return (records || []).filter((r) => r.counting === COUNTING);
-}
-
-/**
  * Render the shareable trend card (plain text, screenshot-friendly).
  */
 function renderTrendCard(ledger) {
-  const records = comparable(ledger);
-  if (records.length < MIN_SESSIONS_FOR_TREND) return null;
-  const recent = records.slice(-TREND_WINDOW);
+  const { records, recent, sessions, mostSessions, oldCount, unmeasuredCount } = trendData(ledger);
+  if (mostSessions < MIN_SESSIONS_FOR_TREND) return null;
   const window = recent.slice(-14); // last ~14 sessions for the sparkline
-
-  const failSeries = window.map((r) => measured(r, 'failure_rate'));
-  const tokenSeries = window.map((r) => measured(r, 'tokens_per_task'));
-  const churnSeries = window.map((r) => measured(r, 'edit_churn'));
-
-  const avgFail = mean(recent.map((r) => measured(r, 'failure_rate')));
-  const avgTokens = mean(recent.map((r) => r.tokens_per_task));
-  const avgChurn = mean(recent.map((r) => r.edit_churn));
 
   // Clamp every body row to the card width (matching the 64-char borders) so
   // long values can't break the frame. A shift line is wrapped instead: its
@@ -555,35 +614,38 @@ function renderTrendCard(ledger) {
   lines.push('╭─ NERF RECEIPTS ── your own session flight recorder ──────────╮');
   lines.push(row(`sessions recorded: ${String(records.length).padEnd(6)}   window: last ${recent.length}`));
   lines.push('├──────────────────────────────────────────────────────────────┤');
-  lines.push(row(`failure rate   ${sparkline(failSeries).padEnd(16)} avg ${avgFail != null ? (avgFail * 100).toFixed(1) + '%' : 'n/a'}`));
-  lines.push(row(`tokens/task    ${sparkline(tokenSeries).padEnd(16)} avg ${avgTokens != null ? Math.round(avgTokens) : 'n/a'}`));
-  lines.push(row(`edit churn     ${sparkline(churnSeries).padEnd(16)} avg ${avgChurn != null ? avgChurn.toFixed(1) : 'n/a'}`));
+  for (const m of METRICS) {
+    const name = m.name.padEnd(14);
+    if (sessions[m.key] < MIN_SESSIONS_FOR_TREND) {
+      lines.push(row(`${name} not enough data: ${sessions[m.key]} of ${MIN_SESSIONS_FOR_TREND} sessions`));
+      continue;
+    }
+    const average = mean(recent.map((r) => measured(r, m.key)));
+    lines.push(row(`${name} ${sparkline(window.map((r) => measured(r, m.key))).padEnd(16)} avg ${m.format(average)}`));
+  }
 
-  const shifts = detectShifts(recent);
+  const { shifts, tooFew } = compareRuns(recent);
   lines.push('├──────────────────────────────────────────────────────────────┤');
   if (shifts.length) {
     for (const s of shifts) {
-      let detail;
-      if (s.metric === 'failure_rate') {
-        detail = `${s.label} ${pct(s.relChange)} (${(s.before * 100).toFixed(1)}% → ${(s.after * 100).toFixed(1)}%)`;
-      } else {
-        detail = `${s.label} ${pct(s.relChange)} (${Math.round(s.before)} → ${Math.round(s.after)})`;
-      }
+      const { format } = METRICS.find((m) => m.key === s.metric);
+      const detail = `${s.label} ${pct(s.relChange)} (${format(s.before)} → ${format(s.after)})`;
       const warning = `⚠ ${detail} vs ${s.fromModel} since ${s.toModel}, n=${s.n}`;
       lines.push(...wrapText(warning, 60).map(row));
     }
     lines.push(row(`  it's not in your head: you have the receipts.`));
-  } else {
+  } else if (tooFew.length < METRICS.filter((m) => m.shiftLabel).length) {
     lines.push(row('no meaningful model/version shift detected.'));
   }
+  if (tooFew.length) lines.push(row(`not enough data to compare models: ${tooFew.join(', ')}`));
 
   // Be honest about degraded data: unknown-model sessions never drive claims.
   const unknownCount = recent.filter((r) => !r.model || r.model === 'unknown').length;
   if (unknownCount > 0) {
     lines.push(row(`note: ${unknownCount}/${recent.length} sessions missing a model id`));
   }
-  const leftOut = ledger.length - records.length;
-  if (leftOut > 0) lines.push(row(`note: sessions left out, recorded before 1.0.5: ${leftOut}`));
+  if (oldCount > 0) lines.push(row(`note: sessions left out, recorded before 1.0.5: ${oldCount}`));
+  if (unmeasuredCount > 0) lines.push(row(`note: sessions left out, nothing measured: ${unmeasuredCount}`));
   lines.push('╰──────────────────────────────────────────────────────────────╯');
   return lines.join('\n');
 }
@@ -756,13 +818,15 @@ function renderCli() {
         '/nerf-receipts:receipts again to see your model-quality trend card.\n'
       );
     } else {
-      const count = comparable(records).length;
-      const leftOut = records.length - count;
+      const { mostSessions, oldCount, unmeasuredCount } = trendData(records);
       process.stdout.write(
-        `Only ${count} session${count === 1 ? '' : 's'} recorded so far: ` +
-        `need at least ${MIN_SESSIONS_FOR_TREND} to draw an honest trend card.\n` +
-        (leftOut > 0
-          ? `Left out: ${leftOut} recorded before 1.0.5, which counted failures and prompts too high.\n`
+        `Measured sessions so far: ${mostSessions}. ` +
+        `An honest trend card needs at least ${MIN_SESSIONS_FOR_TREND} that measured the same signal.\n` +
+        (oldCount > 0
+          ? `Left out: ${oldCount} recorded before 1.0.5, which counted failures and prompts too high.\n`
+          : '') +
+        (unmeasuredCount > 0
+          ? `Left out: ${unmeasuredCount} that measured nothing (no tool calls counted, no token data).\n`
           : '') +
         'Keep using Claude Code and check back after a few more sessions.\n'
       );

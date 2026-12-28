@@ -277,6 +277,29 @@ describe('Unit: foldState()', () => {
     }
   });
 
+  it('gives the same churn for one call in any order, whatever its events say', () => {
+    const variants = [];
+    for (const failed of [true, false]) for (const target of [null, '/a', '/b']) variants.push({ failed, target });
+    const run = (events, retry) => {
+      const state = foldState([
+        ...events.map((e) => ({ t: 'tool', counting: COUNTING, id: 'toolu_1', ...e })),
+        { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: retry },
+      ]);
+      return [state.toolCalls, state.toolFailures, totalChurn(state)];
+    };
+    for (const retry of ['/a', '/b']) {
+      for (const a of variants) for (const b of variants) {
+        assert.deepStrictEqual(run([a, b], retry), run([b, a], retry), JSON.stringify([a, b, retry]));
+        for (const c of variants) {
+          const expected = run([a, b, c], retry);
+          for (const order of [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+            assert.deepStrictEqual(run(order, retry), expected, JSON.stringify([order, retry]));
+          }
+        }
+      }
+    }
+  });
+
   it('leaves out tool events an older version classified', () => {
     const state = foldState([
       { t: 'tool', failed: true, target: '/a' },
@@ -456,6 +479,89 @@ describe('Unit: parseTranscript()', () => {
     for (const p of prompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 1, JSON.stringify(p));
     for (const p of notPrompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 0, JSON.stringify(p));
     assert.strictEqual(parseTranscript(rows([...prompts, ...notPrompts])).userPrompts, prompts.length);
+  });
+
+  describe('a text without an origin is left out only when nothing but generated blocks is in it', () => {
+    const TAGS = ['bash-input', 'bash-stdout', 'bash-stderr', 'local-command-stdout', 'local-command-stderr',
+      'local-command-caveat', 'command-name', 'task-notification'];
+    const BLOCKS = [
+      ...TAGS.map((t) => `<${t}>body of ${t}\nline 2</${t}>`),
+      '<command-name>/compact</command-name>\n   <command-message>compact</command-message>\n   <command-args></command-args>',
+      '<bash-stdout></bash-stdout>',
+      '[Request interrupted by user]',
+      '[Request interrupted by user for tool use]',
+    ];
+    const PROSE = 'Explain the change';
+    const count = (text, extra = {}) =>
+      parseTranscript(JSON.stringify({ type: 'user', ...extra, message: { role: 'user', content: text } })).userPrompts;
+    const expectCount = (text, expected) => {
+      if (count(text) !== expected) assert.fail(`expected ${expected} prompt(s) for ${JSON.stringify(text)}`);
+    };
+
+    // Every sequence of up to three blocks.
+    const sequences = [[]];
+    for (let from = 0, n = 1; n <= 3; n++) {
+      const to = sequences.length;
+      for (; from < to; from++) for (const b of BLOCKS) sequences.push([...sequences[from], b]);
+    }
+    const join = (blocks, gaps) => gaps[0] + blocks.map((b, i) => b + gaps[i + 1]).join('');
+
+    it('whitespace around the blocks changes nothing', () => {
+      assert.strictEqual(sequences.length, 1 + 12 + 144 + 1728);
+      for (const blocks of sequences) {
+        for (const gap of ['', ' ', '\n\n']) expectCount(join(blocks, Array(blocks.length + 1).fill(gap)), 0);
+      }
+    });
+
+    it('words before, between or after the blocks make it a prompt', () => {
+      for (const blocks of sequences) {
+        for (let at = 0; at <= blocks.length; at++) {
+          for (const gap of ['', '\n']) {
+            const gaps = Array(blocks.length + 1).fill(gap);
+            gaps[at] = `${gap}${PROSE}${gap}`;
+            expectCount(join(blocks, gaps), 1);
+          }
+        }
+      }
+    });
+
+    it('a block that does not end at its own closing tag is not a generated block', () => {
+      for (const open of TAGS) {
+        const whole = `<${open}>x</${open}>`;
+        const broken = [`<${open}>x`, `x</${open}>`, `<${open}>`, `</${open}>`];
+        for (const close of TAGS) {
+          if (close === open) continue;
+          broken.push(`<${open}>x</${close}>`, `<${open}>x</${close}> ${PROSE} ${whole}`);
+        }
+        for (const text of broken) {
+          expectCount(text, 1);
+          for (const b of BLOCKS) {
+            expectCount(`${b}\n${text}`, 1);
+            // A later block of the same kind would supply the missing closing tag.
+            expectCount(`${text}\n${b}`, 1);
+          }
+        }
+      }
+    });
+
+    it('a custom command is a prompt, also behind other blocks', () => {
+      const custom = '<command-message>hey</command-message>\n<command-name>/hey</command-name>\n<command-args>bob</command-args>';
+      expectCount(custom, 1);
+      for (const b of BLOCKS.filter((x) => !x.startsWith('<command-name>'))) expectCount(`${b}\n${custom}`, 1);
+    });
+
+    it('a person\'s own row counts whatever it holds', () => {
+      for (const blocks of sequences.filter((q) => q.length && q.length < 3)) {
+        assert.strictEqual(count(join(blocks, Array(blocks.length + 1).fill('\n')), { origin: { kind: 'human' } }), 1);
+      }
+    });
+
+    it('reads a long run of unclosed tags without slowing down', () => {
+      const started = Date.now();
+      expectCount('<bash-stdout>'.repeat(200000), 1);
+      expectCount('<bash-stdout>x</bash-stdout>'.repeat(100000), 0);
+      assert.ok(Date.now() - started < 5000);
+    });
   });
 
   it('counts a prompt queued while Claude was working once', () => {
@@ -809,9 +915,63 @@ describe('Unit: renderTrendCard()', () => {
     assert.ok(!renderTrendCard(recent).includes('left out'));
   });
 
+  // Sessions that measured nothing: tool figures blank, or no tool calls at all.
+  const blank = (model) => ({ ...sess(model, null, null), tool_calls: null, edit_churn: null });
+  const idle = (model) => ({ ...sess(model, 0, null), tool_calls: 0 });
+
+  it('draws no card from sessions that measured nothing', () => {
+    for (const empty of [blank, idle]) {
+      assert.strictEqual(renderTrendCard(Array.from({ length: 12 }, () => empty('m'))), null);
+      const five = Array.from({ length: MIN_SESSIONS_FOR_TREND - 1 }, () => sess('m', 0.1, 1000));
+      assert.strictEqual(renderTrendCard([...five, empty('m')]), null);
+    }
+  });
+
+  it('gives sessions that measured nothing no place in the window or between two runs', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess('claude-x-1', 0.10, 1000)),
+      ...Array.from({ length: 3 }, () => sess('claude-x-2', 0.20, 1000)),
+    ];
+    const card = renderTrendCard([...recs, ...Array.from({ length: 250 }, (_, i) => (i % 2 ? blank : idle)('claude-x-3'))]);
+    assert.deepStrictEqual(warnings(card), ['retry/failure rate +100% (10.0% → 20.0%) vs claude-x-1 since claude-x-2, n=6']);
+    assert.match(card, /sessions recorded: 6 +window: last 6 /);
+    assert.ok(card.includes('sessions left out, nothing measured: 250'));
+  });
+
+  it('needs enough measured sessions for each average, not enough sessions', () => {
+    const recs = [
+      ...Array.from({ length: 6 }, () => sess('m', 0.10, null)),
+      ...Array.from({ length: 5 }, () => ({ ...sess('m', 0, 1000), tool_calls: 0 })),
+    ];
+    const card = renderTrendCard(recs);
+    assert.match(card, /failure rate .*avg 10\.0%/);
+    assert.match(card, /tokens\/task +not enough data: 5 of 6 sessions/);
+    assert.ok(!card.includes('n/a'));
+    // Six usable sessions, but no signal that six of them measured.
+    assert.strictEqual(renderTrendCard(recs.slice(3, 9)), null);
+  });
+
+  it('does not report "no shift" for metrics it could not compare', () => {
+    const before = Array.from({ length: 6 }, () => sess('claude-x-1', 0.10, 1000));
+    const none = /no meaningful model\/version shift/;
+
+    const early = renderTrendCard([...before, sess('claude-x-2', 0.10, 1000)]);
+    assert.doesNotMatch(early, none);
+    assert.match(early, /not enough data to compare models: failure rate, tokens\/task /);
+
+    const partly = renderTrendCard([...before, ...Array.from({ length: 3 }, () => sess('claude-x-2', 0.10, null))]);
+    assert.match(partly, none);
+    assert.match(partly, /not enough data to compare models: tokens\/task /);
+
+    const full = renderTrendCard([...before, ...Array.from({ length: 3 }, () => sess('claude-x-2', 0.10, 1000))]);
+    assert.match(full, none);
+    assert.doesNotMatch(full, /not enough data/);
+    assert.match(renderTrendCard(before), none);
+  });
+
   it('averages the failure rate over sessions that made tool calls', () => {
     const recs = [
-      ...Array.from({ length: 3 }, () => ({ ...sess('m', 0.10, 1000), tool_calls: 10 })),
+      ...Array.from({ length: 6 }, () => ({ ...sess('m', 0.10, 1000), tool_calls: 10 })),
       ...Array.from({ length: 3 }, () => ({ ...sess('m', 0, 1000), tool_calls: 0 })),
     ];
     assert.ok(renderTrendCard(recs).includes('avg 10.0%'));
@@ -982,6 +1142,23 @@ describe('Integration: event routing', () => {
 
     const clean = Array.from({ length: MIN_SESSIONS_FOR_TREND }, () => sess('claude-x', 0.10, 1000));
     assert.ok(renderTrendCard([...clean, rec]).includes('avg 10.0%'), 'the session is not a failure-rate sample');
+  });
+
+  it('gives no card for sessions that hold only older tool events and no transcript', async () => {
+    const home = makeTempHome();
+    const stateDir = path.join(home, '.claude', 'nerf-receipts', 'sessions');
+    fs.mkdirSync(stateDir, { recursive: true });
+    let last;
+    for (let i = 0; i < MIN_SESSIONS_FOR_TREND; i++) {
+      fs.writeFileSync(path.join(stateDir, `old-${i}.jsonl`), JSON.stringify({ t: 'tool', failed: true, target: '/a' }) + '\n');
+      last = await runHook({ hook_event_name: 'SessionEnd', session_id: `old-${i}` }, home);
+    }
+    assert.deepStrictEqual(last.output, {});
+    const start = await runHook({ hook_event_name: 'SessionStart', session_id: 'next' }, home);
+    assert.deepStrictEqual(start.output, {});
+    const { stdout } = await runRender(home);
+    assert.match(stdout, /Measured sessions so far: 0\./);
+    assert.match(stdout, /Left out: 6 that measured nothing/);
   });
 
   it('does not lose events when PostToolUse hooks fire concurrently', async () => {
@@ -1228,7 +1405,7 @@ describe('Integration: --render CLI', () => {
     fs.writeFileSync(ledgerFile, rows.join('\n') + '\n');
 
     const { stdout } = await runRender(home);
-    assert.match(stdout, /Only 0 sessions recorded so far/);
+    assert.match(stdout, /Measured sessions so far: 0\./);
     assert.match(stdout, /Left out: 8 recorded before 1\.0\.5/);
     assert.strictEqual(readLedgerFile(home).length, 8, 'the old records stay in the ledger');
   });
