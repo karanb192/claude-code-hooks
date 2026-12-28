@@ -313,7 +313,7 @@ describe('Regression: another process holds the index lock (#216)', () => {
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
 PATH=$REAL_PATH
-case " $* " in *" add "*) echo "$*" | tr '\\n' ' ' >> "$CALLS"; echo >> "$CALLS";; 
+case " $* " in *" add "*) echo "$*" | tr '\\n' ' ' >> "$CALLS"; echo >> "$CALLS";;
   *" --git-path "*) git "$@"; rc=$?
     if [ -n "$LATER" ]; then (cd "$REPO" && eval "$LATER") >/dev/null 2>&1; rm -f "$LOCK"; fi
     exit $rc;;
@@ -328,10 +328,26 @@ if [ $rc != 0 ] && [ -n "$RELEASE" ]; then (cd "$REPO" && eval "$DURING") >/dev/
 exit $rc
 `, { mode: 0o755 });
 
+  // Loaded into the hook: time passes only when it pauses, so a slow machine
+  // cannot use up its 2 seconds. SLOW="<git argument> <n>" makes the nth git call
+  // with that argument take 3 seconds.
+  const clock = path.join(temp, 'clock.js');
+  fs.writeFileSync(clock, `
+    let now = 0, left = Number((process.env.SLOW || '').split(' ')[1]);
+    const slow = (process.env.SLOW || '').split(' ')[0];
+    performance.now = () => now;
+    Atomics.wait = (array, index, value, ms) => { now += Math.max(0, Math.ceil(ms)); };
+    const childProcess = require('child_process'), real = childProcess.execFileSync;
+    childProcess.execFileSync = (file, args, options) => {
+      if (slow && args.includes(slow) && --left === 0) now += 3000;
+      return real(file, args, options);
+    };
+  `);
+
   const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
 
   // As if the caller had these set. A fixture that lets them through fails below.
-  const controls = { RELEASE: '', TRANSLATED: '', DURING: '', LATER: '' };
+  const controls = { RELEASE: '', TRANSLATED: '', DURING: '', LATER: '', SLOW: '' };
   for (const key of Object.keys(controls)) process.env[key] = '1';
   after(() => { for (const key of Object.keys(controls)) delete process.env[key]; });
 
@@ -376,7 +392,7 @@ exit $rc
 
   // Runs the hook, checks that it never blocks the call, and returns its log.
   function run(host, f, extra = {}) {
-    const result = spawnSync(process.execPath, [path.join(__dirname, '..', host.script)], {
+    const result = spawnSync(process.execPath, ['-r', clock, path.join(__dirname, '..', host.script)], {
       cwd: f.repo, encoding: 'utf8', env: { ...f.env, ...extra },
       input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 'test-session', cwd: f.repo, ...host.event(f) }),
     });
@@ -425,6 +441,21 @@ exit $rc
       const logs = run(host, f);
       assert.deepStrictEqual(f.staged(), []);
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+    });
+  }
+
+  for (const [name, slow] of [
+    ['Claude Code', '--git-path 1'], ['Claude Code', '--git-path 2'],
+    ['Codex CLI', '--git-path 1'], ['Codex CLI', '--git-path 2'], ['Codex CLI', 'check-attr 2'],
+  ]) {
+    it(`${name}: does not try again when a slow check used up the wait (${slow})`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(hosts[name], f, { RELEASE: '1', SLOW: slow });
+      assert.strictEqual(f.adds(), 1);
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.match(logs[0].error, /index\.lock': File exists/);
     });
   }
 

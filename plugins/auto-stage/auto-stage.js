@@ -124,30 +124,31 @@ function sameLock(named, lock) {
 // Synchronous, because the hook must not end before the file is staged.
 // codex.js uses it too. It lives here so that this file still works when copied alone.
 function retryWhileLocked({ file, git: runGit, recheck, add, waitMs = LOCK_WAIT_MS }) {
-  let attempts = 0, firstFailure, lock;
+  let attempts = 0, firstFailure, lastError, lock;
   const waitedMs = () => (firstFailure === undefined ? 0 : performance.now() - firstFailure);
+  const failed = () => ({ success: false, error: lastError.message, attempts, waitedMs: waitedMs() });
   for (;;) {
     try {
       if (attempts) {
         if (indexLock(file, runGit) !== lock) throw new Error('The path leads to another repository since the index was locked');
         recheck();
+        // These checks run git, so they can use up the time that was left.
+        if (waitedMs() >= waitMs) return failed();
       }
       attempts++;
       add();
       return { success: true, attempts, waitedMs: waitedMs() };
     } catch (error) {
+      lastError = error;
       firstFailure ??= performance.now();
-      const left = waitMs - waitedMs();
-      const named = left > 0 ? lockInError(error) : undefined;
+      const named = waitedMs() < waitMs ? lockInError(error) : undefined;
       if (named !== undefined && !lock) {
         try { lock = indexLock(file, runGit); } catch {}
       }
-      if (named === undefined || !lock || !sameLock(named, lock)) {
-        return { success: false, error: error.message, attempts, waitedMs: waitedMs() };
-      }
+      if (named === undefined || !lock || !sameLock(named, lock)) return failed();
       // Random, so that hooks which met the lock together do not meet it again.
       const pause = 10 + Math.random() * Math.min(150, 20 * 2 ** attempts);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(pause, left));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(pause, waitMs - waitedMs()));
     }
   }
 }
