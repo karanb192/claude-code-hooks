@@ -3,7 +3,7 @@
  *
  * Run: node --test tests/version-bumps.test.js
  */
-const { describe, it, test, before, beforeEach, after } = require('node:test');
+const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -64,10 +64,6 @@ function fails(pattern, base = 'main') {
   assert.match(r.out, pattern);
   return r.out;
 }
-
-test('this checkout', (t) => {
-  t.skip('the plugin version check did not run: npm test has no base commit to compare with. CI runs it on every pull request; by hand: node tests/version-bumps.js');
-});
 
 describe('plugin version check', () => {
   let template;
