@@ -357,6 +357,7 @@ function snapshot(base) {
 // A repository, the folder above it, a HOME and a folder that comes first on PATH,
 // all in one temp folder. `format` runs the hook and fails unless the only
 // difference anywhere in there is the edited file, which must now hold `after`.
+// `input` is the path as Claude spells it, passed on without being tidied.
 // UV_OFFLINE keeps a regression from downloading.
 function project(files) {
   const base = fs.realpathSync(tmpDir());
@@ -369,10 +370,10 @@ function project(files) {
     fs.writeFileSync(file, content, { mode: content.startsWith('#!') ? 0o755 : 0o644 });
   }
   const read = (name) => readContent(path.join(root, name));
-  const format = async (name, after, env = {}) => {
+  const format = async (name, after, env = {}, input = path.join(root, name)) => {
     const expected = snapshot(base);
     const { code, output } = await runHook(
-      { tool_name: 'Edit', tool_input: { file_path: path.join(root, name) }, session_id: 'test-session', cwd: root },
+      { tool_name: 'Edit', tool_input: { file_path: input }, session_id: 'test-session', cwd: root },
       { HOME: home, UV_OFFLINE: '1', PATH: [bin, process.env.PATH].join(path.delimiter), ...env },
     );
     assert.strictEqual(code, 0);
@@ -391,18 +392,19 @@ function project(files) {
 const GIT = { '.git/HEAD': 'ref: refs/heads/main\n' };
 
 // Stands in for ruff: replaces the edited file with its own name and arguments.
+const STAND_INS = { skip: process.platform === 'win32' && 'the stand-ins are shell scripts' };
 const standIn = (name) => `#!/bin/sh\nfor file; do :; done\necho "# ${name}: $*" > "$file"\n`;
 
 describe('Integration: Python formatting', () => {
   it('keeps an import added one edit before the code that uses it', RUFF, async () => {
     const p = project({ 'a.py': 'print(1)\n' });
-    const edit = async (change, after) => {
+    const edit = async (change, after, level) => {
       fs.writeFileSync(path.join(p.root, 'a.py'), change(p.read('a.py')));
-      assert.strictEqual((await p.format('a.py', after)).level, 'FORMATTED');
+      assert.strictEqual((await p.format('a.py', after)).level, level);
     };
-    await edit((text) => text, 'print(1)\n');
-    await edit((text) => `import json\n${text}`, 'import json\n\nprint(1)\n');
-    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'), 'import json\n\nprint(json.dumps(1))\n');
+    await edit((text) => text, 'print(1)\n', 'FORMATTED');
+    await edit((text) => `import json\n${text}`, 'import json\n\nprint(1)\n', 'FORMATTED');
+    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'), 'import json\n\nprint(json.dumps(1))\n', 'FORMATTED');
   });
 
   it('keeps a re-export, the import order and an f-string without placeholders', RUFF, async () => {
@@ -468,6 +470,36 @@ describe('Integration: only a regular file is formatted', () => {
       const entry = await p.format(`link.${ext}`);
       assert.deepStrictEqual([entry.level, entry.reason], ['SKIP', 'not a regular file']);
     });
+
+    it(`leaves a .${ext} file with a second name alone`, async () => {
+      const p = project({ [`../shared.${ext}`]: before });
+      fs.linkSync(path.join(p.root, `../shared.${ext}`), path.join(p.root, `a.${ext}`));
+      const entry = await p.format(`a.${ext}`);
+      assert.deepStrictEqual([entry.level, entry.reason], ['SKIP', 'the file has more than one name (hard links)']);
+    });
+  }
+
+  // `linked/..` is the folder above the link's target. Tidied as text it would be
+  // the repository, where the same name is a folder of other files.
+  const throughLink = (ext, before) => {
+    const p = project({ [`../other/group.${ext}`]: before, [`group.${ext}/a.${ext}`]: before, [`group.${ext}/b.${ext}`]: before });
+    fs.mkdirSync(path.join(p.root, '../other/deep'));
+    fs.symlinkSync('../other/deep', path.join(p.root, 'linked'));
+    return p;
+  };
+  for (const [kind, prefix] of [['an absolute', (p) => `${p.root}/`], ['a relative', () => '']]) {
+    it(`formats the file that ${kind} path through a linked folder and .. leads to`, RUFF, async () => {
+      const p = throughLink('py', 'x=1\n');
+      const entry = await p.format('../other/group.py', 'x = 1\n', {}, `${prefix(p)}linked/../group.py`);
+      assert.deepStrictEqual([entry.level, entry.file], ['FORMATTED', path.join(p.root, '../other/group.py')]);
+    });
+
+    it(`gives prettier the same file for ${kind} path`, STAND_INS, async () => {
+      const p = throughLink('json', '{"a":1}');
+      fs.writeFileSync(path.join(p.bin, 'npx'), standIn('npx'), { mode: 0o755 });
+      const file = path.join(p.root, '../other/group.json');
+      await p.format('../other/group.json', `# npx: --yes prettier --write ${file}\n`, {}, `${prefix(p)}linked/../group.json`);
+    });
   }
 
   it('returns {} for a path that cannot be read', async () => {
@@ -477,7 +509,7 @@ describe('Integration: only a regular file is formatted', () => {
   });
 });
 
-describe('Integration: which ruff runs', { skip: process.platform === 'win32' && 'the stand-ins are shell scripts' }, () => {
+describe('Integration: which ruff runs', STAND_INS, () => {
   const RUFF_IN = (dir) => path.join(dir, '.venv/bin/ruff');
   const INSTALLED = { '../../bin/ruff': standIn('installed') };
   const cases = [
@@ -500,6 +532,27 @@ describe('Integration: which ruff runs', { skip: process.platform === 'win32' &&
     const p = project({ ...INSTALLED, ...GIT, '../env/bin/ruff': standIn('outside'), 'a.py': 'x=1\n' });
     fs.symlinkSync('../env', path.join(p.root, '.venv'));
     await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`);
+  });
+
+  it("a ruff that PATH finds in the repository's .venv, even when that links out of it", async () => {
+    const p = project({ ...INSTALLED, ...GIT, '../env/bin/ruff': standIn('activated'), 'a.py': 'x=1\n' });
+    fs.symlinkSync('../env', path.join(p.root, '.venv'));
+    const PATH = [path.join(p.root, '.venv/bin'), p.bin].join(path.delimiter);
+    await p.format('a.py', `# activated: format --no-cache ${path.join(p.root, 'a.py')}\n`, { PATH });
+  });
+
+  it('the one a shell would find for a PATH entry through a linked folder and ..', async () => {
+    const p = project({ '../other/bin/ruff': standIn('installed'), 'bin/ruff': standIn('folder'), 'a.py': 'x=1\n' });
+    fs.mkdirSync(path.join(p.root, '../other/deep'));
+    fs.symlinkSync('../other/deep', path.join(p.root, 'linked'));
+    await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`, { PATH: `${p.root}/linked/../bin` });
+  });
+
+  it('the installed one for a file whose folder is linked from the repository', async () => {
+    const p = project({ ...INSTALLED, ...GIT, [RUFF_IN('.')]: standIn('repository'), '../other/a.py': 'x=1\n' });
+    fs.symlinkSync('../other', path.join(p.root, 'linked'));
+    const file = path.join(p.root, '../other/a.py');
+    await p.format('../other/a.py', `# installed: format --no-cache ${file}\n`, {}, path.join(p.root, 'linked/a.py'));
   });
 
   it("the installed one, not one that a relative PATH entry finds in the file's folder", async () => {

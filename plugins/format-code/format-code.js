@@ -64,6 +64,10 @@ function getFormatter(filePath) {
   return FORMATTERS[ext] || null;
 }
 
+// Where the file system says a path leads. `path.join`, `path.resolve` and plain
+// `fs.realpathSync` drop `link/..` as text, which can name a different file.
+const realPath = fs.realpathSync.native;
+
 function isProgram(file) {
   try {
     fs.accessSync(file, fs.constants.X_OK);
@@ -73,24 +77,29 @@ function isProgram(file) {
   }
 }
 
-// Ruff runs with the user's rights, so it comes from the repository being edited or
-// from the tools the user installed. A .venv above the repository is neither, and
-// so is one that links out of it.
+// Ruff runs with the user's rights. The hook looks for one by itself only inside the
+// repository that holds the file: a .venv above it, or one that links out of it, is
+// somebody else's. PATH is the user's own choice and is taken as it is.
 function findRuff(file) {
   const [bin, name] = process.platform === 'win32' ? ['Scripts', 'ruff.exe'] : ['bin', 'ruff'];
   const venvs = [];
-  for (let dir = path.dirname(fs.realpathSync(file)); ; dir = path.dirname(dir)) {
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
     venvs.push(path.join(dir, '.venv', bin, name));
     if (fs.existsSync(path.join(dir, '.git'))) {
-      const own = venvs.find((p) => isProgram(p) && fs.realpathSync(p).startsWith(path.join(dir, path.sep)));
+      const own = venvs.find((p) => isProgram(p) && realPath(p).startsWith(path.join(dir, path.sep)));
       if (own) return own;
       break;
     }
     if (path.dirname(dir) === dir) break;
   }
   // A relative PATH entry would be looked up in the edited file's folder.
-  const installed = (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute);
-  return installed.map((dir) => path.join(dir, name)).find(isProgram);
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)) {
+    try {
+      const program = path.join(realPath(dir), name);
+      if (isProgram(program)) return program;
+    } catch {}
+  }
+  return null;
 }
 
 function failure(command, result) {
@@ -103,21 +112,24 @@ function failure(command, result) {
     || (result.signal ? `${command} was stopped by ${result.signal}` : `${command} exited with code ${result.status}`);
 }
 
-// Formatters walk into a folder named like a file, and write through a link.
-function skipReason(file) {
+// The one file to format, at its real path. Formatters walk into a folder named like
+// a file, write through a link, and change every name of a file that has several.
+function locate(given) {
   try {
-    return fs.lstatSync(file).isFile() ? null : 'not a regular file';
+    const stat = fs.lstatSync(given);
+    if (!stat.isFile()) return { reason: 'not a regular file' };
+    if (stat.nlink > 1) return { reason: 'the file has more than one name (hard links)' };
+    return { file: realPath(given) };
   } catch {
-    return 'file not found';
+    return { reason: 'file not found' };
   }
 }
 
 function formatFile(filePath, cwd, sessionId) {
-  const absPath = path.isAbsolute(filePath) ? filePath : path.join(cwd, filePath);
-
-  const reason = skipReason(absPath);
+  const given = path.isAbsolute(filePath) ? filePath : `${cwd}${path.sep}${filePath}`;
+  const { file: absPath, reason } = locate(given);
   if (reason) {
-    log({ level: 'SKIP', reason, file: absPath, session_id: sessionId });
+    log({ level: 'SKIP', reason, file: given, session_id: sessionId });
     return { success: false, error: reason };
   }
 

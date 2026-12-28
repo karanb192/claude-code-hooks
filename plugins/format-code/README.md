@@ -2,7 +2,7 @@
 
 > Auto-formats Python (ruff) and JS/TS/HTML/JSON/MD/YAML (prettier) the moment Claude edits them.
 
-A `PostToolUse` hook fires after every `Write` and `Edit` call, resolves the file path (relative paths resolve against the session cwd), picks a formatter by extension, and formats the file in place: `ruff format` for `.py`, `npx --yes prettier --write` for `.js`, `.ts`, `.json`, `.md`, `.yaml`, `.yml`, and `.html`. File paths are passed as argv, never through a shell, so filenames with shell metacharacters cannot inject commands. Only a regular file is formatted: unsupported extensions, missing files, links and folders are skipped silently, a formatter failure never blocks the session, and every outcome (FORMATTED / SKIP / ERROR) is logged.
+A `PostToolUse` hook fires after every `Write` and `Edit` call, resolves the file path (relative paths resolve against the session cwd), picks a formatter by extension, and formats the file in place: `ruff format` for `.py`, `npx --yes prettier --write` for `.js`, `.ts`, `.json`, `.md`, `.yaml`, `.yml`, and `.html`. File paths are passed as argv, never through a shell, so filenames with shell metacharacters cannot inject commands. It formats the file you edited, found at its real path; a linked file or one with several names is left alone. Those, folders, missing files and unsupported extensions are skipped silently, a formatter failure never blocks the session, and every outcome is logged: FORMATTED, SKIP or ERROR.
 
 ## Install
 
@@ -34,7 +34,7 @@ It only formats. It runs no lint fixes, so it never deletes an import that the n
 **Which ruff runs.** The first of these that exists:
 
 1. The project's own ruff: `.venv/bin/ruff` (`.venv\Scripts\ruff.exe` on Windows) in the file's folder or a parent, up to and including the root of its Git repository. A `.venv` above that root, outside a Git repository, or linked to a place outside the repository is not used.
-2. The `ruff` on your PATH. Relative PATH entries are skipped.
+2. The first `ruff` on your PATH. PATH is your own choice and is taken as it is, so a virtualenv you activated counts wherever it lives. Only relative entries are skipped, because they would point into the edited file's folder.
 
 A project's own ruff is run as given: the hook controls which program it starts and with which arguments, not what that program does. If you do not trust a repository, do not keep its `.venv`.
 
@@ -45,6 +45,13 @@ A project's own ruff is run as given: the hook controls which program it starts 
 The other file types need `npx` (Node). `npx --yes` fetches prettier on first use if it is not already installed.
 
 Prettier runs from the edited file's directory and uses the nearest `.prettierignore` in that directory or its parents, up to and including the repository root. Outside a Git repository the search continues to the filesystem root. Prettier 3 also reads the edited file's local `.gitignore`.
+
+### Files with more than one name
+
+For every file type, the hook leaves these alone and logs SKIP, because formatting them would change something you did not edit:
+
+- A path that ends in a link. A link among the folders on the way is followed, and the file is formatted at its real path, with the settings that apply there.
+- A file with more than one hard link.
 
 ## Configuration
 
