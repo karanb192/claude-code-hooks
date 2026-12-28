@@ -8,7 +8,7 @@
 
 const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -57,9 +57,9 @@ function readContent(filePath) {
   return fs.readFileSync(filePath, 'utf-8');
 }
 
-function runHook(hookData) {
+function runHook(hookData, env = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [SCRIPT_PATH], { env: { ...process.env, HOME: TEST_HOME } });
+    const child = spawn(process.execPath, [SCRIPT_PATH], { env: { ...process.env, HOME: TEST_HOME, ...env } });
     let stdout = '';
 
     child.stdout.on('data', (data) => { stdout += data; });
@@ -332,6 +332,65 @@ describe('Integration: stdin/stdout hook flow', () => {
     });
     assert.strictEqual(code, 0);
     assert.deepStrictEqual(output, {});
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Integration Tests - a Python edit changes the file's formatting, nothing else
+// ----------------------------------------------------------------------------
+
+// A project in its own temp folder and a HOME of its own, so a test can list
+// everything the hook left behind. UV_OFFLINE keeps a regression from downloading.
+function pyProject(files) {
+  const root = fs.realpathSync(tmpDir());
+  const home = fs.realpathSync(tmpDir());
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), content);
+  }
+  const read = (name) => readContent(path.join(root, name));
+  const format = async (name, env = {}) => {
+    const { code, output } = await runHook(
+      { tool_name: 'Edit', tool_input: { file_path: path.join(root, name) }, session_id: 'test-session', cwd: root },
+      { HOME: home, UV_OFFLINE: '1', ...env },
+    );
+    assert.strictEqual(code, 0);
+    assert.deepStrictEqual(output, {});
+    const logs = path.join(home, '.claude/hooks-logs');
+    const lines = fs.readdirSync(logs).sort().flatMap((f) => readContent(path.join(logs, f)).trim().split('\n'));
+    return JSON.parse(lines.at(-1));
+  };
+  return { root, home, read, format };
+}
+
+describe('Integration: Python formatting', () => {
+  it('keeps an import added one edit before the code that uses it', RUFF, async () => {
+    const p = pyProject({ 'a.py': 'print(1)\n' });
+    const edit = async (change) => {
+      fs.writeFileSync(path.join(p.root, 'a.py'), change(p.read('a.py')));
+      assert.strictEqual((await p.format('a.py')).level, 'FORMATTED');
+    };
+    await edit((text) => text);
+    await edit((text) => `import json\n${text}`);
+    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'));
+    assert.strictEqual(p.read('a.py'), 'import json\n\nprint(json.dumps(1))\n');
+  });
+
+  it('keeps a re-export, the import order and an f-string without placeholders', RUFF, async () => {
+    const source = 'from .x import y\nimport sys\nimport os\n\nprint(f"abc", os, sys)\n';
+    const p = pyProject({
+      'ruff.toml': 'lint.select = ["F", "I"]\nfix = true\n',
+      'pkg/__init__.py': `${source}z=1\n`,
+      'pkg/x.py': 'y = 1\n',
+    });
+    await p.format('pkg/__init__.py');
+    assert.strictEqual(p.read('pkg/__init__.py'), `${source}z = 1\n`);
+  });
+
+  it("follows the project's quote style", RUFF, async () => {
+    const p = pyProject({ 'pyproject.toml': '[tool.ruff.format]\nquote-style = "single"\n', 'src/a.py': 'x="a"\n' });
+    await p.format('src/a.py');
+    assert.strictEqual(p.read('src/a.py'), "x = 'a'\n");
   });
 });
 

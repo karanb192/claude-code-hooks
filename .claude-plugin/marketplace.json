@@ -246,7 +246,7 @@
     {
       "name": "format-code",
       "source": "./plugins/format-code",
-      "description": "Format Claude edits and native Codex patches with ruff and prettier. Codex uses installed tools, skips project formatter settings and ignore files, and never runs lint autofixes or downloads tools.",
+      "description": "Format Claude edits and native Codex patches with ruff and prettier, without lint autofixes. Codex uses installed tools, skips project formatter settings and ignore files, and never downloads tools.",
       "category": "automation",
       "tags": [
         "formatting",

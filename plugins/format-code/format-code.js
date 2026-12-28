@@ -29,10 +29,9 @@ const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require
 const PRETTIER_EXTS = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
 const FORMATTERS = {
-  '.py': (fp) => [
-    ['uv', 'run', 'ruff', 'check', '--fix', '--exit-zero', '--quiet', fp],
-    ['uv', 'run', 'ruff', 'format', '--quiet', fp],
-  ],
+  // Format only: lint fixes delete code, such as an import whose first use comes
+  // in the next edit.
+  '.py': (fp) => [['uv', 'run', 'ruff', 'format', '--quiet', fp]],
 };
 
 function prettierIgnoreArgs(file) {
