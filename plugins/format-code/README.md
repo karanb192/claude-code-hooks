@@ -23,7 +23,7 @@ If a formatter is missing, the hook logs which one, leaves the file as it is and
 
 ### Python
 
-Install `ruff` yourself, for example with `uv tool install ruff` or `pipx install ruff`. The hook never downloads it. It runs one command, from the edited file's directory:
+Python formatting needs `ruff` on your PATH. Install it yourself, for example with `uv tool install ruff` or `pipx install ruff`; the hook never downloads it. It runs one command, from the edited file's directory:
 
 ```
 ruff format --no-cache <file>
@@ -31,12 +31,7 @@ ruff format --no-cache <file>
 
 It only formats. It runs no lint fixes, so it never deletes an import that the next edit is about to use, and it does not sort imports. Up to version 1.1.2 it also ran `ruff check --fix`. If you relied on that, run `ruff check --fix` yourself or in a pre-commit hook, once the code is complete. Your ruff settings apply, such as quote style and line length.
 
-**Which ruff runs.** The first of these that exists:
-
-1. The project's own ruff: `.venv/bin/ruff` (`.venv\Scripts\ruff.exe` on Windows) in the file's folder or a parent, up to and including the root of its Git repository. A `.venv` above that root, outside a Git repository, or linked to a place outside the repository is not used.
-2. The first `ruff` on your PATH. PATH is your own choice and is taken as it is, so a virtualenv you activated counts wherever it lives. Only relative entries are skipped, because they would point into the edited file's folder.
-
-A project's own ruff is run as given: the hook controls which program it starts and with which arguments, not what that program does. If you do not trust a repository, do not keep its `.venv`.
+**Which ruff runs.** The first `ruff` on the PATH that Claude Code was started with, and no other. A project's `.venv` is not searched. To format with the version a project pins, activate its environment before you start Claude Code. Relative PATH entries are skipped, because they would point into the edited file's folder.
 
 **Limits.** Ruff's exclusions and git ignore rules do not apply to an edited file: it is formatted even where `ruff format .` would skip it. If your ruff settings have `force-exclude = true`, ruff applies its exclusions itself and the log says UNCHANGED.
 
@@ -59,7 +54,7 @@ No configuration needed, and no environment variables to set. Logs go to `~/.cla
 
 ## Data & privacy
 
-Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. For Python the hook starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. A ruff that the project provides is trusted to behave the same way. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
+Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. For Python the hook starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
 
 ## Codex CLI
 

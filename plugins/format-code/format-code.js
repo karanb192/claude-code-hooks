@@ -77,22 +77,11 @@ function isProgram(file) {
   }
 }
 
-// Ruff runs with the user's rights. The hook looks for one by itself only inside the
-// repository that holds the file: a .venv above it, or one that links out of it, is
-// somebody else's. PATH is the user's own choice and is taken as it is.
-function findRuff(file) {
-  const [bin, name] = process.platform === 'win32' ? ['Scripts', 'ruff.exe'] : ['bin', 'ruff'];
-  const venvs = [];
-  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
-    venvs.push(path.join(dir, '.venv', bin, name));
-    if (fs.existsSync(path.join(dir, '.git'))) {
-      const own = venvs.find((p) => isProgram(p) && realPath(p).startsWith(path.join(dir, path.sep)));
-      if (own) return own;
-      break;
-    }
-    if (path.dirname(dir) === dir) break;
-  }
-  // A relative PATH entry would be looked up in the edited file's folder.
+// PATH is the user's own choice, so it is the only place to look: a program must not
+// run because the repository contains it. A relative entry would be looked up in the
+// edited file's folder.
+function findRuff() {
+  const name = process.platform === 'win32' ? 'ruff.exe' : 'ruff';
   for (const dir of (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)) {
     try {
       const program = path.join(realPath(dir), name);
@@ -147,10 +136,10 @@ function formatFile(filePath, cwd, sessionId) {
   for (const [command, ...args] of getCommands(absPath)) {
     try {
       const before = fs.readFileSync(absPath);
-      const program = command === 'ruff' ? findRuff(absPath) : command;
+      const program = command === 'ruff' ? findRuff() : command;
       const msg = program
         ? failure(program, spawnSync(program, args, { cwd: dir, stdio: 'pipe' }))
-        : "Could not start ruff: not found in the repository's .venv or on PATH";
+        : 'Could not start ruff: not found on PATH';
       if (msg) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };

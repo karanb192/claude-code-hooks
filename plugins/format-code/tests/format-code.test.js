@@ -8,7 +8,7 @@
 
 const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -395,6 +395,9 @@ const GIT = { '.git/HEAD': 'ref: refs/heads/main\n' };
 const STAND_INS = { skip: process.platform === 'win32' && 'the stand-ins are shell scripts' };
 const standIn = (name) => `#!/bin/sh\nfor file; do :; done\necho "# ${name}: $*" > "$file"\n`;
 
+// Must never be started: leaves a file behind, which `format` reports, and fails.
+const FORBIDDEN = '#!/bin/sh\necho "$0 $*" >> "$0.started"\nexit 97\n';
+
 describe('Integration: Python formatting', () => {
   it('keeps an import added one edit before the code that uses it', RUFF, async () => {
     const p = project({ 'a.py': 'print(1)\n' });
@@ -516,35 +519,32 @@ describe('Integration: only a regular file is formatted', () => {
 });
 
 describe('Integration: which ruff runs', STAND_INS, () => {
-  const RUFF_IN = (dir) => path.join(dir, '.venv/bin/ruff');
   const INSTALLED = { '../../bin/ruff': standIn('installed') };
-  const cases = [
-    ["the repository's own, for a file below it", 'repository', { ...GIT, [RUFF_IN('.')]: standIn('repository') }],
-    ['the nearest one inside the repository', 'package', { ...GIT, [RUFF_IN('.')]: standIn('repository'), [RUFF_IN('src')]: standIn('package') }],
-    ['the one at the root when a nearer .venv has none', 'repository', { ...GIT, [RUFF_IN('.')]: standIn('repository'), 'src/.venv/pyvenv.cfg': '' }],
-    ['the installed one, not one above the repository', 'installed', { ...GIT, [RUFF_IN('..')]: standIn('above') }],
-    ['the installed one, not one above a linked worktree or submodule', 'installed', { '.git': 'gitdir: elsewhere\n', '../.git/HEAD': 'ref: refs/heads/main\n', [RUFF_IN('..')]: standIn('above') }],
-    ['the installed one outside a repository', 'installed', { [RUFF_IN('.')]: standIn('folder') }],
-  ];
-  for (const [title, expected, files] of cases) {
-    it(title, async () => {
-      const p = project({ ...INSTALLED, ...files, 'src/a.py': 'x=1\n' });
-      const file = path.join(p.root, 'src/a.py');
-      await p.format('src/a.py', `# ${expected}: format --no-cache ${file}\n`, { VIRTUAL_ENV: path.join(p.root, 'src') });
-    });
-  }
 
-  it("the installed one when the repository's .venv links out of it", async () => {
-    const p = project({ ...INSTALLED, ...GIT, '../env/bin/ruff': standIn('outside'), 'a.py': 'x=1\n' });
-    fs.symlinkSync('../env', path.join(p.root, '.venv'));
-    await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`);
+  it('the first one on PATH', async () => {
+    const p = project({ ...INSTALLED, '../env/bin/ruff': standIn('activated'), 'a.py': 'x=1\n' });
+    const file = path.join(p.root, 'a.py');
+    await p.format('a.py', `# installed: format --no-cache ${file}\n`);
+    const PATH = [path.join(p.root, '../env/bin'), p.bin].join(path.delimiter);
+    await p.format('a.py', `# activated: format --no-cache ${file}\n`, { PATH });
   });
 
-  it("a ruff that PATH finds in the repository's .venv, even when that links out of it", async () => {
-    const p = project({ ...INSTALLED, ...GIT, '../env/bin/ruff': standIn('activated'), 'a.py': 'x=1\n' });
-    fs.symlinkSync('../env', path.join(p.root, '.venv'));
-    const PATH = [path.join(p.root, '.venv/bin'), p.bin].join(path.delimiter);
-    await p.format('a.py', `# activated: format --no-cache ${path.join(p.root, 'a.py')}\n`, { PATH });
+  it('never one that a checkout brings along', async () => {
+    const source = { '.venv/bin/ruff': FORBIDDEN, 'src/.venv/bin/ruff': FORBIDDEN, 'a.py': 'x=1\n', 'src/a.py': 'x=1\n' };
+    const p = project({ ...INSTALLED, ...Object.fromEntries(Object.entries(source).map(([name, text]) => [`../origin/${name}`, text])) });
+    const git = (...args) => execFileSync('git', args, {
+      cwd: path.join(p.root, '../origin'), stdio: 'pipe', env: { ...process.env, HOME: p.bin, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' },
+    });
+    git('init', '--quiet');
+    git('add', '--all', '--force');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--quiet', '--message', 'start');
+    git('clone', '--quiet', '.', path.join(p.root, 'checkout'));
+    fs.accessSync(path.join(p.root, 'checkout/.venv/bin/ruff'), fs.constants.X_OK);
+    for (const name of ['checkout/a.py', 'checkout/src/a.py']) {
+      const empty = path.join(p.root, 'checkout/.git');
+      assert.strictEqual((await p.format(name, undefined, { PATH: empty })).error, 'Could not start ruff: not found on PATH');
+      await p.format(name, `# installed: format --no-cache ${path.join(p.root, name)}\n`);
+    }
   });
 
   it('the one a shell would find for a PATH entry through a linked folder and ..', async () => {
@@ -554,13 +554,6 @@ describe('Integration: which ruff runs', STAND_INS, () => {
     await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`, { PATH: `${p.root}/linked/../bin` });
   });
 
-  it('the installed one for a file whose folder is linked from the repository', async () => {
-    const p = project({ ...INSTALLED, ...GIT, [RUFF_IN('.')]: standIn('repository'), '../other/a.py': 'x=1\n' });
-    fs.symlinkSync('../other', path.join(p.root, 'linked'));
-    const file = path.join(p.root, '../other/a.py');
-    await p.format('../other/a.py', `# installed: format --no-cache ${file}\n`, {}, path.join(p.root, 'linked/a.py'));
-  });
-
   it("the installed one, not one that a relative PATH entry finds in the file's folder", async () => {
     const p = project({ ...INSTALLED, ruff: standIn('folder'), 'a.py': 'x=1\n' });
     await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`, { PATH: ['.', '', p.bin].join(path.delimiter) });
@@ -568,9 +561,8 @@ describe('Integration: which ruff runs', STAND_INS, () => {
 
   it('nothing else is started, such as a tool that could download', async () => {
     const p = project({ ...INSTALLED, 'pyproject.toml': '[project]\nname = "demo"\nversion = "0"\ndependencies = ["requests"]\n', 'a.py': 'x=1\n' });
-    // Each one leaves a file behind when it is started, which `format` reports.
     for (const name of ['uv', 'uvx', 'pip', 'pip3', 'pipx', 'python', 'python3', 'npx', 'npm', 'curl', 'git']) {
-      fs.writeFileSync(path.join(p.bin, name), `#!/bin/sh\necho "$0 $*" >> "${p.bin}/STARTED"\nexit 97\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(p.bin, name), FORBIDDEN, { mode: 0o755 });
     }
     await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`);
   });
@@ -578,7 +570,7 @@ describe('Integration: which ruff runs', STAND_INS, () => {
 
 describe('Integration: missing programs are named in the log', () => {
   for (const [name, content, error] of [
-    ['a.py', 'x=1\n', "Could not start ruff: not found in the repository's .venv or on PATH"],
+    ['a.py', 'x=1\n', 'Could not start ruff: not found on PATH'],
     ['a.json', '{"a":1}', 'Could not start npx: not found on PATH'],
   ]) {
     it(error, async () => {
