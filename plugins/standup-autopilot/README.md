@@ -27,21 +27,26 @@ The card appears once per local calendar day, the first time a session starts th
 
 ### What counts as a failing test or a blocker
 
-The card reports what the session shows at its end.
+The card reports what the session shows at its end. Every failure belongs to the test, command or file whose call failed, and only a later call for the same one changes its state.
 
-- **A test command's state is its latest conclusive run.** A test that failed and then passed counts once, as passed, and leaves no blocker. A test that still fails at its last run is a blocker, also when another test command passes.
-- **Two runs are the same test** when the directory and the command line are the same. How the output is shown (`2>&1`, `| tail -5`, `> out.log`, `; echo $?`) and a leading `cd` into that directory make no difference. Other arguments do: `npm test` passing does not clear a failed `npm test -- login.test.js`.
-- **A run is conclusive** when its exit status or its output says how it ended. A run that was refused, interrupted, sent to the background, or cut off before its result proves nothing, and neither does `npm test | grep passing`.
-- **Sessions on the same day** share a test's state when they ran it in the same directory and on the same branch.
-- **Any other error** is a blocker until the same command succeeds or a later tool result is clean. A passing test does not clear it.
+- **A test's state is its latest conclusive run.** A test that failed and then passed counts once, as passed, and leaves no blocker. A test that still fails at its last run is a blocker, also when another test passes.
+- **The same test** means the same test command with the same arguments, in the same directory, on the same git branch. A leading `cd` into that directory, a build step before it (`npm run build && npm test`) and the way its output is shown (`2>&1`, `| tail -5`, `> out.log`) make no difference. `npm test` passing does not clear a failed `npm test -- login.test.js`, and a pass on a new branch does not clear a failure on `main`.
+- **A run is conclusive** when its own exit status or the runner's own summary says how it ended. A run that was refused, interrupted, sent to the background or cut off proves nothing. Neither does a pass in a call where something else follows, as in `npm test; echo $?`, `npm test || true` or `npm test | grep passing`.
+- **Sessions of one day** share a test's state when directory and branch are the same.
+- **Any other command, edit or tool call that failed** is a blocker until the very same one succeeds in that session. For a command that means the same command line, directory and branch.
+- **No blockers:** a look-up that found nothing (`grep`, `ls`, `cat`, reading a file) and a call that never ran.
+
+A session stores up to five blocker lines: failing tests first, then the latest errors.
 
 ### Which PRs are listed
 
-A PR is listed when this session created it and the output of that call proves it: `gh pr create` (or `gh pr new`) ran, did not fail, and printed the address of the new PR, or a GitHub MCP server's `create_pull_request` tool returned it. A PR that was read, listed or mentioned is not listed, nor is a failed or `--dry-run` attempt. When one call leaves doubt, for example `gh pr create || gh pr view`, the PR is left out. Merge requests created with `glab` and PRs created with `gh api` or in the browser are not recorded.
+A PR is listed when this session created it and the output of that call proves it: `gh pr create` (or `gh pr new`) succeeded and printed the address of the new PR. Only `cd` and git commands such as `git push` may run before it in the same call. With anything else in the call, such as `gh pr create || gh pr view` or `gh pr create | tail -1`, the address could be that of another PR, so none is listed. A PR that was read, listed or mentioned is not listed, nor is a failed or `--dry-run` attempt.
+
+The `create_pull_request` tool of an MCP server counts when the server has "github" in its name and the address it returns is in the repository the call asked for. Under any other name its PRs are not recorded. Merge requests created with `glab` and PRs created with `gh api` or in the browser are not recorded either.
 
 ### Ledgers of earlier versions
 
-Ledgers written before 1.0.5 list every test run and every PR number that came up. When they are shown, no PRs are listed, because those numbers do not prove that a PR was created. Only the last run of each command counts, and if a failed test passed later, the record's other error lines are left out too, because they may be that test's output. No ledger is ever changed or deleted.
+Ledgers written before 1.0.5 list every test run and every PR number that came up. When they are shown, no PRs are listed, because those numbers do not prove that a PR was created. Each test counts with its last run, and its blocker is left out when the same command passed later in that session. Their other error lines do not say which command they came from, so they all stay, also when the error was fixed. No ledger is ever changed or deleted.
 
 ## Configuration
 
@@ -49,7 +54,7 @@ No configuration needed. State lives in `~/.claude/standup/<YYYY-MM-DD>.jsonl` (
 
 ## Data & privacy
 
-Recorded: task summaries, git branch/diffstat, test commands and exit codes with the time of the last run and a hash of the directory and command line, PR references, and blocker snippets, all derived from your local session transcripts, with credential-shaped strings redacted before write and again on display. Everything stays on your machine; the plugin makes no network calls, ever.
+Recorded: task summaries, git branch/diffstat, test commands and exit codes with the time of the last run and a hash of the directory, branch and command, PR references, and blocker snippets, all derived from your local session transcripts, with credential-shaped strings redacted before write and again on display. Everything stays on your machine; the plugin makes no network calls, ever.
 
 ## Uninstall
 

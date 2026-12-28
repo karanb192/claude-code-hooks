@@ -576,11 +576,11 @@ describe('Unit: buildDigest', () => {
 
 let callCount = 0;
 // One Bash call with its own result, as Claude Code writes it.
-function call(command, text, { error = false, cwd = '/work/api', at, input = {} } = {}) {
+function call(command, text, { error = false, cwd = '/work/api', at, branch, input = {} } = {}) {
   const id = `toolu_${++callCount}`;
   return [
-    { type: 'assistant', cwd, timestamp: at, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command, ...input } }] } },
-    { type: 'user', cwd, timestamp: at, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: error, content: text }] } },
+    { type: 'assistant', cwd, timestamp: at, gitBranch: branch, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command, ...input } }] } },
+    { type: 'user', cwd, timestamp: at, gitBranch: branch, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: error, content: text }] } },
   ];
 }
 function edit() {
@@ -592,6 +592,8 @@ function edit() {
 }
 const FAILED = 'Exit code 1\n\n  9 passing\n  1 failing\n\n  1) adds';
 const PASSED = '\n  10 passing (12ms)\n';
+// Rows as Claude Code 2.1.358 writes them, with made-up content.
+const recorded = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', `${name}.jsonl`), 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
 const FAIL_LINE = 'tests failing: npm test (1 failed)';
 const digestOf = (...calls) => buildDigest(calls.flat(), { session_id: 's', cwd: '/work/api' });
 const summaryOf = (...calls) => summarizeDay([digestOf(...calls)])[0];
@@ -620,10 +622,28 @@ describe('Unit: a test that failed and then passed', () => {
     assert.deepStrictEqual(summaryOf(call('npm test', FAILED, { error: true }), call('npm test', 'done')).blockers, []);
   });
 
-  for (const rerun of ['npm test 2>&1 | tail -5', 'npm test 2>&1 | tee out.log', 'npm test; echo "exit: $?"', 'npm test > out.log 2>&1; tail out.log',
-    'cd /work/api && npm test', 'cd "/work/api"\nnpm test', '# do not run "lint" here\nnpm test', 'npm test  || true']) {
-    it(`is the same test when only the way it is shown differs: ${JSON.stringify(rerun)}`, () => {
+  for (const rerun of ['npm test 2>&1 | tail -5', 'npm test 2>&1 | tee out.log', 'npm test > out.log 2>&1', 'npm run build && npm test && echo ok',
+    'cd /work/api && npm test', 'cd "/work/api"\nnpm test', '# do not run "lint" here\nnpm test']) {
+    it(`is the same test when only what is around it differs: ${JSON.stringify(rerun)}`, () => {
       const s = summaryOf(call('npm test', FAILED, { error: true }), call(rerun, PASSED));
+      assert.strictEqual(s.tests, 'tests 10/10');
+      assert.deepStrictEqual(s.blockers, []);
+    });
+  }
+
+  it('is recognised in a recorded session that repeats the failed result in a later row', () => {
+    const rows = recorded('fixed-test-repeated-rows');
+    const repeated = rows.filter((r) => r.type === 'api-request-blob' && JSON.stringify(r).includes('1 failing'));
+    assert.strictEqual(repeated.length, 1);
+    const s = summarizeDay([buildDigest(rows, { session_id: 's', cwd: '/work/api' })])[0];
+    assert.strictEqual(s.tests, 'tests 10/10');
+    assert.deepStrictEqual(s.blockers, []);
+  });
+
+  for (const marker of ['#', 'ℹ']) {
+    it(`a complete node --test summary behind tail is a pass (${marker})`, () => {
+      const summary = (pass, fail) => ['tests 10', 'suites 1', `pass ${pass}`, `fail ${fail}`, 'cancelled 0', 'skipped 0'].map((l) => `${marker} ${l}`).join('\n');
+      const s = summaryOf(call('node --test', `Exit code 1\n${summary(9, 1)}`, { error: true }), call('node --test 2>&1 | tail -8', summary(10, 0)));
       assert.strictEqual(s.tests, 'tests 10/10');
       assert.deepStrictEqual(s.blockers, []);
     });
@@ -682,6 +702,15 @@ describe('Unit: genuine failures are still reported', () => {
     ['was interrupted', 'npm test', '[Request interrupted by user for tool use]', { error: true }],
     ['runs in the background', 'npm test', 'Command running in background with ID: b1', { input: { run_in_background: true } }],
     ['hides its exit status and shows no counts', 'npm test | tail -1', 'see the log above'],
+    ['prints its exit status', 'npm test; echo $?', '  10 passing\n1'],
+    ['ignores its exit status', 'npm test || true', '  10 passing'],
+    ['shows a log file', 'npm test > out.log 2>&1; tail out.log', '  10 passing'],
+    ['shows an incomplete node summary', 'node --test | tail -3', '# cancelled 0\n# skipped 0\n# todo 0', {}, 'node --test'],
+    ['shows one passed test', 'node --test | tail -1', 'ok 3 - subtracts', {}, 'node --test'],
+    ['shows a cancelled test', 'node --test | tail -8', '# pass 9\n# fail 0\n# cancelled 1', {}, 'node --test'],
+    ['shows an error count', 'pytest | tail -1', '10 passed, 1 error in 0.5s', {}, 'pytest'],
+    ['runs on another setting', 'export DB=sqlite && npm test', '  10 passing'],
+    ['is only mentioned', 'git commit -m "npm test"', '10 passing'],
     ['hides its exit status and shows a failed test', 'node --test | tail -9', 'not ok 2 - adds\nok 3 - subtracts\n# fail 1', {}, 'node --test'],
     ['shows only the lines about passes', 'npm test | grep passing', '  9 passing'],
   ]) {
@@ -690,6 +719,14 @@ describe('Unit: genuine failures are still reported', () => {
       const second = text === null ? call(command, '').slice(0, 1) : call(command, text, opts);
       const s = summaryOf(call(first, FAILED, { error: true }), second, edit());
       assert.ok(s.blockers.some((b) => b.startsWith(`tests failing: ${first}`)), s.blockers.join('\n'));
+    });
+  }
+
+  for (const [a, b] of [['pytest "a  b.py"', 'pytest "a b.py"'], ["npx jest -t 'adds  two'", "npx jest -t 'adds two'"]]) {
+    it(`spaces inside an argument make another test: ${a}`, () => {
+      const s = summaryOf(call(a, FAILED, { error: true }), call(b, PASSED));
+      assert.strictEqual(s.tests, 'tests 19/20 (failing)');
+      assert.ok(s.blockers.includes(`tests failing: ${a} (1 failed)`), s.blockers.join('\n'));
     });
   }
 
@@ -724,13 +761,15 @@ describe('Unit: a result belongs to its own command', () => {
 });
 
 describe('Unit: the same test in two sessions of one day', () => {
-  const session = (id, branch, ...calls) => buildDigest(calls.flat(), { session_id: id, cwd: '/work/api', branch });
-  const red = call('npm test', FAILED, { error: true, at: '2026-06-17T10:00:00.000Z' });
-  const green = call('npm test', PASSED, { at: '2026-06-17T11:00:00.000Z' });
-  const boom = call('node deploy.js', 'Exit code 1\nError: region is locked', { error: true, at: '2026-06-17T10:05:00.000Z' });
+  const session = (id, ...calls) => buildDigest(calls.flat(), { session_id: id, cwd: '/work/api', branch: 'whatever is checked out at the end' });
+  const AT = ['2026-06-17T10:00:00.000Z', '2026-06-17T11:00:00.000Z', '2026-06-17T12:00:00.000Z'];
+  const on = (branch, at) => ({ branch, at, error: true });
+  const red = call('npm test', FAILED, on('main', AT[0]));
+  const green = call('npm test', PASSED, { branch: 'main', at: AT[1] });
+  const boom = call('node deploy.js', 'Exit code 1\nError: region is locked', on('main', AT[0]));
 
   it('the later run is the state, in whichever order the sessions ended', () => {
-    const rows = [session('a', 'main', red, boom), session('b', 'main', green)];
+    const rows = [session('a', red, boom), session('b', green)];
     for (const day of [rows, [...rows].reverse()]) {
       const [s] = summarizeDay(day);
       assert.strictEqual(s.tests, 'tests 10/10');
@@ -738,15 +777,121 @@ describe('Unit: the same test in two sessions of one day', () => {
     }
   });
   it('an earlier pass does not hide a later failure', () => {
-    const late = call('npm test', FAILED, { error: true, at: '2026-06-17T12:00:00.000Z' });
-    const [s] = summarizeDay([session('a', 'main', late, edit()), session('b', 'main', green)]);
+    const [s] = summarizeDay([session('a', call('npm test', FAILED, on('main', AT[2]))), session('b', green)]);
     assert.strictEqual(s.tests, 'tests 9/10 (failing)');
     assert.deepStrictEqual(s.blockers, [FAIL_LINE]);
   });
-  it('a pass on another branch, or at an unknown time, proves nothing about this one', () => {
-    for (const other of [session('b', 'main', green), session('b', 'feat/x', call('npm test', PASSED))]) {
-      assert.deepStrictEqual(summarizeDay([session('a', 'feat/x', red, edit()), other])[0].blockers, [FAIL_LINE]);
+  it('a pass on another or unknown branch, or at an unknown time, proves nothing about this one', () => {
+    const feat = call('npm test', FAILED, on('feat/x', AT[0]));
+    for (const pass of [green, call('npm test', PASSED, { branch: 'feat/x' }), call('npm test', PASSED, { at: AT[1] }), call('npm test', PASSED, { branch: 'HEAD', at: AT[1] })]) {
+      assert.deepStrictEqual(summarizeDay([session('a', feat), session('b', pass)])[0].blockers, [FAIL_LINE]);
     }
+  });
+  it('one directory is one place, however a session got there', () => {
+    const start = buildDigest(call('npm test', FAILED, { ...on('main', AT[0]), cwd: '/work/api/web' }), { session_id: 'a', cwd: '/work/api/web' });
+    const cd = session('b', call('cd web/ && npm test', PASSED, { branch: 'main', at: AT[1] }));
+    assert.deepStrictEqual(summarizeDay([start, cd]).flatMap((s) => s.blockers), []);
+  });
+  it('one directory is one place, also through a link', { skip: process.platform === 'win32' }, async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'standup-link-')));
+    try {
+      const [real, link] = [path.join(home, 'api'), path.join(home, 'link')];
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, link);
+      const transcript = path.join(home, 't.jsonl');
+      fs.writeFileSync(transcript, [...call('npm test', FAILED, { error: true, cwd: real }), ...call(`cd ${link} && npm test`, PASSED, { cwd: real })].map((m) => JSON.stringify(m)).join('\n'));
+      await runHook({ hook_event_name: 'Stop', session_id: 'l', cwd: real, transcript_path: transcript }, [], home);
+      const dir = path.join(home, '.claude', 'standup');
+      assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf-8')).blockers, []);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+  for (const [what, text] of [['with the same text', 'Exit code 1'], ['whose text differs only in a masked secret', 'login --password=ONE refused']]) {
+    it(`a replaced test takes only its own line along, not that of a deployment ${what}`, () => {
+      const day = [
+        session('a', call('npm test', text, on('main', AT[0])), call('node deploy.js', text.replace('ONE', 'TWO'), on('main', AT[0]))),
+        session('b', green),
+      ];
+      const line = text.replace('ONE', '[redacted]');
+      assert.deepStrictEqual(summarizeDay(day)[0].blockers, [line]);
+      assert.deepStrictEqual(summarizeDay([session('a', call('npm test', text, on('main', AT[0]))), session('b', green)])[0].blockers, []);
+    });
+  }
+});
+
+describe('Unit: a test is tied to the branch it ran on', () => {
+  const red = (branch) => call('npm test', FAILED, { error: true, branch });
+  const green = (branch) => call('npm test', PASSED, { branch });
+
+  it('a pass on another branch does not clear the failure, one on the same branch does', () => {
+    assert.deepStrictEqual(summaryOf(red('main'), green('feat/x')).blockers, [FAIL_LINE]);
+    assert.deepStrictEqual(summaryOf(red('main'), green('feat/x'), green('main')).blockers, []);
+  });
+  it('a checkout counts at once, also while the rows still name the old branch', () => {
+    const s = summarizeDay([buildDigest(recorded('branch-switched'), { session_id: 's', cwd: '/work/api' })])[0];
+    assert.strictEqual(s.tests, 'tests 19/20 (failing)');
+    assert.deepStrictEqual(s.blockers, [FAIL_LINE]);
+    for (const [command, text] of [['git checkout feat/x', "Switched to branch 'feat/x'"], ['git switch -c feat/x', "Switched to a new branch 'feat/x'"], ['git checkout -q feat/x', '']]) {
+      assert.deepStrictEqual(summaryOf(red('main'), call(command, text, { branch: 'main' }), green('main')).blockers, [FAIL_LINE], command);
+      assert.deepStrictEqual(summaryOf(red('main'), call(`${command} && npm test`, `${text}\n${PASSED}`, { branch: 'main' })).blockers, [FAIL_LINE], command);
+    }
+  });
+  it('a branch that is named only later, by the rows, is one branch', () => {
+    const quiet = call('git checkout -q feat/x', '', { branch: 'main' });
+    assert.deepStrictEqual(summaryOf(quiet, red('main'), green('feat/x')).blockers, []);
+    assert.deepStrictEqual(summaryOf(red('main'), quiet, green('main'), green('feat/x')).blockers, [FAIL_LINE]);
+  });
+  it('there and back again is the same branch', () => {
+    const s = summaryOf(red('main'), call('git switch feat/x', "Switched to branch 'feat/x'", { branch: 'main' }), call('git switch main', "Switched to branch 'main'", { branch: 'main' }), green('main'));
+    assert.deepStrictEqual(s.blockers, []);
+  });
+  it('restoring a file or a checkout that failed is no switch', () => {
+    for (const other of [call('git checkout -- a.js', ''), call('git checkout a.js', 'Updated 1 path from the index'), call('git checkout nope', "Exit code 1\nerror: pathspec 'nope' did not match", { error: true })]) {
+      assert.ok(!summaryOf(red(), other, green()).blockers.includes(FAIL_LINE));
+    }
+  });
+});
+
+describe('Unit: a blocker goes only when its own call succeeds', () => {
+  const boom = call('node deploy.js', 'Exit code 1\nError: region is locked', { error: true });
+  const BOOM = 'Exit code 1 Error: region is locked';
+
+  it('not because another command went well', () => {
+    assert.deepStrictEqual(summaryOf(boom, call('ls', 'a.js'), edit(), call('npm test', PASSED)).blockers, [BOOM]);
+    assert.deepStrictEqual(summaryOf(boom, call('node deploy.js --region eu', 'done')).blockers, [BOOM]);
+    assert.deepStrictEqual(summaryOf(boom, call('node deploy.js', 'done', { cwd: '/work/web' })).blockers, [BOOM]);
+  });
+  it('but when the same command does', () => {
+    assert.deepStrictEqual(summaryOf(boom, call('node deploy.js', 'done')).blockers, []);
+  });
+  it('and it is back when that command fails again, once', () => {
+    const again = () => call('node deploy.js', 'Exit code 1\nError: region is locked', { error: true });
+    assert.deepStrictEqual(summaryOf(boom, call('node deploy.js', 'done'), again(), again()).blockers, [BOOM]);
+  });
+  it('a row that is there twice is one call', () => {
+    const rows = [boom, call('node deploy.js', 'done'), boom];
+    assert.deepStrictEqual(summaryOf(...rows).blockers, []);
+  });
+  it('two commands with the same text are two blockers on one line', () => {
+    const s = summaryOf(call('make a', 'Exit code 1', { error: true }), call('make b', 'Exit code 1', { error: true }), call('make a', 'ok'));
+    assert.deepStrictEqual(s.blockers, ['Exit code 1']);
+  });
+  it('a look-up that finds nothing and a call that never ran are no blockers', () => {
+    assert.deepStrictEqual(summaryOf(
+      call('grep -rn todo src', 'Exit code 1', { error: true }),
+      call('cat notes.md 2>&1 | head -3', 'Exit code 1\ncat: notes.md: No such file', { error: true }),
+      call('git log -3', 'fatal: old commit title'),
+      call('node deploy.js', 'This command requires approval', { error: true })
+    ).blockers, []);
+  });
+  it('a look-up command that writes a file is work', () => {
+    assert.deepStrictEqual(summaryOf(call('echo x > /etc/a', 'Exit code 1\npermission denied', { error: true })).blockers, ['Exit code 1 permission denied']);
+  });
+  it('failing tests come first, then the latest errors', () => {
+    const errors = [1, 2, 3, 4, 5, 6].map((n) => call(`make ${n}`, `Exit code ${n}`, { error: true }));
+    const s = summaryOf(call('npm test', FAILED, { error: true }), ...errors);
+    assert.deepStrictEqual(s.blockers, [FAIL_LINE, 'Exit code 6', 'Exit code 5', 'Exit code 4', 'Exit code 3']);
   });
 });
 
@@ -766,21 +911,14 @@ EOF
     ['gh pr create --repo acme/app --draft --fill', `Warning: 2 uncommitted changes\n${url(12)}\n`],
     ['gh -R acme/app pr create --fill', url(12)],
     [BODY, url(12)],
-    [`git push -u origin feat/x 2>&1 | tail -1\nGH_HOST=ghe.example.com gh pr create --fill`, `branch pushed\nhttps://ghe.example.com/acme/app/pull/12`],
-    ['git push && gh pr create --fill && gh pr view --json url -q .url', `remote:   https://github.com/acme/app/pull/new/feat/x\n${url(12)}\n${url(12)}`],
-    ['gh pr create --fill 2>&1 | tail -3', `Warning: 1 uncommitted change\n${url(12)}`],
-    ['gh pr create --fill; git status --short', `${url(12)}\n M a.js`],
-    ['PR=$(gh pr create --fill)\necho "$PR"', url(12)],
+    ['git push -u origin feat/x && GH_HOST=ghe.example.com gh pr create --fill', `remote:   https://ghe.example.com/acme/app/pull/new/feat/x\nhttps://ghe.example.com/acme/app/pull/12`],
+    ['cd web\ngit add -A && git commit -qm "Fix it"\ngh pr create --fill', url(12)],
   ]) {
     it(`lists it: ${JSON.stringify(command).slice(0, 90)}`, () => assert.deepStrictEqual(prsOf(command, text), ['#12']));
   }
 
   it('lists a PR that was created although a label could not be added', () => {
     assert.deepStrictEqual(prsOf('gh pr create --fill --label x', `Exit code 1\n${url(12)}\npull request update failed: not found`, { error: true }), ['#12']);
-  });
-
-  it('lists both PRs of one call that creates two', () => {
-    assert.deepStrictEqual(prsOf('gh pr create --head a --fill && gh pr create --head b --fill', `${url(12)}\n${url(13)}`), ['#12', '#13']);
   });
 
   for (const [what, command, text, opts] of [
@@ -794,6 +932,11 @@ EOF
     ['a failed attempt that hides its status', 'gh pr create --fill || true', EXISTS],
     ['a failed attempt cut to its last line', 'gh pr create --fill 2>&1 | tail -1', url(5)],
     ['a failed attempt cut by a filter', 'gh pr create --fill 2>&1 | grep http', url(5)],
+    ['the address another command read, or else create', 'cat last-pr.txt || gh pr create --fill', url(5)],
+    ['create or else the address another command read', 'gh pr create --fill 2>/dev/null || cat last-pr.txt', url(5)],
+    ['an address next to the creation', 'cat last-pr.txt; gh pr create --fill > pr.txt', url(5)],
+    ['a creation whose output went through another command', 'gh pr create --fill 2>&1 | tail -3', url(12)],
+    ['a creation followed by another command', 'PR=$(gh pr create --fill)\necho "$PR"', url(12)],
     ['create or else view', 'gh pr create --fill 2>/dev/null || gh pr view --json url -q .url', url(5)],
     ['create or else echo', `gh pr create --fill 2>/dev/null || echo ${url(5)}`, url(5)],
     ['a creation without output, then a view', 'gh pr create --fill > /dev/null && gh pr view 3 --json url -q .url', url(3)],
@@ -809,20 +952,20 @@ EOF
     assert.deepStrictEqual(digestOf(call('gh pr create --fill', '').slice(0, 1), call('cat links.txt', url(1))).prs, []);
   });
 
-  it('lists the PR that a GitHub MCP server created, not the ones it read', () => {
-    const tool = (name, text, error = false) => {
+  it('lists the PR that a GitHub MCP server created in the repository it was asked for', () => {
+    const tool = (name, text, { error = false, repo = 'app' } = {}) => {
       const [use, result] = call('', text, { error });
-      Object.assign(use.message.content[0], { name, input: { title: 'Fix' } });
-      return [use, result];
+      Object.assign(use.message.content[0], { name, input: { owner: 'Acme', repo, title: 'Fix' } });
+      return digestOf([use, result]).prs;
     };
     const made = JSON.stringify({ id: '1', url: url(12) });
-    assert.deepStrictEqual(digestOf(tool('mcp__github__create_pull_request', made)).prs, ['#12']);
-    assert.deepStrictEqual(digestOf(
-      tool('mcp__github__create_pull_request', made, true),
-      tool('mcp__github__create_pull_request', `failed, see ${url(12)}`),
-      tool('mcp__github__list_pull_requests', JSON.stringify([{ html_url: url(1) }])),
-      tool('mcp__github__pull_request_read', made)
-    ).prs, []);
+    assert.deepStrictEqual(tool('mcp__github__create_pull_request', made), ['#12']);
+    assert.deepStrictEqual(tool('mcp__github__create_pull_request', made, { error: true }), []);
+    assert.deepStrictEqual(tool('mcp__github__create_pull_request', made, { repo: 'other' }), []);
+    assert.deepStrictEqual(tool('mcp__github__create_pull_request', `failed, see ${url(12)}`), []);
+    assert.deepStrictEqual(tool('mcp__github__create_pull_request', JSON.stringify({ url: 'https://example.com/pull/12' })), []);
+    assert.deepStrictEqual(tool('mcp__tracker__create_pull_request', made), []);
+    assert.deepStrictEqual(tool('mcp__github__pull_request_read', made), []);
   });
 });
 
@@ -831,10 +974,28 @@ describe('Unit: records of earlier versions', () => {
   const red = { command: 'npm test', exitError: true, passed: 9, failed: 1 };
   const green = { command: 'npm test', exitError: false, passed: 10, failed: 0 };
 
-  it('a failure that a later run replaced is not shown, nor are error lines that may be its output', () => {
-    const rows = [old({ tests: [red, green], blockers: ['9 passed, 1 failed', FAIL_LINE] })];
+  const ERROR = 'Error: region is locked';
+
+  it('a failure is not shown when the same command passed later; other error lines stay', () => {
+    const rows = [old({ tests: [red, green], blockers: [ERROR, FAIL_LINE] })];
     assert.strictEqual(summarizeDay(rows)[0].tests, 'tests 10/10');
-    assert.strictEqual(renderResumeContext(rows), '');
+    assert.deepStrictEqual(summarizeDay(rows)[0].blockers, [ERROR]);
+  });
+  it('a later run without counts, or one whose status is hidden, proves nothing', () => {
+    for (const later of [{ ...green, passed: null, failed: null }, { ...green, command: 'npm test; echo $?' }]) {
+      const first = { ...red, command: later.command };
+      const line = `tests failing: ${later.command} (1 failed)`;
+      const [s] = summarizeDay([old({ tests: [first, later], blockers: [ERROR, line] })]);
+      assert.strictEqual(s.tests, 'tests 9/10 (failing)');
+      assert.deepStrictEqual(s.blockers, [ERROR, line]);
+    }
+  });
+  it('a command that was stored cut off or masked can stand for two', () => {
+    for (const command of [`npx jest ${'a'.repeat(111)}`, 'npm test -- --token [redacted]', 'PASSWORD=[REDACTED] npm test']) {
+      const line = `tests failing: ${command} (1 failed)`;
+      const [s] = summarizeDay([old({ tests: [{ ...red, command }, { ...green, command }], blockers: [line] })]);
+      assert.strictEqual(s.blockers.length, 1, command);
+    }
   });
   it('PR numbers are not shown, whatever text they came from', () => {
     const rows = [old({ prs: ['#1', '#977'] })];
@@ -1396,6 +1557,13 @@ describe('Integration: spawn with temp HOME', () => {
       assistantText('Opened the pull request for the parser fix.'),
     ]);
     assert.strictEqual(out.card[1], '  • [api] Opened the pull request for the parser fix.: PR #12');
+  });
+
+  it('next morning, the same in a recorded session that repeats its results', async () => {
+    assert.deepStrictEqual(await workThenNextMorning(recorded('fixed-test-repeated-rows')), {
+      card: ['Yesterday:', '  • [api] Fixed the bug, all 10 tests pass now.: tests 10/10', 'Blocked on: nothing 🎉'],
+      context: undefined,
+    });
   });
 
   it('next morning, a test that still fails is on the card and in the context', async () => {

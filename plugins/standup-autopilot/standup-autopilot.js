@@ -280,25 +280,33 @@ function redactSecrets(text) {
   return out;
 }
 
+// The conversation itself. Claude Code writes each call once in an `assistant` row and
+// its result once in a `user` row, with the directory, branch and time. Other rows can
+// repeat both later on (`api-request-blob` holds what was sent to the model), and a
+// repeated failure would look like a new one.
+const isConversationRow = (msg) => !!msg && (msg.type === 'assistant' || msg.type === 'user');
+
 // Pull tool_use / tool_result pairs out of the transcript for signal extraction.
 function extractToolEvents(messages) {
   const events = [];
   for (const msg of messages) {
-    const where = { cwd: (msg && msg.cwd) || '', at: (msg && msg.timestamp) || '' };
     const m = (msg && msg.message) || msg || {};
     const content = m.content;
-    if (!Array.isArray(content)) continue;
+    if (!isConversationRow(msg) || !Array.isArray(content)) continue;
+    const where = { cwd: msg.cwd || '', at: msg.timestamp || '', branch: msg.gitBranch };
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
-      if (block.type === 'tool_use') {
+      if (block.type === 'tool_use' && msg.type === 'assistant') {
         events.push({ kind: 'use', id: block.id || null, name: block.name, input: block.input || {}, ...where });
-      } else if (block.type === 'tool_result') {
+      } else if (block.type === 'tool_result' && msg.type === 'user') {
         const t = typeof block.content === 'string'
           ? block.content
           : Array.isArray(block.content)
             ? block.content.map((c) => (c && c.text) || '').join(' ')
             : '';
-        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t, ...where });
+        const refused = !!(msg.permissionDecision && msg.permissionDecision.decision === 'reject')
+          || !!(msg.toolUseResult && msg.toolUseResult.interrupted === true);
+        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t, refused, ...where });
       }
     }
   }
@@ -318,6 +326,7 @@ function pairResults(events) {
   for (const ev of events) {
     if (ev.kind === 'use' && ev.id) {
       if (byId.has(ev.id)) pairs.set(ev, byId.get(ev.id));
+      byId.delete(ev.id); // one call has one result, also when its row is there twice
     } else if (ev.kind === 'use') {
       waiting.push(ev);
     } else if (!ev.id) {
@@ -334,7 +343,8 @@ function commandOf(ev) {
 }
 
 // Splits a command line into its simple commands. `op` is what joins one to the
-// command before it, `text` is its source, and `core` is that without redirects.
+// command before it, `text` is its source with single spaces between arguments and
+// without "2>&1", and `core` is that without any redirect.
 // `bare` has a placeholder for every quoted text and heredoc, so that an argument is
 // never read as shell.
 const REDIRECT_RE = /(?<!\s)\s*(?:\b\d|&)?>{1,2}(?:&\d|\s*\S+)/g;
@@ -360,7 +370,8 @@ function shellSegments(command) {
   for (let i = 0; i < parts.length; i += 2) {
     const text = parts[i].trim();
     if (text) {
-      segments.push({ op, bare: text, text: restore(text), core: restore(text.replace(REDIRECT_RE, '').trim()) });
+      const oneSpaced = (t) => restore(t.replace(/\s+/g, ' ').trim());
+      segments.push({ op, bare: text, text: oneSpaced(text.replace(/\s*\b2>&1/g, '')), core: oneSpaced(text.replace(REDIRECT_RE, '')) });
       op = '';
     }
     // In "a &&\n b" the line break only continues what && began.
@@ -377,18 +388,17 @@ function statusCovers(segments, i) {
     && !/^!|^(?:if|while|until)\b|`|(?<!^\w+=)\$\(/.test(segments[i].bare);
 }
 
-// True when the output passed through something that can drop the runner's verdict.
-// The verdict comes last, so tail keeps it.
-function outputFiltered(segments, i) {
-  return segments.slice(i + 1).some((s) => s.op[0] === '|' && s.op !== '||' && !/^(?:tail|tee|cat)\b/.test(s.bare));
-}
+// A test in quotes is a test only where the quoted text is run, not in a message.
+const RUNS_QUOTED_RE = /^(?:\S*\/)?(?:sh|bash|zsh|ssh|eval|docker|podman|kubectl|su|nix|env|time)\b/;
+const isTestSegment = (s) => TEST_CMD_RE.test(s.bare) || (RUNS_QUOTED_RE.test(s.bare) && TEST_CMD_RE.test(s.text));
+// Commands that change what a later command in the same call runs on.
+const CHANGES_SETTING_RE = /^[({\s]*(?:(?:cd|pushd|popd|export|unset|source|\.|nvm|fnm|asdf|conda|pyenv|eval|alias)(?:\s|$)|[A-Za-z_]\w*=\S*$)/;
 
-const isTestSegment = (s) => TEST_CMD_RE.test(s.text);
-const OUTPUT_ONLY_RE = /^(?:tail|head|tee|cat|grep|egrep|rg|sed|awk|sort|uniq|wc|echo|printf|true|exit)\b/;
-
-// What makes two calls the same command: the directory and the whole command line.
-// How the output of a test run is shown ("2>&1 | tail -5") does not change the tests.
-function commandKey(command, cwd) {
+// Takes a command line apart into what identifies it. `test` is the position of the
+// test command in `segments`, or -1. `item` is that test command alone, so that it stays
+// the same test after a build step or with its output cut; where the call holds several
+// tests, or changes the setting first, it is the whole line. A leading `cd` becomes `dir`.
+function readCommand(command, cwd, realpath = (d) => d) {
   let segments = shellSegments(command);
   let dir = cwd || '';
   const cd = segments.length > 1 && /^(?:&&|;|\n)$/.test(segments[1].op)
@@ -397,24 +407,21 @@ function commandKey(command, cwd) {
     dir = path.resolve(dir || '/', cd[1] || cd[2] || cd[3]);
     segments = segments.slice(1);
   }
-  const test = segments.findIndex(isTestSegment);
-  if (test !== -1) {
-    while (segments.length > test + 1 && OUTPUT_ONLY_RE.test(segments[segments.length - 1].bare)) segments.pop();
-  }
-  const text = segments
-    .map((s, i) => `${i ? s.op : ''} ${(test === -1 ? s.text : s.core).replace(/\s+/g, ' ')}`.trim())
-    .join(' ');
-  return `${dir}\n${text}`;
+  const line = segments.map((s, i) => `${i ? s.op : ''} ${s.text}`.trim()).join(' ');
+  const tests = segments.filter(isTestSegment);
+  const test = segments.indexOf(tests[0]);
+  const plain = tests.length === 1 && !segments.slice(0, test).some((s) => CHANGES_SETTING_RE.test(s.bare));
+  return { segments, dir: dir && realpath(path.resolve(dir)), line, test, item: plain ? tests[0].core : line };
 }
 
 const TEST_CMD_RE = /\b(npm (run )?test|npx (jest|vitest|mocha)|pytest|jest|vitest|go test|cargo test|mocha|node --test|rspec|phpunit)\b/i;
-// Broad error-word match: used only to decide whether a LATER result looks
-// clean enough to consider an earlier error resolved (conservative on purpose).
-const ERROR_RE = /\b(error|failed|failure|exception|traceback|cannot|not found|ENOENT|refused|timed out|flaky)\b/i;
 // Strict error match for FLAGGING blockers: an incidental "failed"/"cannot"
 // in ordinary output (file contents, grep hits, prose) must not become a
 // blocker unless the tool itself reported is_error.
 const STRONG_ERROR_RE = /(?:error:|\bexception\b|\btraceback\b|panic:|fatal:|\bENOENT\b|\bEACCES\b|command not found|segmentation fault|\btimed out\b)/i;
+
+// The closing summary of `node --test`: "# pass 10", "# fail 0", "# cancelled 0".
+const NODE_SUMMARY_RE = /^[#\u2139] pass (\d+)\s*\n[#\u2139] fail (\d+)\b(?:\s*\n[#\u2139] cancelled (\d+))?/gm;
 
 // Parse a test result blob into { passed, failed } when possible.
 // Handles: mocha/npm ("14 passing", "2 failing"), jest ("Tests: 5 passed"),
@@ -422,6 +429,11 @@ const STRONG_ERROR_RE = /(?:error:|\bexception\b|\btraceback\b|panic:|fatal:|\bE
 // (a bare "FAIL"/"ok" verdict when no numeric counts are present).
 function parseTestCounts(text) {
   if (!text) return null;
+  const node = [...text.matchAll(NODE_SUMMARY_RE)];
+  if (node.length) {
+    const sum = (i) => node.reduce((n, m) => n + Number(m[i] || 0), 0);
+    return { passed: sum(1), failed: sum(2) + sum(3) };
+  }
   let passed = null;
   let failed = null;
   const passM = text.match(/(\d+)\s+(?:passing|passed)\b(?!\s+to\b)/i);
@@ -446,78 +458,141 @@ function parseTestCounts(text) {
 }
 
 // Claude Code's own words for a call that never ran, or that the user stopped.
-const DID_NOT_RUN_RE = /^\s*(?:<tool_use_error>|\[Request interrupted|\[?Tool call |The user doesn't want to|Permission (?:to|for) |This command requires approval|Claude requested permissions|(?:Hook )?PreToolUse:)/;
+const DID_NOT_RUN_RE = /^\s*(?:<tool_use_error>|\[Request interrupted|\[?Tool call |The user doesn't want to|Permission (?:to|for) |This command requires approval|Claude requested permissions|(?:Hook )?PreToolUse:|Output redirection to [^\n]* needs approval)/;
 const IN_BACKGROUND_RE = /^\s*Command\b[^\n]{0,60}\bbackground/;
+const didNotRun = (result) => result.refused || (result.is_error && DID_NOT_RUN_RE.test(result.text));
+const inBackground = (use, result) => use.input.run_in_background === true || IN_BACKGROUND_RE.test(result.text);
 // A runner's own verdict that something failed, for output whose exit status says nothing.
-const RUNNER_FAILED_RE = /^\s*(?:not ok\b(?!.*#\s*(?:TODO|SKIP)\b)|(?:--- )?FAIL\b|test result: FAILED|[#\u2139] fail [1-9])|\b[1-9]\d*\s+(?:failing|failed)\b(?!\s+to\b)/m;
+const RUNNER_FAILED_RE = /^[ \t]*(?:not ok\b(?!.*#\s*(?:TODO|SKIP)\b)|(?:--- )?FAIL\b|test result: FAILED|[#\u2139] fail [1-9])/m;
 
-// What one test run proves: 'fail', 'pass', 'unknown' (it ran, the outcome cannot be
-// told), or null when it never ran.
-function judgeTestRun(command, input, result, counts) {
-  const text = result.text || '';
-  if (result.is_error && DID_NOT_RUN_RE.test(text)) return null;
-  if (input.run_in_background === true || IN_BACKGROUND_RE.test(text)) return 'unknown';
-  if (counts && counts.failed > 0) return 'fail';
-  const segments = shellSegments(command);
-  const i = Math.max(0, segments.findIndex(isTestSegment));
-  const filtered = outputFiltered(segments, i);
-  // "npm test | grep failing" exits 1 when nothing failed.
-  if (result.is_error) return filtered ? 'unknown' : 'fail';
-  const scriptInQuotes = segments[i] && !TEST_CMD_RE.test(segments[i].bare) && /[|;\n`]|\$\(|(?<![&>])&(?![&>])/.test(segments[i].text);
-  if (!scriptInQuotes && statusCovers(segments, i)) return 'pass';
-  if (RUNNER_FAILED_RE.test(text)) return 'fail';
-  return counts && counts.passed > 0 && !filtered ? 'pass' : 'unknown';
+// What a call that holds a test proves about that test: 'fail', 'pass', or 'unknown'
+// when the outcome could be that of another command in the call, or cannot be told.
+function judgeTestRun({ segments, test }, result, counts) {
+  const before = segments.slice(0, test);
+  const after = segments.slice(test + 1);
+  // The verdict comes last, so tail keeps it. grep and head can drop it.
+  const shown = after.every((s) => /^\|&?$/.test(s.op) && /^(?:tail|tee|cat)\b/.test(s.bare));
+  const alone = !before.length && shown;
+  const script = !TEST_CMD_RE.test(segments[test].bare) && /[|;\n`]|\$\(|(?<![&>])&(?![&>])/.test(segments[test].text);
+  const succeeded = !result.is_error && !script && statusCovers(segments, test);
+  if (counts && counts.failed > 0) {
+    if (alone) return 'fail'; // also when a script swallowed the exit status
+    return !succeeded && (test === 0 || result.is_error) ? 'fail' : 'unknown';
+  }
+  if (result.is_error) {
+    const own = alone || (!after.length && /^[;\n]$/.test(segments[test].op)) || segments.every(isTestSegment);
+    return own ? 'fail' : 'unknown';
+  }
+  if (succeeded) return 'pass';
+  if (!alone || script) return 'unknown';
+  if (RUNNER_FAILED_RE.test(result.text)) return 'fail';
+  return counts && counts.passed > 0 && !counts.verdict && !/\b[1-9]\d* errors?\b/i.test(result.text) ? 'pass' : 'unknown';
+}
+
+// Commands and tools that only look something up. When one finds nothing, no work is
+// left undone, so it is no blocker.
+const LOOKUP_RE = /^(?:\S*\/)?(?:ls|cat|head|tail|less|stat|file|wc|find|grep|egrep|fgrep|rg|ag|which|type|test|\[|diff|jq|sort|uniq|cd|pwd|echo|printf|tree|du|git\s+(?:log|show|diff|status|blame|grep|rev-parse|ls-files|reflog|describe)|gh\s+(?:pr|issue|run|repo|release)\s+(?:view|list|diff|checks|status)|command\s+-v)(?:\s|$)/;
+const isLookup = (s) => LOOKUP_RE.test(s.bare) && !/>(?!&|\s*\/dev\/null)|\s-(?:exec|delete)/.test(s.bare);
+const LOOKUP_TOOL_RE = /^(?:Read|Grep|Glob|LS|NotebookRead|WebFetch|WebSearch|ToolSearch|BashOutput|TaskOutput|ListMcpResourcesTool|ReadMcpResourceTool)$/;
+const EDIT_TOOL_RE = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/;
+// An error that ended a program, printed at the start of a line. For output with exit
+// status 0, where the looser words of STRONG_ERROR_RE also turn up in ordinary logs.
+const CRASH_RE = /^[ \t]*(?:(?:Uncaught )?[\w.$]*(?:Error|Exception)(?: \[\w+\])?:|fatal:|panic:|Traceback \(most recent call last\))|command not found|segmentation fault/im;
+
+// Whether a command that is no test failed: true, false, or null for "says nothing".
+function judgeCommand({ segments }, result) {
+  if (!segments.length || segments.every(isLookup)) return null;
+  const last = segments[segments.length - 1];
+  if (result.is_error) return !(segments.length > 1 && /^(?:\|&?|;|\n)$/.test(last.op) && isLookup(last)) || null;
+  return (statusCovers(segments, 0) ? CRASH_RE : STRONG_ERROR_RE).test(result.text);
+}
+
+const GIT_SWITCH_RE = /^(?:\S*\/)?(?:git\s+(?:-c\s+\S+\s+)*(?:checkout|switch)|gh\s+pr\s+checkout)\b/;
+
+// The branch each call ran on. The row's own gitBranch can lag some seconds behind a
+// checkout, so after one the name comes from git's answer or the command. Where neither
+// tells, the branch gets a label of its own ("?1") that matches no other branch, until
+// the rows catch up and name it.
+function branchesOf(events, results) {
+  const useOf = new Map([...results].map(([use, result]) => [result, use]));
+  const branches = new Map();
+  const named = new Map(); // label -> name
+  let row;
+  let switched = null;
+  let place;
+  let switches = 0;
+  let labels = 0;
+  for (const ev of events) {
+    if (ev.branch !== undefined && ev.branch !== row) {
+      if (switched !== null && ev.cwd === place) named.set(switched, ev.branch);
+      row = ev.branch;
+      switched = null;
+    }
+    const now = () => (switched !== null ? switched : row);
+    if (ev.kind === 'use') {
+      branches.set(ev, { name: now(), switches });
+      continue;
+    }
+    const use = useOf.get(ev);
+    const call = branches.get(use);
+    if (!call) continue;
+    // Another call that ran at the same time switched the branch.
+    if (call.switches !== switches) call.name = `?${++labels}`;
+    const segments = shellSegments(commandOf(use));
+    const at = segments.findIndex((s) => GIT_SWITCH_RE.test(s.bare) && !/\s(?:--|\.)(?:\s|$)/.test(s.bare));
+    if (at === -1 || didNotRun(ev)) continue;
+    const said = [...ev.text.matchAll(/(?:Switched to (?:a new |and reset )?branch|Already on) '([^'\n]+)'/g)].pop();
+    if (!said && (/^Updated \d+ paths? from/m.test(ev.text) || /^(?:Exit code \d+\s*)?(?:error|fatal):/.test(ev.text))) continue;
+    const asked = !ev.is_error && /\s(?:switch(?:\s+-q)?|-[bBcC])\s+([\w./][\w./-]*)(?:\s|$)/.exec(segments[at].bare);
+    switched = said ? said[1] : asked ? asked[1] : `?${++labels}`;
+    place = ev.cwd;
+    switches++;
+    const work = segments.findIndex(isTestSegment);
+    if (at < (work === -1 ? segments.length - 1 : work)) call.name = switched;
+  }
+  for (const call of branches.values()) {
+    if (String(call.name).startsWith('?') && named.has(call.name)) call.name = named.get(call.name);
+  }
+  return branches;
 }
 
 // gh prints the address of a new pull request alone on a line.
 const PR_LINE_RE = /^[ \t]*https?:\/\/[^\s/]+\/[\w.-]+\/[\w.-]+\/pull\/(\d+)[ \t]*$/gm;
-// `gh pr create` or its alias `gh pr new`, run as a command: also after VAR=x, in ( )
-// and in VAR=$( ).
-const PR_CREATE_RE = /^(?:[({\s]|[A-Za-z_]\w*=\$\(|[A-Za-z_]\w*=(?!\$\()\S*\s)*(?:\S*\/)?gh\s+(?:(?:-R|--repo)[=\s]\s*\S+\s+)?pr\s+(?:(?:-R|--repo)[=\s]\s*\S+\s+)?(?:create|new)(?=[\s)]|$)/;
+// `gh pr create` or its alias `gh pr new`, run as a command, also after VAR=x.
+const PR_CREATE_RE = /^(?:[A-Za-z_]\w*=\S*\s+)*(?:\S*\/)?gh\s+(?:(?:-R|--repo)[=\s]\s*\S+\s+)?pr\s+(?:(?:-R|--repo)[=\s]\s*\S+\s+)?(?:create|new)(?=\s|$)/;
+// What may run before it in the same call: commands that never print such an address
+// alone on a line (git push puts "remote:" in front).
+const PR_QUIET_RE = /^(?:(?:cd|export|set|sleep|true|exit)(?:\s|$)|(?:\S*\/)?git\s+(?:-C\s+\S+\s+)?(?:add|commit|push|pull|fetch|checkout|switch)\b|[A-Za-z_]\w*=\S*$)/;
 const PR_NOT_CREATED_RE = /^(?:.*\balready exists:|.*pull request create failed|.*no pull request was created|aborted:|Would have created a Pull Request)/m;
 // gh's words for "created, but a label or reviewer could not be added".
 const PR_CREATED_ANYWAY_RE = /^pull request update failed:/m;
-const PR_TOOL_RE = /^mcp__.+__create_pull_request$/;
+const PR_TOOL_RE = /^mcp__.*github.*__create_pull_request$/i;
+const PR_ADDRESS_RE = /^https?:\/\/[^\s/]+\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
 
-// The pull requests this one call created, as ['#12'], judged by its own result only.
-// When the result leaves room for doubt, none.
+// The pull request this one call created, as ['#12'], judged by its own result only.
+// When the address can come from anything else, none.
 function createdPrs(use, result) {
+  if (didNotRun(result)) return [];
   const text = result.text || '';
   if (PR_TOOL_RE.test(use.name || '')) {
     if (result.is_error) return [];
     try {
       const pr = JSON.parse(text);
-      const m = /\/pull\/(\d+)$/.exec(pr.html_url || pr.url || '');
-      return m ? ['#' + m[1]] : [];
+      const m = PR_ADDRESS_RE.exec(pr.html_url || pr.url || '');
+      const asked = `${use.input.owner}/${use.input.repo}`.toLowerCase();
+      return m && `${m[1]}/${m[2]}`.toLowerCase() === asked ? ['#' + m[3]] : [];
     } catch {
       return [];
     }
   }
 
-  const command = commandOf(use);
-  const segments = shellSegments(command);
-  const creates = segments.filter((s) => PR_CREATE_RE.test(s.bare));
-  if (!creates.length || creates.some((s) => /\s--(?:dry-run|help)\b/.test(s.bare))) return [];
+  const segments = shellSegments(commandOf(use));
+  const create = segments.pop();
+  if (!create || !PR_CREATE_RE.test(create.bare) || create.op === '||' || /\s--(?:dry-run|help)\b/.test(create.bare)) return [];
+  if (!segments.every((s) => PR_QUIET_RE.test(s.bare))) return [];
   if (PR_NOT_CREATED_RE.test(text) || (result.is_error && !PR_CREATED_ANYWAY_RE.test(text))) return [];
-
-  const first = segments.indexOf(creates[0]);
-  const whole = segments.map((s) => s.op + s.bare).join(' ');
-  // Another command in the same call can print the address of an older pull request.
-  // That matters when the creation may have failed or its own output is not shown.
-  const others = segments.some((s) => !creates.includes(s) && /(?:^|[\s(/])(?:gh|hub|curl)\s/.test(s.bare));
-  const outputHidden = creates.some((s) => /=\$\(|(?:^|[^2])>(?!&)/.test(s.bare));
-  const certain = statusCovers(segments, first);
-  if (others && (!certain || outputHidden)) return [];
-  // On failure gh names the existing pull request on the last of two lines, so a filter
-  // on both streams can drop the line that says so.
-  const errorsPiped = /2>&1\s*\||\|&/.test(whole);
-  if (!certain && (outputFiltered(segments, first) || (errorsPiped && /\btail\s+(?:-n\s*)?-?1\b/.test(whole)))) return [];
-
-  // Nobody can write the address of a pull request into the command that creates it.
-  const found = new Map([...text.matchAll(PR_LINE_RE)]
-    .map((m) => [m[0].trim(), '#' + m[1]])
-    .filter(([url]) => !command.includes(url)));
-  return found.size <= creates.length ? [...found.values()] : [];
+  const found = new Map([...text.matchAll(PR_LINE_RE)].map((m) => [m[0].trim(), '#' + m[1]]));
+  return found.size === 1 ? [...found.values()] : [];
 }
 
 function failingLine(t) {
@@ -526,8 +601,8 @@ function failingLine(t) {
 
 const isFailing = (t) => t.failed > 0 || !!t.exitError;
 
-// Lets a later session's run of the same command replace this one on the day's card.
-// Left out when redaction changed the command: the masked text can stand for several.
+// Lets a later session's run of the same test replace this one on the day's card. Left
+// out when redaction changed it, because the masked text can stand for several tests.
 function storedKey(key) {
   return redactSecrets(key) === key ? createHash('sha256').update(key).digest('hex').slice(0, 16) : undefined;
 }
@@ -540,7 +615,8 @@ const LEDGER_FORMAT = 2;
  * Given transcript messages + the hook input, build the per-session digest.
  * Pure: no I/O. This is the heart of the hook.
  */
-function buildDigest(messages, ctx = {}) {
+function buildDigest(allMessages, ctx = {}) {
+  const messages = allMessages.filter(isConversationRow);
   const toolEvents = extractToolEvents(messages);
 
   // Task summary: last substantive assistant text, trimmed to one line.
@@ -563,84 +639,75 @@ function buildDigest(messages, ctx = {}) {
   taskSummary = redactSecrets(taskSummary).slice(0, 240);
 
   const results = pairResults(toolEvents);
+  const branches = branchesOf(toolEvents, results);
   const position = new Map(toolEvents.map((ev, i) => [ev, i]));
-  const commands = new Map(); // result -> { key, order }
-  const proven = new Set(); // results whose exit status 0 covers the whole command
-  for (const [use, result] of results) {
+  const prs = [...new Set([...results].flatMap(([use, result]) => createdPrs(use, result)))];
+
+  // Every failure belongs to the test, command or file whose call failed, and only a
+  // later call for the same one changes its state. Same means the same directory and
+  // branch too.
+  const testRuns = new Map(); // owner -> latest conclusive run, or an unknown one if there is none
+  const errors = new Map(); // owner -> output of its latest run, while that failed
+  for (const [use, result] of [...results].sort((x, y) => position.get(x[1]) - position.get(y[1]))) {
+    if (didNotRun(result)) continue;
+    const setError = (owner, failed) => {
+      if (failed === null) return;
+      errors.delete(owner);
+      if (failed) errors.set(owner, result.text);
+    };
     const command = commandOf(use);
-    if (!command) continue;
-    commands.set(result, { key: commandKey(command, use.cwd || ctx.cwd), order: position.get(result) });
-    if (!result.is_error && !IN_BACKGROUND_RE.test(result.text) && statusCovers(shellSegments(command), 0)) proven.add(result);
+    if (!command) {
+      if (EDIT_TOOL_RE.test(use.name)) setError(`file\n${use.input.file_path || use.input.notebook_path}`, result.is_error);
+      else if (!LOOKUP_TOOL_RE.test(use.name)) setError(`tool\n${use.name}\n${JSON.stringify(use.input)}`, result.is_error);
+      continue;
+    }
+
+    const read = readCommand(command, use.cwd || ctx.cwd, ctx.realpath);
+    const branch = branches.get(use).name;
+    const place = `${read.dir}\n${branch}`;
+    const lineOwner = `command\n${place}\n${read.line}`;
+    const background = inBackground(use, result);
+    if (read.test === -1) {
+      if (!background) setError(lineOwner, judgeCommand(read, result));
+      continue;
+    }
+    const counts = parseTestCounts(result.text);
+    const state = background ? 'unknown' : judgeTestRun(read, result, counts);
+    const owner = `test\n${place}\n${read.item}`;
+    if (state !== 'unknown' || !testRuns.has(owner)) testRuns.set(owner, { command, state, counts, result, branch });
+    if (state !== 'unknown') errors.delete(lineOwner);
+    else if (!background) setError(lineOwner, judgeCommand(read, result) && result.is_error);
   }
 
-  // Tests: one entry per test command, holding its latest conclusive run.
-  const runs = new Map(); // result -> run
-  for (const [use, result] of results) {
-    const command = commandOf(use);
-    if (!TEST_CMD_RE.test(command)) continue;
-    const counts = parseTestCounts(result.text);
-    const state = judgeTestRun(command, use.input, result, counts);
-    if (state) runs.set(result, { ...commands.get(result), command, state, counts, result });
-  }
-  const latest = new Map();
-  for (const run of [...runs.values()].sort((x, y) => x.order - y.order)) {
-    if (run.state !== 'unknown' || !latest.has(run.key)) latest.set(run.key, run);
-  }
-  for (const run of latest.values()) {
+  const tests = [];
+  const found = []; // { text, owner }
+  const snippetOf = (text) => redactSecrets((text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
+  for (const [owner, run] of testRuns) {
     const counts = run.state === 'unknown' ? null : run.counts;
-    run.entry = {
+    const entry = {
       command: redactSecrets(run.command).slice(0, 120),
       exitError: run.state === 'fail' && (run.result.is_error || !(counts && counts.failed)),
       passed: counts ? counts.passed : null,
       failed: counts ? counts.failed : null,
     };
-    if (run.state !== 'unknown') Object.assign(run.entry, { key: storedKey(run.key), at: run.result.at || undefined });
+    // Another session can only be compared when branch and time are certain.
+    const certain = run.state !== 'unknown' && run.result.at && run.branch && run.branch !== 'HEAD' && run.branch[0] !== '?';
+    if (certain) Object.assign(entry, { key: storedKey(owner), at: run.result.at });
+    tests.push(entry);
+    if (run.state !== 'fail') continue;
+    found.push({ text: failingLine(entry), owner: entry.key || null });
+    if (!entry.failed) found.push({ text: snippetOf(run.result.text), owner: entry.key || null });
   }
-  const tests = [...latest.values()].map((run) => run.entry);
+  for (const text of [...errors.values()].reverse()) found.push({ text: snippetOf(text), owner: null });
 
-  const prs = [...new Set([...results].flatMap(([use, result]) => createdPrs(use, result)))];
-
-  // Blockers: unresolved errors: tool_results flagged is_error, or result
-  // text with a STRONG error signature (error:/traceback/ENOENT/…) that was
-  // NOT followed by a clean success later. Loose words like "failed" alone
-  // don't qualify: they show up in ordinary file contents and prose.
-  const errish = (ev) => ev.is_error || STRONG_ERROR_RE.test(ev.text || '');
-  const blockers = [];
-  for (let i = 0; i < toolEvents.length; i++) {
-    const ev = toolEvents[i];
-    if (ev.kind !== 'result' || !errish(ev)) continue;
-    const run = runs.get(ev);
-    if (run) {
-      // The test's latest run decides, whatever words a passing run prints.
-      const last = latest.get(run.key);
-      if (last.state !== 'unknown' && run.order < last.order) continue;
-      if (run.state === 'pass') continue;
-      if (run.state === 'unknown' && !STRONG_ERROR_RE.test(ev.text || '')) continue;
-    }
-    const command = commands.get(ev);
-    let resolvedLater = false;
-    for (let j = i + 1; j < toolEvents.length && !resolvedLater; j++) {
-      const later = toolEvents[j];
-      if (later.kind !== 'result' || later.is_error) continue;
-      const again = !run && command && commands.has(later) && commands.get(later).key === command.key;
-      if (again && !errish(later) && proven.has(later)) resolvedLater = true;
-      // Heuristic: any later clean result. A test result speaks only for its test.
-      else if (!ERROR_RE.test(later.text || '') && (run || !runs.has(later))) resolvedLater = true;
-    }
-    if (resolvedLater) continue;
-    const snippet = redactSecrets((ev.text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
-    if (!snippet) continue;
-    blockers.push(snippet);
-    if (run && run.entry && run.entry.key) (run.entry.blockers ||= []).push(snippet);
+  // One line can have several owners: two commands that both say "Exit code 1".
+  const byText = new Map();
+  for (const { text, owner } of found) {
+    if (!text) continue;
+    if (!byText.has(text)) byText.set(text, new Set());
+    byText.get(text).add(owner);
   }
-  // Any failing tests are blockers too.
-  for (const t of tests) {
-    if (!isFailing(t)) continue;
-    blockers.push(failingLine(t));
-    if (t.key) (t.blockers ||= []).push(failingLine(t));
-  }
-  // Dedup + cap.
-  const blockerSet = [...new Set(blockers)].slice(0, 5);
+  const blockers = [...byText].slice(0, 5);
 
   return {
     format: LEDGER_FORMAT,
@@ -652,7 +719,8 @@ function buildDigest(messages, ctx = {}) {
     task: taskSummary,
     tests,
     prs,
-    blockers: blockerSet,
+    blockers: blockers.map(([text]) => text),
+    blocker_owners: blockers.map(([, owners]) => [...owners]),
     reason: ctx.reason || '',
     updated_at: new Date().toISOString(),
   };
@@ -758,50 +826,46 @@ function testSummary(tests) {
   return `tests ${passed}/${total}${anyFail ? ' (failing)' : ''}`;
 }
 
-// A record of an earlier version lists every test run, and its error lines do not say
-// which command they came from. Keep the last run of each command, drop the blockers of
-// the runs before it, and when a failed test passed later, drop the other error lines
-// too: they may be that test's output. Its PR numbers can come from any text, so none
-// is shown. The ledger file itself is never rewritten.
+// A record of an earlier version lists every test run and every PR number that came up
+// in any text. No PR is shown from it. A test counts with its last run, and its blocker
+// goes only when the very same command passed later in that record. Its other error lines
+// do not say which command they came from, so nothing can settle them and they stay.
+// The ledger file itself is never rewritten.
 function readOldRecord(r) {
   const last = new Map();
-  const replaced = new Set();
-  let fixed = false;
+  const settled = new Set();
   for (const t of r.tests || []) {
-    const key = typeof t.command === 'string' ? commandKey(t.command, '') : t;
-    const before = last.get(key);
-    if (before && isFailing(before)) {
-      replaced.add(failingLine(before));
-      if (!isFailing(t)) fixed = true;
-    }
-    last.set(key, t);
+    const whole = typeof t.command === 'string' && t.command.length < 120 && !/\[redacted\]/i.test(t.command);
+    const owner = whole ? t.command : t;
+    const before = last.get(owner);
+    const read = whole && readCommand(t.command);
+    const passed = !!read && read.test !== -1 && t.passed > 0 && !isFailing(t) && statusCovers(read.segments, read.test);
+    if (before && !isFailing(t) && !passed) continue;
+    if (before && isFailing(before)) settled.add(failingLine(before));
+    last.set(owner, t);
   }
   const tests = [...last.values()];
-  for (const t of tests) if (isFailing(t)) replaced.delete(failingLine(t));
-  const blockers = (r.blockers || []).filter((b) =>
-    (String(b).startsWith('tests failing: ') ? !replaced.has(b) : !fixed));
-  return { ...r, prs: [], tests, blockers };
+  for (const t of tests) if (isFailing(t)) settled.delete(failingLine(t));
+  return { ...r, prs: [], tests, blockers: (r.blockers || []).filter((b) => !settled.has(b)) };
 }
 
-// Two sessions can run the same test command in the same directory and branch. The
-// later run is the state of that test, so the earlier entry goes, with its blockers.
+// Two sessions can run the same test in the same directory and on the same branch. The
+// later run is the state of that test, so the earlier entry goes, and with it the
+// blocker lines that no one else owns.
 function dropReplacedTests(rows) {
-  const keyOf = (r, t) => (t.key && t.at ? `${r.repo}\n${r.branch}\n${t.key}` : null);
   const newest = new Map();
-  for (const r of rows) {
-    for (const t of r.tests || []) {
-      const key = keyOf(r, t);
-      if (key && !(newest.get(key) > t.at)) newest.set(key, t.at);
-    }
+  for (const t of rows.flatMap((r) => r.tests || [])) {
+    if (t.key && t.at && !(newest.get(t.key) > t.at)) newest.set(t.key, t.at);
   }
   return rows.map((r) => {
-    const gone = (r.tests || []).filter((t) => keyOf(r, t) && t.at < newest.get(keyOf(r, t)));
+    const gone = (r.tests || []).filter((t) => t.key && t.at < newest.get(t.key));
     if (!gone.length) return r;
-    const lines = new Set(gone.flatMap((t) => t.blockers || []));
+    const keys = new Set(gone.map((t) => t.key));
+    const owners = r.blocker_owners || [];
     return {
       ...r,
       tests: r.tests.filter((t) => !gone.includes(t)),
-      blockers: (r.blockers || []).filter((b) => !lines.has(b)),
+      blockers: (r.blockers || []).filter((_, i) => !owners[i] || !owners[i].every((k) => keys.has(k))),
     };
   });
 }
@@ -929,6 +993,9 @@ function handleStopOrEnd(data) {
     reason: data.reason,
     branch: git.branch,
     diffstat: git.diffstat,
+    realpath: (dir) => {
+      try { return fs.realpathSync(dir); } catch { return dir; }
+    },
   });
   const ok = upsertLedger(digest);
   log({
