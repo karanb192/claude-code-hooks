@@ -5,9 +5,11 @@
  * Logs to: ~/.claude/hooks-logs/
  *
  * Benefits:
- *   - `git status` shows exactly what Claude modified
- *   - Easy to review changes before committing
+ *   - Every file Claude modified is already staged when you review
  *   - No manual staging needed
+ *
+ * `git add` stages the whole file, including edits of your own that were
+ * already in it. Review `git diff --cached` before committing.
  *
  * Note: Relies on .gitignore to exclude sensitive files (.env, keys, etc.)
  *

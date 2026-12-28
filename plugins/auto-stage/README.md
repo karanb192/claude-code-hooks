@@ -1,8 +1,8 @@
 # auto-stage
 
-> Automatically git stages files after Claude modifies them, so `git status` always shows exactly what Claude touched.
+> Automatically git stages every file Claude edits or writes, so those files are already in the index when you review.
 
-A `PostToolUse` hook fires after every `Edit` and `Write` call, resolves the modified file's path (relative paths are resolved against the session's cwd), checks that it lives inside a git repo, and runs `git add` on it. Review becomes trivial: the staged set IS Claude's change set, and nothing needs manual staging before you commit. The hook stays synchronous on purpose: staging must complete before any later `git commit` in the same turn sees the index.
+A `PostToolUse` hook fires after every `Edit` and `Write` call, resolves the modified file's path (relative paths are resolved against the session's cwd), checks that it lives inside a git repo, and runs `git add` on it. Every file Claude touched is staged without a manual step. `git add` stages the whole file, so the staged set can hold more than Claude's change (see [What ends up staged](#what-ends-up-staged)). The hook stays synchronous on purpose: staging must complete before any later `git commit` in the same turn sees the index.
 
 ## Install
 
@@ -28,6 +28,11 @@ Git lets one process write the index at a time. Two sessions in one checkout, or
 Each try starts from scratch and keeps nothing from the one before, so it does what the hook would do if it started at that moment. A path that has become a folder is not staged. In Codex CLI, a file that has gained a Git filter or now lies outside the session's repository is not staged either.
 
 If the lock is still there after 2 seconds, the file stays unstaged and the log gets one `ERROR` line for it. `attempts` in the log says how often `git add` ran. The hook never removes the lock. A lock left behind by a crashed git therefore delays every edit by about 2 seconds until you remove it.
+
+## What ends up staged
+
+- **The whole file, not only Claude's lines.** If the file already held edits of your own that you had not staged, they are staged together with Claude's change. A selection you made by hand in that file, for example with `git add -p`, is replaced by the whole file. Review `git diff --cached` before you commit.
+- **With `format-code` installed, possibly the version from before formatting.** Both plugins react to the same edit, and Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks), so the order is not guaranteed. When `git add` finishes first, the index holds the unformatted version and the formatting is left as an unstaged change. Run `git add` on the file again after you have looked at the formatted result.
 
 ## Configuration
 
