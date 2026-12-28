@@ -9,10 +9,12 @@
  *     the top 3 are offered to Claude as opportunistic side quests via
  *     additionalContext. Re-fires on resume/compact without resetting earnings.
  *   - PostToolUse (Edit|MultiEdit|Write|NotebookEdit|Bash): after Claude touches a file, re-checks the
- *     bounties in that file and PAYS OUT any that verifiably disappeared
- *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
- *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files (a rename never pays).
+ *     bounties in that file and PAYS OUT any it can show were cleared
+ *     (verify-then-reward). A marker that is merely absent is not enough: the
+ *     removal has to show up against the current commit, in a commit made here,
+ *     or in the edit itself. Rewording, moving or renaming transfers the bounty.
+ *     A marker that left with a branch switch, a stash or a pull waits off the
+ *     board, unpaid, and returns with its XP if the marker does.
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -72,13 +74,18 @@ const BLAME_CALL_TIMEOUT_MS = 250; // per git-blame subprocess timeout
 const MAX_BOUNTIES_PER_FILE = 50; // pathological files can't flood the board
 const MAX_TOTAL_BOUNTIES = 1000; // hard cap on ledger size
 const RECONCILE_TIME_BUDGET_MS = 700; // PostToolUse re-read budget (Bash rescans)
-const MAX_DELETED_FILE_GREPS = 8; // repo-wide verifications per PostToolUse event
+const VERIFY_TIME_BUDGET_MS = 1500; // git checks, spent only when a marker disappeared
+const MAX_COPY_BYTES = 5 * 1024 * 1024; // largest file searched for a moved marker
+const MAX_COMMITS_CHECKED = 20; // commits made here that are searched for a removal
+const MAX_NAMES_IN_NOTE = 5; // markers named in the "no XP" note
 const TOP_QUESTS = 3; // side quests injected via additionalContext
 const BOARD_RENDER_LIMIT = 12; // rows shown in the rendered board card
 
 // Vendored / generated paths are debt we don't own: skip even if git-tracked.
 const SKIP_PATH_RE =
   /(^|\/)(node_modules|vendor|vendors|third_party|dist|build|out|coverage|target|\.next|\.nuxt)(\/|$)|\.min\.(js|css)$/;
+// Ignored dependency and cache folders, too large to search for a moved marker.
+const SKIP_IGNORED_RE = /(^|\/)(\.?venv|\.tox|__pycache__|\.cache|\.gradle|Pods)(\/|$)/;
 
 const SCAN_EXTS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs',
@@ -185,12 +192,15 @@ function priceBounty(severity, ageDays) {
   return Math.round((base * multiplier) / 10) * 10;
 }
 
-/** Extract bounties from file content. Pure: no fs/git. Capped per file. */
-function extractBounties(relPath, content) {
+/**
+ * Extract bounties from file content. Pure: no fs/git. The cap keeps the board
+ * readable; checking whether a marker is gone needs every finding (Infinity).
+ */
+function extractBounties(relPath, content, max = MAX_BOUNTIES_PER_FILE) {
   const out = [];
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
-    if (out.length >= MAX_BOUNTIES_PER_FILE) break;
+    if (out.length >= max) break;
     const rule = classifyLine(lines[i]);
     if (!rule) continue;
     const text = lines[i].trim().slice(0, 160);
@@ -452,11 +462,18 @@ function saveSession(sessionId, state) {
   } catch {}
 }
 
+/** Point a bounty at a new spot, remembering where the current commit may still have it. */
+function moveBounty(b, to) {
+  b.was = [...(b.was || []), { file: b.file, text: b.text }].slice(-8);
+  Object.assign(b, { file: to.file, line: to.line, text: to.text, id: bountyId(to.file, b.rule, to.text) });
+}
+
 /**
  * Given the previous board and current file content, decide which bounties in
- * that file are now cleared. Pure: takes content in. Returns { cleared, survived }.
+ * that file are gone from it. Pure: takes content in. Returns { cleared, survived };
+ * the caller still has to establish why a cleared marker is gone.
  *
- * Anti-gaming: a bounty only pays out on a NET reduction of same-rule findings
+ * Anti-gaming: a bounty only leaves on a NET reduction of same-rule findings
  * in the file. Rewording a marker (`// TODO x` → `// todo, x`) removes its
  * exact text but leaves a same-rule finding behind: the bounty transfers to
  * the new marker (text/line/id updated, aged XP kept) instead of paying out.
@@ -469,7 +486,10 @@ function reconcileFile(openBounties, relPath, content) {
   if (inFile.length === 0) return { cleared, survived };
 
   // Re-extract findings from the current content (multiset of texts per rule).
-  const findings = extractBounties(relPath, content == null ? '' : content);
+  const text = content == null ? '' : content;
+  const findings = extractBounties(relPath, text, Infinity);
+  // Lines too long to classify can still hold the marker (a joined or minified line).
+  const longLines = text.split('\n').filter((l) => l.length > MAX_LINE_LEN);
   const byRule = new Map();
   for (const f of findings) {
     if (!byRule.has(f.rule)) byRule.set(f.rule, []);
@@ -485,19 +505,18 @@ function reconcileFile(openBounties, relPath, content) {
     if (exact !== -1) {
       pool.splice(exact, 1);
       survived.push(b);
+    } else if (longLines.some((l) => l.includes(b.text))) {
+      survived.push(b);
     } else {
       pending.push(b);
     }
   }
   // Pass 2: leftover same-rule findings are rewordings → transfer, no payout.
-  // Only a NET reduction of same-rule findings pays out.
+  // Only a NET reduction of same-rule findings can pay out.
   for (const b of pending) {
     const pool = byRule.get(b.rule) || [];
     if (pool.length > 0) {
-      const f = pool.shift();
-      b.text = f.text;
-      b.line = f.line;
-      b.id = f.id;
+      moveBounty(b, pool.shift());
       survived.push(b);
     } else {
       cleared.push(b);
@@ -511,6 +530,7 @@ function reconcileFile(openBounties, relPath, content) {
 function handleSessionStart(data) {
   const cwd = data.cwd || process.cwd();
   const sessionId = data.session_id;
+  const scannedAt = Date.now();
   const { bounties, scannedFiles, elapsedMs } = scanRepo(cwd);
 
   // SessionStart also fires on resume/compact/clear for the SAME session id.
@@ -519,11 +539,15 @@ function handleSessionStart(data) {
   const prev = loadSession(sessionId);
   const paidIds = new Set(((prev && prev.cleared) || []).map((c) => c.id));
   const open = paidIds.size ? bounties.filter((b) => !paidIds.has(b.id)) : bounties;
+  const openIds = new Set(open.map((b) => b.id));
 
   saveSession(sessionId, {
     cwd,
     startedAt: (prev && prev.startedAt) || new Date().toISOString(),
+    scannedAt,
+    head: headCommit(cwd),
     open,
+    away: ((prev && prev.away) || []).filter((b) => !openIds.has(b.id)),
     initialCount: prev ? prev.initialCount : open.length,
     cleared: (prev && prev.cleared) || [],
     earnedXp: (prev && prev.earnedXp) || 0,
@@ -556,38 +580,325 @@ function touchedPaths(data) {
   return { paths, rescanAll: false };
 }
 
-/**
- * Does the exact marker text still exist anywhere in the repo's tracked files?
- * Used before paying out bounties from a DELETED (or renamed) file: a rename
- * moves the same debt elsewhere and must not pay. Returns true/false, or null
- * when git grep itself failed (caller should then withhold payment).
- */
-function textExistsInRepo(cwd, text) {
+/** The commit the board was scanned at; null in a repo without one. */
+function headCommit(cwd) {
   try {
-    execFileSync('git', ['grep', '-qF', '--', text], {
-      cwd,
-      stdio: 'ignore',
-      timeout: 300,
-    });
-    return true; // exit 0 → found somewhere
-  } catch (e) {
-    if (e && e.status === 1) return false; // clean "not found"
-    return null; // timeout / not a repo / other failure
+    return git(cwd, ['rev-parse', '-q', '--verify', 'HEAD'], Date.now() + BLAME_CALL_TIMEOUT_MS).toString('utf-8').trim() || null;
+  } catch {
+    return null;
   }
+}
+
+/** Run git for a verification; throws on failure or once `deadline` has passed. */
+function git(cwd, args, deadline, input) {
+  return execFileSync('git', args, {
+    cwd,
+    input: input || '',
+    stdio: ['pipe', 'pipe', 'ignore'],
+    timeout: Math.max(1, deadline - Date.now()),
+    maxBuffer: 64 * 1024 * 1024,
+    // A partial clone must not fetch missing objects: this hook stays offline.
+    env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+  });
+}
+
+/** `git grep` for any of `texts`; [] when nothing matches, throws when it could not search. */
+function grepFiles(cwd, texts, extra, pathspecs, deadline) {
+  const args = [
+    '--literal-pathspecs', 'grep', '-l', '-z', '-I', '-F', '--untracked', '--no-recurse-submodules',
+    '--no-full-name', '--no-color', ...extra, ...texts.flatMap((t) => ['-e', t]), '--', ...pathspecs,
+  ];
+  try {
+    return git(cwd, args, deadline).toString('utf-8').split('\0').filter(Boolean);
+  } catch (e) {
+    if (e && e.status === 1) return [];
+    throw e;
+  }
+}
+
+/** `<rev>:<path>` with the path taken from cwd, as the ledger stores it. */
+function revPath(rev, rel) {
+  return `${rev}:${rel.startsWith('../') ? '' : './'}${rel}`;
+}
+
+/** Read many git objects in one process → Map(spec → content, or null when git has no such object). */
+function readObjects(cwd, specs, deadline) {
+  const list = [...new Set(specs)].filter((s) => !s.includes('\n'));
+  const found = new Map(specs.map((s) => [s, null]));
+  if (list.length === 0) return found;
+  const out = git(cwd, ['cat-file', '--batch'], deadline, list.join('\n') + '\n');
+  let at = 0;
+  for (const spec of list) {
+    const eol = out.indexOf(10, at);
+    if (eol === -1) throw new Error('short cat-file output');
+    const header = out.toString('utf-8', at, eol).match(/^[0-9a-f]+ \w+ (\d+)$/);
+    at = eol + 1;
+    if (!header) continue;
+    const size = Number(header[1]);
+    found.set(spec, out.toString('utf-8', at, at + size));
+    at += size + 1;
+  }
+  return found;
+}
+
+/** How many markers of this rule in `content` read exactly `text`. */
+function countExact(content, rule, text) {
+  if (content == null) return 0;
+  return extractBounties('', content, Infinity).filter((f) => f.rule === rule && f.text === text).length;
+}
+
+/** Same-rule markers in `content` that carry `text`, plus unclassifiable long lines that do. */
+function carriers(relPath, content, b) {
+  if (content == null || !content.includes(b.text)) return [];
+  const found = extractBounties(relPath, content, Infinity).filter((f) => f.rule === b.rule && f.text.includes(b.text));
+  content.split('\n').forEach((l, i) => {
+    if (l.length > MAX_LINE_LEN && l.includes(b.text)) found.push({ file: relPath, line: i + 1, text: b.text });
+  });
+  return found;
+}
+
+/** Current file content, null when the file is gone, undefined when it cannot be judged. */
+function readWorkingFile(cwd, rel, maxBytes) {
+  const abs = path.isAbsolute(rel) ? rel : path.join(cwd, rel);
+  try {
+    if (!fs.existsSync(abs)) return null;
+    const stat = fs.statSync(abs);
+    if (!stat.isFile() || stat.size > maxBytes) return undefined;
+    return fs.readFileSync(abs, 'utf-8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** Every distinct spot a bounty has been seen at, newest first. */
+function spots(b) {
+  const all = [{ file: b.file, text: b.text }, ...(b.was || []).slice().reverse()];
+  return all.filter((s, i) => all.findIndex((o) => o.file === s.file && o.text === s.text) === i);
+}
+
+/** Put a bounty back where its marker is again, unless another bounty already accounts for it. */
+function returnToKnownSpot(b, open, read) {
+  for (const spot of spots(b)) {
+    const content = read(spot.file);
+    if (!content) continue;
+    const here = extractBounties(spot.file, content, Infinity).filter((f) => f.rule === b.rule && f.text === spot.text);
+    const claimed = open.filter((o) => o.file === spot.file && o.rule === b.rule && o.text === spot.text).length;
+    if (here.length > claimed) {
+      if (spot.file !== b.file || spot.text !== b.text) moveBounty(b, here[claimed]);
+      else b.line = here[claimed].line;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Transfer bounties whose marker turned up in another file. A copy counts only
+ * when it is newer than the board: the file changed since the scan and holds
+ * more of these markers than it did then, so identical markers that were always
+ * there do not block a payout. Returns the bounties with no such copy.
+ */
+function followMoves(cwd, state, gone, open, read, deadline) {
+  const texts = [...new Set(gone.map((b) => b.text))];
+  // The session may sit in a subfolder; a marker can move anywhere in the repo.
+  const top = fs.existsSync(path.join(cwd, '.git'))
+    ? '.'
+    : git(cwd, ['rev-parse', '--show-cdup'], deadline).toString('utf-8').trim() || '.';
+  let hits = grepFiles(cwd, texts, [], [top], deadline);
+  if (gone.some((b) => read(b.file) === null)) {
+    // A renamed file can land on an ignored name, which git grep leaves out.
+    const ignored = git(cwd, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory', '--', top], deadline)
+      .toString('utf-8').split('\0')
+      .filter((f) => f && !SKIP_PATH_RE.test(f) && !SKIP_IGNORED_RE.test(f));
+    if (ignored.length) hits = hits.concat(grepFiles(cwd, texts, ['--no-exclude-standard'], ignored, deadline));
+  }
+
+  const scannedAt = state.scannedAt || 0;
+  const changed = [...new Set(hits)].filter((f) => {
+    try {
+      // ctime, because a rename keeps the old mtime. 100ms covers coarse filesystem clocks.
+      return fs.statSync(path.join(cwd, f)).ctimeMs >= scannedAt - 100;
+    } catch {
+      return false;
+    }
+  });
+  const base = state.head || 'HEAD';
+  const before = readObjects(cwd, changed.map((f) => revPath(base, f)), deadline);
+
+  return gone.filter((b) => {
+    for (const f of changed) {
+      if (f === b.file) continue;
+      const content = readWorkingFile(cwd, f, MAX_COPY_BYTES);
+      if (content === undefined) throw new Error(`cannot read ${f}`);
+      const now = carriers(f, content, b);
+      const claimed = open.filter((o) => o.file === f && o.rule === b.rule && o.text.includes(b.text));
+      if (now.length <= Math.max(claimed.length, carriers(f, before.get(revPath(base, f)), b).length)) continue;
+      moveBounty(b, now.find((n) => !claimed.some((o) => o.text === n.text)) || now[now.length - 1]);
+      open.push(b);
+      return false;
+    }
+    return true;
+  });
+}
+
+/** [old, new] pairs for the commits made in this checkout since the scan (never pulls, merges, switches). */
+function commitsMadeHere(cwd, state, deadline) {
+  if (!state.head) return [];
+  const entries = git(
+    cwd,
+    ['log', '-g', '-n', '200', '--no-show-signature', '--no-color', '--format=%H%x00%gs', 'HEAD', '--'],
+    deadline
+  ).toString('utf-8').split('\n').filter(Boolean).map((l) => l.split('\0'));
+  const pairs = [];
+  for (let i = 0; i + 1 < entries.length && entries[i][0] !== state.head; i++) {
+    if (pairs.length >= MAX_COMMITS_CHECKED) break;
+    if (/^commit( \(amend\))?:/.test(entries[i][1])) pairs.push([entries[i + 1][0], entries[i][0]]);
+  }
+  return pairs;
+}
+
+/**
+ * Of these missing markers, which ones does git show being removed?
+ *  - The current commit (or the index) still has the marker and the working
+ *    tree does not: the removal is a pending change of this checkout.
+ *  - A commit made here since the scan took it out.
+ *  - It was never committed, and the file now has content git has never stored,
+ *    or that a commit made here has just stored. Any other content git already
+ *    knows could have been written back by a stash or a restore.
+ * Anything else (another branch, a stash, a pull) leaves no such trace.
+ */
+function shownRemoved(cwd, state, gone, read, deadline) {
+  const removed = new Set();
+  // Counted over all of a bounty's spots together, so a commit that only moved it is no removal.
+  const fewer = (b, list, from, to) => {
+    const count = (contentOf) => list.reduce((n, s) => n + countExact(contentOf(s), b.rule, s.text), 0);
+    return count(from) > count(to);
+  };
+
+  const missing = [...new Set(gone.flatMap((b) => spots(b).map((s) => s.file)))].filter((f) => read(f) === null);
+  const hidden = new Set(); // left out by a sparse checkout, not deleted
+  if (missing.length) {
+    const tagged = git(cwd, ['--literal-pathspecs', 'ls-files', '-t', '-z', '--', ...missing], deadline);
+    for (const f of tagged.toString('utf-8').split('\0')) if (f.startsWith('S ')) hidden.add(f.slice(2));
+  }
+
+  const scanned = state.head || 'HEAD';
+  const revs = ['HEAD', ':0', 'refs/stash', 'MERGE_HEAD', scanned];
+  const objects = readObjects(
+    cwd,
+    ['MERGE_HEAD', ...gone.flatMap((b) => spots(b).flatMap((s) => revs.map((r) => revPath(r, s.file))))],
+    deadline
+  );
+  const at = (rev) => (spot) => objects.get(revPath(rev, spot.file));
+  const merging = objects.get('MERGE_HEAD') !== null;
+  const unproven = [];
+  for (const b of gone) {
+    const visible = spots(b).filter((s) => {
+      if (read(s.file) === undefined || hidden.has(s.file)) return false;
+      // Mid-merge, a marker the other side lacks was taken out by that side.
+      return !merging || countExact(at('MERGE_HEAD')(s), b.rule, s.text) > 0;
+    });
+    const now = (s) => read(s.file);
+    if (fewer(b, visible, at('HEAD'), now) || fewer(b, visible, at(':0'), now)) removed.add(b);
+    else unproven.push(b);
+  }
+  if (unproven.length === 0) return removed;
+
+  const pairs = commitsMadeHere(cwd, state, deadline);
+  const history = readObjects(
+    cwd,
+    pairs.flatMap((pair) => unproven.flatMap((b) => spots(b).flatMap((s) => pair.map((rev) => revPath(rev, s.file))))),
+    deadline
+  );
+  const rewritten = [];
+  for (const b of unproven) {
+    const inCommit = (rev) => (s) => history.get(revPath(rev, s.file));
+    const committed = pairs.some(([from, to]) => fewer(b, spots(b), inCommit(from), inCommit(to)));
+    if (committed) removed.add(b);
+    else if (typeof read(b.file) === 'string' && !b.away && !merging && !b.file.includes('\n')) {
+      const parked = countExact(at('refs/stash')(b), b.rule, b.text) > 0;
+      // Committed at the scan but not now: HEAD moved, and that is what took it away.
+      const leftWithHead = fewer(b, spots(b), at(scanned), at('HEAD'));
+      if (parked || leftWithHead) continue;
+      const committedHere = pairs.some(
+        ([from, to]) => inCommit(to)(b) === read(b.file) && inCommit(from)(b) !== inCommit(to)(b)
+      );
+      if (committedHere) removed.add(b);
+      else rewritten.push(b);
+    }
+  }
+  if (rewritten.length) {
+    const files = [...new Set(rewritten.map((b) => b.file))];
+    const ids = git(cwd, ['hash-object', '--stdin-paths'], deadline, files.join('\n') + '\n').toString('utf-8').trim().split('\n');
+    const known = git(cwd, ['cat-file', '--batch-check'], deadline, ids.join('\n') + '\n').toString('utf-8').trim().split('\n');
+    for (const b of rewritten) if (/ missing$/.test(known[files.indexOf(b.file)])) removed.add(b);
+  }
+  return removed;
+}
+
+/** Lines an edit tool reports it removed and added, or null when the payload does not say. */
+function reportedLines(data) {
+  if (data.tool_name === 'Bash') return null;
+  const r = data.tool_response;
+  if (!r || !Array.isArray(r.structuredPatch)) return null;
+  const norm = (l) => l.trim().slice(0, 160).replace(/\s+/g, ' ');
+  const lines = r.structuredPatch.flatMap((h) => (h && Array.isArray(h.lines) ? h.lines : [])).map(String);
+  const pick = (sign) => lines.filter((l) => l[0] === sign).map((l) => norm(l.slice(1)));
+  const created = r.type === 'create' && typeof (data.tool_input || {}).content === 'string';
+  return {
+    removed: pick('-'),
+    added: created ? data.tool_input.content.split('\n').map(norm) : pick('+'),
+    count: (list, text) => list.filter((l) => l === norm(text)).length,
+  };
+}
+
+/**
+ * Cut from one file, pasted into another: the cut looked like a fix and was
+ * paid. Once an edit adds the same marker back, that payout is taken back.
+ */
+function takeBackMoved(state, open, files, read, edit) {
+  const back = [];
+  if (!edit) return back;
+  state.cleared = (state.cleared || []).filter((c) => {
+    const alreadyBack = back.filter((o) => o.rule === c.rule && o.text === c.text).length;
+    if (edit.count(edit.added, c.text) - edit.count(edit.removed, c.text) <= alreadyBack) return true;
+    for (const file of files) {
+      const same = (o) => o.file === file && o.rule === c.rule && o.text === c.text;
+      const spot = extractBounties(file, read(file) || '', Infinity).filter(same)[open.filter(same).length];
+      if (!spot) continue;
+      moveBounty(c, spot);
+      open.push(c);
+      back.push(c);
+      return false;
+    }
+    return true;
+  });
+  return back;
+}
+
+function fingerprint(content) {
+  return content === null ? 'missing' : crypto.createHash('sha1').update(content).digest('hex');
+}
+
+function nameMarkers(list) {
+  const named = list.slice(0, MAX_NAMES_IN_NOTE).map((b) => `${b.rule} ${sanitizeForDisplay(b.file)}:${b.line}`);
+  if (list.length > named.length) named.push(`and ${list.length - named.length} more`);
+  return named.join(', ');
 }
 
 function handlePostToolUse(data) {
   const sessionId = data.session_id;
   const state = loadSession(sessionId);
-  if (!state || !Array.isArray(state.open) || state.open.length === 0) return {};
+  if (!state || !Array.isArray(state.open)) return {};
 
   const cwd = state.cwd || data.cwd || process.cwd();
   const { paths, rescanAll } = touchedPaths(data);
+  const away = Array.isArray(state.away) ? state.away : [];
 
   // Determine which relative file paths to reconcile.
   let relFiles;
   if (rescanAll) {
-    relFiles = [...new Set(state.open.map((b) => b.file))];
+    relFiles = [...new Set([...state.open, ...away].map((b) => b.file))];
   } else {
     relFiles = paths
       .map((p) => (path.isAbsolute(p) ? path.relative(cwd, p) : p))
@@ -595,82 +906,112 @@ function handlePostToolUse(data) {
   }
   if (relFiles.length === 0) return {};
 
+  const seen = new Map();
+  const read = (rel) => {
+    if (!seen.has(rel)) seen.set(rel, readWorkingFile(cwd, rel, MAX_FILE_BYTES));
+    return seen.get(rel);
+  };
+
   let open = state.open;
-  const clearedNow = [];
+  let gone = [];
   const deadline = Date.now() + RECONCILE_TIME_BUDGET_MS;
-  let grepsLeft = MAX_DELETED_FILE_GREPS;
+  const checked = new Set();
   for (const rel of relFiles) {
     if (Date.now() > deadline) break; // Bash rescans stay cheap on huge boards
-    const abs = path.isAbsolute(rel) ? rel : path.join(cwd, rel);
-    let missing = false;
-    let content = '';
-    try {
-      if (fs.existsSync(abs)) {
-        const stat = fs.statSync(abs);
-        if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
-        content = fs.readFileSync(abs, 'utf-8');
-      } else {
-        missing = true;
-      }
-    } catch {
-      continue; // can't read → don't pay out (avoid false positives)
-    }
-
-    if (missing) {
-      // File deleted (or renamed). Deleting dead debt is a legit clear, but a
-      // rename just moves it: verify each marker is gone from the whole repo
-      // before paying. Unverifiable bounties are dropped WITHOUT payout.
-      const inFile = open.filter((b) => b.file === rel);
-      open = open.filter((b) => b.file !== rel);
-      for (const b of inFile) {
-        const gone = grepsLeft-- > 0 ? textExistsInRepo(cwd, b.text) === false : false;
-        if (gone) clearedNow.push(b);
-      }
-      continue;
-    }
-
+    const content = read(rel);
+    if (content === undefined) continue; // can't read → don't judge (avoid false positives)
+    checked.add(rel);
     const { cleared, survived } = reconcileFile(open, rel, content);
-    if (cleared.length === 0) {
-      open = survived; // keep reworded-transfer updates
-      continue;
-    }
     open = survived;
-    for (const c of cleared) clearedNow.push(c);
+    gone.push(...cleared);
   }
 
-  if (clearedNow.length === 0) {
-    // No payout, but persist board mutations (reworded transfers, unpaid
-    // drops from deleted files) so they aren't re-derived on every event.
-    if (open !== state.open) {
-      state.open = open;
-      saveSession(sessionId, state);
+  const edit = reportedLines(data);
+  const tookBack = takeBackMoved(state, open, relFiles, read, edit);
+
+  // A marker that was already away is only looked at again once its file changes.
+  const stillAway = [];
+  for (const b of away) {
+    if (!checked.has(b.file)) stillAway.push(b);
+    else if (returnToKnownSpot(b, open, read)) {
+      delete b.away;
+      open.push(b);
+    } else if (fingerprint(read(b.file)) !== b.away) gone.push(b);
+    else stillAway.push(b);
+  }
+  gone = gone.filter((b) => {
+    if (b.away || !returnToKnownSpot(b, open, read)) return true;
+    open.push(b);
+    return false;
+  });
+
+  const clearedNow = [];
+  const unpaid = [];
+  let verified = true;
+  if (gone.length) {
+    const verifyBy = Date.now() + VERIFY_TIME_BUDGET_MS;
+    let removed = new Set();
+    try {
+      gone = followMoves(cwd, state, gone, open, read, verifyBy);
+      const byThisEdit = (b) =>
+        !rescanAll && !b.away && (!edit || edit.count(edit.removed, b.text) > edit.count(edit.added, b.text));
+      removed = new Set(gone.filter(byThisEdit));
+      const rest = gone.filter((b) => !removed.has(b));
+      if (rest.length) for (const b of shownRemoved(cwd, state, rest, read, verifyBy)) removed.add(b);
+    } catch {
+      verified = false; // git failed or ran out of time: what is not proven is not paid
+      gone = gone.filter((b) => !open.includes(b));
     }
-    return {};
+    for (const b of gone) {
+      const wasAway = Boolean(b.away);
+      if (removed.has(b)) {
+        delete b.away;
+        clearedNow.push(b);
+        continue;
+      }
+      b.away = fingerprint(read(b.file));
+      stillAway.push(b);
+      if (!wasAway) unpaid.push(b);
+    }
+    for (const b of open) delete b.away;
   }
 
   const gained = clearedNow.reduce((s, b) => s + (b.xp || 0), 0);
+  const lost = tookBack.reduce((s, b) => s + (b.xp || 0), 0);
   state.open = open;
+  state.away = stillAway;
   state.cleared = (state.cleared || []).concat(clearedNow);
-  state.earnedXp = (state.earnedXp || 0) + gained;
+  state.earnedXp = (state.earnedXp || 0) + gained - lost;
   saveSession(sessionId, state);
+
+  const notes = [];
+  if (tookBack.length) {
+    notes.push(`↩️ Moved, not cleared: ${nameMarkers(tookBack)}. ${fmtXp(lost)} XP taken back. Session total: ${fmtXp(state.earnedXp)} XP.`);
+  }
+  if (clearedNow.length) {
+    const names = clearedNow
+      .map((c) => `${c.rule} ${sanitizeForDisplay(c.file)}:${c.line} (+${c.xp} XP)`)
+      .join(', ');
+    notes.push(`🏆 Bounty cleared! ${names}. Session total: ${fmtXp(state.earnedXp)} XP.`);
+  }
+  if (unpaid.length) {
+    const why = verified ? 'no longer in this checkout, but nothing shows a fix' : 'gone from its file, but the check could not finish';
+    notes.push(`🤠 Bounty Board: no XP for ${nameMarkers(unpaid)}: ${why}. A marker that comes back returns to the board.`);
+  }
+  if (notes.length === 0) return {};
 
   log({
     event: 'PostToolUse',
     session_id: sessionId,
     tool: data.tool_name,
     clearedNow: clearedNow.length,
-    gainedXp: gained,
+    gainedXp: gained - lost,
+    unpaid: unpaid.length,
     totalXp: state.earnedXp,
   });
 
-  const names = clearedNow
-    .map((c) => `${c.rule} ${sanitizeForDisplay(c.file)}:${c.line} (+${c.xp} XP)`)
-    .join(', ');
   return {
-    hookSpecificOutput: {
-      hookEventName: 'PostToolUse',
-      additionalContext: `🏆 Bounty cleared! ${names}. Session total: ${fmtXp(state.earnedXp)} XP.`,
-    },
+    hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: notes.join('\n') },
   };
 }
 
