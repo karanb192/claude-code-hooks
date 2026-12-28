@@ -2,7 +2,7 @@
 
 > Auto-formats Python (ruff) and JS/TS/HTML/JSON/MD/YAML (prettier) the moment Claude edits them.
 
-A `PostToolUse` hook fires after every `Write` and `Edit` call, resolves the file path (relative paths resolve against the session cwd), picks a formatter by extension, and formats the file in place: `ruff format` through `uv run` for `.py`, `npx --yes prettier --write` for `.js`, `.ts`, `.json`, `.md`, `.yaml`, `.yml`, and `.html`. File paths are passed as argv, never through a shell, so filenames with shell metacharacters cannot inject commands. Only a regular file is formatted: unsupported extensions, missing files, links and folders are skipped silently, a formatter failure never blocks the session, and every outcome (FORMATTED / SKIP / ERROR) is logged.
+A `PostToolUse` hook fires after every `Write` and `Edit` call, resolves the file path (relative paths resolve against the session cwd), picks a formatter by extension, and formats the file in place: `ruff format` for `.py`, `npx --yes prettier --write` for `.js`, `.ts`, `.json`, `.md`, `.yaml`, `.yml`, and `.html`. File paths are passed as argv, never through a shell, so filenames with shell metacharacters cannot inject commands. Only a regular file is formatted: unsupported extensions, missing files, links and folders are skipped silently, a formatter failure never blocks the session, and every outcome (FORMATTED / SKIP / ERROR) is logged.
 
 ## Install
 
@@ -23,21 +23,22 @@ If a formatter is missing, the hook logs which one, leaves the file as it is and
 
 ### Python
 
-Install these yourself; the hook never downloads them:
-
-- `uv` 0.3.2 or newer, on your PATH.
-- `ruff`, in the project's `.venv` or on your PATH. The project's own copy is used first. `uv` does not bring `ruff` with it: `uv tool install ruff` installs it.
-- A Python that `uv` can find. `uv run` needs one even though `ruff` does not.
-
-The hook runs this command from the edited file's directory:
+Install `ruff` yourself, for example with `uv tool install ruff` or `pipx install ruff`. The hook never downloads it. It runs one command, from the edited file's directory:
 
 ```
-uv run --no-project --no-config --offline --no-python-downloads --no-cache ruff format --no-cache <file>
+ruff format --no-cache <file>
 ```
 
-It only formats. It runs no lint fixes, so it never deletes an import that the next edit is about to use, and it does not sort imports. Up to version 1.1.2 it also ran `ruff check --fix`. If you relied on that, run `ruff check --fix` yourself or in a pre-commit hook, once the code is complete.
+It only formats. It runs no lint fixes, so it never deletes an import that the next edit is about to use, and it does not sort imports. Up to version 1.1.2 it also ran `ruff check --fix`. If you relied on that, run `ruff check --fix` yourself or in a pre-commit hook, once the code is complete. Your ruff settings apply, such as quote style and line length.
 
-Your ruff settings apply, such as quote style and line length.
+**Which ruff runs.** The first of these that exists:
+
+1. The project's own ruff: `.venv/bin/ruff` (`.venv\Scripts\ruff.exe` on Windows) in the file's folder or a parent, up to and including the root of its Git repository. A `.venv` above that root, outside a Git repository, or linked to a place outside the repository is not used.
+2. The `ruff` on your PATH. Relative PATH entries are skipped.
+
+A project's own ruff is run as given: the hook controls which program it starts and with which arguments, not what that program does. If you do not trust a repository, do not keep its `.venv`.
+
+**Limits.** Ruff's exclusions and git ignore rules do not apply to an edited file: it is formatted even where `ruff format .` would skip it.
 
 ### Everything else
 
@@ -51,7 +52,7 @@ No configuration needed, and no environment variables to set. Logs go to `~/.cla
 
 ## Data & privacy
 
-Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. Formatting Python changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
+Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. For Python the hook starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. A ruff that the project provides is trusted to behave the same way. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
 
 ## Codex CLI
 

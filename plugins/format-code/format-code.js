@@ -28,15 +28,10 @@ const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require
 
 const PRETTIER_EXTS = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
-// uv only finds ruff here: the project's .venv first, then PATH. Without these
-// flags it would create a .venv and uv.lock, install the project's dependencies,
-// download a Python, or stop on a uv or Python version the project pins.
-const UV_RUN = ['uv', 'run', '--no-project', '--no-config', '--offline', '--no-python-downloads', '--no-cache'];
-
 const FORMATTERS = {
   // Format only: lint fixes delete code, such as an import whose first use comes
   // in the next edit.
-  '.py': (fp) => [[...UV_RUN, 'ruff', 'format', '--no-cache', fp]],
+  '.py': (fp) => [['ruff', 'format', '--no-cache', fp]],
 };
 
 function prettierIgnoreArgs(file) {
@@ -69,9 +64,39 @@ function getFormatter(filePath) {
   return FORMATTERS[ext] || null;
 }
 
+function isProgram(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Ruff runs with the user's rights, so it comes from the repository being edited or
+// from the tools the user installed. A .venv above the repository is neither, and
+// so is one that links out of it.
+function findRuff(file) {
+  const [bin, name] = process.platform === 'win32' ? ['Scripts', 'ruff.exe'] : ['bin', 'ruff'];
+  const venvs = [];
+  for (let dir = path.dirname(fs.realpathSync(file)); ; dir = path.dirname(dir)) {
+    venvs.push(path.join(dir, '.venv', bin, name));
+    if (fs.existsSync(path.join(dir, '.git'))) {
+      const own = venvs.find((p) => isProgram(p) && fs.realpathSync(p).startsWith(path.join(dir, path.sep)));
+      if (own) return own;
+      break;
+    }
+    if (path.dirname(dir) === dir) break;
+  }
+  // A relative PATH entry would be looked up in the edited file's folder.
+  const installed = (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute);
+  return installed.map((dir) => path.join(dir, name)).find(isProgram);
+}
+
 function failure(command, result) {
   if (result.error) {
-    return `Could not start ${command}: ${result.error.code === 'ENOENT' ? 'not found on PATH' : result.error.message}`;
+    const missing = result.error.code === 'ENOENT' && !path.isAbsolute(command);
+    return `Could not start ${command}: ${missing ? 'not found on PATH' : result.error.message}`;
   }
   if (result.status === 0) return null;
   return result.stderr.toString().trim()
@@ -105,14 +130,13 @@ function formatFile(filePath, cwd, sessionId) {
 
   const formatterName = PRETTIER_EXTS.has(ext) ? 'prettier' : 'ruff';
   const dir = path.dirname(absPath);
-  // uv prefers an active virtualenv to the project's .venv. One that is active is
-  // on PATH too, so its ruff is still found when the project has none.
-  const env = formatterName === 'ruff' ? { ...process.env, VIRTUAL_ENV: undefined } : process.env;
 
-  for (const args of getCommands(absPath)) {
+  for (const [command, ...args] of getCommands(absPath)) {
     try {
-      const result = spawnSync(args[0], args.slice(1), { cwd: dir, env, stdio: 'pipe' });
-      const msg = failure(args[0], result);
+      const program = command === 'ruff' ? findRuff(absPath) : command;
+      const msg = program
+        ? failure(program, spawnSync(program, args, { cwd: dir, stdio: 'pipe' }))
+        : "Could not start ruff: not found in the repository's .venv or on PATH";
       if (msg) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };
