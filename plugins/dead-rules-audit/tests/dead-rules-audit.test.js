@@ -1388,7 +1388,8 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
 
   it('the layouts are what git says they are', () => {
     const common = new Map();
-    for (const p of places) {
+    // The ordinary folders of a checkout are left out: one git call per checkout.
+    for (const p of places.filter(q => !INNER.slice(1).includes(q.rel))) {
       let dir = null;
       try { dir = fs.realpathSync.native(path.resolve(fs.realpathSync.native(p.dir), git(p.dir, 'rev-parse', '--git-common-dir'))); } catch {}
       if (!common.has(p.repo)) common.set(p.repo, dir);
