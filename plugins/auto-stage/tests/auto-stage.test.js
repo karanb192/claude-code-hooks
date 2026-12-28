@@ -8,14 +8,18 @@
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn, execSync } = require('node:child_process');
+const { spawn, spawnSync, execSync, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
-const { isInGitRepo, stageFile } = require('../auto-stage.js');
+const { gitEnv, isInGitRepo, stageFile } = require('../auto-stage.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../auto-stage.js');
+
+// Run from a git hook, these point every git command below at the caller's
+// repository instead of the throwaway ones.
+for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
 
 // Hermetic HOME: the hook logs to ~/.claude/hooks-logs: keep test noise
 // out of the real home directory. realpathSync: /var vs /private/var on macOS.
@@ -288,5 +292,155 @@ describe('Regression: glob characters in the written path (#218)', () => {
 
   it('still stages only a plain path', () => {
     assert.deepStrictEqual(stagedAfterWrite(['src/b.js'], 'src/a.js'), ['src/a.js']);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Regression Tests - another process holds the index lock (#216)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Regression: another process holds the index lock (#216)', () => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-lock-')));
+  after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+  // The real git behind a wrapper that records each `git add`. With RELEASE set
+  // it removes the test's lock after a failed one, as if the holder had finished,
+  // so no test depends on timing. With TRANSLATED set it stands in for a git that
+  // prints its messages in the caller's language.
+  const bin = path.join(temp, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+PATH=$REAL_PATH
+case " $* " in *" add "*) echo add >> "$CALLS";; *) exec git "$@";; esac
+if [ -n "$TRANSLATED" ] && [ -e "$LOCK" ] && [ "$LC_ALL$LC_MESSAGES" != C ]; then
+  echo "fatal: Konnte '$LOCK' nicht erstellen: Die Datei existiert bereits." >&2; rc=128
+else
+  git "$@"; rc=$?
+fi
+if [ $rc != 0 ] && [ -n "$RELEASE" ]; then rm -f "$LOCK"; fi
+exit $rc
+`, { mode: 0o755 });
+
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
+
+  function fixture(...files) {
+    const dir = fs.mkdtempSync(path.join(temp, 'case-'));
+    const repo = path.join(dir, 'repo'), home = path.join(dir, 'home'), calls = path.join(dir, 'calls');
+    fs.mkdirSync(repo);
+    fs.mkdirSync(home);
+    fs.writeFileSync(calls, '');
+    git(repo, 'init', '-q');
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
+    for (const file of files) fs.writeFileSync(path.join(repo, file), 'value\n');
+    const lock = path.join(repo, '.git', 'index.lock');
+    return {
+      repo, home, lock, files,
+      env: {
+        ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
+        PATH: bin + path.delimiter + process.env.PATH, REAL_PATH: process.env.PATH, CALLS: calls, LOCK: lock,
+      },
+      adds: () => fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length,
+      staged: () => git(repo, 'ls-files', '-z').split('\0').filter(Boolean).sort(),
+    };
+  }
+
+  const hosts = {
+    'Claude Code': {
+      script: 'auto-stage.js', stdout: '{}\n', logs: '.claude/hooks-logs',
+      event: (f) => ({ tool_name: 'Write', tool_input: { file_path: path.join(f.repo, f.files[0]) } }),
+    },
+    'Codex CLI': {
+      script: 'codex.js', stdout: '', logs: '.codex/hooks-logs',
+      event: (f) => ({
+        tool_name: 'apply_patch',
+        tool_input: { command: ['*** Begin Patch', ...f.files.flatMap((file) => [`*** Add File: ${file}`, '+value']), '*** End Patch'].join('\n') },
+      }),
+    },
+  };
+
+  // Runs the hook, checks that it never blocks the call, and returns its log.
+  function run(host, f, extra = {}) {
+    const result = spawnSync(process.execPath, [path.join(__dirname, '..', host.script)], {
+      cwd: f.repo, encoding: 'utf8', env: { ...f.env, ...extra },
+      input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 'test-session', cwd: f.repo, ...host.event(f) }),
+    });
+    assert.deepStrictEqual([result.status, result.stdout, result.stderr], [0, host.stdout, '']);
+    const dir = path.join(f.home, host.logs);
+    return fs.readdirSync(dir).flatMap((name) => fs.readFileSync(path.join(dir, name), 'utf8').trim().split('\n').map((line) => JSON.parse(line)));
+  }
+
+  for (const [name, host] of Object.entries(hosts)) {
+    it(`${name}: stages the file once the lock is released, and logs it once`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, f, { RELEASE: '1' });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['STAGED', 2]]);
+    });
+
+    it(`${name}: recognises the lock when git speaks another language`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      run(host, f, { RELEASE: '1', TRANSLATED: '1', LC_ALL: 'de_DE.UTF-8' });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+    });
+
+    it(`${name}: gives up on a lock that stays, leaves it in place and logs one error`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, 'held');
+      const logs = run(host, f);
+      assert.strictEqual(fs.readFileSync(f.lock, 'utf8'), 'held');
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', f.adds()]]);
+      assert.ok(f.adds() > 1);
+      assert.match(logs[0].error, /index\.lock': File exists/);
+    });
+
+    it(`${name}: tries once when index.lock cannot be created for another reason`, () => {
+      const f = fixture('a.txt');
+      const logs = run(host, f, { GIT_INDEX_FILE: path.join(f.repo, 'missing', 'index') });
+      assert.match(logs[0].error, /index\.lock': No such file or directory/);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.strictEqual(f.adds(), 1);
+    });
+
+    it(`${name}: tries an ignored file once and leaves it unstaged`, () => {
+      const f = fixture('ignored.txt');
+      const logs = run(host, f);
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+    });
+  }
+
+  it('Codex CLI: the files of one patch share one wait', () => {
+    const f = fixture('a.txt', 'b.txt', 'c.txt');
+    fs.writeFileSync(f.lock, '');
+    const logs = run(hosts['Codex CLI'], f);
+    assert.deepStrictEqual(logs.map((l) => [path.basename(l.file), l.level]), [['a.txt', 'ERROR'], ['b.txt', 'ERROR'], ['c.txt', 'ERROR']]);
+    assert.ok(logs[0].attempts > 1);
+    assert.deepStrictEqual(logs.slice(1).map((l) => l.attempts), [1, 1]);
+  });
+
+  it('stages every file when eight processes meet the lock together', async () => {
+    const files = Array.from({ length: 8 }, (_, i) => `f${i}.txt`);
+    const f = fixture(...files);
+    fs.writeFileSync(f.lock, '');
+    // No wait limit here, so a slow machine cannot fail the test.
+    const code = `const r = require(${JSON.stringify(SCRIPT_PATH)}).stageFile(process.argv[1], Infinity); if (!r.success) throw new Error(r.error);`;
+    let running = files.length;
+    const exits = files.map((file) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', code, path.join(f.repo, file)], { env: f.env, stdio: 'ignore' });
+      child.on('error', reject);
+      child.on('close', (status) => { running--; resolve(status); });
+    }));
+    while (running && f.adds() < files.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    fs.rmSync(f.lock);
+    assert.deepStrictEqual(await Promise.all(exits), files.map(() => 0));
+    assert.deepStrictEqual(f.staged(), files);
+  });
+
+  it('changes only the language of messages in the environment git gets', () => {
+    assert.deepStrictEqual(gitEnv({ LANG: 'de_DE.UTF-8', LC_CTYPE: 'en_US.UTF-8' }), { LANG: 'de_DE.UTF-8', LC_CTYPE: 'en_US.UTF-8', LC_MESSAGES: 'C' });
+    assert.deepStrictEqual(gitEnv({ LC_ALL: 'de_DE.UTF-8', LANG: 'C', LC_CTYPE: 'C' }), { LANG: 'de_DE.UTF-8', LC_MESSAGES: 'C' });
   });
 });

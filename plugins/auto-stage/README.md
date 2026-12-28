@@ -21,6 +21,12 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install auto-stage@c
 
 Every outcome (`STAGED`, `SKIP`, `ERROR`) is appended to `~/.claude/hooks-logs/<date>.jsonl`. The hook always exits 0 and prints `{}`; it never blocks the tool call, even on malformed input.
 
+### When another process holds the index
+
+Git lets one process write the index at a time. Two sessions in one checkout, or a commit running beside an edit, can hold `.git/index.lock` at the moment a file should be staged. The hook then tries again, with short random pauses, for up to 2 seconds. Other failures, such as an ignored file or a denied permission, are not retried.
+
+If the lock is still there after that, the file stays unstaged and the log gets one `ERROR` line for it. `attempts` in the log says how often `git add` ran. The hook never removes the lock. A lock left behind by a crashed git therefore delays every edit by about 2 seconds until you remove it.
+
 ## Configuration
 
 None. The hook has no tunables, no safety levels, and no ask mode. The only environment variable it reads is `HOME`, to place its log under `~/.claude/hooks-logs/`.
@@ -46,7 +52,7 @@ This stages the **whole file**, including any edits already present in it. Revie
 
 Codex runs approved hooks outside its sandbox. This adapter requires a trusted Git executable and stages only within the session cwd's repository: nested repositories, submodules, bare repositories and other repositories are skipped. It disables Git's filesystem monitor and hooks for its commands, and skips files with a Git filter attribute (including LFS files) so their clean/process commands cannot run through this hook. Configured filter commands are also disabled during staging. Stage filtered files yourself through a normal sandboxed command. Your installed Git, Git configuration and plugin installation must remain trusted; this adapter does not sandbox Git itself. See Git's [configuration reference](https://git-scm.com/docs/git-config) and [index-change hook](https://git-scm.com/docs/githooks#_post_index_change).
 
-When installed alongside `format-code`, hook execution order is not guaranteed. Run `git add` after reviewing the formatted result if you need the index to contain it. Neither plugin commits anything. Errors are logged and do not block Codex. Diagnostics go to `$CODEX_HOME/hooks-logs` (default `~/.codex/hooks-logs`). Remove with `codex plugin remove auto-stage@claude-code-hooks`.
+When installed alongside `format-code`, hook execution order is not guaranteed. Run `git add` after reviewing the formatted result if you need the index to contain it. Neither plugin commits anything. A locked index is retried [as in Claude Code](#when-another-process-holds-the-index), with one 2 second allowance for all files of a patch. Errors are logged and do not block Codex. Diagnostics go to `$CODEX_HOME/hooks-logs` (default `~/.codex/hooks-logs`). Remove with `codex plugin remove auto-stage@claude-code-hooks`.
 
 The event contract is checked against [Codex 0.169.0's native patch handler](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs). [Live checks](../../bench/codex-live/RESULTS.md) record the tested host and limits.
 
