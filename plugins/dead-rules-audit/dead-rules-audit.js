@@ -227,49 +227,43 @@ function realPath(p) {
   }
 }
 
-function isInside(folder, target) {
-  const rel = path.relative(folder, target);
-  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
-}
-
-// Which repository a path is in and where, the one answer behind every question
-// of ownership. `repo` is git's common directory, the same for all worktrees of a
-// repository and different for a nested one or a submodule; null outside git.
-// `path` is the place in the main checkout, so it too is the same in every
-// worktree. When git keeps its data elsewhere, that folder stands for the checkout.
+// Which repository a path is in and where in it: the one answer behind every
+// question of ownership. `repo` is git's common directory, which all worktrees of
+// a repository share and no other repository has; null outside git. `checkout` is
+// the folder of the checkout the path is really in, and `path` the place there.
+// Outside git `path` is the whole path.
 function locate(p) {
   const real = realPath(p);
   for (let dir = real; ; dir = path.dirname(dir)) {
     const repo = gitCommonDir(path.join(dir, '.git'));
-    if (repo) {
-      return { repo, path: path.join(checkoutRoot(repo), path.relative(dir, real)) };
-    }
-    if (path.dirname(dir) === dir) return { repo: null, path: real };
+    if (repo) return { repo, checkout: dir, path: path.relative(dir, real) || '.' };
+    if (path.dirname(dir) === dir) return { repo: null, checkout: null, path: real };
   }
 }
 
 // `.git` is git's directory, or a file naming it. In a linked worktree that
-// directory names the common one in turn.
+// directory names the common one in turn. Like git, take only one with a HEAD.
 function gitCommonDir(dotGit) {
   try {
-    if (fs.statSync(dotGit).isDirectory()) return realPath(dotGit);
-    const gitDir = path.resolve(path.dirname(dotGit), fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m)[1]);
-    try {
-      return realPath(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf-8').trim()));
-    } catch {
-      return realPath(gitDir);
+    let common = dotGit;
+    if (!fs.statSync(dotGit).isDirectory()) {
+      common = path.resolve(path.dirname(dotGit), fs.readFileSync(dotGit, 'utf-8').match(/^gitdir:\s*(.+?)\s*$/m)[1]);
+      try { common = path.resolve(common, fs.readFileSync(path.join(common, 'commondir'), 'utf-8').trim()); } catch {}
     }
+    fs.lstatSync(path.join(common, 'HEAD'));
+    return realPath(common);
   } catch {
     return null;
   }
 }
 
-function checkoutRoot(repo) {
-  return path.basename(repo) === '.git' ? path.dirname(repo) : repo;
-}
-
+// A project is a repository and a folder in it, whichever worktree that is seen
+// in. Both are needed: two repositories can have the same folder at one path.
 function owns(project, place) {
-  return project.repo === place.repo && isInside(project.path, place.path);
+  if (project.repo !== place.repo) return false;
+  if (project.repo && project.path === '.') return true;
+  const folder = project.path.endsWith(path.sep) ? project.path : project.path + path.sep;
+  return place.path === project.path || place.path.startsWith(folder);
 }
 
 // The folder a CLAUDE.md speaks for: the one it sits in, or the one around its
@@ -286,20 +280,26 @@ function configFolder(source) {
 // repository, or the folder inside it that has its own CLAUDE.md. Outside git it
 // is the folder that has the CLAUDE.md, or `cwd` when no folder has one.
 function resolveProject(cwd, source) {
-  const here = locate(cwd);
+  const { repo, checkout, path: here } = locate(cwd);
   const folder = source ? configFolder(source) : null;
   const config = folder ? locate(folder) : null;
-  const root = here.repo && checkoutRoot(here.repo);
-  // A CLAUDE.md above the repository covers several projects and names none.
-  const place = config && config.repo === here.repo ? config.path : root || here.path;
-  const name = root ? path.join(path.basename(root) || root, path.relative(root, place)) : path.basename(place) || place;
-  return { repo: here.repo, path: place, name: projectName(name) };
+  // A CLAUDE.md above the checkout covers several projects and names none, also
+  // when that checkout is a worktree inside another checkout of the repository.
+  const place = config && config.checkout === checkout ? config.path : repo ? '.' : here;
+  return { repo, path: place, name: projectName(repo, place) };
 }
 
 // The name is printed on the card, which the skill puts in front of the model:
 // a folder name must not be able to add lines there.
-function projectName(name) {
+function projectName(repo, place) {
+  const main = repo && path.basename(repo) === '.git' ? path.dirname(repo) : repo;
+  const name = main ? path.join(path.basename(main) || main, place) : path.basename(place) || place;
   return name.replace(/[\x00-\x1f\x7f]/g, '');
+}
+
+// What a project is saved and logged under.
+function projectId({ repo, path: place }) {
+  return { repo, path: place };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -447,8 +447,8 @@ function scoreDiff(ledger, rules, filePath, addedText) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function ledgerPath(project) {
-  const hash = crypto.createHash('sha1').update(project.path).digest('hex').slice(0, 12);
-  const name = path.basename(project.path).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
+  const hash = crypto.createHash('sha1').update(JSON.stringify([project.repo, project.path])).digest('hex').slice(0, 16);
+  const name = path.basename(project.name).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
   return path.join(STATE_DIR(), 'projects', `${name}-${hash}.json`);
 }
 
@@ -481,7 +481,7 @@ function loadLedger(project) {
 function saveLedger(project, ledger) {
   const target = ledgerPath(project);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  ledger.project = project.path;
+  ledger.project = projectId(project);
   ledger.updated = new Date().toISOString();
   const tmp = `${target}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2));
@@ -689,12 +689,11 @@ function ensureSession(sessionId, cwd) {
 // the one the session has moved to. A file of neither is another project's: this
 // session's rules were not written for it, and Claude was not given that
 // project's rules.
-function projectOfEdit(data, filePath) {
-  const cwd = data.cwd || process.cwd();
-  const place = locate(path.resolve(cwd, filePath || '.'));
-  const session = ensureSession(data.session_id, cwd);
+function projectOfEdit(data, file) {
+  const place = locate(file);
+  const session = ensureSession(data.session_id, data.cwd);
   if (owns(session.project, place)) return session;
-  const moved = readProject(cwd);
+  const moved = readProject(data.cwd);
   return owns(moved.project, place) ? moved : null;
 }
 
@@ -713,7 +712,7 @@ function handleSessionStart(data) {
     return {};
   }
   log({
-    level: 'SESSION_START', project: session.project.path, source: session.source,
+    level: 'SESSION_START', project: projectId(session.project), source: session.source,
     rules: session.rules.length, session_id: data.session_id,
   });
   return {};
@@ -722,10 +721,13 @@ function handleSessionStart(data) {
 function handlePostToolUse(data) {
   const tool = data.tool_name;
   if (tool !== 'Edit' && tool !== 'Write' && tool !== 'MultiEdit') return {};
-  const filePath = extractFilePath(data.tool_input);
+  const named = extractFilePath(data.tool_input);
   const addedText = extractAddedText(data.tool_input);
-  if (!addedText && !filePath) return {};
-  const session = projectOfEdit(data, filePath);
+  if (!addedText && !named) return {};
+  // A link is its target, for whose file it is and for the rules about its name.
+  const cwd = data.cwd || process.cwd();
+  const filePath = named && realPath(path.resolve(cwd, named));
+  const session = projectOfEdit(data, filePath || cwd);
   if (!session) {
     log({ level: 'OUTSIDE_PROJECT', file: filePath, session_id: data.session_id });
     return {};
@@ -737,7 +739,7 @@ function handlePostToolUse(data) {
   const violations = touched.filter(t => t.violated);
   if (touched.length) {
     log({
-      level: 'SCORED', project: session.project.path, file: filePath, session_id: data.session_id,
+      level: 'SCORED', project: projectId(session.project), file: filePath, session_id: data.session_id,
       relevant_rules: touched.map(t => t.id), violated_rules: violations.map(t => t.id),
     });
   }
@@ -758,7 +760,7 @@ function handleSessionEnd(data) {
   // JSONL log so it stays durable and re-renderable via
   // `node dead-rules-audit.js --render`. Then clean up this session's parse cache.
   log({
-    level: 'SCORECARD', project: session.project.path, session_id: data.session_id,
+    level: 'SCORECARD', project: projectId(session.project), session_id: data.session_id,
     tracked: Object.keys(ledger.rules).length,
     promote: promotions(scorecardRows(ledger, session.rules)).map(r => r.id), card,
   });

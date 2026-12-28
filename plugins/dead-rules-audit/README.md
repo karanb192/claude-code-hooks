@@ -37,7 +37,8 @@ Rules, totals and `promote→hook` flags on a card come from one project only. T
 - **Rules from outside the project.** When a project has no CLAUDE.md, the nearest one above it is used, then `~/.claude/CLAUDE.md`. Those rules are counted separately in each project that uses them.
 - **Edits.** An edit counts for the project the session started in when the file belongs to that project. A link counts as the file it points to. If the session has since moved to another project, an edit to a file there counts for the new one. Edits to any other file are not counted.
 - **Rules you removed or reworded.** They stay on the card and in the totals, marked `not in CLAUDE.md now`, with `-` for a number and no `promote→hook` flag.
-- **Moved folders.** A project is known by its path, so a moved or renamed one starts a new scorecard.
+- **When a new scorecard starts.** A project is known by where its repository is and its folder in it, or by its path outside git. A project that is moved or renamed, or a folder that becomes a git repository, starts a new one. Two clones of a repository are two projects.
+- **Worktrees without the file.** A folder with its own CLAUDE.md is a project only in the worktrees that have that file. In a worktree without it, edits there count for the repository.
 
 ### History from before 1.0.5
 

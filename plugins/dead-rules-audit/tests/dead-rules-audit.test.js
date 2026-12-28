@@ -531,12 +531,22 @@ function runHook(payload, homeDir, opts = {}) {
   });
 }
 
-// The ledger a project wrote, found by the project path it records.
-function readLedgerOf(homeDir, project) {
-  const dir = path.join(homeDir, '.claude', 'dead-rules-audit', 'projects');
-  const want = fs.realpathSync.native(project);
-  const all = fs.existsSync(dir) ? fs.readdirSync(dir).map(f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8'))) : [];
-  return all.find(l => l.project === want) || null;
+// The ledger of the project that a folder is, or null.
+function readLedgerOf(homeDir, folder) {
+  const dir = fs.realpathSync.native(folder);
+  const name = path.basename(mod.ledgerPath(resolveProject(dir, findClaudeMd(dir))));
+  try {
+    return JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'dead-rules-audit', 'projects', name), 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+function runGit(homeDir, dir, ...args) {
+  const env = { ...process.env, HOME: homeDir, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
+  const config = ['user.name=t', 'user.email=t@example.com', 'protocol.file.allow=always'].flatMap(c => ['-c', c]);
+  return execFileSync('git', [...config, ...args], { cwd: dir, env, stdio: 'pipe', encoding: 'utf-8' }).trim();
 }
 
 describe('Integration: full session lifecycle (hermetic HOME)', () => {
@@ -833,11 +843,7 @@ describe('Projects', () => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
   }
-  function git(dir, ...args) {
-    const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
-    for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
-    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir, env, stdio: 'pipe' });
-  }
+  const git = (dir, ...args) => runGit(home, dir, ...args);
   const start = (id, cwd, extra) => runHook({ hook_event_name: 'SessionStart', session_id: id, cwd, ...extra }, home);
   const end = async (id, cwd) =>
     (await runHook({ hook_event_name: 'SessionEnd', session_id: id, cwd }, home)).output.systemMessage;
@@ -893,7 +899,9 @@ describe('Projects', () => {
     const logs = path.join(home, '.claude', 'hooks-logs');
     const cards = fs.readdirSync(logs).flatMap(f => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n'))
       .map(l => JSON.parse(l)).filter(l => l.level === 'SCORECARD');
-    assert.deepStrictEqual(cards.map(c => [c.project, c.tracked, c.promote]), [[py, 0, []], [web, 1, [1]]]);
+    assert.deepStrictEqual(cards.map(c => [c.tracked, c.promote]), [[0, []], [1, [1]]]);
+    assert.deepStrictEqual(cards.map(c => /project: (.*)/.exec(c.card)[1]), ['py', 'web']);
+    assert.deepStrictEqual(cards[1].project, readLedgerOf(home, web).project);
   });
 
   it('a project with no history gets the empty card, whatever other projects recorded', async () => {
@@ -974,7 +982,7 @@ describe('Projects', () => {
       git(py, 'add', '.');
       git(py, 'commit', '-qm', 'rules');
       git(web, 'init', '-q');
-      git(web, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', py, 'libs/py');
+      git(web, 'submodule', '--quiet', 'add', py, 'libs/py');
       const sub = path.join(web, 'libs', 'py');
       await start('w', web);
       await write('w', sub, path.join(sub, 'a.py'), 'print(x)');
@@ -1221,5 +1229,230 @@ describe('Projects', () => {
       assert.match(await render(web, '--unattributed'), /Nothing recorded/);
       assert.doesNotMatch(await render(web), /Not counted here/);
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Project identity over every folder layout, built for real. Each place says
+// which repository it is in, its path there and which folder is its project; the
+// tests below hold for every place and every pair of places.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Project identity in every layout', { skip: process.platform === 'win32' }, () => {
+  const RULE = '- Never add `.ts` files\n';
+  const places = [];
+  let tmp; let home; let savedHome;
+
+  const git = (dir, ...args) => runGit(home, dir, ...args);
+  const at = (...parts) => path.join(tmp, ...parts);
+  const under = (folder, rel) => folder === '' || rel === folder || rel.startsWith(folder + path.sep);
+  const projectOf = (p) => JSON.stringify([p.repo, p.project]);
+  const show = (p) => `${path.relative(tmp, p.dir)} (${projectOf(p)})`;
+
+  function rules(dir) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), RULE);
+  }
+  // The folders every project tree gets: with rules of their own, with a linked
+  // .claude (two targets, and the personal one), and without any.
+  const OWN = ['pkg', 'link-a', 'link-b', 'link-home'];
+  const INNER = ['', 'src', ...OWN, path.join('pkg', 'src'), path.join('link-a', 'src')];
+  function fill(dir, { root }) {
+    for (const d of INNER) {
+      fs.mkdirSync(path.join(dir, d), { recursive: true });
+      fs.writeFileSync(path.join(dir, d, 'keep.md'), '');
+    }
+    if (root) rules(dir);
+    rules(path.join(dir, 'pkg'));
+    fs.symlinkSync(at('config', 'a'), path.join(dir, 'link-a', '.claude'));
+    fs.symlinkSync(at('config', 'b'), path.join(dir, 'link-b', '.claude'));
+    fs.symlinkSync(at('home', '.claude'), path.join(dir, 'link-home', '.claude'));
+  }
+  const place = (dir, repo, rel, project) => places.push({ dir, repo, rel, project });
+  function checkout(repo, dir, own = OWN) {
+    for (const rel of INNER) {
+      const project = own.filter(o => under(o, rel)).sort((x, y) => y.length - x.length)[0] || '';
+      place(path.join(dir, rel), repo, rel, project);
+    }
+  }
+  function commitAll(dir) {
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-qm', 'files');
+  }
+  function repository(name, dir, opts, ...init) {
+    fill(dir, opts);
+    git(dir, 'init', '-q', '-b', 'main', ...init);
+    commitAll(dir);
+    checkout(name, dir);
+  }
+  let branches = 0;
+  function worktree(name, from, dir) {
+    git(from, 'worktree', 'add', '-q', '-b', `b${branches += 1}`, dir);
+    checkout(name, dir);
+  }
+
+  before(() => {
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dra-layouts-')));
+    home = at('home');
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+    for (const d of [at('home', '.claude'), at('config', 'a'), at('config', 'b')]) rules(d);
+
+    // Plain folders, with and without a CLAUDE.md at the top.
+    for (const root of [true, false]) {
+      const dir = at(root ? 'plain' : 'bare-plain');
+      fill(dir, { root });
+      for (const rel of INNER) {
+        const own = OWN.filter(o => under(o, rel)).sort((x, y) => y.length - x.length)[0];
+        place(path.join(dir, rel), null, path.join(dir, rel), own ? path.join(dir, own) : root ? dir : path.join(dir, rel));
+      }
+    }
+
+    for (const root of [true, false]) {
+      const name = root ? 'ruled' : 'unruled';
+      repository(name, at(name), { root });
+      repository(`${name}-data`, at(`${name}-data`), { root }, '--separate-git-dir', at(`${name}-data.metadata`));
+      // Nested repositories, where the outer one has nothing, and in its package.
+      repository(`${name}-nested`, at(name, 'nested'), { root });
+      repository(`${name}-nested-pkg`, at(name, 'pkg', 'nested'), { root });
+      repository(`${name}-in-plain`, at('plain', 'pkg', name), { root });
+    }
+
+    // Linked worktrees beside the checkout, inside it, and inside packages of the
+    // same repository, of another one, of another worktree and of a plain folder.
+    for (const name of ['ruled', 'unruled', 'unruled-data', 'ruled-nested']) {
+      const main = name === 'ruled-nested' ? at('ruled', 'nested') : at(name);
+      worktree(name, main, at(`${name}-beside`));
+      if (name === 'unruled-data' || name === 'ruled-nested') continue;
+      worktree(name, main, path.join(main, 'trees', 'one'));
+      worktree(name, main, path.join(main, 'pkg', 'tree'));
+      worktree(name, main, at('unruled', 'pkg', `tree-of-${name}`));
+      worktree(name, main, at('ruled-beside', 'pkg', `tree-of-${name}`));
+      worktree(name, main, at('plain', 'pkg', `tree-of-${name}`));
+    }
+
+    // A bare repository with only linked worktrees around it.
+    fs.mkdirSync(at('hub'));
+    git(tmp, 'clone', '-q', '--bare', at('ruled'), at('hub', '.bare'));
+    fs.writeFileSync(at('hub', '.git'), 'gitdir: ./.bare\n');
+    place(at('hub'), 'hub', '', '');
+    worktree('hub', at('hub'), at('hub', 'one'));
+    worktree('hub', at('hub'), at('hub', 'two'));
+
+    // A submodule, its own worktree, and the same submodule in a worktree of the
+    // outer repository, which git keeps as a separate clone.
+    repository('outer', at('outer'), { root: true });
+    git(at('outer'), 'submodule', '--quiet', 'add', at('ruled'), 'mods/sub');
+    git(at('outer'), 'commit', '-qm', 'submodule');
+    checkout('sub', at('outer', 'mods', 'sub'));
+    worktree('sub', at('outer', 'mods', 'sub'), at('sub-beside'));
+    worktree('outer', at('outer'), at('outer-beside'));
+    git(at('outer-beside'), 'submodule', '--quiet', 'update', '--init');
+    checkout('sub-clone', at('outer-beside', 'mods', 'sub'));
+
+    // One path that is a nested repository in the checkout and a package in a worktree.
+    repository('swap', at('swap'), { root: true });
+    worktree('swap', at('swap'), at('swap-beside'));
+    rules(at('swap-beside', 'both'));
+    commitAll(at('swap-beside'));
+    place(at('swap-beside', 'both'), 'swap', 'both', 'both');
+    repository('swap-both', at('swap', 'both'), { root: true });
+
+    // An empty .git folder is no repository, and a linked folder is its target.
+    fs.mkdirSync(at('ruled', 'src', 'stray', '.git'), { recursive: true });
+    place(at('ruled', 'src', 'stray'), 'ruled', path.join('src', 'stray'), '');
+    fs.symlinkSync(at('ruled', 'pkg'), at('link-to-pkg'));
+    place(at('link-to-pkg'), 'ruled', 'pkg', 'pkg');
+    fs.symlinkSync(at('ruled-beside'), at('plain', 'link-to-tree'));
+    place(at('plain', 'link-to-tree'), 'ruled', '', '');
+  });
+  after(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const ledgers = () => path.join(home, '.claude', 'dead-rules-audit', 'projects');
+  // One edit from a session in `from`: the ledger it went to and what it counted.
+  function edit(from, file) {
+    fs.rmSync(ledgers(), { recursive: true, force: true });
+    mod.handlePostToolUse({
+      hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: from.dir, tool_input: { file_path: file, content: 'x' },
+    });
+    const files = fs.existsSync(ledgers()) ? fs.readdirSync(ledgers()) : [];
+    assert.ok(files.length <= 1, `one edit wrote ${files.length} ledgers`);
+    if (!files.length) return { ledger: null, violated: 0 };
+    const ledger = JSON.parse(fs.readFileSync(path.join(ledgers(), files[0]), 'utf-8'));
+    return { ledger: files[0], violated: Object.values(ledger.rules).reduce((n, e) => n + e.violated, 0), project: ledger.project };
+  }
+  const list = (bad) => `${bad.length} wrong, some of them:\n${bad.sort().slice(0, 15).join('\n')}`;
+
+  it('the layouts are what git says they are', () => {
+    const common = new Map();
+    for (const p of places) {
+      let dir = null;
+      try { dir = fs.realpathSync.native(path.resolve(fs.realpathSync.native(p.dir), git(p.dir, 'rev-parse', '--git-common-dir'))); } catch {}
+      if (!common.has(p.repo)) common.set(p.repo, dir);
+      assert.strictEqual(dir, common.get(p.repo), show(p));
+    }
+    assert.strictEqual(common.get(null), null);
+    assert.strictEqual(new Set(common.values()).size, common.size, 'two names for one repository');
+  });
+
+  it('two places share a ledger exactly when they are one project', () => {
+    const seen = places.map(p => ({ p, ...edit(p, path.join(p.dir, 'a.ts')) }));
+    const bad = seen.filter(x => !x.ledger).map(x => `not counted: ${show(x.p)}`);
+    for (const [i, a] of seen.entries()) {
+      for (const b of seen.slice(i + 1)) {
+        if (!a.ledger || !b.ledger) continue;
+        const same = projectOf(a.p) === projectOf(b.p);
+        const text = `${show(a.p)} and ${show(b.p)}`;
+        if ((a.ledger === b.ledger) !== same) bad.push(`${same ? 'split' : 'merged'}: ${text}`);
+        else if ((JSON.stringify(a.project) === JSON.stringify(b.project)) !== same) bad.push(`saved identity: ${text}`);
+      }
+    }
+    assert.ok(!bad.length, list(bad));
+  });
+
+  // Every pair takes minutes, so this takes an even sample: each place is a
+  // session and a target several times, against a different set each time.
+  // DEAD_RULES_TEST_STEP=1 runs them all.
+  it('an edit counts exactly when the project of the session has the file', () => {
+    const step = Number(process.env.DEAD_RULES_TEST_STEP) || 29;
+    const bad = [];
+    for (const [i, from] of places.entries()) {
+      const own = edit(from, path.join(from.dir, 'a.ts')).ledger;
+      for (const [j, to] of places.entries()) {
+        if ((i + j) % step) continue;
+        const expected = from.repo === to.repo && under(from.project, to.rel) ? own : null;
+        if (edit(from, path.join(to.dir, 'a.ts')).ledger !== expected) {
+          bad.push(`${expected ? 'missed' : 'counted'}: session in ${show(from)}, file in ${show(to)}`);
+        }
+      }
+    }
+    assert.ok(!bad.length, list(bad));
+  });
+
+  it('a file reached through a link is counted and judged like the file itself', () => {
+    const bad = [];
+    for (const [i, to] of places.entries()) {
+      const from = places[(i * 7) % places.length];
+      for (const [name, link] of [['real.ts', 'link.txt'], ['real.txt', 'link.ts']]) {
+        const file = path.join(to.dir, name);
+        const alias = path.join(from.dir, `${i}-${link}`);
+        fs.writeFileSync(file, 'x');
+        fs.symlinkSync(file, alias);
+        for (const session of [from, to]) {
+          const direct = edit(session, file);
+          const linked = edit(session, alias);
+          if (session === to && direct.violated !== (name === 'real.ts' ? 1 : 0)) bad.push(`${name} in ${show(to)}`);
+          if (linked.ledger !== direct.ledger || linked.violated !== direct.violated) {
+            bad.push(`${link} to ${name} in ${show(to)}, session in ${show(session)}`);
+          }
+        }
+        fs.unlinkSync(alias);
+        fs.unlinkSync(file);
+      }
+    }
+    assert.ok(!bad.length, list(bad));
   });
 });
