@@ -12,8 +12,9 @@
  * network, fully deterministic.
  *
  * Registers on THREE events (branch on hook_event_name):
- *   - SessionStart : parse CLAUDE.md, snapshot which rules loaded this session
- *   - PostToolUse (Edit|MultiEdit|Write) : score the diff against each rule, update ledger
+ *   - SessionStart : parse CLAUDE.md, remember which project's card the end shows
+ *   - PostToolUse (Edit|MultiEdit|Write) : score the diff against each rule of the
+ *     project that has the file, update that project's ledger
  *   - SessionEnd   : render the compliance scorecard via `systemMessage`
  * The SessionEnd scorecard is surfaced to you through `systemMessage` (a
  * universal hook-output field the docs show to the user across all events) and
@@ -72,7 +73,7 @@ const PROMOTE_RATE = 0.5;
 // never keep more than this many rules.
 const MAX_CLAUDE_MD_BYTES = 256 * 1024;
 const MAX_RULES = 200;
-// Session parse caches left behind by crashed sessions (SessionEnd never fired)
+// Session files left behind by crashed sessions (SessionEnd never fired)
 // are pruned after this many milliseconds.
 const SESSION_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -184,10 +185,11 @@ function parseRules(mdText) {
   return rules;
 }
 
-// Find the nearest CLAUDE.md walking up from cwd, then fall back to ~/.claude.
+// Find the nearest CLAUDE.md walking up from a folder, then fall back to ~/.claude.
+// The folder itself may be gone by now: its parents still count.
 function findClaudeMd(cwd) {
   const candidates = [];
-  let dir = cwd && fs.existsSync(cwd) ? path.resolve(cwd) : null;
+  let dir = cwd ? path.resolve(cwd) : null;
   let guard = 0;
   while (dir && guard < 40) {
     candidates.push(path.join(dir, 'CLAUDE.md'));
@@ -257,15 +259,6 @@ function gitCommonDir(dotGit) {
   }
 }
 
-// A project is a repository and a folder in it, whichever worktree that is seen
-// in. Both are needed: two repositories can have the same folder at one path.
-function owns(project, place) {
-  if (project.repo !== place.repo) return false;
-  if (project.repo && project.path === '.') return true;
-  const folder = project.path.endsWith(path.sep) ? project.path : project.path + path.sep;
-  return place.path === project.path || place.path.startsWith(folder);
-}
-
 // The folder a CLAUDE.md speaks for: the one it sits in, or the one around its
 // `.claude`. Read from the path as found, because `.claude` may be a link to a
 // folder shared by several projects. The personal file speaks for no folder.
@@ -276,22 +269,25 @@ function configFolder(source) {
   return realPath(folder) === realPath(home()) ? null : folder;
 }
 
-// The project of a session working in `cwd` with the rules in `source`: the
-// repository, or the folder inside it that has its own CLAUDE.md. Outside git it
-// is the folder that has the CLAUDE.md, or `cwd` when no folder has one.
-function resolveProject(cwd, source) {
-  const { repo, checkout, path: here } = locate(cwd);
-  const folder = source ? configFolder(source) : null;
-  const config = folder ? locate(folder) : null;
+// The project a folder belongs to, given the CLAUDE.md that applies there: the
+// repository, or the folder inside it that has the CLAUDE.md. Both parts are
+// needed, because two repositories can have the same folder at one path. Outside
+// git it is the folder that has the CLAUDE.md. With only the personal one,
+// nothing says where a project begins, so all such folders are together in none.
+function resolveProject(folder, source) {
+  const { repo, checkout } = locate(folder);
+  const owner = source ? configFolder(source) : null;
+  const config = owner ? locate(owner) : null;
   // A CLAUDE.md above the checkout covers several projects and names none, also
   // when that checkout is a worktree inside another checkout of the repository.
-  const place = config && config.checkout === checkout ? config.path : repo ? '.' : here;
+  const place = config && config.checkout === checkout ? config.path : repo ? '.' : null;
   return { repo, path: place, name: projectName(repo, place) };
 }
 
 // The name is printed on the card, which the skill puts in front of the model:
 // a folder name must not be able to add lines there.
 function projectName(repo, place) {
+  if (!place) return 'folders outside any project';
   const main = repo && path.basename(repo) === '.git' ? path.dirname(repo) : repo;
   const name = main ? path.join(path.basename(main) || main, place) : path.basename(place) || place;
   return name.replace(/[\x00-\x1f\x7f]/g, '');
@@ -600,9 +596,8 @@ function renderProjectCard(session, ledger) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Session state: remember which project THIS session started in and which rules
-// loaded, so we can re-use the parse across many PostToolUse calls without
-// re-reading CLAUDE.md, and a later `cd` does not move the session elsewhere.
+// Session state: remember where THIS session started, for the card its end shows.
+// Edits never look at it: whose they are depends on the edited file alone.
 // ─────────────────────────────────────────────────────────────────────────────
 
 function sessionStatePath(sessionId) {
@@ -614,32 +609,19 @@ function loadSessionState(sessionId) {
   try {
     const raw = fs.readFileSync(sessionStatePath(sessionId), 'utf-8');
     const parsed = JSON.parse(raw);
-    // A cache written before 1.0.5 has no project: parse again.
-    if (parsed && Array.isArray(parsed.rules) && parsed.project && parsed.project.path) return parsed;
+    // A file written before 1.0.5 does not say where the session started.
+    if (parsed && Array.isArray(parsed.rules) && parsed.project && parsed.cwd) return parsed;
   } catch {}
   return null;
 }
 
-function saveSession(sessionId, { cwd, project, source, rules }) {
+function saveSession(sessionId, { cwd, project, rules }) {
   if (!sessionId) return;
-  const dir = STATE_DIR();
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  let mtimeMs = null;
-  let size = null;
-  if (source) {
-    try {
-      const st = fs.statSync(source);
-      mtimeMs = st.mtimeMs;
-      size = st.size;
-    } catch {}
-  }
-  fs.writeFileSync(
-    sessionStatePath(sessionId),
-    JSON.stringify({ cwd, project, source, mtimeMs, size, ts: new Date().toISOString(), rules })
-  );
+  fs.mkdirSync(STATE_DIR(), { recursive: true });
+  fs.writeFileSync(sessionStatePath(sessionId), JSON.stringify({ cwd, project, ts: new Date().toISOString(), rules }));
 }
 
-// Remove parse caches abandoned by crashed sessions (SessionEnd never fired),
+// Remove session files abandoned by crashed sessions (SessionEnd never fired),
 // so ~/.claude/dead-rules-audit does not grow without bound.
 function pruneStaleSessionState() {
   try {
@@ -665,36 +647,13 @@ function readProject(folder) {
   return { cwd, project: resolveProject(cwd, source), source, rules };
 }
 
-// Rebuild the session's rule set lazily if SessionStart never ran (e.g. hook
-// only registered on PostToolUse), and re-parse when CLAUDE.md changed on disk
-// mid-session (mtime/size drift) so the session never scores against stale
-// rules. Cheap and cost-bounded: one stat per PostToolUse.
-function ensureSession(sessionId, cwd) {
-  const state = sessionId ? loadSessionState(sessionId) : null;
-  if (state) {
-    if (!state.source) return state; // no CLAUDE.md at parse time
-    try {
-      const st = fs.statSync(state.source);
-      if (st.mtimeMs === state.mtimeMs && st.size === state.size) return state;
-    } catch {
-      // Source vanished: fall through and re-resolve from scratch.
-    }
-  }
-  const session = readProject(state ? state.cwd : cwd);
-  saveSession(sessionId, session);
-  return session;
-}
-
-// The project an edit counts for: the session's own when it owns the file, else
-// the one the session has moved to. A file of neither is another project's: this
-// session's rules were not written for it, and Claude was not given that
-// project's rules.
-function projectOfEdit(data, file) {
-  const place = locate(file);
-  const session = ensureSession(data.session_id, data.cwd);
-  if (owns(session.project, place)) return session;
-  const moved = readProject(data.cwd);
-  return owns(moved.project, place) ? moved : null;
+// The project the session started in, wherever a `cd` has taken it since. Read
+// again, in case CLAUDE.md changed; as it was at the start if the folder is gone,
+// like a worktree removed on the way out.
+function startedIn(data) {
+  const state = data.session_id ? loadSessionState(data.session_id) : null;
+  if (!state) return readProject(data.cwd);
+  return fs.existsSync(state.cwd) ? readProject(state.cwd) : state;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -704,11 +663,10 @@ function projectOfEdit(data, file) {
 function handleSessionStart(data) {
   pruneStaleSessionState();
   // A compaction fires this event again, maybe after a `cd`: keep the project.
-  const state = data.source === 'compact' && data.session_id ? loadSessionState(data.session_id) : null;
-  const session = readProject(state ? state.cwd : data.cwd);
+  const session = data.source === 'compact' ? startedIn(data) : readProject(data.cwd);
   saveSession(data.session_id, session);
-  if (!session.source) {
-    log({ level: 'SESSION_START', rules: 0, reason: 'no CLAUDE.md found', session_id: data.session_id });
+  if (!session.rules.length) {
+    log({ level: 'SESSION_START', rules: 0, reason: 'no rules found', session_id: data.session_id });
     return {};
   }
   log({
@@ -724,22 +682,19 @@ function handlePostToolUse(data) {
   const named = extractFilePath(data.tool_input);
   const addedText = extractAddedText(data.tool_input);
   if (!addedText && !named) return {};
-  // A link is its target, for whose file it is and for the rules about its name.
+  // The file alone decides whose edit this is and which rules judge it. A link is
+  // its target, for both.
   const cwd = data.cwd || process.cwd();
   const filePath = named && realPath(path.resolve(cwd, named));
-  const session = projectOfEdit(data, filePath || cwd);
-  if (!session) {
-    log({ level: 'OUTSIDE_PROJECT', file: filePath, session_id: data.session_id });
-    return {};
-  }
-  if (!session.rules.length) return {};
-  const ledger = loadLedger(session.project);
-  const touched = scoreDiff(ledger, session.rules, filePath, addedText);
-  saveLedger(session.project, ledger);
+  const { project, rules } = readProject(filePath ? path.dirname(filePath) : cwd);
+  if (!rules.length) return {};
+  const ledger = loadLedger(project);
+  const touched = scoreDiff(ledger, rules, filePath, addedText);
+  saveLedger(project, ledger);
   const violations = touched.filter(t => t.violated);
   if (touched.length) {
     log({
-      level: 'SCORED', project: projectId(session.project), file: filePath, session_id: data.session_id,
+      level: 'SCORED', project: projectId(project), file: filePath, session_id: data.session_id,
       relevant_rules: touched.map(t => t.id), violated_rules: violations.map(t => t.id),
     });
   }
@@ -747,7 +702,7 @@ function handlePostToolUse(data) {
 }
 
 function handleSessionEnd(data) {
-  const session = ensureSession(data.session_id, data.cwd);
+  const session = startedIn(data);
   const ledger = loadLedger(session.project);
   // No file for a folder that has neither rules nor history.
   if (session.rules.length || ledger.updated) {
@@ -758,7 +713,7 @@ function handleSessionEnd(data) {
   // Surface the scorecard to the user via systemMessage (a universal hook-output
   // field the docs display across all events) AND persist the full card to the
   // JSONL log so it stays durable and re-renderable via
-  // `node dead-rules-audit.js --render`. Then clean up this session's parse cache.
+  // `node dead-rules-audit.js --render`. Then clean up this session's file.
   log({
     level: 'SCORECARD', project: projectId(session.project), session_id: data.session_id,
     tracked: Object.keys(ledger.rules).length,

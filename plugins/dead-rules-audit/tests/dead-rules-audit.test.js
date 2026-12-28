@@ -534,7 +534,10 @@ function runHook(payload, homeDir, opts = {}) {
 // The ledger of the project that a folder is, or null.
 function readLedgerOf(homeDir, folder) {
   const dir = fs.realpathSync.native(folder);
+  const savedHome = process.env.HOME;
+  process.env.HOME = homeDir;
   const name = path.basename(mod.ledgerPath(resolveProject(dir, findClaudeMd(dir))));
+  process.env.HOME = savedHome;
   try {
     return JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'dead-rules-audit', 'projects', name), 'utf-8'));
   } catch {
@@ -924,11 +927,23 @@ describe('Projects', () => {
 
   it('counts personal rules separately in each project that has no CLAUDE.md', async () => {
     rules(path.join(home, '.claude'), EVAL_RULE);
+    git(web, 'init', '-q');
+    git(py, 'init', '-q');
     await write('w', web, path.join(web, 'a.js'), 'eval(x)');
     await write('p', py, path.join(py, 'a.py'), 'eval(x)');
     await write('p', py, path.join(py, 'b.py'), 'eval(x)');
     assert.strictEqual(readLedgerOf(home, web).diffs, 1);
     assert.strictEqual(readLedgerOf(home, py).diffs, 2);
+  });
+
+  it('folders that are no project share one card for the personal rules', async () => {
+    rules(path.join(home, '.claude'), EVAL_RULE);
+    const sub = mkdir('web', 'notes');
+    await write('w', web, path.join(sub, 'a.js'), 'eval(x)');
+    await write('p', py, path.join(py, 'a.py'), 'eval(x)');
+    for (const dir of [web, sub, py]) {
+      assert.match(await render(dir), /project: folders outside any project\n│ 1 rules tracked · 2 diffs/);
+    }
   });
 
   it('two sessions without an id do not share one parse', async () => {
@@ -946,12 +961,39 @@ describe('Projects', () => {
       rules(py, PRINT_RULE + EVAL_RULE);
     });
 
-    it('a file of another project, or of none, counts for nobody', async () => {
+    it('the project that has the file, wherever the session is', async () => {
       await start('w', web);
       await write('w', web, path.join(py, 'a.py'), 'eval(x)');
       await write('w', web, path.join(tmp, 'scratch.js'), 'eval(x)');
       assert.strictEqual(readLedgerOf(home, web), null);
-      assert.strictEqual(readLedgerOf(home, py), null);
+      assert.strictEqual(readLedgerOf(home, py).diffs, 1);
+    });
+
+    it('a package without a CLAUDE.md in another worktree is part of the repository there', async () => {
+      const app = mkdir('app');
+      rules(app, EVAL_RULE);
+      rules(path.join(app, 'pkg'), EVAL_RULE);
+      git(app, 'init', '-q');
+      git(app, 'add', '.');
+      git(app, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'app-topic');
+      git(app, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      fs.rmSync(path.join(tree, 'pkg', 'CLAUDE.md'));
+      await start('s', path.join(app, 'pkg'));
+      for (const f of ['a.js', 'b.js', 'c.js']) await write('s', path.join(app, 'pkg'), path.join(app, 'pkg', f), 'eval(x)');
+      for (const f of ['d.js', 'e.js', 'f.js']) await write('s', path.join(tree, 'pkg'), path.join(tree, 'pkg', f), 'eval(x)');
+      assert.match(await render(path.join(app, 'pkg')), /violated 3\/3/);
+      assert.match(await render(app), /violated 3\/3/);
+    });
+
+    it('a CLAUDE.md created during a session applies from the next edit', async () => {
+      const sub = mkdir('web', 'api');
+      await start('w', sub);
+      await write('w', sub, path.join(sub, 'a.js'), 'eval(x)');
+      rules(sub, PRINT_RULE);
+      await write('w', sub, path.join(sub, 'b.js'), 'print(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+      assert.match(await render(sub), /project: api\n│ 1 rules tracked · 1 diffs/);
     });
 
     it('a repository nested in the project is another project', async () => {
@@ -964,7 +1006,7 @@ describe('Projects', () => {
       assert.strictEqual(readLedgerOf(home, web), null);
       for (const f of ['b.js', 'c.js', 'd.js']) await write('w', inner, path.join(inner, f), 'print(x)');
       assert.strictEqual(readLedgerOf(home, web), null);
-      assert.match(await render(inner), /project: inner\n│ 1 rules tracked · 3 diffs/);
+      assert.match(await render(inner), /project: inner\n│ 1 rules tracked · 4 diffs/);
     });
 
     it('so is a repository inside a folder that is not in git', async () => {
@@ -1009,7 +1051,7 @@ describe('Projects', () => {
       assert.strictEqual(readLedgerOf(home, web), null);
     });
 
-    it('a session that moved to another project counts edits there, with the rules there', async () => {
+    it('a session that moves counts each edit where the file is, with the rules there', async () => {
       await start('w', web);
       await write('w', py, path.join(py, 'a.py'), 'print(x)');
       await write('w', py, path.join(web, 'a.js'), 'eval(x)');
@@ -1017,25 +1059,34 @@ describe('Projects', () => {
       assert.strictEqual(readLedgerOf(home, web).diffs, 1);
     });
 
-    it('a cd into a subfolder does not move the session, its end or its compaction', async () => {
+    it('a cd or a compaction does not change whose card the end shows', async () => {
       const sub = path.join(web, 'packages', 'api');
       rules(sub, PRINT_RULE);
       await start('w', web);
-      await write('w', sub, path.join(sub, 'a.js'), 'eval(x)');
+      await write('w', sub, path.join(web, 'a.js'), 'eval(x)');
       await start('w', sub, { source: 'compact' });
-      await write('w', sub, path.join(sub, 'b.js'), 'eval(x)');
-      assert.match(await end('w', sub), /project: web\n/);
-      const ledger = readLedgerOf(home, web);
-      assert.strictEqual(ledger.diffs, 2);
-      assert.strictEqual(ledger.sessions, 1);
-      assert.strictEqual(readLedgerOf(home, sub), null);
+      await write('w', sub, path.join(sub, 'b.js'), 'print(x)');
+      const card = await end('w', sub);
+      assert.match(card, /project: web\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
+      assert.strictEqual(readLedgerOf(home, sub).sessions, 0);
     });
 
-    it('a session cache written by an older version is parsed again', async () => {
+    it('the end of a session whose folder is gone still counts for its project', async () => {
+      git(web, 'init', '-q');
+      git(web, 'add', '.');
+      git(web, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'web-topic');
+      git(web, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      await start('t', tree);
+      await write('t', tree, path.join(tree, 'a.js'), 'eval(x)');
+      git(web, 'worktree', 'remove', '--force', tree);
+      assert.match(await end('t', tree), /project: web\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
+    });
+
+    it('a session file written by an older version is not used', async () => {
       const dir = mkdir('home', '.claude', 'dead-rules-audit');
       fs.writeFileSync(path.join(dir, 'session-w.json'), JSON.stringify({ source: null, rules: [] }));
-      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
-      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+      assert.match(await end('w', web), /project: web\n/);
     });
   });
 
@@ -1246,6 +1297,7 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
   const git = (dir, ...args) => runGit(home, dir, ...args);
   const at = (...parts) => path.join(tmp, ...parts);
   const under = (folder, rel) => folder === '' || rel === folder || rel.startsWith(folder + path.sep);
+  const NONE = 'no project'; // outside git, with only the personal CLAUDE.md
   const projectOf = (p) => JSON.stringify([p.repo, p.project]);
   const show = (p) => `${path.relative(tmp, p.dir)} (${projectOf(p)})`;
 
@@ -1286,9 +1338,9 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
     checkout(name, dir);
   }
   let branches = 0;
-  function worktree(name, from, dir) {
+  function worktree(name, from, dir, own) {
     git(from, 'worktree', 'add', '-q', '-b', `b${branches += 1}`, dir);
-    checkout(name, dir);
+    checkout(name, dir, own);
   }
 
   before(() => {
@@ -1304,7 +1356,7 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
       fill(dir, { root });
       for (const rel of INNER) {
         const own = OWN.filter(o => under(o, rel)).sort((x, y) => y.length - x.length)[0];
-        place(path.join(dir, rel), null, path.join(dir, rel), own ? path.join(dir, own) : root ? dir : path.join(dir, rel));
+        place(path.join(dir, rel), null, path.join(dir, rel), own ? path.join(dir, own) : root ? dir : NONE);
       }
     }
 
@@ -1358,6 +1410,14 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
     place(at('swap-beside', 'both'), 'swap', 'both', 'both');
     repository('swap-both', at('swap', 'both'), { root: true });
 
+    // Worktrees of one repository that differ in which folders have a CLAUDE.md.
+    for (const name of ['ruled', 'unruled']) {
+      worktree(name, at(name), at(`${name}-less`), OWN.filter(o => o !== 'pkg'));
+      fs.rmSync(at(`${name}-less`, 'pkg', 'CLAUDE.md'));
+      worktree(name, at(name), at(`${name}-more`), [...OWN, 'src']);
+      rules(at(`${name}-more`, 'src'));
+    }
+
     // An empty .git folder is no repository, and a linked folder is its target.
     fs.mkdirSync(at('ruled', 'src', 'stray', '.git'), { recursive: true });
     place(at('ruled', 'src', 'stray'), 'ruled', path.join('src', 'stray'), '');
@@ -1373,10 +1433,10 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
 
   const ledgers = () => path.join(home, '.claude', 'dead-rules-audit', 'projects');
   // One edit from a session in `from`: the ledger it went to and what it counted.
-  function edit(from, file) {
+  function edit(from, file, session) {
     fs.rmSync(ledgers(), { recursive: true, force: true });
     mod.handlePostToolUse({
-      hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: from.dir, tool_input: { file_path: file, content: 'x' },
+      hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: session, cwd: from.dir, tool_input: { file_path: file, content: 'x' },
     });
     const files = fs.existsSync(ledgers()) ? fs.readdirSync(ledgers()) : [];
     assert.ok(files.length <= 1, `one edit wrote ${files.length} ledgers`);
@@ -1414,21 +1474,33 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
     assert.ok(!bad.length, list(bad));
   });
 
-  // Every pair takes minutes, so this takes an even sample: each place is a
-  // session and a target several times, against a different set each time.
-  // DEAD_RULES_TEST_STEP=1 runs them all.
-  it('an edit counts exactly when the project of the session has the file', () => {
-    const step = Number(process.env.DEAD_RULES_TEST_STEP) || 29;
+  // Each place starts a session that then moves through other places, is compacted
+  // on the way, and edits where it is and where it was before. Every pair of
+  // places takes minutes, so the stops are an even sample, different for each
+  // start. DEAD_RULES_TEST_STEP=1 visits them all.
+  it('an edit counts for the project that has the file, whatever the session did before', () => {
+    const step = Number(process.env.DEAD_RULES_TEST_STEP) || 47;
+    const own = places.map(p => edit(p, path.join(p.dir, 'a.ts')).ledger);
     const bad = [];
-    for (const [i, from] of places.entries()) {
-      const own = edit(from, path.join(from.dir, 'a.ts')).ledger;
-      for (const [j, to] of places.entries()) {
-        if ((i + j) % step) continue;
-        const expected = from.repo === to.repo && under(from.project, to.rel) ? own : null;
-        if (edit(from, path.join(to.dir, 'a.ts')).ledger !== expected) {
-          bad.push(`${expected ? 'missed' : 'counted'}: session in ${show(from)}, file in ${show(to)}`);
+    for (const [i, first] of places.entries()) {
+      const id = `s${i}`;
+      const event = (name, cwd, extra) => ({ hook_event_name: name, session_id: id, cwd, ...extra });
+      mod.handleSessionStart(event('SessionStart', first.dir, { source: 'startup' }));
+      let last = i;
+      for (let j = i % step; j < places.length; j += step) {
+        for (const target of [j, last]) {
+          const { ledger } = edit(places[j], path.join(places[target].dir, 'a.ts'), id);
+          if (ledger !== own[target]) {
+            bad.push(`started in ${show(first)}, now in ${show(places[j])}, file in ${show(places[target])}`);
+          }
         }
+        if (j % 2) mod.handleSessionStart(event('SessionStart', places[j].dir, { source: 'compact' }));
+        last = j;
       }
+      fs.rmSync(ledgers(), { recursive: true, force: true });
+      mod.handleSessionEnd(event('SessionEnd', places[last].dir));
+      const ended = fs.readdirSync(ledgers());
+      if (ended.length !== 1 || ended[0] !== own[i]) bad.push(`end of the session started in ${show(first)}`);
     }
     assert.ok(!bad.length, list(bad));
   });
