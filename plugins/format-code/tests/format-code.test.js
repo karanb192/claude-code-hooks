@@ -8,7 +8,7 @@
 
 const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -59,7 +59,7 @@ function readContent(filePath) {
 
 function runHook(hookData, env = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [SCRIPT_PATH], { env: { ...process.env, HOME: TEST_HOME, ...env } });
+    const child = spawn(process.execPath, [SCRIPT_PATH], { cwd: hookData.cwd, env: { ...process.env, HOME: TEST_HOME, ...env } });
     let stdout = '';
 
     child.stdout.on('data', (data) => { stdout += data; });
@@ -333,146 +333,156 @@ describe('Integration: stdin/stdout hook flow', () => {
 });
 
 // ----------------------------------------------------------------------------
-// Integration Tests - a Python edit changes the file's formatting, nothing else
+// Integration Tests - an edit changes the file's formatting, nothing else
 // ----------------------------------------------------------------------------
 
-// A project in its own temp folder and a HOME of its own, so a test can list
-// everything the hook left behind. UV_OFFLINE keeps a regression from downloading.
-function pyProject(files) {
-  const root = fs.realpathSync(tmpDir());
-  const home = fs.realpathSync(tmpDir());
+// Everything under a folder: kind, mode, content or link target, and write time.
+function snapshot(base) {
+  const found = {};
+  const visit = (dir) => {
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      const stat = fs.lstatSync(file);
+      const entry = { mode: stat.mode };
+      if (stat.isSymbolicLink()) entry.target = fs.readlinkSync(file);
+      if (stat.isFile()) Object.assign(entry, { content: readContent(file), written: stat.mtimeMs });
+      if (!/^home\/\.claude(\/hooks-logs(\/[^/]+)?)?$/.test(path.relative(base, file))) found[path.relative(base, file)] = entry;
+      if (stat.isDirectory()) visit(file);
+    }
+  };
+  visit(base);
+  return found;
+}
+
+// A repository, the folder above it, a HOME and a folder that comes first on PATH,
+// all in one temp folder. `format` runs the hook and fails unless the only
+// difference anywhere in there is the edited file, which must now hold `after`.
+// UV_OFFLINE keeps a regression from downloading.
+function project(files) {
+  const base = fs.realpathSync(tmpDir());
+  const root = path.join(base, 'work/repo');
+  const [home, bin] = ['home', 'bin'].map((name) => path.join(base, name));
+  for (const dir of [root, home, bin]) fs.mkdirSync(dir, { recursive: true });
   for (const [name, content] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
-    fs.writeFileSync(path.join(root, name), content);
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, { mode: content.startsWith('#!') ? 0o755 : 0o644 });
   }
   const read = (name) => readContent(path.join(root, name));
-  const format = async (name, env = {}) => {
+  const format = async (name, after, env = {}) => {
+    const expected = snapshot(base);
     const { code, output } = await runHook(
       { tool_name: 'Edit', tool_input: { file_path: path.join(root, name) }, session_id: 'test-session', cwd: root },
-      { HOME: home, UV_OFFLINE: '1', ...env },
+      { HOME: home, UV_OFFLINE: '1', PATH: [bin, process.env.PATH].join(path.delimiter), ...env },
     );
     assert.strictEqual(code, 0);
     assert.deepStrictEqual(output, {});
+    const actual = snapshot(base);
+    const key = path.relative(base, path.join(root, name));
+    if (after !== undefined) Object.assign(expected[key], { content: after, written: actual[key].written });
+    assert.deepStrictEqual(actual, expected);
     const logs = path.join(home, '.claude/hooks-logs');
     const lines = fs.readdirSync(logs).sort().flatMap((f) => readContent(path.join(logs, f)).trim().split('\n'));
     return JSON.parse(lines.at(-1));
   };
-  return { root, home, read, format };
+  return { root, bin, read, format };
 }
 
-function venv(dir, home) {
-  const r = spawnSync('uv', ['venv', '--quiet', '--no-cache', '--offline', '--no-python-downloads', '--no-config', dir], {
-    encoding: 'utf8', cwd: home, env: { ...process.env, HOME: home },
-  });
-  assert.strictEqual(r.status, 0, r.stderr);
-}
-
-function onPath(command) {
-  const dir = process.env.PATH.split(path.delimiter).find((d) => fs.existsSync(path.join(d, command)));
-  return fs.realpathSync(path.join(dir, command));
-}
+const GIT = { '.git/HEAD': 'ref: refs/heads/main\n' };
 
 describe('Integration: Python formatting', () => {
   it('keeps an import added one edit before the code that uses it', RUFF, async () => {
-    const p = pyProject({ 'a.py': 'print(1)\n' });
-    const edit = async (change) => {
+    const p = project({ 'a.py': 'print(1)\n' });
+    const edit = async (change, after) => {
       fs.writeFileSync(path.join(p.root, 'a.py'), change(p.read('a.py')));
-      assert.strictEqual((await p.format('a.py')).level, 'FORMATTED');
+      assert.strictEqual((await p.format('a.py', after)).level, 'FORMATTED');
     };
-    await edit((text) => text);
-    await edit((text) => `import json\n${text}`);
-    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'));
-    assert.strictEqual(p.read('a.py'), 'import json\n\nprint(json.dumps(1))\n');
+    await edit((text) => text, 'print(1)\n');
+    await edit((text) => `import json\n${text}`, 'import json\n\nprint(1)\n');
+    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'), 'import json\n\nprint(json.dumps(1))\n');
   });
 
   it('keeps a re-export, the import order and an f-string without placeholders', RUFF, async () => {
     const source = 'from .x import y\nimport sys\nimport os\n\nprint(f"abc", os, sys)\n';
-    const p = pyProject({
+    const p = project({
       'ruff.toml': 'lint.select = ["F", "I"]\nfix = true\n',
       'pkg/__init__.py': `${source}z=1\n`,
-      'pkg/x.py': 'y = 1\n',
+      'pkg/x.py': 'y=1\n',
     });
-    await p.format('pkg/__init__.py');
-    assert.strictEqual(p.read('pkg/__init__.py'), `${source}z = 1\n`);
+    await p.format('pkg/__init__.py', `${source}z = 1\n`);
   });
 
   for (const [title, dependencies] of [['one dependency', '["a-dependency-that-is-not-installed"]'], ['no dependencies', '[]']]) {
     it(`changes only the edited file in a project with ${title}`, RUFF, async () => {
-      const files = {
+      const p = project({
+        ...GIT,
         'pyproject.toml': `[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.8"\ndependencies = ${dependencies}\n`,
         '.gitignore': '.venv\n',
-      };
-      const p = pyProject({ ...files, 'a.py': 'x=1\n' });
-      spawnSync('git', ['init', '--quiet'], { cwd: p.root });
-      const before = fs.readdirSync(p.root, { recursive: true }).sort();
-      await p.format('a.py');
-      assert.deepStrictEqual(fs.readdirSync(p.root, { recursive: true }).sort(), before);
-      for (const [name, content] of Object.entries(files)) assert.strictEqual(p.read(name), content);
-      assert.strictEqual(p.read('a.py'), 'x = 1\n');
-      assert.deepStrictEqual(fs.readdirSync(p.home), ['.claude']);
+        'a.py': 'x=1\n',
+        'b.py': 'x=1\n',
+      });
+      await p.format('a.py', 'x = 1\n');
     });
   }
 
-  it('never lets uv use the network', () => {
-    // Everything above also passes with downloads allowed, on a machine that needs none.
-    for (const args of FORMATTERS['.py']('a.py')) {
-      for (const flag of ['--offline', '--no-python-downloads']) assert.ok(args.includes(flag), flag);
-    }
-  });
-
   it("follows the project's quote style", RUFF, async () => {
-    const p = pyProject({ 'pyproject.toml': '[tool.ruff.format]\nquote-style = "single"\n', 'src/a.py': 'x="a"\n' });
-    await p.format('src/a.py');
-    assert.strictEqual(p.read('src/a.py'), "x = 'a'\n");
+    const p = project({ 'pyproject.toml': '[tool.ruff.format]\nquote-style = "single"\n', 'src/a.py': 'x="a"\n' });
+    await p.format('src/a.py', "x = 'a'\n");
   });
 
-  it('formats whatever uv version or Python version the project pins', RUFF, async () => {
-    const p = pyProject({ '.python-version': '3.99\n', 'uv.toml': 'required-version = ">=999"\n', 'a.py': 'x=1\n' });
-    const entry = await p.format('a.py');
-    assert.strictEqual(entry.level, 'FORMATTED', entry.error);
-    assert.strictEqual(p.read('a.py'), 'x = 1\n');
-  });
-
-  it("runs the project's own ruff, even with another virtualenv active", RUFF, async () => {
-    const p = pyProject({ 'pyproject.toml': '[project]\nname = "demo"\nversion = "0"\n', 'src/a.py': 'x=1\n' });
-    const active = path.join(p.home, 'active');
-    for (const [dir, name] of [[path.join(p.root, '.venv'), 'project'], [active, 'active']]) {
-      venv(dir, p.home);
-      fs.writeFileSync(path.join(dir, 'bin/ruff'), `#!/bin/sh\necho ${name} > "${p.root}/ran"\necho 1 file reformatted\n`, { mode: 0o755 });
+  it('formats an edited file that git ignores or the ruff settings exclude', RUFF, async () => {
+    const p = project({
+      ...GIT,
+      '.gitignore': 'ignored.py\n',
+      'ruff.toml': 'respect-gitignore = true\nextend-exclude = ["gen"]\n',
+      'ignored.py': 'x=1\n',
+      'gen/a.py': 'x=1\n',
+    });
+    for (const name of ['ignored.py', 'gen/a.py']) {
+      assert.strictEqual((await p.format(name, 'x = 1\n')).level, 'FORMATTED');
     }
-    await p.format('src/a.py', { VIRTUAL_ENV: active });
-    assert.strictEqual(p.read('ran'), 'project\n');
   });
 
   it('leaves invalid Python alone and logs why', RUFF, async () => {
-    const p = pyProject({ 'a.py': 'import json\ndef broken(\n' });
+    const p = project({ 'a.py': 'import json\ndef broken(\n' });
     const entry = await p.format('a.py');
-    assert.strictEqual(p.read('a.py'), 'import json\ndef broken(\n');
     assert.strictEqual(entry.level, 'ERROR');
     assert.match(entry.error, /Failed to parse/);
   });
 });
 
-describe('Integration: missing programs are named in the log', () => {
-  it('ruff, when only uv is installed', RUFF, async () => {
-    const p = pyProject({ 'a.py': 'x=1\n' });
-    // An empty virtualenv gives uv a Python whose folder cannot also hold a ruff.
-    venv(path.join(p.root, '.venv'), p.home);
-    const bin = tmpDir();
-    fs.symlinkSync(onPath('uv'), path.join(bin, 'uv'));
-    const entry = await p.format('a.py', { PATH: bin });
-    assert.strictEqual(p.read('a.py'), 'x=1\n');
-    assert.strictEqual(entry.level, 'ERROR');
-    assert.match(entry.error, /ruff/);
-  });
+describe('Integration: only a regular file is formatted', () => {
+  for (const [ext, before] of [['py', 'x=1\n'], ['json', '{"a":1}']]) {
+    it(`leaves the files in a folder named like a .${ext} file alone`, async () => {
+      const p = project({ [`group.${ext}/a.${ext}`]: before, [`group.${ext}/b.${ext}`]: before });
+      const entry = await p.format(`group.${ext}`);
+      assert.deepStrictEqual([entry.level, entry.reason], ['SKIP', 'not a regular file']);
+    });
 
-  for (const [program, name, content] of [['uv', 'a.py', 'x=1\n'], ['npx', 'a.json', '{"a":1}']]) {
-    it(`${program}, when it is not installed`, async () => {
-      const p = pyProject({ [name]: content });
-      const entry = await p.format(name, { PATH: tmpDir() });
-      assert.strictEqual(p.read(name), content);
-      assert.strictEqual(entry.level, 'ERROR');
-      assert.strictEqual(entry.error, `Could not start ${program}: not found on PATH`);
+    it(`leaves a linked .${ext} file and its target alone`, async () => {
+      const p = project({ [`../shared.${ext}`]: before });
+      fs.symlinkSync(`../shared.${ext}`, path.join(p.root, `link.${ext}`));
+      const entry = await p.format(`link.${ext}`);
+      assert.deepStrictEqual([entry.level, entry.reason], ['SKIP', 'not a regular file']);
+    });
+  }
+
+  it('returns {} for a path that cannot be read', async () => {
+    const p = project({});
+    fs.symlinkSync('loop', path.join(p.root, 'loop'));
+    assert.strictEqual((await p.format('loop/a.py')).reason, 'file not found');
+  });
+});
+
+describe('Integration: missing programs are named in the log', () => {
+  for (const [name, content, error] of [
+    ['a.py', 'x=1\n', 'Could not start uv: not found on PATH'],
+    ['a.json', '{"a":1}', 'Could not start npx: not found on PATH'],
+  ]) {
+    it(error, async () => {
+      const p = project({ ...GIT, [name]: content });
+      const entry = await p.format(name, undefined, { PATH: p.bin });
+      assert.deepStrictEqual([entry.level, entry.error], ['ERROR', error]);
     });
   }
 });

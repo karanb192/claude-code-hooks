@@ -1,6 +1,6 @@
 {
   "name": "format-code",
-  "description": "Auto-formats files the moment Claude writes them. A PostToolUse hook on Write|Edit runs ruff format (via uv, no lint fixes) on Python and prettier (via npx) on JS/TS/JSON/MD/YAML/HTML, resolving relative paths against the session cwd and passing file paths as argv so shell metacharacters in filenames can never inject commands. Unsupported types and missing files are skipped silently, formatter failures never block the session, and every outcome logs to ~/.claude/hooks-logs/.",
+  "description": "Auto-formats files the moment Claude writes them. A PostToolUse hook on Write|Edit runs ruff format (via uv, no lint fixes) on Python and prettier (via npx) on JS/TS/JSON/MD/YAML/HTML, resolving relative paths against the session cwd and passing file paths as argv so shell metacharacters in filenames can never inject commands. Unsupported types, missing files, links and folders are skipped silently, formatter failures never block the session, and every outcome logs to ~/.claude/hooks-logs/.",
   "version": "1.1.3",
   "author": {
     "name": "Karan Bansal",

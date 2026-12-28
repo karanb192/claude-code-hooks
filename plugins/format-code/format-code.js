@@ -78,12 +78,22 @@ function failure(command, result) {
     || (result.signal ? `${command} was stopped by ${result.signal}` : `${command} exited with code ${result.status}`);
 }
 
+// Formatters walk into a folder named like a file, and write through a link.
+function skipReason(file) {
+  try {
+    return fs.lstatSync(file).isFile() ? null : 'not a regular file';
+  } catch {
+    return 'file not found';
+  }
+}
+
 function formatFile(filePath, cwd, sessionId) {
   const absPath = path.isAbsolute(filePath) ? filePath : path.join(cwd, filePath);
 
-  if (!fs.existsSync(absPath)) {
-    log({ level: 'SKIP', reason: 'file not found', file: absPath, session_id: sessionId });
-    return { success: false, error: 'file not found' };
+  const reason = skipReason(absPath);
+  if (reason) {
+    log({ level: 'SKIP', reason, file: absPath, session_id: sessionId });
+    return { success: false, error: reason };
   }
 
   const ext = path.extname(absPath).toLowerCase();
