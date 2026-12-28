@@ -8,7 +8,11 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 
 // Hermetic: never inherit a real webhook from the developer's shell. The hook
@@ -17,6 +21,7 @@ delete process.env.CCH_SLA_WEBHOOK;
 
 const {
   SLACK_WEBHOOK,
+  WEBHOOK_DEADLINE_MS,
   getNotificationType,
   getProjectName,
   getShortSessionId,
@@ -27,29 +32,51 @@ const {
 } = require('../notify-permission.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../notify-permission.js');
+const CONDITIONS_PATH = path.join(__dirname, 'fixtures', 'webhook-conditions.js');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
-function runHook(hookData) {
+// Only decides when a hook that hangs is declared hung. No test expects a run to
+// finish near it, so a busy machine does not turn it into a failure.
+const HUNG_AFTER_MS = 30000;
+const LONG_DEADLINE_MS = 25000;
+const SHORT_DEADLINE_MS = 1000;
+
+// The environment is built from nothing: a real webhook, a proxy or NODE_OPTIONS in
+// the developer's shell must not reach the hook.
+function runScript(input, env = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-'));
+  const startedAt = Date.now();
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [SCRIPT_PATH], {
-      env: { ...process.env, CCH_SLA_WEBHOOK: '' }
+    const child = spawn(process.execPath, [SCRIPT_PATH], {
+      env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, ...env },
     });
     let stdout = '';
+    let stderr = '';
+    let hung = false;
+    const watchdog = setTimeout(() => { hung = true; child.kill('SIGKILL'); }, HUNG_AFTER_MS);
 
     child.stdout.on('data', (data) => { stdout += data; });
+    child.stderr.on('data', (data) => { stderr += data; });
+    child.on('error', reject);
     child.on('close', (code) => {
-      try {
-        resolve({ code, output: JSON.parse(stdout.trim() || '{}') });
-      } catch (e) {
-        reject(new Error(`Failed to parse: ${stdout}`));
-      }
+      clearTimeout(watchdog);
+      const logDir = path.join(home, '.claude', 'hooks-logs');
+      const logText = fs.existsSync(logDir)
+        ? fs.readdirSync(logDir).map((f) => fs.readFileSync(path.join(logDir, f), 'utf8')).join('')
+        : '';
+      fs.rmSync(home, { recursive: true, force: true });
+      resolve({ code, hung, elapsed: Date.now() - startedAt, stdout: stdout.trim(), stderr, logText, log: logText.split('\n').filter(Boolean).map((l) => JSON.parse(l)) });
     });
 
-    child.stdin.write(JSON.stringify(hookData));
-    child.stdin.end();
+    child.stdin.end(input);
   });
+}
+
+async function runHook(hookData) {
+  const run = await runScript(JSON.stringify(hookData));
+  return { ...run, output: JSON.parse(run.stdout || '{}') };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -241,26 +268,160 @@ describe('Integration: stdin/stdout hook flow', () => {
   });
 
   it('handles malformed JSON gracefully', async () => {
-    const child = spawn('node', [SCRIPT_PATH], {
-      env: { ...process.env, CCH_SLA_WEBHOOK: '' }
-    });
-    let stdout = '';
-
-    const result = await new Promise((resolve) => {
-      child.stdout.on('data', (data) => { stdout += data; });
-      child.on('close', (code) => resolve({ code, output: stdout.trim() }));
-      child.stdin.write('not json');
-      child.stdin.end();
-    });
-
-    assert.strictEqual(result.output, '{}');
+    const { code, stdout } = await runScript('not json');
+    assert.strictEqual(code, 0);
+    assert.strictEqual(stdout, '{}');
   });
+
+  it('logs NONE without a failure when no webhook is set', async () => {
+    const { log } = await runHook({ hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'x' });
+    const outcome = log[log.length - 1];
+    assert.strictEqual(outcome.level, 'NONE');
+    assert.deepStrictEqual(outcome.failed, []);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Webhook delivery, against servers on 127.0.0.1
+// ─────────────────────────────────────────────────────────────────────────────
+const SECRET = 'T000/B000/made-up-secret';
+const NOTIFICATION = {
+  hook_event_name: 'Notification',
+  notification_type: 'permission_prompt',
+  message: 'Claude needs your permission to use Bash',
+  session_id: 'abc123def',
+  cwd: '/tmp/my-project',
+};
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return server.address().port;
+}
+
+// Resolves once every client has disconnected, which includes a process left behind.
+const closed = (server) => new Promise((resolve) => server.close(resolve));
+
+const notify = (webhook, deadline, env) => runScript(JSON.stringify(NOTIFICATION), {
+  CCH_SLA_WEBHOOK: webhook,
+  NODE_OPTIONS: `--require ${JSON.stringify(CONDITIONS_PATH)}`,
+  TEST_DEADLINE_MS: String(deadline),
+  ...env,
+});
+
+function assertOutcome(run, level, failure) {
+  assert.ok(!run.hung, 'the hook was still running and had to be killed');
+  assert.strictEqual(run.code, 0);
+  assert.strictEqual(run.stdout, '{}');
+
+  const outcome = run.log[run.log.length - 1];
+  assert.strictEqual(outcome.level, level);
+  assert.deepStrictEqual(outcome.sent, level === 'SENT' ? ['slack'] : []);
+  assert.deepStrictEqual(outcome.failed.map((f) => f.error), failure ? [failure] : []);
+
+  for (const text of [run.logText, run.stderr]) {
+    for (const part of ['made-up-secret', 'T000', '127.0.0.1', 'localhost', 'hooks.example']) {
+      assert.ok(!text.includes(part), `the webhook address leaked: ${text}`);
+    }
+  }
+}
+
+const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
+
+describe('Webhook: every outcome ends the hook and is logged as what it was', { timeout: 10 * HUNG_AFTER_MS }, () => {
+  it('logs SENT when the server accepts the alert', async () => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => { requests.push({ method: req.method, url: req.url, body }); res.end('ok'); });
+    });
+    const port = await listen(server);
+    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS);
+    await closed(server);
+
+    assertOutcome(run, 'SENT');
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].method, 'POST');
+    assert.strictEqual(requests[0].url, `/${SECRET}`);
+    assert.match(JSON.stringify(JSON.parse(requests[0].body).blocks), /Claude needs your permission to use Bash/);
+  });
+
+  it('logs the status when the server refuses the alert', async () => {
+    const server = http.createServer((req, res) => { res.statusCode = 404; res.end('no_service'); });
+    const port = await listen(server);
+    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS);
+    await closed(server);
+    assertOutcome(run, 'NONE', 'HTTP 404');
+  });
+
+  it('logs a refused connection', async () => {
+    const server = net.createServer();
+    const port = await listen(server);
+    await closed(server);
+    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS);
+    assertOutcome(run, 'NONE', 'connection refused');
+  });
+
+  it('gives up on a server that accepts the connection and never answers', async () => {
+    const server = net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); });
+    const port = await listen(server);
+    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, SHORT_DEADLINE_MS);
+    await closed(server);
+    assertOutcome(run, 'NONE', TIMED_OUT);
+  });
+
+  for (const [status, level, failure] of [[200, 'SENT'], [500, 'NONE', 'HTTP 500']]) {
+    it(`takes the ${status} status as the answer when the response body never ends`, async () => {
+      const server = http.createServer((req, res) => {
+        req.resume();
+        res.writeHead(status, { 'Content-Length': '100' });
+        res.write('partial');
+      });
+      const port = await listen(server);
+      const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS);
+      await closed(server);
+      assertOutcome(run, level, failure);
+      assert.ok(run.elapsed < LONG_DEADLINE_MS, 'the hook waited for the body until its deadline');
+    });
+  }
+
+  it('gives up on a name lookup that never returns', { skip: process.platform === 'win32' && 'needs mkfifo' }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-fifo-'));
+    const fifo = path.join(dir, 'fifo');
+    execFileSync('mkfifo', [fifo]);
+    try {
+      const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { TEST_STUCK_LOOKUP: fifo });
+      assertOutcome(run, 'NONE', TIMED_OUT);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  for (const [what, address] of [
+    ['cannot be parsed', `hooks.example/${SECRET}`],
+    ['has an invalid port', `https://hooks.example:port/${SECRET}`],
+    ['is not http or https', `ftp://hooks.example/${SECRET}`],
+    ['carries a user name and password', `https://user:made-up-secret@hooks.example/${SECRET}`],
+  ]) {
+    it(`logs a bad address, and not the address, when it ${what}`, async () => {
+      assertOutcome(await notify(address, LONG_DEADLINE_MS), 'NONE', 'bad webhook address');
+    });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config Tests
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Config: Structure validation', () => {
+  it('hooks.json gives the hook longer than its own deadline', () => {
+    const config = JSON.parse(fs.readFileSync(path.join(__dirname, '../hooks/hooks.json'), 'utf8'));
+    const [{ hooks: [{ timeout }] }] = config.hooks.Notification;
+    assert.ok(timeout * 1000 > WEBHOOK_DEADLINE_MS, `timeout ${timeout} s, deadline ${WEBHOOK_DEADLINE_MS} ms`);
+  });
+
   it('SLACK_WEBHOOK is string', () => {
     assert.strictEqual(typeof SLACK_WEBHOOK, 'string');
   });

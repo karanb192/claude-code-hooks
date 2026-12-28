@@ -19,7 +19,21 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install notify-permi
 |-------|------|--------------|
 | Notification (`permission_prompt\|idle_prompt\|elicitation_dialog`) | sync | Classifies the notification, posts a Slack card to `CCH_SLA_WEBHOOK`, logs the outcome. |
 
-Every input, send, and failure is appended to `~/.claude/hooks-logs/<date>.jsonl`. The hook always exits 0 and prints `{}`; it never blocks your session, even on malformed input or a dead webhook.
+Every input, send, and failure is appended to `~/.claude/hooks-logs/<date>.jsonl`. The hook always exits 0 and prints `{}`; it never blocks your session, even on malformed input or a dead webhook. The webhook gets 5 seconds, name lookup included; after that the hook gives up and ends.
+
+What the log says about each alert:
+
+| Log entry | Meaning |
+|-----------|---------|
+| `SENT` | The server answered with a 2xx status. The status is enough; the hook does not wait for the rest of the response. |
+| `NONE`, `HTTP <status>` | The server answered with any other status. |
+| `NONE`, `no answer within 5 s` | No status arrived in time. The server may still have received the alert. |
+| `NONE`, `connection refused` | Nothing is listening at that address. |
+| `NONE`, `request failed (<code>)` | Another network error, for example `ENOTFOUND` for an unknown host name. |
+| `NONE`, `bad webhook address` | `CCH_SLA_WEBHOOK` is not a usable `http` or `https` URL, or it carries a user name and password. Nothing was sent. |
+| `NONE`, no failure | `CCH_SLA_WEBHOOK` is not set. |
+
+The webhook address is never written to the log.
 
 ## Configuration
 

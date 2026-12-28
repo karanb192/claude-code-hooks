@@ -11,7 +11,7 @@
  *   "hooks": {
  *     "Notification": [{
  *       "matcher": "permission_prompt|idle_prompt|elicitation_dialog",
- *       "hooks": [{ "type": "command", "command": "node /path/to/notify-permission.js" }]
+ *       "hooks": [{ "type": "command", "command": "node /path/to/notify-permission.js", "timeout": 10 }]
  *     }]
  *   }
  * }
@@ -21,9 +21,15 @@
 
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 // Channel webhooks (Discord/Telegram coming soon)
 const SLACK_WEBHOOK = process.env.CCH_SLA_WEBHOOK || '';
+
+// Covers everything between handing over the alert and knowing its outcome. Keep it
+// below the timeout in hooks/hooks.json, or the host stops the hook before it can log.
+const WEBHOOK_DEADLINE_MS = 5000;
+const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
 const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require('os').homedir(), '.claude', 'hooks-logs');
 
@@ -78,8 +84,68 @@ function formatMessage(message) {
   return message.length > 200 ? message.slice(0, 200) + '...' : message;
 }
 
+function isWebhookAddress(address) {
+  try {
+    const url = new URL(address);
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+// The webhook address is a secret and Node puts it, or its host name, in error
+// messages. Only the error code, a fixed word such as ENOTFOUND, is safe to log.
+function describeFailure(error) {
+  if (error.name === 'TimeoutError') return TIMED_OUT;
+  const code = String(error.cause?.code || error.code || '');
+  if (code === 'ECONNREFUSED') return 'connection refused';
+  return /^[A-Z0-9_]+$/.test(code) ? `request failed (${code})` : 'request failed';
+}
+
+async function readStdin() {
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  return input;
+}
+
+// Runs in the process that postWithDeadline starts: posts stdin, prints the outcome.
+async function postStdin() {
+  const body = await readStdin();
+  let outcome;
+  try {
+    const res = await fetch(SLACK_WEBHOOK, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      // Ends this process too when the hook that started it was killed.
+      signal: AbortSignal.timeout(WEBHOOK_DEADLINE_MS),
+    });
+    outcome = res.ok ? { sent: true } : { sent: false, error: `HTTP ${res.status}` };
+  } catch (e) {
+    outcome = { sent: false, error: describeFailure(e) };
+  }
+  // The status is the server's answer. Exiting drops a body that may never end.
+  process.stdout.write(JSON.stringify(outcome), () => process.exit(0));
+}
+
+// A separate process because an abort signal is not enough: Node cannot cancel a name
+// lookup, and even process.exit() waits for one that is stuck. Killing a process works.
+function postWithDeadline(payload) {
+  const run = spawnSync(process.execPath, [...process.execArgv, __filename, '--post'], {
+    input: JSON.stringify(payload),
+    stdio: ['pipe', 'pipe', 'ignore'],
+    encoding: 'utf8',
+    timeout: WEBHOOK_DEADLINE_MS,
+    killSignal: 'SIGKILL',
+    windowsHide: true,
+  });
+  if (run.stdout) return JSON.parse(run.stdout);
+  return { sent: false, error: run.error?.code === 'ETIMEDOUT' ? TIMED_OUT : 'could not run the sender' };
+}
+
 async function sendSlack(data, type) {
   if (!SLACK_WEBHOOK) return { channel: 'slack', sent: false, reason: 'no webhook' };
+  if (!isWebhookAddress(SLACK_WEBHOOK)) return { channel: 'slack', sent: false, error: 'bad webhook address' };
 
   const payload = {
     blocks: [
@@ -108,16 +174,7 @@ async function sendSlack(data, type) {
     ],
   };
 
-  try {
-    const res = await fetch(SLACK_WEBHOOK, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return res.ok ? { channel: 'slack', sent: true } : { channel: 'slack', sent: false, error: `HTTP ${res.status}` };
-  } catch (e) {
-    return { channel: 'slack', sent: false, error: e.message };
-  }
+  return { channel: 'slack', ...postWithDeadline(payload) };
 }
 
 async function sendAll(data, type) {
@@ -125,8 +182,7 @@ async function sendAll(data, type) {
 }
 
 async function main() {
-  let input = '';
-  for await (const chunk of process.stdin) input += chunk;
+  const input = await readStdin();
 
   try {
     const data = JSON.parse(input);
@@ -149,10 +205,12 @@ async function main() {
 }
 
 if (require.main === module) {
-  main();
+  if (process.argv.includes('--post')) postStdin();
+  else main();
 } else {
   module.exports = {
     SLACK_WEBHOOK,
+    WEBHOOK_DEADLINE_MS,
     getNotificationType,
     getProjectName,
     getShortSessionId,
