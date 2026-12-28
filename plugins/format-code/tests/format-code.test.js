@@ -402,9 +402,9 @@ describe('Integration: Python formatting', () => {
       fs.writeFileSync(path.join(p.root, 'a.py'), change(p.read('a.py')));
       assert.strictEqual((await p.format('a.py', after)).level, level);
     };
-    await edit((text) => text, 'print(1)\n', 'FORMATTED');
+    await edit((text) => text, 'print(1)\n', 'UNCHANGED');
     await edit((text) => `import json\n${text}`, 'import json\n\nprint(1)\n', 'FORMATTED');
-    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'), 'import json\n\nprint(json.dumps(1))\n', 'FORMATTED');
+    await edit((text) => text.replace('print(1)', 'print(json.dumps(1))'), 'import json\n\nprint(json.dumps(1))\n', 'UNCHANGED');
   });
 
   it('keeps a re-export, the import order and an f-string without placeholders', RUFF, async () => {
@@ -446,6 +446,12 @@ describe('Integration: Python formatting', () => {
     for (const name of ['ignored.py', 'gen/a.py']) {
       assert.strictEqual((await p.format(name, 'x = 1\n')).level, 'FORMATTED');
     }
+  });
+
+  it('logs UNCHANGED for a file that the project makes ruff leave out', RUFF, async () => {
+    const p = project({ 'ruff.toml': 'force-exclude = true\nextend-exclude = ["gen"]\n', 'gen/a.py': 'x=1\n', 'b.py': 'x=1\n' });
+    assert.strictEqual((await p.format('gen/a.py')).level, 'UNCHANGED');
+    assert.strictEqual((await p.format('b.py', 'x = 1\n')).level, 'FORMATTED');
   });
 
   it('leaves invalid Python alone and logs why', RUFF, async () => {

@@ -142,9 +142,11 @@ function formatFile(filePath, cwd, sessionId) {
 
   const formatterName = PRETTIER_EXTS.has(ext) ? 'prettier' : 'ruff';
   const dir = path.dirname(absPath);
+  let changed;
 
   for (const [command, ...args] of getCommands(absPath)) {
     try {
+      const before = fs.readFileSync(absPath);
       const program = command === 'ruff' ? findRuff(absPath) : command;
       const msg = program
         ? failure(program, spawnSync(program, args, { cwd: dir, stdio: 'pipe' }))
@@ -153,13 +155,14 @@ function formatFile(filePath, cwd, sessionId) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };
       }
+      changed = !before.equals(fs.readFileSync(absPath));
     } catch (e) {
       log({ level: 'ERROR', formatter: formatterName, file: absPath, error: e.message, session_id: sessionId });
       return { success: false, error: e.message, formatter: formatterName };
     }
   }
 
-  log({ level: 'FORMATTED', formatter: formatterName, file: absPath, session_id: sessionId });
+  log({ level: changed ? 'FORMATTED' : 'UNCHANGED', formatter: formatterName, file: absPath, session_id: sessionId });
   return { success: true, formatter: formatterName };
 }
 
