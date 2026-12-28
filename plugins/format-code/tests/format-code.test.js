@@ -532,8 +532,10 @@ describe('Integration: which ruff runs', STAND_INS, () => {
   it('never one that a checkout brings along', async () => {
     const source = { '.venv/bin/ruff': FORBIDDEN, 'src/.venv/bin/ruff': FORBIDDEN, 'a.py': 'x=1\n', 'src/a.py': 'x=1\n' };
     const p = project({ ...INSTALLED, ...Object.fromEntries(Object.entries(source).map(([name, text]) => [`../origin/${name}`, text])) });
+    // A caller's GIT_INDEX_FILE or GIT_DIR (set while a git hook runs the suite) would point these commands at the caller's repository.
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
     const git = (...args) => execFileSync('git', args, {
-      cwd: path.join(p.root, '../origin'), stdio: 'pipe', env: { ...process.env, HOME: p.bin, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' },
+      cwd: path.join(p.root, '../origin'), stdio: 'pipe', env: { ...inherited, HOME: p.bin, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' },
     });
     git('init', '--quiet');
     git('add', '--all', '--force');
