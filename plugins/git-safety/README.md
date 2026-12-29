@@ -41,6 +41,15 @@ Blocked at the default `high` level:
 
 `strict` adds any force-push (`--force`, `-f` alone or clustered as in `-fu`, or a `+` refspec such as `origin +feature`; `--force-with-lease` stays allowed). `critical` applies no git-safety rules at all, deferring entirely to `block-dangerous-commands`.
 
+From a session on `main`, a call that runs in another folder is allowed when that folder's repository has a branch other than `main` or `master` checked out: `git -C <folder> push`, or `cd <folder> && git commit` with `cd` or `pushd` joined to the call by `&&`. It stays refused when the folder or its branch is not certain:
+
+- a `;`, a new line, `||` or a pipe between the `cd` and the call, since the `cd` may have failed
+- a folder that does not exist yet, that comes from a variable, `~` or a wildcard, or that `cd` names without `/`, `./` or `../` in front (`CDPATH` can send it elsewhere)
+- a detached `HEAD`, refs stored as a reftable or outside the repository, or a branch that is a symbolic ref or a link
+- `--git-dir`, `--work-tree`, or `GIT_DIR` in the environment
+- a loop in the line, or a checkout or switch, unless the call follows a switch as described above
+- a push that can reach `main` without naming it: `--all`, `--mirror`, `:`, a wildcard or a variable
+
 **Composition with `block-dangerous-commands`:** that hook already blocks force-push (any, and to main/master) and `git reset --hard` on any branch, so at `high` the two don't overlap. Run git-safety at `strict` if you use it on its own.
 
 ## How it reads a command
