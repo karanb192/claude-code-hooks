@@ -121,6 +121,16 @@ describe('Unit: checkFilePath()', () => {
     it('allows env.example', () => fileAllowed('env.example'));
     it('allows example.env', () => fileAllowed('example.env'));
     it('allows /app/.env.example', () => fileAllowed('/app/.env.example'));
+    it('allows .env.dist', () => fileAllowed('.env.dist'));
+    for (const name of ['.env.local.example', '.env.production.example', '.env.test.sample', '.env.prod.template', '.env.ci.dist', '.env.production.local.example']) {
+      it(`allows ${name}, a template for one environment`, () => {
+        fileAllowed(name);
+        fileAllowed(`/app/${name}`);
+      });
+    }
+    for (const name of ['.env.local', '.env.production', '.env.example.local', '.env.local.example.bak', '.env.dist.local', '.env.distx', '.env.dist/.env']) {
+      it(`${name} is not a template`, () => fileBlocked(name, 'env-file'));
+    }
   });
 
   describe('CRITICAL: SSH keys', () => {
@@ -210,6 +220,17 @@ describe('Unit: checkBashCommand()', () => {
   describe('ALLOWLIST in bash', () => {
     it('allows cat .env.example', () => bashAllowed('cat .env.example'));
     it('allows less .env.template', () => bashAllowed('less .env.template'));
+    for (const name of ['.env.local.example', '.env.production.example', '.env.test.example', '.env.dist']) {
+      it(`treats ${name} like .env.example`, () => {
+        bashAllowed(`cat ${name}`);
+        bashAllowed(`grep STRIPE "$HOME/${name}"`);
+        bashAllowed(`cp ${name} config.example.txt`);
+        bashBlocked(`cat .env ${name}`, 'cat-env');
+        bashBlocked(`cat .env.local # ${name}`, 'cat-env');
+        bashBlocked(`cp ${name} .env`);
+        bashBlocked(`cat ${name}.local`, 'cat-env');
+      });
+    }
     it('allows head .env.sample', () => bashAllowed('head .env.sample'));
     it('allows cp .env.example to a new name', () => bashAllowed('cp .env.example config.example.txt'));
     it('allows a template read inside a pipeline', () => bashAllowed('cat .env.example | grep STRIPE'));
