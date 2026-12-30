@@ -41,7 +41,7 @@ const os = require('os');
 const HOME = process.env.HOME || process.env.USERPROFILE || os.homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
 const STATE_DIR = path.join(HOME, '.claude', 'cache-tax');
-const PROJECTS_DIR = path.join(HOME, '.claude', 'projects');
+const PROJECTS_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
 
 const TTL_SEC = { '5m': 300, '1h': 3600 };
 const BIG_TOKENS = Number(process.env.CACHE_TAX_BIG) || 50000;
@@ -249,8 +249,32 @@ function scanTranscript(transcriptPath) {
 
 /** Transcript for the current session when no payload names it (the skill path). */
 function guessTranscript(cwd) {
-  const slug = String(cwd || process.cwd()).replace(/[\\/.:]/g, '-');
+  const slug = String(cwd || process.cwd()).replace(/[^a-zA-Z0-9]/g, '-');
   const dir = path.join(PROJECTS_DIR, slug);
+  const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  if (sid) {
+    // The skill's shell can cd while the transcript stays in the original project.
+    // Probe just this filename. Never substitute a newer conversation for it.
+    if (!/^[\w-]+$/.test(sid)) return null;
+    const find = project => {
+      const fp = path.join(project, sid + '.jsonl');
+      // Links are followed: a projects folder or a transcript can live on another disk.
+      try { return fs.statSync(fp, { throwIfNoEntry: false })?.isFile() ? fp : null; }
+      catch (_) { return null; }
+    };
+    // Not here: a long project name may have been shortened and hashed.
+    const here = find(dir);
+    if (here) return here;
+    try {
+      for (const d of fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })) {
+        if (d.name === slug || !(d.isDirectory() || d.isSymbolicLink())) continue;
+        const fp = find(path.join(PROJECTS_DIR, d.name));
+        if (fp) return fp;
+      }
+    } catch (_) { return null; }
+    return null;
+  }
+  // Standalone --render has no session id.
   let best = null;
   try {
     for (const f of fs.readdirSync(dir)) {
