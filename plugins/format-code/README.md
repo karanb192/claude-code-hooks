@@ -21,6 +21,8 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 
 If a formatter is missing, the hook logs which one, leaves the file as it is and moves on without blocking.
 
+If `auto-stage` is also installed, the order of the two hooks is not guaranteed: Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks). The staged version of a file can be the one from before formatting. Before you run `git add` on it again, look at both its staged and its unstaged changes: auto-stage [stages whole files](../auto-stage/README.md#what-ends-up-staged), so that includes edits of your own in the file.
+
 ### Python
 
 Python formatting needs `ruff` on your PATH. Install it yourself, for example with `uv tool install ruff` or `pipx install ruff`; the hook never downloads it. It runs one command, from the edited file's directory:
