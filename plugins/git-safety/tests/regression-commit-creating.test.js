@@ -100,6 +100,18 @@ describe('commands whose names only start with merge or commit', () => {
     shouldBlock('git commit-graph-all', 'commit-on-protected');
     shouldBlock('git merge-base-into feat/x', 'merge-on-protected');
   });
+  it('keeps a name that only starts like one of them', () => {
+    for (const c of ['git merge-base.local topic', 'git merge-tree.x a b', 'git merge-base$MODE topic', 'git merge-base"$MODE" topic'])
+      shouldBlock(c, 'merge-on-protected');
+    shouldBlock('git commit-graph.local', 'commit-on-protected');
+    shouldBlock('git commit-graph$X write', 'commit-on-protected');
+  });
+  it('keeps another merge or rebase command refused next to a call that ends one', () => {
+    for (const c of ['git merge --quit; git merge-base-into feat/x', 'git merge --quit; git merge-file a b c', 'git merge --abort && git merge-ours x', 'git merge-file a b c && git merge --abort'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['git rebase --quit; git rebase-onto topic', 'git rebase-onto topic && git rebase --quit'])
+      shouldBlock(c, 'rebase-on-protected');
+  });
 });
 
 describe('git pull on main', () => {
