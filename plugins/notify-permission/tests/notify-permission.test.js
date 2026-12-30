@@ -6,7 +6,7 @@
  * Or:  npm test
  */
 
-const { describe, it } = require('node:test');
+const { after, describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -33,6 +33,7 @@ const {
 
 const SCRIPT_PATH = path.join(__dirname, '../notify-permission.js');
 const CONDITIONS_PATH = path.join(__dirname, 'fixtures', 'webhook-conditions.js');
+const PLAIN_FETCH_PATH = path.join(__dirname, 'fixtures', 'plain-fetch.js');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
@@ -293,10 +294,10 @@ const NOTIFICATION = {
   cwd: '/tmp/my-project',
 };
 
-async function listen(server) {
+async function listen(server, host = '127.0.0.1') {
   await new Promise((resolve, reject) => {
     server.on('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
+    server.listen(0, host, resolve);
   });
   return server.address().port;
 }
@@ -307,41 +308,48 @@ function recordingServer() {
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
-    req.on('end', () => { requests.push({ method: req.method, url: req.url, body }); res.end('ok'); });
+    req.on('end', () => { requests.push({ method: req.method, url: req.url, login: req.headers['proxy-authorization'], body }); res.end('ok'); });
   });
-  server.on('connect', (req, socket) => { requests.push({ method: req.method, url: req.url }); socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); });
+  server.on('connect', (req, socket) => { requests.push({ method: req.method, url: req.url, login: req.headers['proxy-authorization'] }); socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); });
   return { server, requests };
 }
 
 // Resolves once every client has disconnected, which includes a process left behind.
 const closed = (server) => new Promise((resolve) => server.close(resolve));
 
-async function notify(webhook, deadline, { env, fields, stuckLookup, args } = {}) {
+async function notify(webhook, deadline, { env, fields, args, onCommandLine, ...conditions } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
   const preload = path.join(dir, 'preload.js');
   const record = path.join(dir, 'processes.jsonl');
-  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, stuckLookup, record })});`);
+  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, record, ...conditions })});`);
   try {
     const run = await runScript(JSON.stringify({ ...NOTIFICATION, ...fields }), {
       CCH_SLA_WEBHOOK: webhook,
       OTHER_CREDENTIAL: 'made-up-credential',
-      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      ...(onCommandLine ? {} : { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }),
       ...env,
-    }, args);
+    }, onCommandLine ? ['--require', preload, SCRIPT_PATH] : args);
     const processes = fs.readFileSync(record, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-    return { ...run, senders: processes.filter((p) => p.argv.includes('--post')) };
+    return { ...run, processes, lookups: processes.filter((p) => p.argv.includes('--lookup')) };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-const MARKERS = ['made-up-secret', 'secret-token', 'made-up-credential', 'T000', '127.0.0.1', 'localhost', 'hooks.example'];
+const ADDRESS_MARKERS = ['made-up-secret', 'secret-token', 'T000', '127.0.0.1', 'localhost', 'hooks.example'];
+const MARKERS = [...ADDRESS_MARKERS, 'made-up-credential'];
 
 // The address belongs in the request and nowhere else.
 function assertNothingLeaked(run) {
-  const places = { stdout: run.stdout, stderr: run.stderr, log: run.logText, sender: JSON.stringify(run.senders) };
-  for (const [place, text] of Object.entries(places)) {
-    for (const marker of MARKERS) {
+  // The process that looks up a name has the environment of the hook, without the address.
+  const places = [
+    ['stdout', run.stdout, MARKERS],
+    ['stderr', run.stderr, MARKERS],
+    ['log', run.logText, MARKERS],
+    ['the lookup process', JSON.stringify(run.lookups || []), ADDRESS_MARKERS],
+  ];
+  for (const [place, text, markers] of places) {
+    for (const marker of markers) {
       const at = text.indexOf(marker);
       assert.ok(at === -1, `${marker} appears in ${place}: ${text.slice(Math.max(0, at - 80), at + 80)}`);
     }
@@ -415,16 +423,59 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', { 
     });
   }
 
-  it('gives up on a name lookup that never returns', { skip: process.platform === 'win32' && 'needs mkfifo' }, async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-fifo-'));
-    const fifo = path.join(dir, 'fifo');
-    execFileSync('mkfifo', [fifo]);
-    try {
-      const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo });
-      assertOutcome(run, 'NONE', TIMED_OUT);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+  for (const onCommandLine of [false, true]) {
+    const where = onCommandLine ? 'the command line' : 'NODE_OPTIONS';
+
+    it(`gives up on a name lookup that never returns, preloaded from ${where}`, { skip: process.platform === 'win32' && 'needs mkfifo' }, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-fifo-'));
+      const fifo = path.join(dir, 'fifo');
+      execFileSync('mkfifo', [fifo]);
+      try {
+        const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo, onCommandLine });
+        assertOutcome(run, 'NONE', TIMED_OUT);
+        assert.strictEqual(run.lookups.length, 1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it(`finds a name as code preloaded from ${where} finds it`, async () => {
+      const { server, requests } = recordingServer();
+      const port = await listen(server);
+      const run = await notify(`http://hooks.example:${port}/${SECRET}`, LONG_DEADLINE_MS, { names: ['hooks.example'], onCommandLine });
+      await closed(server);
+      assertOutcome(run, 'SENT');
+      assert.strictEqual(requests.length, 1);
+      assert.strictEqual(run.lookups.length, 1);
+    });
+  }
+
+  it('finds a name when preloaded code prints to stdout', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-prints-'));
+    const prints = path.join(dir, 'prints.js');
+    fs.writeFileSync(prints, "if (process.argv.includes('--lookup')) { process.stdout.write('ready'); process.on('exit', () => console.log('bye')); }");
+    const { server, requests } = recordingServer();
+    const port = await listen(server, 'localhost');
+    const run = await runScript(JSON.stringify(NOTIFICATION), { CCH_SLA_WEBHOOK: `http://localhost:${port}/${SECRET}`, NODE_OPTIONS: `--require ${JSON.stringify(prints)}` });
+    await closed(server);
+    fs.rmSync(dir, { recursive: true, force: true });
+    assertOutcome(run, 'SENT');
+    assert.strictEqual(requests.length, 1);
+  });
+
+  it('looks up a name with the resolver of the machine', async () => {
+    const { server, requests } = recordingServer();
+    const port = await listen(server, 'localhost');
+    const run = await notify(`http://localhost:${port}/${SECRET}`, LONG_DEADLINE_MS);
+    await closed(server);
+    assertOutcome(run, 'SENT');
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(run.lookups.length, 1);
+  });
+
+  it('logs the code of a name lookup that fails', async () => {
+    const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, { failedLookup: 'ENOTFOUND' });
+    assertOutcome(run, 'NONE', 'request failed (ENOTFOUND)');
   });
 
   for (const [what, address] of [
@@ -465,28 +516,35 @@ describe('Webhook: the address stays out of output, log and process descriptions
   };
 
   for (const [setting, env] of Object.entries(DEBUG_SETTINGS)) {
+    // Without this, silence in the cases below could mean that Node printed nothing at all.
+    it(`with ${setting}, Node does print what the hook has to hold back`, async () => {
+      const program = "require('child_process').spawn(process.execPath, ['--version'], { stdio: 'ignore' })";
+      const run = await runScript('', { ...env, OTHER_CREDENTIAL: 'made-up-credential' }, ['-e', program]);
+      assert.match(run.stderr, /made-up-credential/);
+    });
+
     for (const [name, { level, failure, server, address, deadline = LONG_DEADLINE_MS }] of Object.entries(CASES)) {
       it(`with ${setting}, alert: ${name}`, async () => {
         const target = server ? server() : net.createServer();
-        const port = await listen(target);
+        const port = await listen(target, 'localhost');
         if (!server) await closed(target);
-        const run = await notify(address || `http://127.0.0.1:${port}/${SECRET}`, deadline, { env });
+        // By name, so that the hook starts a process that Node could describe.
+        const run = await notify(address || `http://localhost:${port}/${SECRET}`, deadline, { env });
         if (server) await closed(target);
-        // Proves that Node did describe the child, so that the absence below means something.
-        if (!address) assert.match(run.stderr, /CHILD_PROCESS/);
+        if (!address) assert.ok(run.lookups.length > 0, 'no lookup process was started');
         assertOutcome(run, level, failure);
       });
     }
   }
 
-  it('a program that imports the hook is not run again by the posting process', async () => {
+  it('a program that imports the hook runs once and gets the outcome', async () => {
     const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
     const port = await listen(server);
     const program = `require(${JSON.stringify(SCRIPT_PATH)}).sendSlack({ message: 'x' }, 'permission_prompt').then((r) => console.log(JSON.stringify(r)))`;
     const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS, { args: ['-e', program] });
     await closed(server);
     assert.strictEqual(run.stdout, '{"channel":"slack","sent":true}');
-    assert.deepStrictEqual(run.senders.map((p) => [p.execArgv, p.argv.slice(1)]), [[[], [SCRIPT_PATH, '--post']]]);
+    assert.strictEqual(run.processes.length, 1);
   });
 
   for (const [what, quote, shown = '[webhook]'] of [
@@ -568,59 +626,105 @@ describe('Webhook: the address stays out of output, log and process descriptions
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The request goes only where the network settings say
+// The request goes where Node sends it, whatever the settings are
 // ─────────────────────────────────────────────────────────────────────────────
-describe('Webhook: a configured proxy is used or nothing is sent', { timeout: 20 * HUNG_AFTER_MS }, () => {
-  const FLAG = '--use-env-proxy';
-  const needsFlag = { skip: !process.allowedNodeEnvironmentFlags.has(FLAG) && 'this Node cannot take its proxy from the environment' };
-  const withPassword = (address) => address.replace('//', '//user:made-up-credential@');
+describe('Webhook: the alert takes the route of a plain fetch', { timeout: 60 * HUNG_AFTER_MS }, () => {
+  const ON = '--use-env-proxy';
+  const OFF = '--no-use-env-proxy';
+  const knowsProxyOption = process.allowedNodeEnvironmentFlags.has(ON);
 
-  // Without the preload of notify(): preloaded code is one of the conditions here.
-  async function send(settings, args) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-routes-'));
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = (name, text) => {
+    fs.writeFileSync(path.join(dir, name), text);
+    return path.join(dir, name);
+  };
+  const preload = (name, code) => `--require=${file(name, code)}`;
+
+  async function routeOf(script, { env = {}, args = [] }, login) {
     const target = recordingServer();
     const proxy = recordingServer();
     const webhook = `http://127.0.0.1:${await listen(target.server)}/${SECRET}`;
-    const address = `http://127.0.0.1:${await listen(proxy.server)}`;
-    const run = await runScript(JSON.stringify(NOTIFICATION), { CCH_SLA_WEBHOOK: webhook, NODE_DEBUG: 'child_process', ...settings(address) }, args);
+    const proxyAddress = `http://${login}127.0.0.1:${await listen(proxy.server)}`;
+    const fill = (text) => text.replaceAll('PROXY_ADDRESS', proxyAddress);
+    const run = await runScript(
+      JSON.stringify(NOTIFICATION),
+      { CCH_SLA_WEBHOOK: webhook, ...Object.fromEntries(Object.entries(env).map(([name, value]) => [name, fill(value)])) },
+      [...args.map(fill), script],
+    );
     await Promise.all([closed(target.server), closed(proxy.server)]);
-    return { ...run, senders: [], direct: target.requests.length, proxied: proxy.requests.length };
+    return {
+      run,
+      route: { code: run.code, direct: target.requests.length, proxied: proxy.requests.map((r) => [r.method, r.login]) },
+    };
   }
 
-  for (const [what, settings, options = {}, args] of [
-    ['HTTP_PROXY', (p) => ({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: withPassword(p) })],
-    ['http_proxy', (p) => ({ NODE_USE_ENV_PROXY: '1', http_proxy: withPassword(p) })],
-    // A redirect can lead to the other protocol.
-    ['HTTPS_PROXY only', (p) => ({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: p, HTTPS_PROXY: withPassword(p) })],
-    [`${FLAG} in NODE_OPTIONS`, (p) => ({ NODE_OPTIONS: FLAG, HTTP_PROXY: withPassword(p) }), needsFlag],
-    [`${FLAG} on the command line`, (p) => ({ HTTP_PROXY: withPassword(p) }), needsFlag, [FLAG, SCRIPT_PATH]],
-    ['preloaded code', (p) => ({ NODE_OPTIONS: '--require fs', GLOBAL_AGENT_HTTP_PROXY: withPassword(p) })],
-  ]) {
-    it(`sends nothing when the proxy has a password: ${what}`, options, async () => {
-      const run = await send(settings, args);
-      assert.deepStrictEqual({ direct: run.direct, proxied: run.proxied }, { direct: 0, proxied: 0 });
-      assertOutcome(run, 'NONE', 'proxy with credentials is not supported');
-    });
+  const HTTP_PROXY = 'PROXY_ADDRESS';
+  const options = (NODE_OPTIONS) => ({ env: { NODE_OPTIONS, HTTP_PROXY } });
+  const commandLine = (...args) => ({ env: { HTTP_PROXY }, args });
+
+  // expected: where a Node that knows the option sends it. Every Node is compared with
+  // plain fetch; this makes sure that both routes occur in that comparison.
+  const CASES = [
+    ['no proxy setting', {}, 'direct'],
+    ['a proxy that Node was not told to use', { env: { HTTP_PROXY } }, 'direct'],
+    ['NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY } }, 'proxied'],
+    ['NODE_USE_ENV_PROXY=1 and http_proxy', { env: { NODE_USE_ENV_PROXY: '1', http_proxy: HTTP_PROXY } }, 'proxied'],
+    ['NODE_USE_ENV_PROXY=0', { env: { NODE_USE_ENV_PROXY: '0', HTTP_PROXY } }, 'direct'],
+    ['NODE_USE_ENV_PROXY=1 and NO_PROXY', { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY, NO_PROXY: '127.0.0.1' } }, 'direct'],
+    ['NODE_OPTIONS on', options(ON), 'proxied'],
+    ['NODE_OPTIONS on, with underscores', options('--use_env_proxy'), 'proxied'],
+    ['NODE_OPTIONS on, quoted', options(`"${ON}"`), 'proxied'],
+    ['NODE_OPTIONS on, partly quoted', options('--use-env-"proxy"'), 'proxied'],
+    ['NODE_OPTIONS on, escaped inside quotes', options('"--use-env\\-proxy"'), 'proxied'],
+    ['NODE_OPTIONS on, among others', options(`--no-warnings "${ON}" --max-old-space-size=200`), 'proxied'],
+    ['NODE_OPTIONS on, twice', options(`${ON} ${ON}`), 'proxied'],
+    ['NODE_OPTIONS off', options(OFF), 'direct'],
+    ['NODE_OPTIONS on, then off', options(`${ON} ${OFF}`), 'direct'],
+    ['NODE_OPTIONS off, then on', options(`${OFF} ${ON}`), 'proxied'],
+    ['command line on', commandLine(ON), 'proxied'],
+    ['command line off', commandLine(OFF), 'direct'],
+    ['command line on, then off', commandLine(ON, OFF), 'direct'],
+    ['command line off, then on', commandLine(OFF, ON), 'proxied'],
+    ['command line off, NODE_OPTIONS on', { ...options(ON), args: [OFF] }, 'direct'],
+    ['command line on, NODE_OPTIONS off', { ...options(OFF), args: [ON] }, 'proxied'],
+    ['command line off, NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY }, args: [OFF] }],
+    ['NODE_OPTIONS off, NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', NODE_OPTIONS: OFF, HTTP_PROXY } }],
+    ['an env file', { env: { HTTP_PROXY }, args: [`--env-file=${file('proxy.env', `NODE_OPTIONS=${ON}\n`)}`] }],
+    ['an env file with NODE_USE_ENV_PROXY', { env: { HTTP_PROXY }, args: [`--env-file=${file('use.env', 'NODE_USE_ENV_PROXY=1\n')}`] }],
+    ['a configuration file', commandLine(`--experimental-config-file=${file('node.config.json', '{"nodeOptions":{"use-env-proxy":true}}')}`)],
+    ['preloaded code that sets the variables too late', options(preload('late.js', "process.env.NODE_USE_ENV_PROXY = '1';")), 'direct'],
+    ['preloaded code that removes the variables too late', {
+      env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY, NODE_OPTIONS: preload('remove.js', 'delete process.env.NODE_USE_ENV_PROXY; delete process.env.HTTP_PROXY;') },
+    }],
+    ...['NODE_OPTIONS', 'the command line'].map((where) => {
+      const code = 'const { fetch } = globalThis; globalThis.fetch = (address, init) => fetch(new URL(process.env.OWN_PROXY).origin, init);';
+      const option = preload('own-proxy.js', code);
+      const env = { OWN_PROXY: 'PROXY_ADDRESS' };
+      return [`preloaded code with its own proxy, from ${where}`, where === 'NODE_OPTIONS' ? { env: { ...env, NODE_OPTIONS: option } } : { env, args: [option] }, 'proxied'];
+    }),
+  ];
+
+  for (const [login, kind] of [['', 'a proxy'], ['user:made-up-credential@', 'a proxy with a password']]) {
+    for (const [name, settings, expected] of CASES) {
+      it(`${kind}: ${name}`, async () => {
+        const plain = await routeOf(PLAIN_FETCH_PATH, settings, login);
+        const hook = await routeOf(SCRIPT_PATH, settings, login);
+        assert.deepStrictEqual(hook.route, plain.route);
+        if (expected && knowsProxyOption) {
+          assert.deepStrictEqual([hook.route.direct, hook.route.proxied.length], expected === 'direct' ? [1, 0] : [0, 1]);
+        }
+        if (hook.run.code === 0) {
+          assert.strictEqual(hook.run.stdout, '{}');
+          assertNothingLeaked(hook.run);
+        }
+      });
+    }
   }
 
-  for (const [what, settings, args] of [
-    ['NODE_USE_ENV_PROXY', (p) => ({ NODE_USE_ENV_PROXY: '1', HTTP_PROXY: p })],
-    [`${FLAG} in NODE_OPTIONS`, (p) => ({ NODE_OPTIONS: FLAG, HTTP_PROXY: p })],
-    [`${FLAG} on the command line`, (p) => ({ HTTP_PROXY: p }), [FLAG, SCRIPT_PATH]],
-  ]) {
-    it(`uses a proxy without a password: ${what}`, needsFlag, async () => {
-      const run = await send(settings, args);
-      // Only the route is checked: some Node versions ask for a tunnel, which this proxy refuses.
-      assert.deepStrictEqual({ direct: run.direct, proxied: run.proxied }, { direct: 0, proxied: 1 });
-      assert.strictEqual(run.stdout, '{}');
-      // The proxy is no secret and is on the same host as the webhook here.
-      assertNothingLeaked({ ...run, stderr: run.stderr.replaceAll('http://127.0.0.1', '') });
-    });
-  }
-
-  it('ignores a proxy that Node was not told to use, and does not print its password', async () => {
-    const run = await send((p) => ({ HTTP_PROXY: withPassword(p) }));
-    assert.deepStrictEqual({ direct: run.direct, proxied: run.proxied }, { direct: 1, proxied: 0 });
-    assertOutcome(run, 'SENT');
+  it('a proxy with a password gets the password', { skip: !knowsProxyOption && 'this Node cannot take its proxy from the environment' }, async () => {
+    const { route } = await routeOf(SCRIPT_PATH, { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY } }, 'user:made-up-credential@');
+    assert.deepStrictEqual(route.proxied.map(([, login]) => login), [`Basic ${Buffer.from('user:made-up-credential').toString('base64')}`]);
   });
 });
 

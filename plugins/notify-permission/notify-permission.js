@@ -19,6 +19,7 @@
  * Environment: CCH_SLA_WEBHOOK (Slack webhook URL)
  */
 
+const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -26,8 +27,8 @@ const { spawn } = require('child_process');
 // Channel webhooks (Discord/Telegram coming soon)
 const SLACK_WEBHOOK = process.env.CCH_SLA_WEBHOOK || '';
 
-// Covers everything between handing over the alert and knowing its outcome. Keep it
-// below the timeout in hooks/hooks.json, or the host stops the hook before it can log.
+// Covers everything from the name lookup to the status of the answer. Keep it below the
+// timeout in hooks/hooks.json, or the host stops the hook before it can log.
 const WEBHOOK_DEADLINE_MS = 5000;
 const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
@@ -155,12 +156,17 @@ function isWebhookAddress(address) {
   }
 }
 
+const LOOKUP_NOT_RUN = 'LOOKUP_NOT_RUN';
+// Preloaded code may print something of its own around it.
+const LOOKUP_ANSWER = /^lookup answer: (.*)\n/m;
+
 // The webhook address is a secret and Node puts it, or its host name, in error
 // messages. Only the error code, a fixed word such as ENOTFOUND, is safe to log.
 function describeFailure(error) {
   if (error.name === 'TimeoutError') return TIMED_OUT;
   const code = String(error.cause?.code || error.code || '');
   if (code === 'ECONNREFUSED') return 'connection refused';
+  if (code === LOOKUP_NOT_RUN) return 'could not run the name lookup';
   return /^[A-Z0-9_]+$/.test(code) ? `request failed (${code})` : 'request failed';
 }
 
@@ -170,91 +176,76 @@ async function readStdin() {
   return input;
 }
 
-// Runs in the process that postWithDeadline starts: posts what stdin asks for and
-// prints the outcome.
-async function postStdin() {
-  let outcome;
+// Node cannot cancel a name lookup, and even process.exit() waits for one that is stuck.
+// Killing a process works, so each lookup gets its own. It is started with the options and
+// the environment of this process, so it finds what a lookup in here would find.
+function lookupInOwnProcess(hostname, options, callback) {
+  if (typeof options === 'function') return lookupInOwnProcess(hostname, {}, options);
+
+  let child;
+  let stdout = '';
+  const kill = () => child?.kill('SIGKILL');
+  const finish = () => {
+    process.off('exit', kill);
+    const [, answer] = LOOKUP_ANSWER.exec(stdout) || [];
+    const found = answer ? JSON.parse(answer) : { code: LOOKUP_NOT_RUN };
+    if (found.code) callback(Object.assign(new Error('name lookup failed'), { code: found.code }));
+    else callback(null, ...found.result);
+  };
+
+  const { CCH_SLA_WEBHOOK, ...env } = process.env;
   try {
-    const { webhook, payload } = JSON.parse(await readStdin());
-    const res = await fetch(webhook, {
+    child = spawn(process.execPath, [...process.execArgv, __filename, '--lookup'], {
+      env,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    child.on('error', () => {});
+    // Writing to a process that already ended fails here; 'close' reports the outcome.
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ hostname, options }));
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.on('close', finish);
+    process.on('exit', kill);
+  } catch {
+    process.nextTick(finish);
+  }
+}
+
+// Runs in the process that lookupInOwnProcess starts.
+async function answerLookup() {
+  const { hostname, options } = JSON.parse(await readStdin());
+  dns.lookup(hostname, options, (error, ...result) => {
+    const answer = JSON.stringify(error ? { code: error.code || LOOKUP_NOT_RUN } : { result });
+    process.stdout.write(`\nlookup answer: ${answer}\n`, () => process.exit(0));
+  });
+}
+
+// The request is made in this process and by plain fetch, so Node alone decides whether it
+// goes through a proxy, from the command line, NODE_OPTIONS and the environment. Do not move
+// it to another process or work out the proxy here: both can differ from what Node does.
+async function post(payload) {
+  try {
+    const signal = AbortSignal.timeout(WEBHOOK_DEADLINE_MS);
+    // Preloaded code can replace fetch with one that ignores the signal.
+    const deadline = new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const res = await Promise.race([deadline, fetch(SLACK_WEBHOOK, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      // Ends this process too when the hook that started it was killed.
-      signal: AbortSignal.timeout(WEBHOOK_DEADLINE_MS),
-    });
-    outcome = res.ok ? { sent: true } : { sent: false, error: `HTTP ${res.status}` };
+      signal,
+    })]);
+    return res.ok ? { sent: true } : { sent: false, error: `HTTP ${res.status}` };
   } catch (e) {
-    outcome = { sent: false, error: describeFailure(e) };
+    return { sent: false, error: describeFailure(e) };
   }
-  // The status is the server's answer. Exiting drops a body that may never end.
-  process.stdout.write(JSON.stringify(outcome), () => process.exit(0));
-}
-
-// What decides whether and how Node reaches a server. The rest of the environment can
-// hold credentials, and Node prints a child's whole environment under NODE_DEBUG.
-const SENDER_ENV = [
-  'HOME', 'USERPROFILE', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS',
-  'NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA', 'NODE_TLS_REJECT_UNAUTHORIZED',
-  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'OPENSSL_CONF',
-];
-const isProxySetting = (name) => /proxy$/i.test(name);
-// An '@' in a proxy address means it carries a user name or password.
-const hasCredentials = (name) => isProxySetting(name) && process.env[name].includes('@');
-
-const USE_ENV_PROXY = /^--use[-_]env[-_]proxy$/;
-const nodeOptions = () => (process.env.NODE_OPTIONS || '').split(/\s+/);
-const usesEnvProxy = () => process.env.NODE_USE_ENV_PROXY === '1'
-  || [...process.execArgv, ...nodeOptions()].some((option) => USE_ENV_PROXY.test(option));
-// Code loaded this way can route requests through a proxy that it reads from the environment.
-const preloadsCode = () => nodeOptions().some((option) => /^(?:-r|--require|--import)(?:=|$)/.test(option));
-
-// The sender would not see such a proxy and would go around it.
-function needsProxyCredentials() {
-  return (usesEnvProxy() || preloadsCode()) && Object.keys(process.env).some(hasCredentials);
-}
-
-function senderEnv() {
-  const names = Object.keys(process.env).filter((name) => SENDER_ENV.includes(name) || (isProxySetting(name) && !hasCredentials(name)));
-  const env = Object.fromEntries(names.map((name) => [name, process.env[name]]));
-  // The option may have been given on the command line, which the sender does not get.
-  return usesEnvProxy() ? { ...env, NODE_USE_ENV_PROXY: '1' } : env;
-}
-
-// A separate process because an abort signal is not enough: Node cannot cancel a name
-// lookup, and even process.exit() waits for one that is stuck. Killing a process works.
-// The address travels through the pipe only. Arguments, environment and spawnSync's
-// input option are all things Node prints when it describes a child.
-function postWithDeadline(payload) {
-  return new Promise((resolve) => {
-    const notRun = { sent: false, error: 'could not run the sender' };
-    const child = spawn(process.execPath, [__filename, '--post'], {
-      env: senderEnv(),
-      stdio: ['pipe', 'pipe', 'ignore'],
-      timeout: WEBHOOK_DEADLINE_MS,
-      killSignal: 'SIGKILL',
-      windowsHide: true,
-    });
-    let stdout = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.on('error', () => resolve(notRun));
-    child.on('close', () => {
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        resolve(child.killed ? { sent: false, error: TIMED_OUT } : notRun);
-      }
-    });
-    // Writing to a sender that already ended fails here; 'close' reports the outcome.
-    child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ webhook: SLACK_WEBHOOK, payload }));
-  });
 }
 
 async function sendSlack(data, type) {
   if (!SLACK_WEBHOOK) return { channel: 'slack', sent: false, reason: 'no webhook' };
   if (!isWebhookAddress(SLACK_WEBHOOK)) return { channel: 'slack', sent: false, error: 'bad webhook address' };
-  if (needsProxyCredentials()) return { channel: 'slack', sent: false, error: 'proxy with credentials is not supported' };
 
   // Before anything is cut to length, so that no part of an address is left at the cut.
   const message = redact(data.message);
@@ -288,7 +279,7 @@ async function sendSlack(data, type) {
     ],
   };
 
-  return { channel: 'slack', ...(await postWithDeadline(payload)) };
+  return { channel: 'slack', ...(await post(payload)) };
 }
 
 async function sendAll(data, type) {
@@ -296,6 +287,10 @@ async function sendAll(data, type) {
 }
 
 async function main() {
+  // Under NODE_DEBUG, Node prints request addresses and the environment of child processes.
+  process.stderr.write = () => true;
+  dns.lookup = lookupInOwnProcess;
+
   const input = await readStdin();
 
   try {
@@ -321,8 +316,9 @@ async function main() {
 }
 
 if (require.main === module) {
-  if (process.argv.includes('--post')) postStdin();
-  else main();
+  if (process.argv.includes('--lookup')) answerLookup();
+  // The status is the server's answer. Exiting drops a body that may never end.
+  else main().then(() => process.stdout.write('', () => process.exit(0)));
 } else {
   module.exports = {
     SLACK_WEBHOOK,

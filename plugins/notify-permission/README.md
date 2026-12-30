@@ -31,8 +31,7 @@ What the log says about each alert:
 | `NONE`, `connection refused` | Nothing is listening at that address. |
 | `NONE`, `request failed (<code>)` | Another network error, for example `ENOTFOUND` for an unknown host name. |
 | `NONE`, `bad webhook address` | `CCH_SLA_WEBHOOK` is not a usable `http` or `https` URL, or it carries a user name and password. Nothing was sent. |
-| `NONE`, `proxy with credentials is not supported` | Node was told to use a proxy that has a user name or password. Nothing was sent, see [Limits](#limits). |
-| `NONE`, `could not run the sender` | The hook posts from a second Node process, and that process did not start or crashed. |
+| `NONE`, `could not run the name lookup` | The process that looks up the host name did not start or crashed. Nothing was sent, see [Limits](#limits). |
 | `NONE`, no failure | `CCH_SLA_WEBHOOK` is not set. |
 
 The hook does not write the webhook address to the log, to its output or into the alert. When a notification contains it, `[webhook]` stands in its place. That covers:
@@ -55,8 +54,9 @@ No safety levels, no ask mode; this is a notifier, not a guard. Discord and Tele
 ## Limits
 
 - **Redirects are followed.** When the webhook answers with a 307 or 308, the whole alert is sent again to the address it points to, which can be another server. After a 301, 302 or 303 the hook asks for the new address without the alert, and a 200 from there is still logged as `SENT`.
-- **A proxy with a user name or password is not supported.** The hook does not go around it: when Node is told to take its proxy from the environment (`NODE_USE_ENV_PROXY=1` or `--use-env-proxy`), or `NODE_OPTIONS` loads other code, and any proxy variable carries a user name or password, nothing is sent and the log says so. This holds even when `NO_PROXY` lists the webhook's host. A proxy without a password is used when your Node version supports it; older versions ignore the setting and connect directly. A proxy variable that Node was not told to use is ignored, as Node itself does.
-- **Options given to `node` on the hook's own command line do not reach the request**, except `--use-env-proxy`. `NODE_OPTIONS` and the certificate settings that Node reads from the environment do.
+- **Proxies are up to Node.** The hook sends the alert with Node's own `fetch`, from the process Claude Code starts, so `NODE_USE_ENV_PROXY`, `--use-env-proxy`, `NO_PROXY`, a user name and password in the proxy address, `NODE_OPTIONS` and options on the command line work as they do for any other script in your Node version. A version without proxy support ignores the setting and connects directly.
+- **The host name is looked up in a second Node process**, because Node cannot give up on a lookup that is stuck and a process can be stopped. It gets the same options and environment, without the webhook address. Where the hook may not start a process, for example under `node --permission`, an address with a host name fails with `could not run the name lookup`.
+- **`node --trace-tls` prints the webhook's host name**, though not the rest of the address.
 
 ## Data & privacy
 
