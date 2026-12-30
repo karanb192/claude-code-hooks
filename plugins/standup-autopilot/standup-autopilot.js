@@ -304,9 +304,9 @@ function extractToolEvents(messages) {
           : Array.isArray(block.content)
             ? block.content.map((c) => (c && c.text) || '').join(' ')
             : '';
-        const refused = !!(msg.permissionDecision && msg.permissionDecision.decision === 'reject')
-          || !!(msg.toolUseResult && msg.toolUseResult.interrupted === true);
-        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t, refused, ...where });
+        const refused = !!(msg.permissionDecision && msg.permissionDecision.decision === 'reject');
+        const interrupted = !!(msg.toolUseResult && msg.toolUseResult.interrupted === true);
+        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t, refused, interrupted, ...where });
       }
     }
   }
@@ -347,28 +347,81 @@ function commandOf(ev) {
   return typeof cmd === 'string' ? cmd : '';
 }
 
+const REDIRECT_RE = /(?<!\s)\s*(?:\b\d|&)?>{1,2}(?:&\d|\s*\S+)/g;
+const HEREDOC_RE = /<<(-?)[ \t]*(?:(['"])([\w.-]+)\2|(\\?)([\w.-]+))(?=[\s;&|)<>]|$)/y;
+
 // Splits a command line into its simple commands. `op` is what joins one to the
 // command before it, `text` is its source with single spaces between arguments and
 // without "2>&1", and `core` is that without any redirect.
 // `bare` has a placeholder for every quoted text and heredoc, so that an argument is
-// never read as shell.
-const REDIRECT_RE = /(?<!\s)\s*(?:\b\d|&)?>{1,2}(?:&\d|\s*\S+)/g;
-
+// never read as shell. `live` leaves out what the shell takes literally: single quotes,
+// escaped characters and the text of a quoted heredoc. A quote or heredoc that is never
+// closed leaves a quote character in `bare`: what follows it cannot be read for certain.
 function shellSegments(command) {
+  const src = command.replace(/\0/g, '');
   const held = [];
-  const hold = (t) => `\0${held.push(t) - 1}\0`;
-  const restore = (t) => {
-    while (/\0\d+\0/.test(t)) t = t.replace(/\0(\d+)\0/g, (_, i) => held[i]);
-    return t;
+  const literal = [];
+  const hold = (text, inert) => {
+    literal.push(inert);
+    return `\0${held.push(text) - 1}\0`;
   };
-  const bare = command
-    .replace(/\0/g, '')
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1([^\n]{0,1000})(\n[\s\S]*?(?:\n[ \t]*\2(?=[\s)]|$)|$))/g,
-      (_, q, word, rest, body) => ` ${hold(`<<${word}${body}`)}${rest}`)
-    .replace(/\\[\s\S]|'[^']*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|(^|[\s;])#[^\n]*/g,
-      (t, before) => (before === undefined ? hold(t) : before));
+  let bare = '';
+  let waiting = []; // heredocs whose text starts on the next line
+  for (let i = 0; i < src.length;) {
+    const c = src[i];
+    if (c === '\\') {
+      const newline = /\\\r?\n/y;
+      newline.lastIndex = i;
+      const m = newline.exec(src);
+      bare += m ? ' ' : hold(src.slice(i, i + 2), true);
+      i += m ? m[0].length : 2;
+    } else if (c === "'" && src.indexOf("'", i + 1) !== -1) {
+      const end = src.indexOf("'", i + 1) + 1;
+      bare += hold(src.slice(i, end), true);
+      i = end;
+    } else if (c === '"') {
+      let end = i + 1;
+      while (end < src.length && src[end] !== '"') end += src[end] === '\\' ? 2 : 1;
+      const closed = end < src.length;
+      bare += closed ? hold(src.slice(i, end + 1), false) : src.slice(i);
+      i = closed ? end + 1 : src.length;
+    } else if (c === '#' && /(?:^|[\s;])$/.test(src.slice(Math.max(0, i - 1), i))) {
+      const end = src.indexOf('\n', i);
+      i = end === -1 ? src.length : end;
+    } else if (src.startsWith('<<<', i)) {
+      bare += '<<<';
+      i += 3;
+    } else if (src.startsWith('<<', i)) {
+      HEREDOC_RE.lastIndex = i;
+      const m = HEREDOC_RE.exec(src);
+      if (m) {
+        bare += ` ${hold(m[0], !!(m[2] || m[4]))}`;
+        waiting.push({ index: held.length - 1, word: m[3] || m[5], tabs: !!m[1] });
+      } else {
+        bare += ' " ';
+      }
+      i += m ? m[0].length : 2;
+    } else if (c === '\n' && waiting.length) {
+      for (const { index, word, tabs } of waiting) {
+        const start = i;
+        let line = null;
+        while (i < src.length && line !== word) {
+          const end = src.indexOf('\n', i + 1);
+          line = src.slice(i + 1, end === -1 ? src.length : end).replace(/\r$/, '');
+          if (tabs) line = line.replace(/^\t+/, '');
+          i = end === -1 ? src.length : end;
+        }
+        held[index] += src.slice(start, i);
+        if (line !== word) bare += ' " ';
+      }
+      waiting = [];
+    } else {
+      bare += c;
+      i++;
+    }
+  }
 
+  const restore = (t, all = true) => t.replace(/\0(\d+)\0/g, (_, i) => (all || !literal[i] ? held[i] : ''));
   const parts = bare.split(/(&&|\|\||\|&|[|;\n]|(?<![<>])&(?!>))/);
   const segments = [];
   let op = '';
@@ -376,13 +429,16 @@ function shellSegments(command) {
     const text = parts[i].trim();
     if (text) {
       const oneSpaced = (t) => restore(t.replace(/\s+/g, ' ').trim());
-      segments.push({ op, bare: text, text: oneSpaced(text.replace(/\s*\b2>&1/g, '')), core: oneSpaced(text.replace(REDIRECT_RE, '')) });
+      segments.push({
+        op, bare: text, live: restore(text, false), words: text.split(/\s+/).map((w) => restore(w)),
+        text: oneSpaced(text.replace(/\s*\b2>&1/g, '')), core: oneSpaced(text.replace(REDIRECT_RE, '')),
+      });
       op = '';
     }
     // In "a &&\n b" the line break only continues what && began.
     if (i + 1 < parts.length && (!op || op === '\n')) op = parts[i + 1];
   }
-  if (op === '&') segments.push({ op, bare: '', text: '', core: '' });
+  if (op === '&') segments.push({ op, bare: '', live: '', words: [], text: '', core: '' });
   return segments;
 }
 
@@ -418,13 +474,93 @@ function quotedScript(s) {
   return m ? m[1] || m[2] || '' : '';
 }
 
+// A command inside $(...), backquotes or <(...).
+const SUBSTITUTION_RE = /\$\(|`|[<>]\(/;
+
+function substitutesTest(s) {
+  let rest = s.live;
+  for (let i = 0; i < 5; i++) {
+    const m = SUBSTITUTION_RE.exec(rest);
+    if (!m) return false;
+    rest = rest.slice(m.index + m[0].length);
+    if (shellSegments(rest).some(runsTest)) return true;
+  }
+  return false;
+}
+
 const runsTest = (s) => !isLookup(s) && TEST_RUNNER_RE.test(afterPrefixes(s.bare));
 // A test is a runner that is run. A runner's name among the arguments of another
 // command (grep pytest, echo npm test, a commit message) is none.
-const isTestSegment = (s) => runsTest(s) || (!isLookup(s) && shellSegments(quotedScript(s)).some(runsTest));
-const MOVES_RE = /^[({\s]*(?:cd|pushd|popd)(?:\s|$)/;
+const isTestSegment = (s) => runsTest(s) || (!isLookup(s) && shellSegments(quotedScript(s)).some(runsTest)) || substitutesTest(s);
+const MOVES_RE = /^[({!\s]*(?:(?:builtin|command)\s+)?(?:cd|chdir|pushd|popd|sl|(?:Set|Push|Pop)-Location)(?:\s|$)/i;
 // Commands that change what a later command in the same call runs on.
 const CHANGES_SETTING_RE = /^[({\s]*(?:(?:cd|pushd|popd|export|unset|source|\.|nvm|fnm|asdf|conda|pyenv|eval|alias)(?:\s|$)|[A-Za-z_]\w*=\S*$)/;
+
+// The commands below decide what the reader understands. Both lists name what is known;
+// a command that is on neither can have moved the shell or switched the branch, so what
+// ran next to it ran in an unknown place.
+//
+// PROGRAMS run as a process of their own, so they cannot move the shell to another
+// directory. A name without a path could also be a function or an alias that does.
+const PROGRAMS_RE = /^(?:[\w.@+~-]*\/\S+|git|gh|npm|npx|pnpm|pnpx|yarn|bun|bunx|deno|node|tsx|ts-node|python[\d.]*|pip[\d.]*|pipenv|poetry|uv|uvx|hatch|ruby|bundle|rake|perl|php|composer|java|javac|mvn|gradle|make|cmake|ninja|cargo|rustc|go|docker|docker-compose|podman|kubectl|helm|terraform|aws|gcloud|curl|wget|tar|zip|unzip|gzip|rsync|scp|ssh|psql|mysql|sqlite3|redis-cli|patch|mv|ln|find|xargs|kill|pkill|open)(?=\s|$)/;
+// STAYS change neither the directory nor the branch.
+const STAYS_RE = new RegExp(String.raw`^(?:${[
+  String.raw`true|false|:|sleep|date|echo|printf|pwd|test|\[|type|which|command\s+-v|ls|cat|head|tail|less|stat|file|wc|grep|egrep|fgrep|rg|ag|diff|jq|sort|uniq|cut|tr|tree|du|sed|awk|tee|mkdir|touch|rm|cp|chmod`,
+  String.raw`set\s+[-+][a-z]+(?:\s+pipefail)?|nvm\s+use|(?:source|\.)\s+\S*bin/activate|export\s+(?!GIT_|CDPATH=|HOME=|PWD=|OLDPWD=)[A-Za-z_]\w*=\S*$`,
+  String.raw`(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+(?:ci|install|i|add|build|compile|clean|lint|format|typecheck|type-check)|(?:npx\s+)?(?:tsc|eslint|prettier)|ruff|black|mypy`,
+  String.raw`pip[\d.]*\s+install|poetry\s+install|bundle\s+install|cargo\s+(?:build|check|clippy|fmt)|go\s+(?:build|vet|fmt|mod)`,
+  String.raw`git\s+(?:-c\s+\S+\s+|-C\s+\S+\s+|--no-pager\s+)*(?:add|status|diff|log|show|commit|push|fetch|pull|merge|cherry-pick|revert|tag|blame|grep|rev-parse|rev-list|ls-files|ls-remote|describe|reflog|restore|remote|clean|rm|mv|reset|apply|merge-base|shortlog|check-ignore|stash(?!\s+branch)|branch(?!.*\s-(?:\w*[mM]|-move)))`,
+  String.raw`gh\s+(?:(?:pr|issue|run|release|label|workflow)\s+(?:view|list|diff|checks|status|create|new|comment|edit|ready|review|reopen|watch)|api|status|search)`,
+].join('|')})(?=\s|$)`);
+const ASSIGNED_RE = /^(?:(?!GIT_|CDPATH=|HOME=|PWD=|OLDPWD=)[A-Za-z_]\w*=\S*\s+)+/;
+const RESTORES_FILES_RE = /^git\s+checkout\s(?!.*\s-[bB]\s).*(?:(?<=\s)--\s+\S|(?<=\s)\.$)/;
+
+const nameFirst = (s) => s.bare.replace(REDIRECT_RE, '').trim().replace(ASSIGNED_RE, '');
+const isPlain = (s) => !!s.bare && !SUBSTITUTION_RE.test(s.live) && !/[(){}'"]|\$\0/.test(s.bare);
+const stays = (s) => isPlain(s) && (STAYS_RE.test(nameFirst(s)) || RESTORES_FILES_RE.test(nameFirst(s)) || isLocalTest(s));
+const keepsDirectory = (s) => stays(s) || (isPlain(s) && PROGRAMS_RE.test(nameFirst(s)));
+
+// A test that runs on this machine, in the directory of the shell: not in a container, on
+// another host, in a script of its own, or with variables or a git setting that point
+// elsewhere.
+const ELSEWHERE_RE = /^(?:\S*\/)?(?:docker|docker-compose|kubectl|ssh|xargs|eval|sudo\s+-|env\s+(?:.*\s)?(?:-C|-S|--chdir|--split-string))/;
+const SHELL_WORD_RE = /^(?:if|while|until|then|do|else|!)(?=\s)/;
+function isLocalTest(s) {
+  if (!runsTest(s) || !isPlain(s) || /[$~]/.test(s.live) || SHELL_WORD_RE.test(s.bare)) return false;
+  let rest = s.bare;
+  for (let i = 0; i < 20 && !TEST_RUNNER_RE.test(rest); i++) {
+    if (ELSEWHERE_RE.test(rest) || /^(?:GIT_\w*|CDPATH|HOME|PWD|OLDPWD)=|\s(?:GIT_\w*|HOME|PWD)=/.test(rest)) return false;
+    const m = RUN_BY_RE.exec(rest);
+    if (!m) return false;
+    rest = rest.slice(m[0].length);
+  }
+  return true;
+}
+
+// PowerShell has its own syntax, quoting and names for commands (Set-Location, sl). Only a
+// single command made of plain words is read.
+const PLAIN_POWERSHELL_RE = /^\s*[\w.@:/=-]+(?:[ \t]+[\w.@:/=-]+)*(?:[ \t]+2>&1)?\s*$/;
+
+// Whether the reader understands in which directory the test, or the whole line when it
+// holds none, ran. The leading `cd` is not judged here: see cdWorked.
+function knowsDirectory({ all, segments, test, tool, command }) {
+  if (tool === 'PowerShell') return PLAIN_POWERSHELL_RE.test(command) && segments.length === 1 && keepsDirectory(segments[0]);
+  if (all.some((s) => s.op === '&' || /['"]/.test(s.bare))) return false;
+  if (test === -1) {
+    return segments.every((s, i) => (i === segments.length - 1 ? isPlain(s) : keepsDirectory(s)) && !/\$/.test(s.live));
+  }
+  return segments.every((s, i) => (i > test ? true : i === test ? isLocalTest(s) : keepsDirectory(s)) && (i > test || /^(?:|&&|;|\n)$/.test(s.op)));
+}
+
+// The words of a command that can be paths, with what follows "=" or a one-letter option.
+function* pathsIn(segments) {
+  for (const quoted of segments.flatMap((s) => s.words)) {
+    const word = quoted.replace(/\\([\s\S])/g, '$1').replace(/['"]/g, '');
+    yield word;
+    if (word.includes('=')) yield word.slice(word.indexOf('=') + 1);
+    if (/^-[A-Za-z]./.test(word)) yield word.slice(2);
+  }
+}
 
 // Takes a command line apart into what identifies it. `test` is the position of the
 // test command in `segments`, or -1. `item` is that test command alone, so that it stays
@@ -432,13 +568,13 @@ const CHANGES_SETTING_RE = /^[({\s]*(?:(?:cd|pushd|popd|export|unset|source|\.|n
 // tests, or changes the setting first, it is the whole line. A leading `cd` becomes
 // `dir`, and `cd` holds what joins it to the rest; `from` and `whole` are the call as it
 // was made.
-function readCommand(command, cwd, realpath = (d) => d) {
+function readCommand(command, cwd, realpath = (d) => d, tool = 'Bash') {
   const all = shellSegments(command);
   let segments = all;
   const place = (d) => d && realpath(path.resolve(d));
   let dir = cwd || '';
   const cd = all.length > 1 && /^(?:&&|;|\n)$/.test(all[1].op)
-    && /^cd\s+(?:"([^"$`\\]+)"|'([^']+)'|([\w./@+][\w./@+-]*))$/.exec(all[0].text);
+    && /^cd\s+(?:"([^"$`\\]+)"|'([^']+)'|((?!\+\d+$)[\w./@+][\w./@+-]*))$/.exec(all[0].text);
   if (cd) {
     dir = path.resolve(dir || '/', cd[1] || cd[2] || cd[3]);
     segments = all.slice(1);
@@ -450,7 +586,7 @@ function readCommand(command, cwd, realpath = (d) => d) {
   const plain = tests.length === 1 && !segments.slice(0, test).some((s) => CHANGES_SETTING_RE.test(s.bare));
   return {
     segments, dir: place(dir), line, test, item: plain ? tests[0].core : line,
-    cd: cd ? all[1].op : '', from: place(cwd || ''), whole: lineOf(all),
+    cd: cd ? all[1].op : '', cdTo: cd ? cd[1] || cd[2] || cd[3] : '', from: place(cwd || ''), whole: lineOf(all), all, tool, command,
   };
 }
 
@@ -462,13 +598,13 @@ function onlyCdFailed(read, result) {
   return read.cd === '&&' && result.is_error && CD_FAILED_RE.test(lines) && !lines.includes('\n');
 }
 
-// Whether the leading `cd` of a call is known to have worked. With `&&` the rest only runs
-// after it did, so success or output of the rest proves it. After `;` the rest runs
-// anyway, and only the directory in the result's row tells.
+// Whether the leading `cd` of a call is known to have worked. The directory in the result's
+// row tells. Without it, `&&` runs the rest only after a `cd` that worked, so success or
+// output of the rest proves it, unless that output holds the error of a `cd`.
 function cdWorked(read, result, realpath = (d) => d) {
   if (!read.cd || read.dir === read.from) return true;
   if (result.cwd && realpath(path.resolve(result.cwd)) === read.dir) return true;
-  if (onlyCdFailed(read, result)) return false;
+  if (CD_FAILED_RE.test(result.text)) return false;
   if (read.cd !== '&&' || !read.segments.slice(1).every((s) => /^(?:&&|\|&?)$/.test(s.op))) return false;
   return !result.is_error || /\S/.test(result.text.replace(/^\s*Exit code \d+/, ''));
 }
@@ -517,14 +653,17 @@ function parseTestCounts(text) {
 
 // Claude Code's own words for a call that never ran, or that the user stopped.
 const DID_NOT_RUN_RE = /^\s*(?:<tool_use_error>|\[Request interrupted|\[?Tool call |The user doesn't want to|Permission (?:to|for) |This command requires approval|Claude requested permissions|(?:Hook )?PreToolUse:|Output redirection to [^\n]* needs approval)/;
-const IN_BACKGROUND_RE = /^\s*Command\b[^\n]{0,60}\bbackground/;
+// Also for a command that ran into its time limit and went on in the background. The ID
+// comes back in the call that reads the output.
+const IN_BACKGROUND_RE = /^\s*Command\b[^\n]{0,200}\bbackground(?:[^\n]{0,80}\bID: ([\w-]+))?/m;
 const didNotRun = (result) => result.refused || (result.is_error && DID_NOT_RUN_RE.test(result.text));
 const inBackground = (use, result) => use.input.run_in_background === true || IN_BACKGROUND_RE.test(result.text);
 // A runner's own verdict that something failed, for output whose exit status says nothing.
 const RUNNER_FAILED_RE = /^[ \t]*(?:not ok\b(?!.*#\s*(?:TODO|SKIP)\b)|(?:--- )?FAIL\b|test result: FAILED|[#\u2139] fail [1-9])/m;
 
-// What a call that holds a test proves about that test: 'fail', 'pass', or 'unknown'
-// when the outcome could be that of another command in the call, or cannot be told.
+// What a call that holds a test says about how that test ended: 'fail', 'pass', or
+// 'unknown' when the outcome could be that of another command in the call, or cannot be
+// told. Failures in the output count wherever they were printed.
 function judgeTestRun({ segments, test }, result, counts) {
   const before = segments.slice(0, test);
   const after = segments.slice(test + 1);
@@ -533,23 +672,26 @@ function judgeTestRun({ segments, test }, result, counts) {
   const alone = !before.length && shown;
   const quoted = runsTest(segments[test]) ? '' : segments[test].text;
   const script = /[|;\n`]|\$\(|(?<![&>])&(?![&>])/.test(quoted);
-  const succeeded = !result.is_error && !script && statusCovers(segments, test);
-  // After another change of directory the test only ran where it should if that worked.
-  const move = before.findIndex((s) => MOVES_RE.test(s.bare));
-  if (move !== -1 && !segments.slice(move + 1, test + 1).every((s) => s.op === '&&')) return 'unknown';
-  if (counts && counts.failed > 0) {
-    if (alone) return 'fail'; // also when a script swallowed the exit status
-    return !succeeded && (test === 0 || result.is_error) ? 'fail' : 'unknown';
-  }
+  if (counts && counts.failed > 0) return 'fail'; // also when a script swallowed the exit status
   if (result.is_error) {
     if (/\b(?:cd|pushd)\s/.test(quoted)) return 'unknown';
     const own = alone || (!after.length && /^[;\n]$/.test(segments[test].op)) || segments.every(isTestSegment);
     return own ? 'fail' : 'unknown';
   }
-  if (succeeded) return 'pass';
-  if (!alone || script) return 'unknown';
+  if (result.interrupted) return 'unknown';
+  if (!script && statusCovers(segments, test)) return 'pass';
   if (RUNNER_FAILED_RE.test(result.text)) return 'fail';
-  return counts && counts.passed > 0 && !counts.verdict && !/\b[1-9]\d* errors?\b/i.test(result.text) ? 'pass' : 'unknown';
+  if (!alone || script) return 'unknown';
+  return counts && counts.passed > 0 && !counts.verdict && !/\b[1-9]\d*\s+(?:errors?|failing|failed)\b/i.test(result.text) ? 'pass' : 'unknown';
+}
+
+// The counts of a call. With several tests in it, the summary of one runner does not
+// speak for the others.
+function countsOf({ segments }, text) {
+  const counts = parseTestCounts(text);
+  if (!counts || counts.failed || segments.filter(isTestSegment).length < 2) return counts;
+  const failed = /\b([1-9]\d*)\s+(?:failing|failed)\b(?!\s+to\b)/i.exec(text);
+  return failed ? { ...counts, failed: Number(failed[1]) } : counts;
 }
 
 // Commands and tools that only look something up. When one finds nothing, no work is
@@ -562,15 +704,25 @@ const EDIT_TOOL_RE = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/;
 // status 0, where the looser words of STRONG_ERROR_RE also turn up in ordinary logs.
 const CRASH_RE = /^[ \t]*(?:(?:Uncaught )?[\w.$]*(?:Error|Exception)(?: \[\w+\])?:|fatal:|panic:|Traceback \(most recent call last\))|command not found|segmentation fault/im;
 
+const TEST_NAME_RE = /\b(?:npm (?:run )?test|pytest|jest|vitest|mocha|go test|cargo test|node --test|rspec|phpunit)\b/i;
+
 // Whether a command that is no test failed: true, false, or null for "says nothing".
-function judgeCommand({ segments }, result) {
+function judgeCommand({ segments, command }, result) {
   if (!segments.length || segments.every(isLookup)) return null;
+  // A program that is given the name of a runner and prints failures has run it.
+  if (TEST_NAME_RE.test(command) && !segments.every(stays) && (parseTestCounts(result.text) || {}).failed) return true;
   const last = segments[segments.length - 1];
   if (result.is_error) return !(segments.length > 1 && /^(?:\|&?|;|\n)$/.test(last.op) && isLookup(last)) || null;
   return (statusCovers(segments, 0) ? CRASH_RE : STRONG_ERROR_RE).test(result.text);
 }
 
-const GIT_SWITCH_RE = /^(?:\S*\/)?(?:git\s+(?:-c\s+\S+\s+|-C\s+(\S+)\s+)*(?:checkout|switch)|gh\s+pr\s+checkout)\b/;
+const GIT_SWITCH_RE = /^git\s+(?:-c\s+\S+\s+|-C\s+([\w./@+-]+)\s+)*(?:checkout|switch)(?=\s)/;
+const NEW_BRANCH_RE = /\s(?:switch|checkout)\s+(?:-q\s+|--quiet\s+)?-[bc]\s+(?:-q\s+)?([\w][\w./-]*)\s*$/;
+const NAMED_BRANCH_RE = /\s(?:switch|checkout)\s+(?:(?:-q|--quiet)\s+)?(-[bBcC]\s+)?(\w[\w./-]*)(?:\s+--|\s+\w\S*)?\s*$/;
+
+// Tools that leave the directory and the branch as they are. A subagent, or a tool of an
+// MCP server, can switch the branch.
+const STAYING_TOOL_RE = /^(?:TodoWrite|Task(?:Create|Update|List|Get)|AskUserQuestion|EnterPlanMode|ExitPlanMode)$/;
 
 // Groups directories by repository. `rootOf` finds the root on disk. Where it cannot, a
 // directory counts as part of the one that holds it.
@@ -591,71 +743,198 @@ function repositories(rootOf = () => null) {
   };
 }
 
-// The branch each call ran on, kept per repository. A row's gitBranch lags some seconds
-// behind a checkout and behind a `cd` into another repository. So it counts for the
-// repository the session starts in, and after that when it changes while the session
-// stays in one. After a checkout the name comes from git's answer or the command. Where
-// nothing tells, the branch gets a label of its own ("?1") that matches no other branch,
-// until the rows name it.
-function branchesOf(events, results, ctx = {}) {
+// The branch that a repository was on during a call, from the log git keeps of every
+// checkout. That log also holds what a script, an alias or another terminal did. `name` is
+// the branch before the call and `moves` what happened during it. Null when the log does
+// not say. The log does not tell a commit or a tag from a branch that was deleted since;
+// `named` holds the branches that the session itself switched to.
+function branchInLog(log, use, result, named) {
+  if (!log) return null;
+  const nameOf = (move) => (move.branch || named.has(move.to) ? move.to : `?${move.sha}`);
+  const [start, end] = [use.at, result.at].map((at) => Math.floor(Date.parse(at) / 1000));
+  if (!log.moves.length && log.since === undefined) return { name: log.now, moves: [] };
+  if (!(start >= log.since) || !(end >= start)) return null;
+  const earlier = log.moves.filter((m) => m.at < start);
+  const during = log.moves.filter((m) => m.at >= start && m.at <= end);
+  const next = log.moves.find((m) => m.at >= start);
+  const name = earlier.length ? nameOf(earlier[earlier.length - 1]) : next ? next.from : log.now;
+  return { name, moves: during.map(nameOf) };
+}
+
+// Where each call ran: its command taken apart, whether the directory is known, and the
+// branch. The branch comes from git's own log where there is one. Without it, the branch
+// is followed from the first row through every checkout the reader understands; any
+// command that could have switched it another way gives it a label of its own ("?1") that
+// matches no other branch. gitBranch in the rows lags behind a checkout and behind a `cd`
+// into another repository, so later rows can only raise a doubt.
+//
+// `made` lists the branches created from the one the session was on: the work goes on there.
+function placesOf(events, results, ctx = {}) {
   const useOf = new Map([...results].map(([use, result]) => [result, use]));
   const repoOf = repositories(ctx.rootOf);
-  const place = (cwd) => (ctx.realpath || ((d) => d))(path.resolve(cwd || ctx.cwd || '/'));
-  const branches = new Map();
-  const named = new Map(); // label -> name
+  const realpath = ctx.realpath || ((d) => d);
+  const place = (cwd) => realpath(path.resolve(cwd || ctx.cwd || '/'));
+  const logOf = (repo) => (ctx.checkoutsOf && ctx.checkoutsOf(repo)) || null;
+  const calls = new Map();
+  const made = [];
+  const named = new Set();
   const repos = new Map(); // repository -> { name, switches }
   let labels = 0;
+  let doubted = false;
+  let running = false; // a call in the background can switch the branch at any later moment
   const label = () => `?${++labels}`;
   const stateOf = (repo) => {
     if (!repos.has(repo)) repos.set(repo, { name: label(), switches: 0 });
     return repos.get(repo);
   };
-  let last;
-  for (const ev of events) {
-    const here = repoOf(place(ev.cwd));
-    if (ev.branch !== undefined) {
-      if (!last || (last.repo === here && last.branch !== ev.branch)) {
-        const state = stateOf(here);
-        if (state.name[0] === '?') named.set(state.name, ev.branch);
-        state.name = String(ev.branch);
-      }
-      last = { repo: here, branch: ev.branch };
-    }
-    if (ev.kind === 'use') {
-      const read = readCommand(commandOf(ev), ev.cwd || ctx.cwd, ctx.realpath);
-      const state = stateOf(repoOf(read.dir || place('')));
-      branches.set(ev, { name: state.name, read, state, switches: state.switches });
-      continue;
-    }
-    const call = branches.get(useOf.get(ev));
-    if (!call) continue;
-    // Another call that ran at the same time switched the branch.
-    if (call.switches !== call.state.switches) call.name = label();
-    const { segments, test } = call.read;
-    const at = segments.findIndex((s) => GIT_SWITCH_RE.test(s.bare) && !/\s(?:--|\.)(?:\s|$)/.test(s.bare));
-    if (at === -1 || didNotRun(ev) || onlyCdFailed(call.read, ev)) continue;
-    const said = [...ev.text.matchAll(/(?:Switched to (?:a new |and reset )?branch|Already on) '([^'\n]+)'/g)].pop();
-    if (!said && (/^Updated \d+ paths? from/m.test(ev.text) || /^(?:Exit code \d+\s*)?(?:error|fatal):/.test(ev.text))) continue;
-    const asked = !ev.is_error && /\s(?:switch(?:\s+-q)?|-[bBcC])\s+([\w./][\w./-]*)(?:\s|$)/.exec(segments[at].bare.replace(/\s-C\s+\S+/, ''));
-    const name = said ? said[1] : asked ? asked[1] : label();
+  const doubtAll = () => {
+    doubted = true;
+    for (const state of repos.values()) Object.assign(state, { name: label(), switches: state.switches + 1 });
+  };
+  // The directory is that of the row, unless a call changed it and no row shows that.
+  let astray = false;
+  let lastCwd;
+  let lastRow;
+  const start = events.length ? repoOf(place(events[0].cwd)) : '';
 
-    const other = GIT_SWITCH_RE.exec(segments[at].bare)[1];
-    const sure = cdWorked(call.read, ev, ctx.realpath) && !segments.slice(0, at).some((s) => MOVES_RE.test(s.bare))
-      && (!other || /^[\w./@+-]+$/.test(other));
-    if (!sure) {
-      // It can have been any repository, so what was known of each is in doubt.
-      for (const state of repos.values()) Object.assign(state, { name: label(), switches: state.switches + 1 });
-      call.name = label();
-      continue;
+  // Whether a command names a path in another repository, whose branch is not followed.
+  const leavesRepo = (read, dir) => {
+    const list = read.test === -1 ? read.segments : [read.segments[read.test]];
+    for (const word of pathsIn(list)) {
+      if (!word || word.includes('://')) continue;
+      const glob = word.search(/[*?[]/);
+      const target = realpath(path.resolve(dir, glob === -1 ? word : word.slice(0, glob)));
+      if (!ctx.rootOf) {
+        if (path.relative(dir, target).split(path.sep)[0] === '..' || path.isAbsolute(path.relative(dir, target))) return true;
+        continue;
+      }
+      const root = ctx.rootOf(target);
+      if (root !== ctx.rootOf(dir) && (root || glob !== -1)) return true;
     }
-    const state = stateOf(repoOf(other ? place(path.resolve(call.read.dir || '/', other)) : call.read.dir || place('')));
-    Object.assign(state, { name, switches: state.switches + 1 });
-    if (state === call.state && at < (test === -1 ? segments.length - 1 : test)) call.name = name;
+    return false;
+  };
+
+  events.forEach((ev, position) => {
+    const here = repoOf(place(ev.cwd));
+    if (ev.cwd && ev.cwd !== lastCwd) {
+      if (lastCwd !== undefined) astray = false;
+      lastCwd = ev.cwd;
+    }
+    if (ev.branch !== undefined) {
+      const state = stateOf(here);
+      if (!lastRow) {
+        if (!doubted) state.name = String(ev.branch);
+      } else if (lastRow.repo === here && lastRow.branch !== ev.branch && state.name !== ev.branch) {
+        Object.assign(state, { name: label(), switches: state.switches + 1 });
+      }
+      lastRow = { repo: here, branch: ev.branch };
+    }
+
+    if (ev.kind === 'use') {
+      const command = commandOf(ev);
+      const read = readCommand(command, ev.cwd || ctx.cwd, realpath, ev.name);
+      const quiet = command ? read.segments.every(stays) && (ev.name !== 'PowerShell' || PLAIN_POWERSHELL_RE.test(command))
+        : SHELL_TOOLS.has(ev.name) || EDIT_TOOL_RE.test(ev.name) || LOOKUP_TOOL_RE.test(ev.name) || STAYING_TOOL_RE.test(ev.name);
+      const repo = repoOf(read.dir || place(''));
+      const state = stateOf(repo);
+      calls.set(ev, { read, repo, state, quiet, position, branch: state.name, switches: state.switches, astray });
+      // A call without a result can still have run.
+      if (!quiet && !results.has(ev)) {
+        doubtAll();
+        running = true;
+      }
+      return;
+    }
+
+    const use = useOf.get(ev);
+    const call = calls.get(use);
+    if (!call || didNotRun(ev)) return;
+    const { read } = call;
+    const moved = cdWorked(read, ev, realpath);
+    const inRow = !ev.cwd || [read.from, read.dir].includes(place(ev.cwd));
+    call.dirKnown = !(call.astray && !(moved && path.isAbsolute(read.cdTo || ''))) && moved && inRow
+      && (!commandOf(use) || (knowsDirectory(read) && !leavesRepo(read, read.dir)));
+    if (!ev.is_error && movesShell(read) && (!ev.cwd || place(ev.cwd) === read.from) && !/^Shell cwd was reset to /m.test(ev.text)) astray = true;
+
+    // Another call that ran at the same time can have switched the branch.
+    if (running || call.switches !== call.state.switches) call.branch = label();
+    if (!call.quiet && inBackground(use, ev)) running = true;
+    let switched = null;
+    // A call that was stopped or went on in the background may not have got to its checkout.
+    if (!call.quiet && !onlyCdFailed(read, ev) && !ev.interrupted && !inBackground(use, ev)) switched = readSwitch(read, ev, moved);
+    if (switched && switched.none) switched = null;
+    else if (switched && switched.name) {
+      named.add(switched.name);
+      const target = switched.other ? repoOf(place(path.resolve(read.dir || '/', switched.other))) : call.repo;
+      const state = stateOf(target);
+      const before = state.name;
+      Object.assign(state, { name: switched.name, switches: state.switches + 1 });
+      if (target === call.repo) {
+        // The test ran on the new branch only if that came first and worked.
+        if (read.test > switched.at && !running && read.segments.slice(switched.at + 1, read.test + 1).every((s) => s.op === '&&')) call.branch = switched.name;
+        else if (read.test !== -1) call.branch = label();
+      }
+      if (switched.created) made.push({ repo: target, name: switched.name, from: before, position, use });
+    } else if (!call.quiet && !onlyCdFailed(read, ev)) {
+      call.branch = label();
+      doubtAll();
+    }
+
+    const log = branchInLog(logOf(call.repo), use, ev, named);
+    if (log && !log.moves.length) call.branch = log.name;
+    else if (log) call.branch = switched && log.moves.length === 1 && log.moves[0] === call.branch ? call.branch : label();
+    else if (ctx.rootOf && !ctx.rootOf(read.dir || place('')) && (!ev.branch || ev.branch === 'HEAD')) call.branch = NO_REPOSITORY;
+    // What another tool worked on is not known, so both repositories it can have used count.
+    if (!commandOf(use) && start !== call.repo) {
+      const other = branchInLog(logOf(start), use, ev, named);
+      call.branch += `\n${other && !other.moves.length ? other.name : stateOf(start).name}`;
+    }
+  });
+
+  // git's log knows the branch a new one was made from better than the rows do.
+  for (const branch of made) {
+    const log = branchInLog(logOf(branch.repo), branch.use, results.get(branch.use), named);
+    if (log) branch.from = log.moves.length === 1 && log.moves[0] === branch.name ? log.name : label();
   }
-  for (const call of branches.values()) {
-    if (named.has(call.name)) call.name = named.get(call.name);
-  }
-  return branches;
+  return { calls, made };
+}
+
+// The label of a directory that is in no repository.
+const NO_REPOSITORY = '?none';
+
+// Whether a call can have moved the shell itself. Inside ( ... ) it cannot, and a leading
+// `cd` to the directory it is in already does not.
+function movesShell({ all, cd, dir, from }) {
+  let depth = 0;
+  return all.some((s, i) => {
+    const inside = depth > 0 || s.bare.startsWith('(');
+    depth += (s.bare.match(/\(/g) || []).length - (s.bare.match(/\)/g) || []).length;
+    return !inside && MOVES_RE.test(s.bare) && !(i === 0 && cd && dir === from);
+  });
+}
+
+// The one checkout of a call whose other commands all stay on the branch: { name, at,
+// created, other }, { none } when it switched nothing, or null when that cannot be told.
+function readSwitch(read, result, moved) {
+  const { segments, tool } = read;
+  const at = segments.findIndex((s) => isPlain(s) && GIT_SWITCH_RE.test(s.bare));
+  if (at === -1 || tool === 'PowerShell' || !segments.every((s, i) => i === at || stays(s))) return null;
+  if (!segments.every((s) => /^(?:|&&|;|\n)$/.test(s.op)) || !moved) return null;
+  const { bare } = segments[at];
+  const said = [...result.text.matchAll(/(?:Switched to (?:a new |and reset )?branch|Already on) '([^'\n]+)'/g)].map((m) => m[1]);
+  if (!said.length && segments.length === 1 && /^(?:Exit code \d+\s*)?(?:error|fatal):/.test(result.text)) return { none: true };
+  if (!said.length && !result.is_error && /^Updated \d+ paths? from/m.test(result.text)) return { none: true };
+  // git's answer counts when it is all the call printed, or when it is the name asked for:
+  // a test can print such a line as well. Without an answer, "git checkout x" could have
+  // restored a file.
+  const asked = NAMED_BRANCH_RE.exec(bare);
+  const [answer] = said;
+  if (said.some((n) => n !== answer) || (answer && (asked ? answer !== asked[2] : segments.length > 1))) return null;
+  const proven = !result.is_error && statusCovers(segments, at) && asked && (asked[1] || /\sswitch\s/.test(bare));
+  const name = answer || (proven && asked[2]);
+  if (!name) return null;
+  const created = NEW_BRANCH_RE.exec(bare);
+  return { name, at, created: !!created && created[1] === name, other: GIT_SWITCH_RE.exec(bare)[1] };
 }
 
 // gh prints the address of a new pull request alone on a line.
@@ -741,71 +1020,119 @@ function buildDigest(allMessages, ctx = {}) {
   taskSummary = redactSecrets(taskSummary).slice(0, 240);
 
   const results = pairResults(toolEvents);
-  const branches = branchesOf(toolEvents, results, ctx);
+  const { calls, made } = placesOf(toolEvents, results, ctx);
   const position = new Map(toolEvents.map((ev, i) => [ev, i]));
   const prs = [...new Set([...results].flatMap(([use, result]) => createdPrs(use, result)))];
 
-  // Every failure belongs to the test, command or file whose call failed, and only a
-  // later call for the same one in the same directory changes its state. The branch does
-  // not matter here: a branch made to fix a test is part of the session's work.
+  // Every failure belongs to the test, command or file whose call failed. Only a later call
+  // for the same one, known to have run in the same directory and on the same branch,
+  // settles it. A branch made from the one that failed carries on its work, so a pass there
+  // settles what failed before it was made.
   const realpath = ctx.realpath || ((d) => d);
-  const testRuns = new Map(); // owner -> latest conclusive run, or an unknown one if there is none
-  const errors = new Map(); // owner -> output of its latest run, while that failed
+  const runs = new Map(); // tests: the latest run per owner and branch
+  const errors = new Map(); // anything else that failed, per owner and branch
+  const stamps = new Map(); // owner -> latest conclusive run per branch, for other sessions
+  const settles = (call, failure) => {
+    let { branch, position: at } = call;
+    if (failure.branch === branch) return true;
+    for (const step of [...made].reverse()) {
+      if (step.repo !== call.repo || step.name !== branch || step.position >= at) continue;
+      ({ from: branch, position: at } = step);
+      if (failure.branch === branch && failure.position < at) return true;
+    }
+    return false;
+  };
+  const clear = (failures, owner, call) => {
+    if (!call.dirKnown) return;
+    for (const [key, failure] of failures) {
+      if (failure.owners.includes(owner) && failure.dirKnown && settles(call, failure)) failures.delete(key);
+    }
+  };
+
+  const background = new Map(); // ID -> what the test that runs there is
   for (const [use, result] of [...results].sort((x, y) => position.get(x[1]) - position.get(y[1]))) {
     if (didNotRun(result)) continue;
-    const setError = (owner, failed) => {
+    const call = calls.get(use);
+    // The output of a test in the background can show that it failed. It does not show the
+    // exit status, so it never settles anything.
+    if (background.size && (LOOKUP_TOOL_RE.test(use.name) || call.read.segments.every(isLookup))) {
+      const input = JSON.stringify(use.input);
+      const id = [...background.keys()].find((k) => input.includes(k));
+      const counts = id && parseTestCounts(result.text);
+      if (id && ((counts && counts.failed) || RUNNER_FAILED_RE.test(result.text) || STRONG_ERROR_RE.test(result.text))) {
+        errors.set(`background\n${id}`, { ...background.get(id), position: position.get(result), result });
+      }
+    }
+    const { read, dirKnown, branch } = call;
+    const seen = { dirKnown, branch, position: position.get(result), result };
+    const setError = (owner, failed, more = []) => {
       if (failed === null) return;
-      errors.delete(owner);
-      if (failed) errors.set(owner, result.text);
+      if (!failed) return clear(errors, owner, call);
+      const key = `${owner}\n${dirKnown ? branch : ''}`;
+      errors.delete(key);
+      errors.set(key, { ...seen, owners: [owner, ...more] });
     };
     const command = commandOf(use);
     if (!command) {
       const file = use.input.file_path || use.input.notebook_path;
-      if (EDIT_TOOL_RE.test(use.name)) setError(`file\n${realpath(path.resolve(use.cwd || ctx.cwd || '/', String(file)))}`, result.is_error);
-      else if (!LOOKUP_TOOL_RE.test(use.name)) setError(`tool\n${use.name}\n${JSON.stringify(use.input)}`, result.is_error);
+      if (EDIT_TOOL_RE.test(use.name)) {
+        // The path says which file it is, wherever the session is and on any branch.
+        const owner = `file\n${realpath(path.resolve(use.cwd || ctx.cwd || '/', String(file)))}`;
+        errors.delete(owner);
+        if (result.is_error) errors.set(owner, { ...seen, owners: [owner] });
+      } else if (!LOOKUP_TOOL_RE.test(use.name)) {
+        setError(`tool\n${use.name}\n${read.from}\n${JSON.stringify(use.input)}`, result.is_error);
+      }
       continue;
     }
 
-    const { read, name: branch } = branches.get(use);
-    const moved = cdWorked(read, result, realpath);
-    const background = inBackground(use, result);
-    // Without proof of its `cd`, a call is known only as it was made. When the `cd` is what
-    // failed, nothing else ran.
-    const asMade = `command\n${read.from}\n${read.whole}`;
-    const lineOwner = moved ? `command\n${read.dir}\n${read.line}` : asMade;
+    // When the `cd` is what failed, nothing else ran.
     if (onlyCdFailed(read, result)) continue;
-    const setLine = (failed) => {
-      if (failed !== null) errors.delete(asMade);
-      setError(lineOwner, failed);
-    };
+    // A call in an unknown directory is known only as it was made, and nothing settles it.
+    const line = dirKnown ? `command\n${read.dir}\n${read.line}` : `command\n${read.from}\n${read.whole}`;
+    const detached = inBackground(use, result);
     if (read.test === -1) {
-      if (!background) setLine(judgeCommand(read, result));
+      if (!detached && !(result.interrupted && !result.is_error)) setError(line, judgeCommand(read, result));
       continue;
     }
-    if (!moved) {
-      if (!background) setLine(judgeCommand(read, result) && result.is_error);
+    const counts = countsOf(read, result.text);
+    const state = detached ? 'unknown' : judgeTestRun(read, result, counts);
+    const owner = dirKnown ? `test\n${read.dir}\n${read.item}` : `test, place unknown\n${read.from}\n${read.whole}`;
+    const run = { ...seen, owners: [owner], item: read.item, command, state, counts, stamp: {} };
+    if (state === 'unknown') {
+      if (![...runs.values()].some((r) => r.owners.includes(owner))) runs.set(`${owner}\n${state}`, run);
+      // Something in the call failed, and it can have been the test.
+      const [, id] = (detached && IN_BACKGROUND_RE.exec(result.text)) || [];
+      if (id) background.set(id, { ...seen, owners: [line, owner] });
+      if (!detached && (result.is_error || STRONG_ERROR_RE.test(result.text))) setError(line, true, [owner]);
       continue;
     }
-    const counts = parseTestCounts(result.text);
-    const state = background ? 'unknown' : judgeTestRun(read, result, counts);
-    const owner = `test\n${read.dir}\n${read.item}`;
+
     // Two sessions on two branches are two pieces of work, so what they compare holds the
-    // branch. Only a certain branch and time can be compared.
-    const certain = state !== 'unknown' && result.at && branch && branch !== 'HEAD' && branch[0] !== '?';
-    const stamp = certain ? { key: storedKey(`${branch}\n${owner}`), at: result.at } : {};
-    if (state !== 'unknown' || !testRuns.has(owner)) {
-      const byBranch = new Map(testRuns.has(owner) ? testRuns.get(owner).byBranch : []);
-      if (stamp.key) byBranch.set(stamp.key, { ...stamp, state });
-      testRuns.set(owner, { command, state, counts, result, stamp, byBranch });
+    // branch. Only a certain place and time can be compared.
+    if (dirKnown && result.at && branch && branch !== 'HEAD' && branch[0] !== '?') {
+      run.stamp = { key: storedKey(`${branch}\n${owner}`), at: result.at };
     }
-    if (state !== 'unknown') setLine(false);
-    else if (!background) setLine(judgeCommand(read, result) && result.is_error);
+    if (!stamps.has(owner)) stamps.set(owner, new Map());
+    if (run.stamp.key) stamps.get(owner).set(run.stamp.key, { ...run.stamp, state });
+    if (state === 'pass') {
+      clear(runs, owner, call);
+      clear(errors, owner, call);
+      clear(errors, line, call);
+    }
+    for (const [key, r] of runs) if (r.owners.includes(owner) && r.state !== 'fail') runs.delete(key);
+    const key = `${owner}\n${dirKnown ? branch : ''}\n${state}`;
+    runs.delete(key);
+    runs.set(key, run);
   }
 
   const tests = [];
-  const found = []; // { text, owner }
+  const failing = []; // { text, owner }
+  const found = [];
   const snippetOf = (text) => redactSecrets((text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
-  for (const run of testRuns.values()) {
+  for (const run of runs.values()) {
+    // A pass in an unknown place counts only where the test did not run otherwise.
+    if (run.state === 'pass' && !run.dirKnown && [...runs.values()].some((r) => r !== run && r.item === run.item)) continue;
     const counts = run.state === 'unknown' ? null : run.counts;
     const entry = {
       command: redactSecrets(run.command).slice(0, 120),
@@ -815,23 +1142,29 @@ function buildDigest(allMessages, ctx = {}) {
       ...run.stamp,
     };
     // Passes on branches this session left again. They still answer an earlier session.
-    const passed = [...run.byBranch.values()].filter((b) => b.state === 'pass' && b.key !== entry.key);
+    const [owner] = run.owners;
+    const passed = [...(stamps.get(owner) || new Map()).values()].filter((b) => b.state === 'pass' && b.key !== entry.key);
+    stamps.delete(owner);
     if (passed.length) entry.passed_before = passed.map(({ key, at }) => ({ key, at }));
     tests.push(entry);
     if (run.state !== 'fail') continue;
-    found.push({ text: failingLine(entry), owner: entry.key || null });
+    failing.push({ text: failingLine(entry), owner: entry.key || null });
     if (!entry.failed) found.push({ text: snippetOf(run.result.text), owner: entry.key || null });
   }
-  for (const text of [...errors.values()].reverse()) found.push({ text: snippetOf(text), owner: null });
+  for (const { result, owners } of [...errors.values()].reverse()) {
+    const failedTest = owners.length > 1 || (parseTestCounts(result.text) || {}).failed;
+    (failedTest ? failing : found).push({ text: snippetOf(result.text), owner: null });
+  }
 
   // One line can have several owners: two commands that both say "Exit code 1".
   const byText = new Map();
-  for (const { text, owner } of found) {
+  for (const { text, owner } of [...failing, ...found]) {
     if (!text) continue;
     if (!byText.has(text)) byText.set(text, new Set());
     byText.get(text).add(owner);
   }
-  const blockers = [...byText].slice(0, 5);
+  // Every failing test is kept. Other errors fill up to five lines.
+  const blockers = [...byText].slice(0, Math.max(5, new Set(failing.map((f) => f.text)).size));
 
   return {
     format: LEDGER_FORMAT,
@@ -869,6 +1202,45 @@ function gitContext(cwd) {
     out.diffstat = execFileSync('git', ['diff', 'HEAD', '--shortstat'], opts).trim().slice(0, 120);
   } catch {}
   return out;
+}
+
+const MAX_CHECKOUTS_READ = 5000;
+
+// Every change of branch in a repository, oldest first, from git's log of HEAD:
+// { since, now, moves }. Null when there is no such log, or when it does not agree with the
+// branch that is checked out.
+function readCheckouts(root) {
+  const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined };
+  const git = (...args) => execFileSync('git', ['-c', 'log.showSignature=false', ...args],
+    { cwd: root, env, timeout: 1500, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024 }).trim();
+  try {
+    if (!fs.existsSync(path.join(root, '.git'))) return null;
+    const entries = git('log', '-g', `-n${MAX_CHECKOUTS_READ}`, '--date=unix', '--format=%gd %H %gs', 'HEAD', '--').split('\n').reverse();
+    const branches = new Set(git('for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads').split('\n'));
+    let now = '';
+    try { now = git('symbolic-ref', '-q', 'HEAD').replace(/^refs\/heads\//, ''); } catch {} // a commit is checked out
+
+    const moves = [];
+    let since;
+    for (const entry of entries) {
+      const m = /^\S*@\{(\d+)\} (\S+) ?(.*)$/.exec(entry);
+      if (!m) return null;
+      const [at, sha, what] = [Number(m[1]), m[2], m[3]];
+      const last = moves.length ? moves[moves.length - 1].at : since;
+      if (at < last) return null; // times that were set by hand say nothing
+      if (since === undefined) since = at;
+      const moved = /^checkout: moving from (\S+) to (\S+)$/.exec(what);
+      const back = /: returning to refs\/heads\/(\S+)$/.exec(what) || /^Branch: renamed \S+ to refs\/heads\/(\S+)$/.exec(what);
+      if (moved) moves.push({ at, from: branches.has(moved[1]) ? moved[1] : `?${moved[1]}`, to: moved[2], sha, branch: branches.has(moved[2]) });
+      else if (back) moves.push({ at, from: '?', to: back[1], sha, branch: true });
+      else if (/^[^:]*\(start\): checkout /.test(what)) moves.push({ at, from: '?', to: '', sha, branch: false });
+    }
+    const end = moves[moves.length - 1];
+    if (end && (now ? end.to !== now : end.branch)) return null;
+    return { since, now: now || '?', moves };
+  } catch {
+    return null;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -950,28 +1322,10 @@ function testSummary(tests) {
   return `tests ${passed}/${total}${anyFail ? ' (failing)' : ''}`;
 }
 
-// A record of an earlier version lists every test run and every PR number that came up
-// in any text. No PR is shown from it. A test counts with its last run, and its blocker
-// goes only when the very same command passed later in that record. Its other error lines
-// do not say which command they came from, so nothing can settle them and they stay.
-// The ledger file itself is never rewritten.
-function readOldRecord(r) {
-  const last = new Map();
-  const settled = new Set();
-  for (const t of r.tests || []) {
-    const whole = typeof t.command === 'string' && t.command.length < 120 && !/\[redacted\]/i.test(t.command);
-    const owner = whole ? t.command : t;
-    const before = last.get(owner);
-    const read = whole && readCommand(t.command);
-    const passed = !!read && read.test !== -1 && read.cd !== ';' && read.cd !== '\n' && t.passed > 0 && !isFailing(t) && statusCovers(read.segments, read.test);
-    if (before && !isFailing(t) && !passed) continue;
-    if (before && isFailing(before)) settled.add(failingLine(before));
-    last.set(owner, t);
-  }
-  const tests = [...last.values()];
-  for (const t of tests) if (isFailing(t)) settled.delete(failingLine(t));
-  return { ...r, prs: [], tests, blockers: (r.blockers || []).filter((b) => !settled.has(b)) };
-}
+// A record of an earlier version lists every PR number that came up in any text, so no PR
+// is shown from it. It does not say in which directory or on which branch a test ran, so
+// a later pass in it settles nothing. The ledger file itself is never rewritten.
+const readOldRecord = (r) => ({ ...r, prs: [] });
 
 // Two sessions can run the same test in the same directory and on the same branch. The
 // later run is the state of that test, so the earlier entry goes, and with it the
@@ -1133,6 +1487,7 @@ function handleStopOrEnd(data) {
         if (d === path.dirname(d)) return null;
       }
     }),
+    checkoutsOf: once(readCheckouts),
   });
   const ok = upsertLedger(digest);
   log({
@@ -1256,6 +1611,7 @@ if (require.main === module) {
     parseTestCounts,
     redactSecrets,
     gitContext,
+    readCheckouts,
     buildDigest,
     readLedger,
     upsertLedger,
