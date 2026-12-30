@@ -258,16 +258,16 @@ function guessTranscript(cwd) {
     if (!/^[\w-]+$/.test(sid)) return null;
     const find = project => {
       const fp = path.join(project, sid + '.jsonl');
-      try { return fs.lstatSync(fp, { throwIfNoEntry: false })?.isFile() ? fp : null; }
+      // Links are followed: a projects folder or a transcript can live on another disk.
+      try { return fs.statSync(fp, { throwIfNoEntry: false })?.isFile() ? fp : null; }
       catch (_) { return null; }
     };
-    try {
-      const here = fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && find(dir);
-      if (here) return here;
-    } catch (_) { /* a long project name may have been shortened and hashed */ }
+    // Not here: a long project name may have been shortened and hashed.
+    const here = find(dir);
+    if (here) return here;
     try {
       for (const d of fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })) {
-        if (!d.isDirectory() || d.name === slug) continue;
+        if (d.name === slug || !(d.isDirectory() || d.isSymbolicLink())) continue;
         const fp = find(path.join(PROJECTS_DIR, d.name));
         if (fp) return fp;
       }

@@ -648,6 +648,24 @@ describe('card (--render)', () => {
     assert.match(run({}, env, ['--render', '--transcript', p]).out, /cache-tax ·/);
     assert.match(run({}, { ...env, CLAUDE_TRANSCRIPT_PATH: p }, ['--render']).out, /cache-tax ·/);
   });
+  it('follows a linked project folder and a linked transcript to the session', (t) => {
+    const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
+    const real = path.join(tmp, 'other-disk');
+    fs.mkdirSync(real, { recursive: true });
+    const p = writeTranscript(real, [{ ts: Date.now(), write: 1000 }]);
+    // The folder of this project, a folder of another project, and one transcript file.
+    const configs = ['linked-here', 'linked-elsewhere', 'linked-file'].map(name => path.join(tmp, name));
+    for (const config of configs) fs.mkdirSync(path.join(config, 'projects', '-plain'), { recursive: true });
+    try {
+      fs.symlinkSync(real, path.join(configs[0], 'projects', slug), 'dir');
+      fs.symlinkSync(real, path.join(configs[1], 'projects', '-original-project'), 'dir');
+      fs.symlinkSync(p, path.join(configs[2], 'projects', '-plain', 'session.jsonl'));
+    } catch (_) { return t.skip('links cannot be made here'); }
+    for (const config of configs) {
+      const env = { CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: 'session' };
+      assert.match(run({}, env, ['--render']).out, /cache-tax · claude-fable-5-1/, config);
+    }
+  });
   it('uses the newest transcript in the sanitized project folder without a session id', () => {
     const dir = path.join(tmp, '.claude', 'projects', '-work-my-app');
     fs.mkdirSync(dir, { recursive: true });
