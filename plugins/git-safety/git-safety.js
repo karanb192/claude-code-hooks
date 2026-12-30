@@ -59,8 +59,9 @@ const GIT = '\\bgit(?:\\s+(?:-[Cc]\\s*' + GIT_VAL + '|--' + GIT_LONG_VAL + '(?:=
 // gh pr|issue|release|repo <verb>, with group flags such as -R owner/repo between the two words.
 const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*(?:\\s+[^-\\s;&|][^\\s;&|]*)?)*\\s+' + verb + '\\b');
 
-// Where a command name ends: the end of the text, a space or a shell operator.
-const END = '(?=$|[\\s;&|()<>])';
+// Where a command name surely ends: the end of the text, or a character that ends a shell word and
+// can attach nothing to it. < > and ( are left out: merge-base<(:) is one word to the shell.
+const END = '(?=$|[ \\t\\n;&|)])';
 const MERGE = 'merge\\b(?!-(?:base|tree)' + END + ')';
 
 const PATTERNS = [

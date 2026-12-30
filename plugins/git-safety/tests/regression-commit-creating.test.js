@@ -101,10 +101,14 @@ describe('commands whose names only start with merge or commit', () => {
     shouldBlock('git merge-base-into feat/x', 'merge-on-protected');
   });
   it('keeps a name that only starts like one of them', () => {
-    for (const c of ['git merge-base.local topic', 'git merge-tree.x a b', 'git merge-base$MODE topic', 'git merge-base"$MODE" topic'])
+    for (const c of ['git merge-base.local topic', 'git merge-tree.x a b', 'git merge-base$MODE topic', 'git merge-base"$MODE" topic', 'git merge-base<(:) topic', 'git merge-tree>(:) a b', 'git merge-base\u00a0topic', 'git merge-base\rtopic', 'git merge-base{,x} topic', 'git merge-base(N) topic'])
       shouldBlock(c, 'merge-on-protected');
-    shouldBlock('git commit-graph.local', 'commit-on-protected');
-    shouldBlock('git commit-graph$X write', 'commit-on-protected');
+    for (const c of ['git commit-graph.local', 'git commit-graph$X write', 'git commit-graph<(:) write', 'git commit-graph\u00a0write'])
+      shouldBlock(c, 'commit-on-protected');
+  });
+  it('allows them before a pipe, a list operator or the end of a group', () => {
+    for (const c of ['git merge-base main HEAD|cat', 'git merge-base main HEAD;git status', '(git merge-base main HEAD)', 'git merge-base\tmain HEAD', 'git commit-graph write&&git status', 'echo $(git merge-base)'])
+      shouldAllow(c);
   });
   it('keeps another merge or rebase command refused next to a call that ends one', () => {
     for (const c of ['git merge --quit; git merge-base-into feat/x', 'git merge --quit; git merge-file a b c', 'git merge --abort && git merge-ours x', 'git merge-file a b c && git merge --abort'])
