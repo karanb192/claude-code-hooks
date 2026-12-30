@@ -721,8 +721,10 @@ function readSmall(file, max = 4096) {
 }
 
 // The git dir that serves a work directory: a .git directory, or the gitdir:
-// line of a .git file (a linked worktree), in it or the nearest parent.
-function findGitDir(start) {
+// line of a .git file (a linked worktree), in it or the nearest parent. With
+// strict, null when git would stop earlier: a folder with a HEAD file may be a
+// bare repository or the inside of a git dir.
+function findGitDir(start, strict = false) {
   try { if (!fs.statSync(start).isDirectory()) return null; } catch { return null; }
   for (let d = start; ; d = path.dirname(d)) {
     const dotgit = path.join(d, '.git');
@@ -733,6 +735,7 @@ function findGitDir(start) {
       const m = /^gitdir: *(.+?)\s*$/m.exec(readSmall(dotgit) || '');
       return m ? path.resolve(d, m[1]) : null;
     }
+    if (strict && fs.existsSync(path.join(d, 'HEAD'))) return null;
     if (path.dirname(d) === d) return null;
   }
 }
@@ -754,6 +757,134 @@ function hasBranch(gitDir, name) {
     if (packed.split('\n').some(l => l.endsWith(' refs/heads/' + name))) return true;
   }
   return false;
+}
+
+const realPath = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
+const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+
+// The git dir git is certain to use in a folder, and its common dir, or null.
+// git passes over a .git folder without a HEAD file that names a ref or a
+// commit, or without objects and refs it can enter.
+function certainGitDir(dir) {
+  const gitDir = realPath(findGitDir(realPath(dir), true));
+  const head = gitDir && path.join(gitDir, 'HEAD');
+  if (!head || isLink(head) || !/^(?:ref: refs\/|[0-9a-f]{40})/.test(readSmall(head) || '')) return null;
+  const common = path.resolve(gitDir, (readSmall(path.join(gitDir, 'commondir')) || '').trim());
+  try {
+    for (const name of ['objects', 'refs']) fs.accessSync(path.join(common, name), fs.constants.X_OK);
+  } catch {
+    return null;
+  }
+  return { gitDir, common };
+}
+
+// The branch git is certain to work on in a folder, or '' when that is main,
+// master or not clear from the files: a reftable repository has .invalid in
+// HEAD, extensions.refStorage can keep HEAD elsewhere, a branch can be a
+// symbolic ref or a link to another one, and a rebase stopped before a checkout
+// ends on the branch it began on. MAIN and main can be one ref file.
+function certainBranch(dir) {
+  const { gitDir, common } = certainGitDir(dir) || {};
+  const name = headBranch(gitDir);
+  if (!name || /(?:^|[/.])\.|\0/.test(name) || PROTECTED_BRANCHES.includes(name.toLowerCase())) return '';
+  if (['rebase-merge', 'rebase-apply'].some(d => fs.existsSync(path.join(gitDir, d, 'head-name')))) return '';
+  const config = readSmall(path.join(common, 'config'), 1 << 16);
+  if (config === null || /refstorage/i.test(config)) return '';
+  const heads = path.join(common, 'refs', 'heads');
+  for (let ref = path.join(heads, name); ref !== heads; ref = path.dirname(ref)) if (isLink(ref)) return '';
+  return /^ref:/.test(readSmall(path.join(heads, name)) || '') ? '' : name;
+}
+
+// What the shell changes in a word before the command gets it: ~, a glob, a
+// brace list.
+const EXPANDS = /[*?[~]|\{[^{}]*(?:,|\.\.)/;
+
+// cd and git -C both reach the folder path.resolve(from, to) names. After a
+// symlink, .. means the parent of the link to cd and of its target to git.
+function sameFolder(from, to) {
+  const real = EXPANDS.test(to) ? null : realPath(path.isAbsolute(to) ? to : from + '/' + to);
+  return real !== null && real === realPath(path.resolve(from, to));
+}
+
+// Set, these make git use another repository than the folder's, or git config
+// list another file.
+const GIT_REPO_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_REFERENCE_BACKEND', 'GIT_CONFIG'];
+
+// Words that let a call change more than the branch it runs on: push --all or
+// the refspec :, a pull or fetch into a branch (x:main), a rebase that runs a
+// program, moves other branches (--update-refs) or starts on another one
+// (- main, --root main), stash branch. git accepts abbreviated options.
+const REACH_WORDS = {
+  push: /^\+?:$|^--(?:all|branches|mirror|prune)$/,
+  pull: /:|^--(?:upl|rec)/,
+  fetch: /:|^--(?:upl|st)/,
+  rebase: /^-$|^-[A-Za-z]*x|^--(?:ex|ro|u)/,
+  stash: /^(?:branch|export)$/,
+};
+// Settings that do the same, each as name\nvalue: a mirror, a mapping of a
+// remote, push.default matching or upstream, a push option the server acts on,
+// a rebase or pull that moves other branches, and a call that goes on into
+// submodules, which have settings of their own. . stops at the newline, so a
+// long name or value stays linear.
+const REACH_SETTINGS = {
+  push: /^(?:remote\..*\.(?:push\n|mirror(?!\nfalse$))|push\.(?:default\n(?!(?:simple|current|nothing)$)|pushoption\n|recursesubmodules\n(?!(?:check|no|false)$))|submodule\.recurse(?!\nfalse$))/,
+  pull: /^(?:remote\..*\.fetch\n.*:(?!refs\/(?:remotes|tags)\/)|(?:rebase\.updaterefs|submodule\.recurse)(?!\nfalse$)|submodule\..*\.)/,
+  fetch: /^(?:remote\..*\.fetch\n.*:(?!refs\/(?:remotes|tags)\/)|submodule\..*\.)/,
+  rebase: /^rebase\.updaterefs(?!\nfalse$)/,
+};
+
+// A call whose words can leave HEAD on another branch, move another branch,
+// write a ref file or run another program. An expansion can be any such word.
+function reachesMore({ sub, words }) {
+  if (sub === 'checkout' || sub === 'switch' || words.some(w => GIT_RUNS.test(w.value) || /^--output(?:=|$)/.test(w.value) || (sub === 'mv' && /(?:^|\/)\.git(?:\/|$)/i.test(w.value)))) return true;
+  return !!REACH_WORDS[sub] && words.some(w => w.dynamic || EXPANDS.test(w.value) || REACH_WORDS[sub].test(w.value)
+    || (sub === 'push' && /^-/.test(w.value) && !/^-[vqnfdu46]+$/.test(w.value) && !PUSH_FLAGS.has(w.value)));
+}
+
+// A push names the branch checked out in its folder, or both sides of a
+// refspec. Another name can be a symbolic ref to main.
+function pushesOwn(words, own) {
+  const refs = words.map(w => w.value).filter(v => !v.startsWith('-')).slice(1);
+  return refs.every(ref => {
+    const to = /:(?:(?:refs\/)?heads\/)?([^:]*)$/i.exec(ref);
+    return to ? !PROTECTED_BRANCHES.includes(to[1].toLowerCase()) : ['HEAD', '@', own, `heads/${own}`, `refs/heads/${own}`].includes(ref.replace(/^\+/, ''));
+  });
+}
+
+// The settings git has in a repository, with the user's own and every included
+// file, or null. git config runs none of the programs they name. The time limit
+// is for a line that names many repositories and for an included FIFO.
+function listSettings(gitDir, until) {
+  const timeout = until - Date.now();
+  if (timeout <= 0) return null;
+  try {
+    return execFileSync('git', ['--git-dir', gitDir, 'config', '--list', '-z'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout }).split('\0');
+  } catch {
+    return null;
+  }
+}
+
+// Whether a push, pull, fetch or rebase in a folder is certain to move no other
+// branch by its settings there. Old git versions kept those of a remote in
+// remotes/ and branches/. lists holds what was read for this line, until is
+// when that must be done.
+function staysOnBranch({ sub, words, dir }, lists, until) {
+  const { gitDir, common } = certainGitDir(dir) || {};
+  if (!gitDir || (sub === 'push' && !pushesOwn(words, headBranch(gitDir)))) return false;
+  for (const name of ['remotes', 'branches']) {
+    try { if (fs.readdirSync(path.join(common, name)).length) return false; } catch {}
+  }
+  // A file its own config includes can be a tracked one that the line changes.
+  for (const file of [path.join(common, 'config'), path.join(gitDir, 'config.worktree')]) {
+    const text = readSmall(file, 1 << 16);
+    if (text === null ? fs.existsSync(file) : /\[include/i.test(text)) return false;
+  }
+  // A conditional include can also match the name the shell has for the folder.
+  const named = path.join(dir, '.git');
+  const from = realPath(named) === gitDir ? named : gitDir;
+  if (!lists.has(from)) lists.set(from, listSettings(from, until));
+  const settings = lists.get(from);
+  return settings !== null && !settings.some(s => REACH_SETTINGS[sub].test(s));
 }
 
 // A checkout that leaves the branch as it was, or moves only to a branch that
@@ -808,17 +939,33 @@ const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nice', 'nohup', 'timeout', 'co
 // another repository, and an earlier checkout or switch changes the branch.
 // A cd ends with a ( ) subshell; { }, if and loop bodies run in the current
 // shell, so a cd there stays. A checkout changes the repository and outlives
-// any group. Returns every branch-rule call with the branch it reaches, and
-// known: false when anything in the line could run git out of sight, move
-// HEAD another way or name a directory that cannot be read.
+// any group. Returns every branch-rule call with the branch it reaches, certain
+// when an earlier switch or the folder it runs in settles that branch, and
+// known: false when anything in the line could run git out of sight, move HEAD
+// another way or name a directory that cannot be read.
 function resolveBranches(cmd, sessionBranch, cwd) {
   const out = { ops: [], known: false, pulls: 0 };
   if (!/\bgit\b/.test(cmd)) return out;
   const read = readShell(cmd);
   const session = cwd ? path.resolve(cwd) : process.cwd();
   let known = read.sure && read.frames.length === 1 && !read.heredocs.length && !/\$\(|`|[<>]\(/.test(cmd);
+  // Every folder keeps the branch its files name now, and every cd is made
+  // once: no call reaches more than its own branch, no expansion sets a variable
+  // (${HOME:=x}) and there is no loop.
+  let steady = !GIT_REPO_ENV.some(name => name in process.env) && !/\$\{[^{}]*=/.test(cmd);
+  // The calls whose settings can still send them to another branch.
+  const configured = [];
   for (const f of read.frames) {
     let dir = session;
+    // The same folder by the name the shell has for it, which may go through a
+    // symlink: cd .. drops the last part of that name.
+    let pwd = process.env.PWD && realPath(process.env.PWD) === realPath(session) ? process.env.PWD : session;
+    // The first cd that led to dir: Infinity when none was needed, -1 when one
+    // may have been skipped or led elsewhere. A later call is certain to run in
+    // dir only when an && chain joins it to that cd.
+    let cdAt = Infinity;
+    // The folder of the git call being visited, by the name git gets, when that is certain.
+    let folder = null;
     const groups = [];
     const switched = new Map();
     const before = new Map();
@@ -830,7 +977,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       const top = groups[groups.length - 1];
       if (!top || top.sub !== sub) return;
       groups.pop();
-      if (sub) dir = top.dir;
+      if (sub) ({ dir, pwd, cdAt } = top);
     };
     const visit = (c, n) => {
       if (c.op === '&' || c.words.some(x => x.target && WRITE_REDIRECT.has(x.target) && !SAFE_TARGET.test(x.value))) known = false;
@@ -840,8 +987,15 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       const w = words[k];
       if (!w) return;
       if (w.dynamic || w.spans.length) { known = false; return; }
+      const at = listClean && !c.words.some(x => !x.op && !x.spans.length && x.value === '!') ? n : -1;
       if (w.value === 'cd' || w.value === 'pushd' || w.value === 'popd') {
         const t = words.slice(k + 1).find(x => !x.value.startsWith('-'));
+        // pushd -n stays put, zsh reads cd old new as a replacement, and CDPATH
+        // can send a bare name elsewhere: only one path from / . or .. counts.
+        const to = t && words.length === k + 2 && /^\.{0,2}(?:\/|$)/.test(t.value) ? t.value : null;
+        const from = to !== null && path.isAbsolute(to) ? Infinity : cdAt;
+        cdAt = dir && to !== null && from >= 0 && sameFolder(dir, to) && (pwd === dir || sameFolder(pwd, to)) ? Math.min(from, at) : -1;
+        if (to !== null) pwd = path.resolve(pwd, to);
         dir = w.value !== 'popd' && dir && t && !t.dynamic && t.value !== '-' && !t.value.startsWith('~') ? path.resolve(dir, t.value) : null;
         // Past any real path length the directory is unknown, which keeps a long cd run linear.
         if (dir && dir.length > 4096) dir = null;
@@ -855,6 +1009,8 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       let g = k;
       let wrapped = false;
       if (w.value !== 'git') {
+        // uniq can write to a file, HEAD included, and printf -v set HOME or PATH.
+        if (w.value === 'uniq' || w.value === 'printf') steady = false;
         if (STEADY.has(w.value)) return;
         known = false;
         if (!PLAIN_GIT.test(w.value)) {
@@ -869,16 +1025,22 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       if (!dir) { known = false; return; }
       let where = dir;
       let gitDirArg = null;
+      let since = cdAt;
+      let plain = true;
       let j = g + 1;
       for (; j < words.length && words[j].value.startsWith('-'); j++) {
         const v = words[j].value;
         const m = /^--(git-dir|work-tree)(?:=([\s\S]*))?$/.exec(v);
+        if (!GIT_INERT_GLOBALS.has(v)) plain = false;
         if (v === '-C' || m) {
           const val = m && m[2] !== undefined ? words[j] : words[++j];
           if (!val || val.dynamic) { where = null; break; }
           const value = m && m[2] !== undefined ? m[2] : val.value;
-          if (v === '-C') where = path.resolve(where, value);
-          else if (m[1] === 'git-dir') gitDirArg = value;
+          if (v === '-C') {
+            plain = plain && sameFolder(where, value);
+            if (path.isAbsolute(value)) since = Infinity;
+            where = path.resolve(where, value);
+          } else if (m[1] === 'git-dir') gitDirArg = value;
         } else if (/^(?:-c|--(?:namespace|super-prefix|config-env|attr-source))$/.test(v)) { j++; known = false; }
         else if (/^--(?:namespace|super-prefix|config-env|attr-source)=|^-c./.test(v)) known = false;
       }
@@ -890,6 +1052,12 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       const own = where === session && gitDirArg === null;
       const gitDir = gitDirArg !== null ? path.resolve(where, gitDirArg) : findGitDir(where);
       const repo = gitDir || where;
+      if (plain && lastBreak < since) folder = where === dir ? pwd : where;
+      if (known) {
+        const call = { sub: sub.value, words: words.slice(j + 1), dir: folder };
+        if (reachesMore(call)) steady = false;
+        else if (REACH_SETTINGS[call.sub]) configured.push(call);
+      }
       // A switch is made for this call when an && chain joins them and nothing
       // earlier in its list can skip it. One away from a protected branch that
       // may not have run (a ; or || before this call, a switch that can fail)
@@ -902,11 +1070,10 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       if (sub.value === 'checkout' || sub.value === 'switch') {
         const now = effective(switched.get(repo));
         const from = isProtectedBranch(now) ? now : null;
-        const at = listClean && !c.words.some(x => !x.op && !x.spans.length && x.value === '!') ? n : -1;
         // An expansion, glob, brace list or ~ in any operand is known only when
         // the shell runs, so the branch may become anything, main included: a
         // protected branch already reached stays, and nothing counts as certain.
-        const unresolved = words.slice(j + 1).some(x => x.dynamic || /[*?[~]|\{[^}]*(?:,|\.\.)/.test(x.value));
+        const unresolved = words.slice(j + 1).some(x => x.dynamic || EXPANDS.test(x.value));
         if (wrapped || unresolved) {
           // A wrapped switch may still reach a protected branch it names.
           let maybe = unresolved ? null : switchTarget(sub.value, args, (name) => hasBranch(gitDir, name));
@@ -937,18 +1104,29 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       let h = 0;
       for (; h < c.words.length; h++) {
         const x = c.words[h];
-        if (x.op === '(') groups.push({ sub: true, dir });
+        if (x.op === '(') groups.push({ sub: true, dir, pwd, cdAt });
         else if (!x.op && !x.target && !x.spans.length && !x.dynamic && KEYWORDS.has(x.value)) {
+          if (/^(?:for|while|until|select)$/.test(x.value)) steady = false;
           if (OPENERS.has(x.value)) groups.push({ sub: false });
           else if (CLOSERS.has(x.value)) close(false);
         } else break;
       }
+      const calls = out.ops.length;
+      folder = null;
       visit(c, n);
+      if (folder && out.ops.length > calls) out.ops[calls].folder = folder;
       for (; h < c.words.length; h++) if (c.words[h].op === ')') close(true);
       if (c.op !== '&&') lastBreak = n;
       if (LIST_END.has(c.op)) listClean = true;
       else if (c.op !== '&&') listClean = false;
     });
+  }
+  // Only a session on a protected branch asks which calls are certain.
+  if (known && steady && out.ops.length && isProtectedBranch(sessionBranch())) {
+    const settled = out.ops.filter(o => o.folder && certainBranch(o.folder));
+    const lists = new Map();
+    const until = Date.now() + 2000;
+    if (settled.length && configured.every(c => staysOnBranch(c, lists, until))) for (const o of settled) o.certain = true;
   }
   out.known = known;
   return out;
@@ -1027,7 +1205,8 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
       if (!isProtectedBranch(branch)) continue;
       if (!writesCommit(p, views, branch)) continue;
       // The session is on a protected branch, but every such call in the line
-      // runs only after a switch to a branch that is not protected.
+      // runs only after a switch to a branch that is not protected, or in
+      // another folder that is on one.
       const r = resolve();
       const mine = r.ops.filter(o => o.id === p.id);
       if (r.known && mine.length && mine.every(o => o.certain && !isProtectedBranch(o.branch))) continue;
