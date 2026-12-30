@@ -131,6 +131,16 @@ describe('Unit: checkFilePath()', () => {
     for (const name of ['.env.local', '.env.production', '.env.example.local', '.env.local.example.bak', '.env.dist.local', '.env.distx', '.env.dist/.env']) {
       it(`${name} is not a template`, () => fileBlocked(name, 'env-file'));
     }
+    for (const name of ['id_demo.env.dist', 'prod.env.local.example', '/app/secrets.env.production.dist', 'x.env.ci.sample']) {
+      it(`${name} does not start with .env, so the new template names do not cover it`, () => {
+        bashBlocked(`cat ${name}`, 'cat-env');
+      });
+    }
+    it('keeps a key file refused when its name ends like a template', () => {
+      fileBlocked('.ssh/id_demo.env.dist', 'ssh-private-key');
+      fileBlocked('.ssh/id_demo.env.local.example', 'ssh-private-key');
+    });
+    it('still allows a name main allowed that only ends in .env.example', () => fileAllowed('app.env.example'));
   });
 
   describe('CRITICAL: SSH keys', () => {
