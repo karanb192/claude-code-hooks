@@ -14,7 +14,8 @@
  *     in a renamed file. Each bounty is one record, known by its file and its
  *     whole line. Rewording the marker, or cutting and pasting it into another
  *     file, moves the record with its XP; a paid one whose line is back in its
- *     file is off the total.
+ *     file is off the total. A record belongs to one physical, regular file of
+ *     the scanned repository; a file that cannot be checked pays nothing.
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -67,6 +68,8 @@ const { execFileSync } = require('child_process');
 // ── Cost / latency guardrails (the make-or-break detail for a repo scan) ──────
 const MAX_FILES = 400; // never scan more than this many tracked files
 const MAX_FILE_BYTES = 256 * 1024; // skip files larger than 256KB
+const MAX_CHECK_BYTES = 2 * 1024 * 1024; // an edited or cleared file larger than this is not read
+const MAX_LEDGER_BYTES = 64 * 1024 * 1024; // nor a session ledger larger than this
 const MAX_LINE_LEN = 400; // ignore absurdly long (minified) lines
 const SCAN_TIME_BUDGET_MS = 1200; // wall-clock cap for the file-scan phase
 const BLAME_TIME_BUDGET_MS = 600; // extra budget spent on git-blame ageing
@@ -374,6 +377,46 @@ function repoRoot(dir) {
   }
 }
 
+const isMissing = (e) => e.code === 'ENOENT' || e.code === 'ENOTDIR';
+
+/** Whether no part of an absolute path is a link, so that it names the file itself. */
+function linkFree(file) {
+  for (let p = file; path.dirname(p) !== p; p = path.dirname(p)) {
+    try {
+      if (fs.lstatSync(p).isSymbolicLink()) return false;
+    } catch (e) {
+      if (!isMissing(e)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Text of a regular file of at most `max` bytes; null for a pipe, a device, a
+ * folder or a larger file. Checked before the open, which would wait on a pipe,
+ * and again on the open file, in case another took its place. Throws when the
+ * file is missing or may not be read.
+ */
+function readRegular(file, max) {
+  const fits = (stat) => stat.isFile() && stat.size <= max;
+  if (!fits(fs.statSync(file))) return null;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!fits(stat)) return null;
+    const buffer = Buffer.alloc(stat.size + 1); // the spare byte shows a file that grows meanwhile
+    let length = 0;
+    let n;
+    do {
+      n = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      length += n;
+    } while (n > 0 && length < buffer.length);
+    return length > stat.size ? null : buffer.toString('utf-8', 0, length);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Tracked files; [] outside a repo; null when git failed in one, which is not the same as none. */
 function gitTrackedFiles(cwd) {
   try {
@@ -422,12 +465,19 @@ function blameAgeDays(cwd, relPath, lineNo, deadline) {
  */
 function scanRepo(cwd) {
   const started = Date.now();
-  const tracked = gitTrackedFiles(cwd);
+  const base = realPath(cwd);
+  const tracked = gitTrackedFiles(base);
   const files = (tracked || []).filter(
     (f) => SCAN_EXTS.has(path.extname(f).toLowerCase()) && !SKIP_PATH_RE.test(f)
   );
-  const base = realPath(cwd);
-  const root = repoRoot(cwd);
+  const root = repoRoot(base);
+  const roots = new Map();
+  const inRepo = (real) => {
+    const dir = path.dirname(real);
+    if (!root) return real.startsWith(base + path.sep); // git found the repository through its environment
+    if (!roots.has(dir)) roots.set(dir, repoRoot(dir));
+    return roots.get(dir) === root;
+  };
   const seen = new Set();
   const raw = [];
   let scannedFiles = 0;
@@ -440,34 +490,34 @@ function scanRepo(cwd) {
       coverage.unread += files.length - i;
       break;
     }
-    const abs = path.join(cwd, rel);
-    let stat;
-    try {
-      stat = fs.statSync(abs);
-    } catch (e) {
-      if (e.code !== 'ENOENT') coverage.unread++; // a deleted file holds no debt
-      continue;
-    }
-    if (!stat.isFile()) continue;
-    if (stat.size > MAX_FILE_BYTES) {
-      coverage.tooLarge++;
-      continue;
-    }
-    let content;
+    const at = path.join(base, rel);
+    let file = rel;
     let real;
+    let content;
     try {
-      real = realPath(abs);
-      // A tracked link: its target is either on the board itself or not this repo's debt.
-      if (seen.has(real) || (real !== path.join(base, rel) && repoRoot(path.dirname(real)) !== root)) continue;
+      real = realPath(at);
+      // A tracked link: its target is on the board once, under its own name, or not this repo's debt.
+      if (seen.has(real) || !inRepo(real)) continue;
       seen.add(real);
-      content = fs.readFileSync(real, 'utf-8');
-    } catch {
+      if (real !== at && !linkFree(at)) file = shownPath(base, real);
+      const stat = fs.statSync(real);
+      if (stat.isDirectory()) continue;
+      if (stat.isFile() && stat.size > MAX_FILE_BYTES) {
+        coverage.tooLarge++;
+        continue;
+      }
+      content = readRegular(real, MAX_FILE_BYTES);
+    } catch (e) {
+      if (isMissing(e)) continue; // a deleted file holds no debt
+      content = null;
+    }
+    if (content === null) {
       coverage.unread++;
       continue;
     }
     scannedFiles++;
     if (content.split('\n').some((l) => l.length > MAX_LINE_LEN && classifyLine(l, Infinity))) coverage.longLines++;
-    const found = extractBounties(rel, content, MAX_BOUNTIES_PER_FILE + 1);
+    const found = extractBounties(file, content, MAX_BOUNTIES_PER_FILE + 1);
     if (found.length > MAX_BOUNTIES_PER_FILE) {
       coverage.overFileCap++;
       found.pop();
@@ -493,7 +543,7 @@ function scanRepo(cwd) {
     started + TOTAL_TIME_BUDGET_MS
   );
   for (const b of raw) {
-    const age = blameAgeDays(cwd, b.file, b.line, blameDeadline);
+    const age = blameAgeDays(base, b.file, b.line, blameDeadline);
     b.ageDays = age;
     b.xp = priceBounty(b.severity, age);
   }
@@ -509,7 +559,7 @@ function sessionFile(sessionId) {
 
 function loadSession(sessionId) {
   try {
-    return JSON.parse(fs.readFileSync(sessionFile(sessionId), 'utf-8'));
+    return JSON.parse(readRegular(sessionFile(sessionId), MAX_LEDGER_BYTES));
   } catch {
     return null;
   }
@@ -542,16 +592,24 @@ const spotOf = (b) => `${b.path}\u0000${b.key}`;
 /**
  * The paid bounties whose line is back in its file. `left` is how many identical
  * lines the last edit there left behind; of any above that, the latest paid came
- * back first, as after a commit in between. Pure: countOf(path, key) says how often a line is in a file now.
+ * back first, as after a commit in between. Pure: countOf(path, key) says how often a line is in a file now,
+ * Infinity for a file that cannot be checked, which is not known to have it back.
  */
 function backAgain(cleared, countOf) {
   const back = new Set();
   // A payout without a key is from a version that kept none: it stands.
   for (const paid of groupBy(cleared.filter((c) => c.key), spotOf).values()) {
     const extra = countOf(paid[0].path, paid[0].key) - paid[0].left;
-    if (extra > 0) for (const c of paid.slice(-extra)) back.add(c);
+    if (extra > 0 && extra < Infinity) for (const c of paid.slice(-extra)) back.add(c);
   }
   return back;
+}
+
+/** Split the paid bounties: back in their file, in a file that cannot be checked, and the rest, which count. */
+function settle(cleared, countOf) {
+  const back = backAgain(cleared, countOf);
+  const unverified = new Set(cleared.filter((c) => c.key && countOf(c.path, c.key) === Infinity));
+  return { back, unverified, counted: cleared.filter((c) => !back.has(c) && !unverified.has(c)) };
 }
 
 /** Move a bounty to another line, or another file, with its XP. */
@@ -564,7 +622,8 @@ function moveBounty(b, { path: to, file, line, rule, text, key }) {
  * file (path, and file for display), the marker lines its patch removed and
  * added, and `lines`: Map(key → line numbers) of the file after the edit.
  *
- *  1. A removed line is matched to its own bounty in that file.
+ *  1. A removed line is matched to its own bounty in that file, unless the file
+ *     still has a line for each bounty.
  *  2. An added line that repeats a bounty paid earlier takes that bounty back:
  *     it was cut there and pasted here.
  *  3. A removed marker and an added one of the same rule are a rewording.
@@ -602,11 +661,12 @@ function applyEdit(ledger, edit, countOf) {
     const pasted = new Set((added.get(key) || []).map((l) => l.line));
     const kept = now(key).filter((n) => !pasted.has(n));
     const gone = new Set();
+    const room = known.length - kept.length;
     let above = 0;
     (removed.get(key) || []).forEach((l, i) => {
       while (above < kept.length && kept[above] < l.line) above++;
-      const b = known[above + i];
-      gone.add(b);
+      const b = gone.size < room ? known[above + i] : undefined;
+      if (b) gone.add(b);
       taken.push({ rule: l.rule, b });
     });
     const stay = known.filter((b) => !gone.has(b));
@@ -661,17 +721,17 @@ function lineCounter() {
   const files = new Map();
   const lines = (file) => {
     if (!files.has(file)) {
-      let content = '';
+      let content = null;
       try {
-        content = fs.readFileSync(file, 'utf-8');
+        if (linkFree(file)) content = readRegular(file, MAX_CHECK_BYTES);
       } catch (e) {
-        if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') content = null;
+        if (isMissing(e)) content = '';
       }
       files.set(file, content === null ? null : groupBy(content.split('\n').map((l, i) => ({ key: lineKey(l), n: i + 1 })), (l) => l.key));
     }
     return files.get(file);
   };
-  // A file that cannot be read may still hold the line.
+  // A file that cannot be checked, or a link in its place, may still hold the line.
   const countOf = (file, key) => (lines(file) ? (lines(file).get(key) || []).length : Infinity);
   countOf.lines = (file) => new Map([...(lines(file) || [])].map(([key, list]) => [key, list.map((l) => l.n)]));
   return countOf;
@@ -694,9 +754,23 @@ function handleSessionStart(data) {
   // and finds back, stays the same record: its XP is not priced anew.
   const prev = loadSession(sessionId) || {};
   const cleared = prev.cleared || [];
+  const carried = (prev.open || []).filter((b) => (b.moved || b.added) && b.path);
+  for (const b of [...carried, ...cleared]) {
+    // `git mv a.js A.js` where the disk ignores case: the same file, spelled anew.
+    try {
+      if (b.path && linkFree(b.path)) b.path = realPath(b.path);
+    } catch {}
+  }
   const countOf = lineCounter();
-  const inRepo = (b) => root && b.path && b.path.startsWith(root + path.sep);
-  const back = [...backAgain(cleared, countOf)];
+  const inRepo = (b) => {
+    try {
+      return Boolean(root) && repoRoot(path.dirname(b.path)) === root;
+    } catch {
+      return false;
+    }
+  };
+  const settled = settle(cleared, countOf);
+  const back = [...settled.back];
   const open = new Set(bounties);
   const found = groupBy(bounties, spotOf);
   const next = (b) => {
@@ -709,13 +783,14 @@ function handleSessionStart(data) {
   const unscanned = (b) => {
     const claimed = claims.get(spotOf(b)) || 0;
     claims.set(spotOf(b), claimed + 1);
-    return countOf(b.path, b.key) > claimed;
+    const lines = countOf(b.path, b.key);
+    return lines > claimed && lines < Infinity;
   };
   for (const c of back) {
     if (!open.delete(next(c))) unscanned(c);
     c.told = undefined; // this board shows it as open again
   }
-  for (const b of (prev.open || []).filter((o) => (o.moved || o.added) && inRepo(o))) {
+  for (const b of carried.filter(inRepo)) {
     const same = next(b);
     if (!same) {
       if (unscanned(b)) open.add(b);
@@ -730,7 +805,7 @@ function handleSessionStart(data) {
     open: [...open],
     initialCount: prev.initialCount === undefined ? board.length : prev.initialCount,
     cleared,
-    earnedXp: sumXp(cleared.filter((c) => !back.includes(c))),
+    earnedXp: sumXp(settled.counted),
   };
   for (const b of [...open, ...cleared]) if (b.path) b.file = shownPath(state.cwd, b.path);
   saveSession(sessionId, state);
@@ -754,11 +829,17 @@ function shownPath(cwd, file) {
   return path.relative(cwd, file).split(path.sep).join('/');
 }
 
-/** Real path of the edited file, or null when it is not in the repository that was scanned. */
+/**
+ * Real path of the edited file, or null when it is not in the repository that was
+ * scanned. The parts are joined as text: path.resolve would drop `link/..` before
+ * the link is followed, and name another file than the system opens.
+ */
 function editedFile(data, state) {
   const input = data.tool_input || {};
+  const named = input.file_path || input.notebook_path;
+  if (typeof named !== 'string') return null;
   try {
-    const real = realPath(path.resolve(data.cwd || state.cwd, input.file_path || input.notebook_path));
+    const real = realPath(path.isAbsolute(named) ? named : `${data.cwd || state.cwd}${path.sep}${named}`);
     return repoRoot(path.dirname(real)) === state.root ? real : null;
   } catch {
     return null;
@@ -808,21 +889,22 @@ function handlePostToolUse(data) {
   if (countOf(file, '') === Infinity) return {};
   applyEdit(state, { ...patch, path: file, file: shownPath(state.cwd, file), lines: countOf.lines(file) }, countOf);
 
-  const back = backAgain(state.cleared, countOf);
-  const counted = new Set(state.cleared.filter((c) => !back.has(c)));
-  const fresh = [...counted].filter((c) => !c.told);
+  const { back, unverified, counted: paid } = settle(state.cleared, countOf);
+  const counted = new Set(paid);
+  const fresh = paid.filter((c) => !c.told);
   const off = [...state.open, ...back].filter((b) => b.told);
+  const unsure = [...unverified].filter((b) => b.told);
   for (const b of [...state.open, ...state.cleared]) b.told = counted.has(b) || undefined;
-  state.earnedXp = sumXp([...counted]);
+  state.earnedXp = sumXp(paid);
   saveSession(sessionId, state);
-  if (fresh.length + off.length === 0) return {};
+  if (fresh.length + off.length + unsure.length === 0) return {};
 
   log({
     event: 'PostToolUse',
     session_id: sessionId,
     tool: data.tool_name,
     clearedNow: fresh.length,
-    gainedXp: sumXp(fresh) - sumXp(off),
+    gainedXp: sumXp(fresh) - sumXp(off) - sumXp(unsure),
     totalXp: state.earnedXp,
   });
 
@@ -833,6 +915,7 @@ function handlePostToolUse(data) {
   const notes = [];
   if (fresh.length) notes.push(`🏆 Bounty cleared! ${names(fresh, '+')}.`);
   if (off.length) notes.push(`↩️ Still in the code, so off the total: ${names(off, '-')}.`);
+  if (unsure.length) notes.push(`↩️ In a file that cannot be checked now, so off the total: ${names(unsure, '-')}.`);
   return {
     hookSpecificOutput: {
       hookEventName: 'PostToolUse',
@@ -846,8 +929,7 @@ function handleSessionEnd(data) {
   const state = loadSession(sessionId);
   if (!state) return {};
 
-  const back = backAgain(state.cleared || [], lineCounter());
-  const cleared = (state.cleared || []).filter((c) => !back.has(c));
+  const { back, counted: cleared } = settle(state.cleared || [], lineCounter());
   const earned = sumXp(cleared);
   const remaining = (state.open || []).filter((b) => b.xp).length + back.size;
 

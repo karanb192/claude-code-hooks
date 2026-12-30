@@ -6,15 +6,21 @@
  * Or:  npm test
  *
  * Hermetic: every spawn/state-touching test overrides HOME to a fresh temp dir
- * and uses a fresh temp git repo. No ambient env, no real home-dir pollution.
+ * and uses a fresh temp git repo. No ambient env, no real home-dir pollution, and
+ * no GIT_* variable of the caller: with GIT_DIR or GIT_INDEX_FILE set, a fixture's
+ * `git add` would write to the caller's repository.
  */
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+
+// Every git and hook process below gets its environment from this one.
+for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
 
 const mod = require('../bounty-board.js');
 const {
@@ -318,6 +324,17 @@ describe('Unit: applyEdit()', () => {
       const lines = new Map([['// TODO x', [1]]]);
       applyEdit(l, { path: '/r/a.js', file: 'a.js', removed: [{ ...marker('// TODO x', 0), line }], added: [], lines }, () => 1);
       assert.deepStrictEqual(xp(l.cleared), [paid]);
+    }
+  });
+
+  it('a file that still has a line for each bounty pays nothing', () => {
+    for (const [known, removed, now, paid] of [[1, 1, 1, 0], [1, 1, 0, 1], [2, 1, 2, 0], [2, 1, 1, 1], [2, 2, 1, 1], [1, 2, 1, 0]]) {
+      const l = { open: board(Array(known).fill(['// TODO x', 100])), cleared: [] };
+      const lines = new Map([['// TODO x', Array.from({ length: now }, (_, i) => i + 5)]]);
+      const patch = Array.from({ length: removed }, () => ({ ...marker('// TODO x', 0), line: 1 }));
+      applyEdit(l, { path: '/r/a.js', file: 'a.js', removed: patch, added: [], lines }, () => now);
+      assert.strictEqual(l.cleared.length, paid, `${known} listed, ${removed} removed, ${now} left`);
+      assert.strictEqual(l.open.length, known - paid);
     }
   });
 
@@ -1242,6 +1259,358 @@ describe('Model: the total is the XP of the bounties removed by an edit and not 
   for (let seed = from; seed <= to; seed++) it(`random history ${seed}`, () => randomHistory(seed, 30));
 });
 
+// ── Integration: a record is one physical file ───────────────────────────────
+
+/** Every way to write a path of up to `depth` parts, as text: `link/..` stays as it is. */
+function spellings(parts, depth) {
+  const all = [];
+  let last = [''];
+  for (let i = 0; i < depth; i++) {
+    last = last.flatMap((head) => parts.map((part) => (head ? `${head}/${part}` : part)));
+    all.push(...last);
+  }
+  return all;
+}
+
+/**
+ * A repository with the same marker in several files, a nested repository, a
+ * second one beside it, and links to all of them. `mine` are the files whose
+ * markers this repository owns.
+ */
+function linkedRepos() {
+  const home = mkTmp('cch-bounty-path-home-');
+  const root = fs.realpathSync(mkTmp('cch-bounty-path-'));
+  const repo = path.join(root, 'repo');
+  const files = ['repo/a.js', 'repo/sub/a.js', 'repo/sub/deep/a.js', 'repo/nested/a.js', 'other/a.js', 'other/deep/a.js'].map((f) => path.join(root, f));
+  for (const f of files) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, 'let a;\n// FIXME same\n');
+  }
+  for (const [link, to] of [['away', '../other/deep'], ['near', 'sub/deep'], ['self', '.'], ['near.js', 'sub/a.js'], ['away.js', '../other/a.js']]) {
+    fs.symlinkSync(to, path.join(repo, link));
+  }
+  for (const dir of ['repo/nested', 'other', 'repo']) initGitRepo(path.join(root, dir));
+  fs.writeFileSync(path.join(repo, '.git/info/exclude'), 'nested\n');
+  commitAll(path.join(root, 'other'), 'theirs');
+  commitAll(repo, 'mine');
+  return { home, root, repo, files, mine: files.slice(0, 3), close: () => [home, root].forEach((d) => fs.rmSync(d, { recursive: true, force: true })) };
+}
+
+describe('Integration: a record is one physical file', () => {
+  it('whatever the spelling, an edit pays for the file the system opened, if this repository owns it', () => {
+    const { home, root, repo, files, mine, close } = linkedRepos();
+    try {
+      const hook = hookIn(home);
+      const ledgerFile = path.join(home, '.claude', 'bounty-board', 'p.json');
+      hook.handleSessionStart({ session_id: 'p', cwd: repo, source: 'startup' });
+      const ledger = fs.readFileSync(ledgerFile);
+      assert.deepStrictEqual(JSON.parse(ledger).open.map((b) => b.path).sort(), [...mine].sort());
+
+      /** Send the edit of `file_path` and return the files that were paid for. */
+      const paidFor = (cwd, file_path) => {
+        fs.writeFileSync(ledgerFile, ledger);
+        hook.handlePostToolUse({
+          session_id: 'p', cwd, tool_name: 'Edit', tool_input: { file_path }, tool_response: patchOf(['// FIXME same'], [], 2),
+        });
+        const { cleared, earnedXp } = JSON.parse(fs.readFileSync(ledgerFile, 'utf-8'));
+        assert.strictEqual(earnedXp, 500 * cleared.length);
+        return cleared.map((b) => b.path);
+      };
+      const seen = { paid: 0, unpaid: 0, differs: 0 };
+      const tails = spellings(['.', '..', 'sub', 'away', 'near', 'self', 'nested', 'near.js', 'away.js', 'A.JS'], 3).map((t) => (t.endsWith('.js') || t.endsWith('.JS') ? t : `${t}/a.js`));
+      for (const cwd of [repo, `${repo}/sub`, `${repo}/near`, `${repo}/away/..`]) {
+        for (const tail of ['a.js', ...new Set(tails)]) {
+          const spelled = `${cwd}/${tail}`;
+          // The system decides which file this is: write through the path, then see which file changed.
+          let fd;
+          try {
+            fd = fs.openSync(spelled, 'r+');
+          } catch {
+            assert.deepStrictEqual(paidFor(cwd, tail), [], `nothing opens at ${spelled}`);
+            continue;
+          }
+          assert.deepStrictEqual(paidFor(cwd, spelled), [], `reported but not done: ${spelled}`);
+          fs.ftruncateSync(fd, 'let a;\n'.length);
+          fs.closeSync(fd);
+          const changed = files.filter((f) => !fs.readFileSync(f, 'utf-8').includes('FIXME'));
+          assert.strictEqual(changed.length, 1);
+          const expected = changed.filter((f) => mine.includes(f));
+          assert.deepStrictEqual(paidFor(cwd, tail), expected, `${tail} from ${cwd}`);
+          assert.deepStrictEqual(paidFor(root, spelled), expected, spelled);
+          seen[expected.length ? 'paid' : 'unpaid']++;
+          if (path.resolve(cwd, tail) !== changed[0]) seen.differs++;
+          fs.writeFileSync(changed[0], 'let a;\n// FIXME same\n');
+        }
+      }
+      for (const n of Object.values(seen)) assert.ok(n > 50, JSON.stringify(seen));
+    } finally {
+      close();
+    }
+  });
+
+  it('whatever the spelling of the folder, a scan lists the files of the repository it leads to', () => {
+    const { repo, close } = linkedRepos();
+    try {
+      const top = (dir) => execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const real = fs.realpathSync.native; // the other one drops `link/..` before it follows links
+      let found = 0;
+      for (const tail of spellings(['..', 'sub', 'away', 'near', 'nested'], 2)) {
+        const cwd = `${repo}/${tail}`;
+        if (!fs.existsSync(cwd)) continue;
+        for (const b of scanRepo(cwd).bounties) {
+          found++;
+          assert.strictEqual(b.path, real(b.path));
+          assert.strictEqual(real(`${cwd}/${b.file}`), b.path, `${b.file} from ${cwd}`);
+          assert.strictEqual(top(path.dirname(b.path)), top(cwd), `${b.path} from ${cwd}`);
+        }
+      }
+      assert.ok(found > 10, `${found} bounties`);
+    } finally {
+      close();
+    }
+  });
+
+  scenario('a marker reached through a tracked link has the name and the age of its own file', async (s) => {
+    s.sh('ln -s zz.js aa.js && git add aa.js && GIT_AUTHOR_DATE=2015-01-01T00:00:00Z git commit -qm link');
+    s.write('zz.js', '// BUG recent\n');
+    commitAll(s.repo, 'target');
+    await s.start();
+    const bug = s.ledger().open.filter((b) => b.rule === 'BUG');
+    assert.deepStrictEqual(bug.map((b) => [b.file, b.xp]), [['zz.js', 500]]);
+  });
+
+  scenario('a folder that became its own repository is not part of this one', async (s) => {
+    s.write('sub/keep.js', '// BUG here\n');
+    commitAll(s.repo, 'sub');
+    s.sh('git init -q sub');
+    assert.doesNotMatch(await s.start(), /BUG/);
+    assert.strictEqual(await s.edit('sub/keep.js', '// BUG here', ''), '');
+  });
+
+  scenario('a paid file renamed only in case is still that file', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    s.sh('mv new.js tmp.js && mv tmp.js NEW.js');
+    await s.start('resume');
+    assert.strictEqual(s.ledger().earnedXp, 350);
+    assert.match(await s.end(), /XP earned: +350 /);
+  });
+
+  scenario('a bounty moved into a file that is then renamed only in case is still one bounty', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    await s.edit('old.js', 'let a = 1;', '// HACK shim');
+    s.sh('git mv old.js tmp.js && git mv tmp.js OLD.js');
+    await s.start('resume');
+    assert.deepStrictEqual(s.where(), ['FIXME OLD.js:1', 'HACK OLD.js:3', 'TODO OLD.js:2']);
+  });
+
+  scenario('a session in a folder that is gone starts empty and keeps its earnings', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', 'let x;');
+    s.sub = 'gone';
+    assert.strictEqual(await s.start('resume'), '');
+    assert.strictEqual(s.ledger().earnedXp, 350);
+  });
+});
+
+// ── Integration: nothing but a regular file of a sane size is read ───────────
+
+/**
+ * Put something else in the place of `file`, or call skip(). Returns a clean-up, if any.
+ *
+ * A reader of a pipe waits for a writer, so a hook that opened one would never
+ * end, and this suite with it. Each pipe therefore has a writer: it is let in
+ * only when the hook opens the pipe, sends the marker, and leaves a note in
+ * `opened`, which is what the tests check. No test needs a time limit.
+ */
+const STAND_INS = {
+  'a pipe': (file, { opened, skip }) => {
+    try {
+      execFileSync('mkfifo', [file], { stdio: 'ignore' });
+    } catch {
+      return skip('no named pipes here');
+    }
+    const writer = spawn('sh', ['-c', `trap '' PIPE; while :; do echo '// HACK shim' > "$1"; echo opened >> "$2"; sleep 1; done`, 'sh', file, opened], { stdio: 'ignore' });
+    return () => writer.kill('SIGKILL');
+  },
+  'a socket': (file, { skip }) =>
+    new Promise((resolve) => {
+      const server = net.createServer();
+      server.on('error', () => resolve(skip('no socket files here')));
+      server.listen(file, () => resolve(() => server.close()));
+    }),
+  'a folder': (file) => fs.mkdirSync(file),
+  'a file over the limit': (file) => {
+    fs.writeFileSync(file, '// HACK shim\n');
+    fs.truncateSync(file, 3 * 1024 * 1024);
+  },
+  'a file that may not be read': (file, { skip }) => {
+    fs.writeFileSync(file, '// HACK shim\n', { mode: 0 });
+    try {
+      fs.readFileSync(file);
+      skip('this user may read everything');
+    } catch {}
+  },
+  'a link to a file elsewhere': (file, { aside }) => {
+    fs.writeFileSync(aside, '// HACK shim\n');
+    fs.symlinkSync(aside, file);
+  },
+  'a link to a clean file elsewhere': (file, { aside }) => {
+    fs.writeFileSync(aside, 'let x;\n');
+    fs.symlinkSync(aside, file);
+  },
+  'a link to a device': (file) => fs.symlinkSync('/dev/zero', file),
+  'a link to a pipe': (file, tools) => {
+    fs.symlinkSync(tools.aside, file);
+    return STAND_INS['a pipe'](tools.aside, tools);
+  },
+  'a link to a pipe in the repository': (file, tools) => {
+    fs.symlinkSync('pipe.js', file);
+    return STAND_INS['a pipe'](path.join(path.dirname(file), 'pipe.js'), tools);
+  },
+  'a link to itself': (file) => fs.symlinkSync(path.basename(file), file),
+  'a link to nothing': (file) => fs.symlinkSync('nothing.js', file),
+};
+
+describe('Integration: nothing but a regular file of a sane size is read', { concurrency: 4 }, () => {
+  /** A session, and `swap`, which puts the stand-in in the place of a file; afterwards no pipe may have been opened. */
+  const withStandIn = (name, kind, fn) =>
+    it(`${kind}: ${name}`, async (t) => {
+      const s = openSession();
+      const dir = mkTmp('cch-bounty-stand-');
+      const opened = path.join(dir, 'opened');
+      const undo = [];
+      const swap = async (file) => {
+        let skipped = false;
+        fs.rmSync(file, { force: true });
+        const skip = (why) => {
+          skipped = true;
+          t.skip(why);
+        };
+        const clean = await STAND_INS[kind](file, { opened, skip, aside: path.join(dir, 'aside.js') });
+        if (clean) undo.push(clean);
+        return !skipped;
+      };
+      try {
+        await fn(s, swap);
+        assert.ok(!fs.existsSync(opened), 'the hook opened the pipe');
+      } finally {
+        for (const clean of undo) clean();
+        s.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+  for (const kind of Object.keys(STAND_INS)) {
+    withStandIn('in the place of a cleared file, its payout is off the total until the file is back', kind, async (s, swap) => {
+      const file = path.join(s.repo, 'new.js');
+      await s.start();
+      assert.match(await s.edit('new.js', '// HACK shim', 'let x;'), /Session total: 350 XP/);
+      if (!(await swap(file))) return;
+      const said = await s.edit('old.js', '// TODO tidy', '');
+      assert.match(said, /cleared! TODO old\.js:2 \(\+100 XP\)\. .*cannot be checked now, so off the total: HACK new\.js:1 \(-350 XP\)\. Session total: 100 XP/);
+      const ledger = fs.readFileSync(s.ledgerFile);
+      const card = await s.end();
+      assert.match(card, /XP earned: +100 /);
+      assert.match(card, /remaining on board: +1 /);
+      fs.writeFileSync(s.ledgerFile, ledger);
+      assert.doesNotMatch(await s.start('resume'), /HACK/);
+      assert.strictEqual(s.ledger().earnedXp, 100);
+      fs.rmSync(file, { recursive: true, force: true });
+      s.write('new.js', 'let x;\n');
+      assert.match(await s.end(), /XP earned: +450 /);
+    });
+
+    withStandIn('in the place of a file on the board, no edit there pays and no scan lists it', kind, async (s, swap) => {
+      await s.start();
+      if (!(await swap(path.join(s.repo, 'new.js')))) return;
+      const event = { hook_event_name: 'PostToolUse', session_id: 's', cwd: s.repo, tool_name: 'Edit', tool_input: { file_path: 'new.js' } };
+      const home = path.resolve(s.ledgerFile, '../../..');
+      for (const lines of [['-// HACK shim'], ['-// HACK shim', '+// HACK reworded'], ['+// TODO tidy']]) {
+        const { output } = await runHook({ ...event, tool_response: { structuredPatch: [{ newStart: 1, lines }] } }, home);
+        assert.deepStrictEqual(output, {});
+      }
+      assert.strictEqual(s.ledger().earnedXp, 0);
+      assert.doesNotMatch(await s.start('compact'), /HACK/);
+      assert.deepStrictEqual(s.where(), ['FIXME old.js:1', 'TODO old.js:2']);
+      assert.doesNotMatch((await runRender(s.repo, home)).stdout, /HACK/);
+    });
+
+    withStandIn('in the place of a file a bounty moved to, which no longer holds it', kind, async (s, swap) => {
+      await s.start();
+      await s.edit('new.js', '// HACK shim', 'let x;');
+      s.write('fresh.js', 'let f;\n');
+      await s.edit('fresh.js', 'let f;', '// HACK shim');
+      if (!(await swap(path.join(s.repo, 'fresh.js')))) return;
+      assert.doesNotMatch(await s.start('resume'), /HACK/);
+      assert.match(await s.end(), /XP earned: +0 /);
+    });
+
+    withStandIn('in the place of the session ledger', kind, async (s, swap) => {
+      await s.start();
+      if (/elsewhere/.test(kind)) return; // a link to a regular file is a ledger like any other
+      if (!(await swap(s.ledgerFile))) return;
+      assert.strictEqual(await s.edit('new.js', '// HACK shim', ''), '');
+      assert.strictEqual(await s.end(), undefined);
+    });
+  }
+
+  scenario('a cleared file that is deleted, or in a folder that is, keeps its payout', async (s) => {
+    s.write('lib/x.js', '// BUG here\n');
+    commitAll(s.repo, 'lib');
+    await s.start();
+    await s.edit('new.js', '// HACK shim', '');
+    await s.edit('lib/x.js', '// BUG here', '');
+    s.sh('rm -r new.js lib');
+    await s.start('resume');
+    assert.strictEqual(s.ledger().earnedXp, 850);
+    s.sh('ln -s ../elsewhere lib');
+    await s.start('resume');
+    assert.strictEqual(s.ledger().earnedXp, 350, 'a folder that is a link now cannot be checked');
+  });
+
+  scenario('a cleared file that grows past the scan limit keeps its payout', async (s) => {
+    await s.start();
+    await s.edit('new.js', '// HACK shim', '');
+    s.write('new.js', 'let x;\n'.repeat(60000));
+    assert.match(await s.end(), /XP earned: +350 /);
+  });
+});
+
+// ── Fixtures: the caller's repository is not touched ─────────────────────────
+
+describe('Fixtures', () => {
+  it("leave a caller's staged work alone when its GIT_* variables are set", () => {
+    const caller = mkTmp('cch-bounty-caller-');
+    try {
+      initGitRepo(caller);
+      fs.writeFileSync(path.join(caller, 'work.js'), 'let base;\n');
+      commitAll(caller, 'base');
+      fs.writeFileSync(path.join(caller, 'work.js'), 'let staged;\n');
+      execFileSync('git', ['add', 'work.js'], { cwd: caller });
+      const git = path.join(caller, '.git');
+      const state = () => [
+        fs.readFileSync(path.join(git, 'index')).toString('hex'),
+        execFileSync('git', ['status', '--porcelain=v1', '--branch'], { cwd: caller, encoding: 'utf-8' }),
+        execFileSync('git', ['log', '--all', '--format=%H'], { cwd: caller, encoding: 'utf-8' }),
+        fs.readFileSync(path.join(git, 'config'), 'utf-8'),
+      ];
+      const before = state();
+      const env = { ...process.env, GIT_DIR: git, GIT_WORK_TREE: caller, GIT_INDEX_FILE: path.join(git, 'index') };
+      delete env.NODE_TEST_CONTEXT; // or the inner run reports to the outer one
+      // One test for each way this file runs git: the helpers, a session's shell, the model, dated commits.
+      const some = 'skips tracked vendored|an edit that fixes a marker|random history 1$|a known age is shown whole';
+      const { stdout } = spawnSync(process.execPath, ['--test-reporter=tap', `--test-name-pattern=${some}`, __filename], { env, encoding: 'utf-8' });
+      // Whether they pass is for the outer run to say, and can depend on the scan's time budget.
+      for (const name of some.replace('$', '').split('|')) assert.match(stdout, new RegExp(`^ *(?:not )?ok \\d+ - .*${name}(?!.*# SKIP)`, 'm'));
+      assert.deepStrictEqual(state(), before);
+    } finally {
+      fs.rmSync(caller, { recursive: true, force: true });
+    }
+  });
+});
+
 // ── Integration: resume/compact must not reset session earnings ─────────────
 
 describe('Integration: SessionStart on resume', () => {
@@ -1302,6 +1671,8 @@ function gitThat(dir, sub, body) {
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n[ "$1" = "${sub}" ] && ${body}\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  // The first run of a new file can take longer than the plugin gives git.
+  execFileSync(path.join(bin, 'git'), ['--version'], { stdio: 'ignore' });
   return { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
 }
 
