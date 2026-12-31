@@ -413,7 +413,7 @@ node --test plugins/block-dangerous-commands/tests/block-dangerous-commands.test
 
 ## ⚡ Performance
 
-A synchronous hook adds its full runtime to every matching tool call. Measured with a fresh Node process per call and a realistic event on stdin, every guard hook in the committed results holds a 33-38 ms median on an Apple M3 Pro (Node v26). The two PostToolUse hooks that spawn real subprocesses cost more: auto-stage 62 ms, measured when it made two git calls per edit (now four), format-code 113 ms, measured when it still ran ruff twice per edit through uv (now once, directly). The harness and committed numbers for ten hooks live in [`bench/`](bench/); reproduce with `node bench/run.mjs`.
+A synchronous hook adds its full runtime to every matching tool call. Measured with a fresh Node process per call and a realistic event on stdin, every guard hook in the committed results holds a 33-38 ms median on an Apple M3 Pro (Node v26). The two PostToolUse hooks that spawn real subprocesses cost more: auto-stage 62 ms, measured when it made two git calls per edit (now up to six), format-code 113 ms, measured when it still ran ruff twice per edit through uv (now once, directly). The harness and committed numbers for ten hooks live in [`bench/`](bench/); reproduce with `node bench/run.mjs`.
 
 ---
 

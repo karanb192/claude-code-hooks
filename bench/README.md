@@ -16,7 +16,7 @@ No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook
 
 - Median is the headline number; min/max show spread.
 - Numbers are dominated by Node interpreter startup (~30 ms on an M3 Pro), not hook logic. They are an upper bound on per-call overhead on that machine, not a cross-machine latency ladder.
-- `auto-stage` is slower because it starts four git subprocesses per call. That is its real cost, not harness overhead. Its number in `RESULTS.md` is from when it started two.
+- `auto-stage` is slower because it starts up to six git subprocesses per call. That is its real cost, not harness overhead. Its number in `RESULTS.md` is from when it started two.
 - `format-code` runs `ruff format` on the touched file, one more subprocess on top of Node startup. Its number in `RESULTS.md` is from when the hook ran ruff twice through `uv run`, which made it the most expensive. The harness verifies ruff really reformatted the sample file and aborts if it did not, so a machine without the formatters can never report a meaningless fast number.
 
 ## Scope

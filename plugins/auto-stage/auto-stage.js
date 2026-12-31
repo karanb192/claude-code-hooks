@@ -133,6 +133,7 @@ const SKIPPED = {
   taken: 'the index already had a file at this path, which was not on disk before this edit',
   conflict: 'the file has a merge conflict',
   folder: 'the index has a folder at this path',
+  parent: 'the index has a file where this file has a folder',
   notFile: 'not a regular file',
   endings: 'the file mixes line endings, or is not UTF-8 text',
 };
@@ -158,6 +159,17 @@ function indexEntry(git, file) {
   return { mode, blob, name };
 }
 
+// Whether a folder of the file is itself an entry in the index: a tracked file
+// that became a folder. `git add` of a file in it would drop that entry.
+function hasParentEntry(git, file) {
+  const folders = git(file, ['rev-parse', '--show-prefix']).replace(/\r?\n$/, '').split('/').slice(0, -1);
+  if (!folders.length) return false;
+  const names = folders.map((_, i) => folders.slice(0, i + 1).join('/').normalize());
+  const paths = folders.map((_, i) => path.resolve(folderOf(file), '../'.repeat(i)));
+  return git(file, ['ls-files', '--stage', '-z', '--full-name', '--', ...paths]).split('\0')
+    .some((entry) => names.includes(entry.slice(entry.indexOf('\t') + 1).normalize()));
+}
+
 // null when the version in the index is the file as it was before the edit, so
 // that `git add` stages the edit and nothing else. Otherwise the reason not to.
 // `before` is the text the file held: null when the edit created the file,
@@ -165,6 +177,7 @@ function indexEntry(git, file) {
 // hosts report text with LF; the file on disk has kept them. A moved file is
 // compared with the entry of its old path.
 function whyNotStaged(git, file, before, entryPath = file) {
+  if (hasParentEntry(git, file)) return SKIPPED.parent;
   const entry = indexEntry(git, entryPath);
   if (before === null) return entry ? SKIPPED.taken : null;
   if (before === undefined) return SKIPPED.unknown;

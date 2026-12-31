@@ -41,6 +41,7 @@ If the lock is still there after 2 seconds, this edit is not staged (a version s
 | Changed line endings that Git would store, or a changed executable bit | Left alone, for the same reason |
 | The file was there and Git did not track it (Codex: updated by the patch) | Left alone |
 | The file was in the index but not on disk | Left alone |
+| A tracked file that became a folder, for each file in that folder | Left alone: staging the new file would drop the old one from the index |
 | A merge conflict, a file in place of a tracked folder, a link, mixed line endings, or text that is not UTF-8 | Left alone |
 | The event does not say what a file in the index held before | Left alone |
 | Codex: a file the patch adds | Staged when the index has no file at that path. All of its text is Codex's, also when it replaced an untracked file |

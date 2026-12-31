@@ -258,6 +258,19 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       assert.deepEqual([...levels(r), ...levels(raw)], ['SKIP', 'SKIP']);
     });
 
+    it('leaves a new file alone whose folder is a file in the index', async () => {
+      const r = repository({ 'top/a': 'let   a;\n', 'top/ab': N });
+      r.write('top/a', 'staged\n');
+      r.git('add', 'top/a');
+      fs.rmSync(r.full('top/a'));
+      const index = r.index();
+      await tool.create(r, 'top/a/sub/b.js', 'let   b;\n', { order: ['auto-stage', 'format-code'] });
+      assert.equal(r.index(), index);
+      assert.deepEqual(r.log().map((l) => l.reason), ['the index has a file where this file has a folder']);
+      await tool.create(r, 'top/new/b.js', 'let b;\n');
+      assert.equal(r.staged('top/new/b.js'), 'let b;\n');
+    });
+
     it('stages a new file', async () => {
       const r = repository();
       await tool.create(r, 'new.txt', 'agent\n');
@@ -350,6 +363,20 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       assert.equal(fs.readFileSync(r.full('.git/index.lock'), 'utf8'), 'held');
       assert.equal(r.index(), index);
       assert.deepEqual(r.log('format-code').map((l) => [l.level, l.reason]), [['FORMATTED', undefined], ['SKIP', 'the formatted version is not staged, because the index stayed locked']]);
+    });
+
+    it('does not stage a formatted file whose folder is a file in the index', async () => {
+      const r = repository({ 'a/b.js': 'let z;\n' });
+      r.write('a/b.js', 'let   b;\n');
+      r.git('add', 'a/b.js');
+      // Git keeps both only while the file a is in a conflict.
+      const blob = r.git('rev-parse', ':a/b.js').trim();
+      execFileSync('git', ['update-index', '--index-info'], { cwd: r.repo, env: r.env, input: `100644 ${blob} 2\ta\n` });
+      const index = r.index();
+      await tool.create(r, 'a/b.js', 'let   b;\n', { order: ['format-code'] });
+      assert.equal(r.read('a/b.js'), 'let b;\n');
+      assert.equal(r.index(), index);
+      assert.match(r.log('format-code')[1].reason, /the index has a file where this file has a folder/);
     });
 
     // The one case in which format-code stages without auto-stage having staged:
@@ -467,6 +494,15 @@ describe('Codex CLI: deletions, renames and patches', () => {
     await codex.move(r, 'c.txt', 'c.ignored');
     assert.equal(r.index(), index);
     assert.deepEqual(levels(r), ['ERROR', 'ERROR', 'ERROR', 'ERROR', 'SKIP', 'SKIP']);
+  });
+
+  it('stages neither side of a rename into a folder that is a file in the index', async () => {
+    const r = repository({ a: 'a\n', 'n.txt': N });
+    fs.rmSync(r.full('a'));
+    const index = r.index();
+    await codex.move(r, 'n.txt', 'a/n.txt');
+    assert.equal(r.index(), index);
+    assert.deepEqual(levels(r), ['SKIP', 'SKIP']);
   });
 
   it('undoes an edit near the end of a very long file', async () => {

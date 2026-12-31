@@ -116,6 +116,18 @@ function locate(given) {
 
 const LOCK_WAIT_MS = 2000;
 
+// Whether a folder of the file is itself an entry in the index: a tracked file
+// that became a folder. `git add` leaves such an entry alone only while it is in
+// a merge conflict, and that is not for a formatter to stage around.
+function hasParentEntry(runGit, file) {
+  const folders = runGit(['rev-parse', '--show-prefix']).replace(/\r?\n$/, '').split('/').slice(0, -1);
+  if (!folders.length) return false;
+  const names = folders.map((_, i) => folders.slice(0, i + 1).join('/').normalize());
+  const paths = folders.map((_, i) => path.resolve(path.dirname(file), '../'.repeat(i)));
+  return runGit(['ls-files', '--stage', '-z', '--full-name', '--', ...paths]).split('\0')
+    .some((entry) => names.includes(entry.slice(entry.indexOf('\t') + 1).normalize()));
+}
+
 // auto-stage reacts to the same edit. When it ran first, the index holds exactly
 // what was on disk before formatting, and the formatted file takes its place.
 // Any other version in the index is somebody's work and stays. Returns what to
@@ -141,6 +153,7 @@ function restage(file, before, runGit = (args, input) => execFileSync('git', ['-
     const executable = (fs.statSync(file).mode & 0o100) !== 0;
     staged = blob === id && name.normalize() === path.basename(file).normalize() && (executable === (mode === '100755')
       || runGit(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() === 'false');
+    if (staged && hasParentEntry(runGit, file)) return { level: 'SKIP', reason: 'the formatted version is not staged: the index has a file where this file has a folder' };
   } catch {} // not in a repository
   if (!staged) return undefined;
   try {
