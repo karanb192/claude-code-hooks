@@ -61,12 +61,13 @@ const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*
 
 // What a call that only ends a merge or a rebase, and the names merge-base, merge-tree and
 // commit-graph, are allowed on: a plain line. It is written with letters, digits, blanks and
-// . / : = @ ^ ~ , + - ; & | $ ( ) only, so every word ends exactly where it looks like it ends.
-// A quote, a backslash, a redirect, a brace, a glob or a comment can join or split words
-// (merge-base<(:) is one word to the shell), so any other line is judged as before.
+// . / : = @ ^ ~ , + - ; & | ( ) only, plus $( ) around a command, so every word is what was typed
+// and ends exactly where it looks like it ends. A quote, a backslash, a redirect, a brace, a glob
+// or a comment can join or split words (merge-base<(:) is one word to the shell), and a variable
+// can hold another command name (git $op), so any other line is judged as before.
 // Three quiet redirects are taken out first.
 const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t\n;&|)])/g;
-const PLAIN_LINE = /^[\w \t\n.\/:=@^~,+;&|$()-]*$/;
+const PLAIN_LINE = /^(?:[\w \t\n.\/:=@^~,+;&|()-]|\$\()*$/;
 const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
 // Set by checkCommand for the line it is judging.
 let plain = false;

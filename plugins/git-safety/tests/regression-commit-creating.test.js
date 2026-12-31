@@ -117,6 +117,13 @@ describe('commands whose names only start with merge or commit', () => {
     shouldBlock('git "commit-graph" write', 'commit-on-protected');
     shouldBlock('git commit-graph write # x', 'commit-on-protected');
   });
+  it('judges a line with a variable as before, since the variable can hold another command name', () => {
+    for (const c of ['op=merge; (op=merge-base); git $op topic', 'git merge-base main $BRANCH', 'git merge --abort; echo $?', 'for b in a b; do git merge-base main $b; done'])
+      shouldBlock(c, 'merge-on-protected');
+    shouldBlock('op=commit; false && op=commit-graph; git $op -m test', 'commit-on-protected');
+    shouldBlock('git commit-graph write $OPTS', 'commit-on-protected');
+    shouldBlock('git rebase --quit; echo $?', 'rebase-on-protected');
+  });
   it('still allows them with a quiet redirect', () => {
     for (const c of ['git merge --abort 2>&1 | tail -3', 'git merge --abort 2>/dev/null', 'git merge-base main HEAD 2>/dev/null', 'git rebase --quit >/dev/null 2>&1', 'git commit-graph write 2>&1'])
       shouldAllow(c);
