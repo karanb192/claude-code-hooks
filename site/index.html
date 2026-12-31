@@ -336,7 +336,7 @@
       <span class="eyebrow">For Claude Code + Codex CLI</span>
       <h1 class="hero-title">Intercept the<br>agent <span class="loop">loop.</span></h1>
       <div class="hero-proto">
-        <span class="a">stdin</span><span class="arw">→</span>hook<span class="arw">→</span><span class="p">exit 0 · pass</span>&nbsp;&nbsp;/&nbsp;&nbsp;<span class="b">exit 2 · block</span>
+        <span class="a">stdin</span><span class="arw">→</span>hook<span class="arw">→</span><span class="p">pass</span>&nbsp;&nbsp;/&nbsp;&nbsp;<span class="b">deny + reason</span>
       </div>
       <p class="hero-deck">
         Check shell commands and file edits before they run.
@@ -357,7 +357,7 @@
         <div class="s"><b>22</b><span>Plugins</span></div>
         <div class="s"><b class="accent">4253</b><span>Tests pass</span></div>
         <div class="s"><b>~35<small style="font-size:.7rem">ms</small></b><span>Per call</span></div>
-        <div class="s"><b>0 · 2</b><span>Exit codes</span></div>
+        <div class="s"><b>deny</b><span>+ a reason</span></div>
       </div>
     </div>
 
@@ -373,8 +373,8 @@
           <span class="l"><span class="key">tool</span>    <span class="val">Bash</span></span>
           <span class="l"><span class="key">command</span> <span class="val">rm -rf ~</span></span>
           <span class="l stage">PreToolUse<span class="hook">block-dangerous-commands</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"rm -rf on home directory"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"rm targeting home directory"</span>
           <span class="l prompt"><span class="cursor-blink"></span></span>
         </div>
       </div>
@@ -423,7 +423,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="kicker">The contract</div>
         <h2>No SDK. Just a wire protocol.</h2>
       </div>
-      <div class="aside">plain executables<br>any language<br>the exit code decides</div>
+      <div class="aside">plain executables<br>any language<br>the answer decides</div>
     </div>
     <div class="proto-grid">
       <div class="proto-card obs">
@@ -438,8 +438,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       </div>
       <div class="proto-card obs">
         <div class="ic">03 · out</div>
-        <h3>Return <code>exit 0</code> or <code class="b">exit 2</code></h3>
-        <p><strong style="color:var(--pass)">0</strong> lets the tool run. <strong style="color:var(--block)">2</strong> blocks it and hands your message back to Claude as guidance.</p>
+        <h3>Return <code>{}</code> or <code class="b">deny</code></h3>
+        <p><strong style="color:var(--pass)">{}</strong> lets the call continue. <strong style="color:var(--block)">deny</strong> blocks it and hands your reason back to Claude as guidance. On Claude Code the guards print the decision as JSON and exit 0, so test one by its output, not its exit code.</p>
       </div>
     </div>
   </section>
@@ -494,8 +494,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">tool</span>    <span class="val">Bash</span></span>
           <span class="l"><span class="key">command</span> <span class="val">rm -rf ~</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"deletes home directory"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"rm targeting home directory"</span>
         </div>
       </div>
     </article>
@@ -512,8 +512,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">tool</span> <span class="val">Read</span></span>
           <span class="l"><span class="key">path</span> <span class="val">.env.production</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"sensitive credential file"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"Cannot read: .env file contains secrets"</span>
         </div>
       </div>
     </article>
@@ -530,8 +530,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">branch</span>  <span class="val">main</span></span>
           <span class="l"><span class="key">command</span> <span class="val">git push --force origin main</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"force-push to a protected branch"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"Pushing to main is not allowed"</span>
         </div>
       </div>
     </article>
@@ -602,8 +602,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">tool</span> <span class="val">Edit</span></span>
           <span class="l"><span class="key">file</span> <span class="val">auth.test.js → describe.skip(</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"tests must fail honestly"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"adding a skip/xfail/ignore marker to an existing test"</span>
         </div>
       </div>
     </article>
@@ -638,8 +638,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">tool</span>    <span class="val">Bash</span></span>
           <span class="l"><span class="key">command</span> <span class="val">cd app && rm -rf Content</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"'content' exists: same path on this disk"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"this case-insensitive directory contains 'content'"</span>
         </div>
       </div>
     </article>
@@ -656,8 +656,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">tool</span> <span class="val">Edit</span></span>
           <span class="l"><span class="key">file</span> <span class="val">.claude/settings.json</span></span>
-          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"guardrail config is protected"</span>
+          <span class="l verdict block"><span class="badge">⊘ blocked</span><span class="code">deny decision</span></span>
+          <span class="l verdict-note">"Guardrail config is protected by config-guard"</span>
         </div>
       </div>
     </article>
@@ -692,8 +692,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="term-body">
           <span class="l"><span class="key">event</span> <span class="val">InstructionsLoaded</span></span>
           <span class="l"><span class="key">file</span>  <span class="val">CLAUDE.md · zero-width run, line 41</span></span>
-          <span class="l verdict block"><span class="badge">⊘ locked</span><span class="code">exit 2</span></span>
-          <span class="l verdict-note">"hidden directive in a loaded rules file"</span>
+          <span class="l verdict block"><span class="badge">⊘ locked</span><span class="code">prompts + tools refused</span></span>
+          <span class="l verdict-note">"zero width character can hide directives in instruction text"</span>
         </div>
       </div>
     </article>
@@ -863,7 +863,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
 <pre><span class="c">$</span> claude
 <span class="c">›</span> please <span class="r">rm -rf ~</span>
 <span class="c">…</span> hook blocked:
-  deletes home directory.</pre>
+  rm targeting home directory</pre>
         </div>
       </div>
     </div>
@@ -893,11 +893,11 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="row"><b>Python</b><span class="d">session events</span><span class="n">200-400ms</span></div>
       </div>
       <div class="spec obs">
-        <div class="lbl">Exits</div>
-        <h4>Two numbers do the work</h4>
-        <div class="row exit-row"><b class="zero">0</b><span class="d">pass: let the tool run</span><span></span></div>
-        <div class="row exit-row"><b class="two">2</b><span class="d">block: message goes back to Claude</span><span></span></div>
-        <div class="row exit-row"><b>·</b><span class="d">other: non-blocking warning, logged</span><span></span></div>
+        <div class="lbl">Answers</div>
+        <h4>Two answers do the work</h4>
+        <div class="row exit-row"><b class="zero">{}</b><span class="d">pass: let the call continue</span><span></span></div>
+        <div class="row exit-row"><b class="two">deny</b><span class="d">block: the reason goes back to Claude</span><span></span></div>
+        <div class="row exit-row"><b>exit 2</b><span class="d">also blocks: the guards on Codex, config-watch in block mode</span><span></span></div>
       </div>
     </div>
   </section>
