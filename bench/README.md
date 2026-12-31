@@ -1,6 +1,6 @@
 # Hook latency bench
 
-Measures what a user actually pays per tool call: the full lifecycle of one hook invocation. Each sample spawns a fresh Node process, writes a realistic benign event JSON to stdin (shaped like the hook's own test fixtures), and reads the verdict from stdout. Per hook: 1 discarded warm-up, then N timed samples (default 20).
+Measures what a user actually pays per tool call: the full lifecycle of one hook invocation. Each sample spawns a fresh Node process, writes a realistic benign event JSON to stdin (shaped like the hook's own test fixtures), and reads the verdict from stdout. Per hook: 1 discarded warm-up, then N timed samples (default 20). Beside every sample the same Node is timed with an empty script, so each row also says what the hook adds to Node's own start.
 
 ## Run
 
@@ -15,13 +15,14 @@ No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook
 ## Reading the results
 
 - Median is the headline number; min/max show spread.
-- Numbers are dominated by Node interpreter startup (~30 ms on an M3 Pro), not hook logic. They are an upper bound on per-call overhead on that machine, not a cross-machine latency ladder.
-- `auto-stage` is slower because it starts up to six git subprocesses per call. That is its real cost, not harness overhead. Its number in `RESULTS.md` is from when it started two.
-- `format-code` runs `ruff format` on the touched file, one more subprocess on top of Node startup. Its number in `RESULTS.md` is from when the hook ran ruff twice through `uv run`, which made it the most expensive. The harness verifies ruff really reformatted the sample file and aborts if it did not, so a machine without the formatters can never report a meaningless fast number.
+- Numbers are dominated by Node interpreter startup, not hook logic. The first row, Node alone, is that startup on the machine of the run: about 30 ms on an M3 Pro in August 2026, 58 ms on an M5 Pro in December 2026. No hook is in that row, so the difference says nothing about the hooks. "Above Node alone" is the hook's own share, and the column to compare between machines and versions.
+- The medians are what a call typically cost on that machine, not a limit and not a cross-machine latency ladder.
+- `auto-stage` is slower because it starts up to six git subprocesses per call. That is its real cost, not harness overhead.
+- `format-code` runs `ruff format` on the touched file, one more subprocess on top of Node startup. The harness verifies ruff really reformatted the sample file and aborts if it did not, so a machine without the formatters can never report a meaningless fast number.
 
 ## Scope
 
-Covers the eleven PreToolUse/PostToolUse hook plugins in `plugins/`: block-dangerous-commands, case-insensitive-guard, git-safety, protect-secrets, protect-tests, config-guard, instructions-audit (its PreToolUse enforcement arm, measured with no lockdown flag set), guard-pack (all seven guards in one process, driven with a Bash payload so it exercises the six pattern guards; compare its row against the sum of those six individual rows), subagent-spawn-cap (an `Agent` payload with the caps raised far above the sample count, so every sample takes the real read-and-append path and none returns a verdict), auto-stage, format-code. The format-code payload writes a small unformatted Python file, so `ruff` must be on PATH (CI installs it); without it the run aborts instead of reporting a no-op.
+Covers the eleven PreToolUse/PostToolUse hook plugins in `plugins/`: block-dangerous-commands, case-insensitive-guard, git-safety, protect-secrets, protect-tests, config-guard, instructions-audit (its PreToolUse enforcement arm, measured with no lockdown flag set), guard-pack (all seven guards in one process, driven with a Bash payload so it exercises the six pattern guards; the other rows have payloads of their own and each ran alone, so they do not add up to what the separate plugins cost on that call), subagent-spawn-cap (an `Agent` payload with the caps raised far above the sample count, so every sample takes the real read-and-append path and none returns a verdict), auto-stage, format-code. The format-code payload writes a small unformatted Python file, so `ruff` must be on PATH (CI installs it); without it the run aborts instead of reporting a no-op.
 
 Excluded:
 
