@@ -26,6 +26,8 @@ const {
 } = mod;
 
 const SCRIPT_PATH = path.join(__dirname, '../dead-rules-audit.js');
+// What Claude Code sends with a Write that made a new file.
+const CREATED = { type: 'create', originalFile: null };
 
 const SAMPLE_MD = `# Project Rules
 
@@ -35,7 +37,7 @@ Some intro prose that should never be parsed as a rule even though it mentions n
 
 - Never use the \`any\` type in TypeScript.
 - Always run \`npm test\` before committing changes.
-- Do not use \`console.log\` in production code.
+- Do not use \`console.log\` in this project.
 - Prefer functional components over class components.
 - Use \`const\` instead of \`var\`.
 
@@ -174,7 +176,7 @@ describe('Unit: ruleKeywords()', () => {
 
 describe('Unit: isRelevant() + judge()', () => {
   const [rAny] = parseRules('- Never use the `any` type in TypeScript');
-  const [rConsole] = parseRules('- Do not use `console.log` in production');
+  const [rConsole] = parseRules('- Do not use `console.log` anywhere');
   const [rPositive] = parseRules('- Prefer functional components over classes');
 
   it('a prohibition is relevant when its code token appears in the diff', () => {
@@ -214,7 +216,7 @@ describe('Unit: isRelevant() + judge()', () => {
   });
   it('extension prohibition triggers on file path match', () => {
     const [rule] = parseRules('- Never edit generated `.min.js` bundles');
-    const v = judge(rule, 'dist/app.min.js', 'anything at all');
+    const v = judge(rule, 'dist/app.min.js', 'anything at all', { added: 'anything at all', kind: 'edit' });
     assert.strictEqual(v.violated, true);
   });
 });
@@ -243,15 +245,14 @@ describe('Unit: containsToken()', () => {
 
 describe('Unit: judge() narrowed matching', () => {
   it('does NOT flag a violation when the token only appears in a comment', () => {
-    const [rConsole] = parseRules('- Do not use `console.log` in production');
-    // Relevance still triggers (rule mentioned), but the live code is clean.
+    const [rConsole] = parseRules('- Do not use `console.log` anywhere');
     const v = judge(rConsole, 'app.js', 'logger.info("hi"); // migrated off console.log');
     assert.strictEqual(v.relevant, true);
-    assert.strictEqual(v.judged, true);
+    assert.strictEqual(v.judged, false);
     assert.strictEqual(v.violated, false);
   });
   it('still flags a real live-code violation', () => {
-    const [rConsole] = parseRules('- Do not use `console.log` in production');
+    const [rConsole] = parseRules('- Do not use `console.log` anywhere');
     const v = judge(rConsole, 'app.js', 'console.log("debug")');
     assert.strictEqual(v.violated, true);
   });
@@ -374,7 +375,7 @@ describe('Unit: a rule written more than once in CLAUDE.md', () => {
 });
 
 describe('Unit: long rules that start the same', () => {
-  const start = 'Never use ' + Array.from({ length: 20 }, (_, i) => `\`legacyCall${i}\`, `).join('');
+  const start = 'Never use ' + Array.from({ length: 20 }, (_, i) => `\`console.legacy${i}\`, `).join('');
   const rules = parseRules(`- ${start}or \`eval\`\n- ${start}or \`alert\``);
 
   it('are shortened to the same text for display', () => {
@@ -385,7 +386,7 @@ describe('Unit: long rules that start the same', () => {
     const led = emptyLedger();
     for (const f of ['a.js', 'b.js', 'c.js']) scoreDiff(led, rules, f, 'alert(x)');
     assert.deepStrictEqual(Object.keys(led.rules), [ruleKey(rules[1])]);
-    assert.match(renderScorecard(led, { rules }), /#2 "Never use legacyCall0[^\n]*violated 3\/3/);
+    assert.match(renderScorecard(led, { rules }), /#2 "Never use console.legacy0[^\n]*violated 3\/3/);
     const card = renderScorecard(led, { rules: [rules[0]] });
     assert.match(card, /│ - .*not in CLAUDE\.md now/);
     assert.doesNotMatch(card, /promot/);
@@ -560,7 +561,8 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
   it('PostToolUse Edit records a violation into the ledger', async () => {
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'sess-1', cwd: repo,
-      tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
+      tool_input: { file_path: path.join(repo, 'src/a.ts'), old_string: 'x', new_string: 'const x: any = 1;' },
+      tool_response: { originalFile: 'x' },
     }, home);
     const ledger = readLedgerOf(home, repo);
     const anyEntry = Object.values(ledger.rules).find(r => /any type/i.test(r.text));
@@ -574,6 +576,7 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
       await runHook({
         hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'sess-1', cwd: repo,
         tool_input: { file_path: path.join(repo, `logs${i}.js`), content: `console.log("x${i}")` },
+        tool_response: CREATED,
       }, home);
     }
     const { code, output } = await runHook({
@@ -714,7 +717,7 @@ describe('Integration: CLAUDE.md edited mid-session is re-parsed (staleness)', (
   before(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'dra-stale-home-'));
     repo = fs.mkdtempSync(path.join(os.tmpdir(), 'dra-stale-repo-'));
-    fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '- Never use `alert` in UI code\n');
+    fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '- Never use `alert` in our code\n');
   });
   after(() => {
     try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
@@ -727,12 +730,14 @@ describe('Integration: CLAUDE.md edited mid-session is re-parsed (staleness)', (
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'stale-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'a.js'), content: 'eval("x")' },
+      tool_response: CREATED,
     }, home);
     // CLAUDE.md grows a new rule mid-session (size/mtime change on disk).
     fs.appendFileSync(path.join(repo, 'CLAUDE.md'), '- Never use `eval` anywhere\n');
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'stale-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'b.js'), content: 'eval("y")' },
+      tool_response: CREATED,
     }, home);
     const ledger = readLedgerOf(home, repo);
     const evalEntry = Object.values(ledger.rules).find(r => /eval/i.test(r.text));
@@ -772,7 +777,8 @@ describe('Integration: --render CLI (renderCli)', () => {
       await runHook({ hook_event_name: 'SessionStart', session_id: 'r-1', cwd: repo }, home);
       await runHook({
         hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'r-1', cwd: repo,
-        tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
+        tool_input: { file_path: path.join(repo, 'src/a.ts'), old_string: 'x', new_string: 'const x: any = 1;' },
+      tool_response: { originalFile: 'x' },
       }, home);
       const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false, cwd: repo });
       assert.strictEqual(code, 0);
@@ -830,6 +836,7 @@ describe('Projects', () => {
     (await runHook({ hook_event_name: 'SessionEnd', session_id: id, cwd }, home)).output.systemMessage;
   const write = (id, cwd, file, content) => runHook({
     hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: id, cwd, tool_input: { file_path: file, content },
+    tool_response: CREATED,
   }, home);
   const render = async (cwd, ...args) =>
     (await runHook(undefined, home, { args: ['--render', ...args], expectJson: false, cwd })).raw;
@@ -1476,7 +1483,7 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
     fs.rmSync(ledgers(), { recursive: true, force: true });
     mod.handlePostToolUse({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: session, cwd: from.dir, tool_input: { file_path: file, content: 'x' },
-      tool_response: { type: 'create', filePath: file, content: 'x', originalFile: null },
+      tool_response: CREATED,
     });
     const files = fs.existsSync(ledgers()) ? fs.readdirSync(ledgers()) : [];
     assert.ok(files.length <= 1, `one edit wrote ${files.length} ledgers`);

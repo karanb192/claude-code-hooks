@@ -25,28 +25,41 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 ## When a rule counts as violated
 
-A rule is counted as violated only when the edit added the very code it forbids. When the rule or the edit leaves doubt, the rule is counted as relevant (`rel`) and not judged, so `viol` and `comp` do not change. A real violation may be missed. A rule that was never judged shows `n/a` and `· advisory`.
+A rule is counted as violated only when the edit proves that the very code it forbids was added. When anything is in doubt, the rule is counted as relevant (`rel`) and not judged: `viol` and `comp` do not change. So real violations are missed, on purpose. A rule that was never judged shows `n/a` and `· advisory`.
 
-| Rule | Counted as violated by | Not by |
-|------|------------------------|--------|
+| Rule | Violated by | Not judged, or followed |
+|------|-------------|-------------------------|
 | ``Never use `var`, use `const` instead`` | `var x = 1` | `const x = 1` |
-| ``Never use `console.log` in src`` | `console.log(x)` in a file under `src/` | `console.error(x)`, or `console.log(x)` elsewhere |
-| ``Never use `any` in TypeScript`` | `let v: any`, `x as any` | `expect.any(String)`, the word in a page or comment |
+| ``Never use `console.log` in src`` | `console.log(x)` in a file under `src/` | `console.error(x)`, a file elsewhere, a parameter named `console` |
+| ``Never use `any` `` | `let v: any`, `x as any`, `any[]` | `{ a: any }`, `import { x as any }`, `z.any()` |
+| ``Never import from `fs` `` | `import { a } from 'fs'` | `import { fs } from 'memfs'` |
 | ``Never edit `.min.js` files`` | an edit of `app.min.js` | code that names the file |
 
-**Rules that can be judged** say never, do not, avoid (or the like) with use, add, write, introduce, call, import or edit, and the forbidden code in backticks: a call, a name with dots, a keyword such as `var` or `enum`, the types `any` and `unknown`, a module, a JSX tag, `==`, `export default` and similar. They may name a replacement, a short reason, and a place that the file path shows: a language, `.ts` files, a folder such as `src/`, tests, or production code.
+**What an edit has to show**
 
-**Rules that are not judged:**
+- **One more use than before.** The file before the edit is compared with the file after it. Code that was there, was moved or was only reformatted does not count. When Claude Code does not send the earlier file, nothing is judged.
+- **In a file that can be read for certain:** JavaScript, TypeScript, Python, CSS, SCSS or Less. Files with JSX are not judged, because page text can look like code there. Neither are documents, data, shell scripts and other languages.
+- **In a form that means one thing.** Strings, comments and regular expressions do not count. A name does not count when the file may give it a meaning of its own, as a parameter, a variable or an import.
 
-- Rules that forbid nothing: ``Always run `npm test` ``, ``Prefer `const` over `let` ``.
-- Rules without code in backticks: `Never leave debugging statements`.
-- Rules about an action that the text of an edit cannot show: ``Never commit to `main` ``, ``Never run `npm install` ``, ``Never log `password` ``.
-- Rules with a condition, an exception, or a place that the path cannot confirm: `unless`, `except in tests`, `directly`, `in handlers`. This includes text on the next line, items under the rule, and a section title that may be a place, such as `Backend`.
-- Rules that forbid a combination (``Never use `a` and `b` ``), or whose replacement contains the forbidden code (``use `api.fetch` `` for `fetch`).
+**What a rule has to say.** Never, do not or avoid, with use, add, write, introduce, call, import, edit or create, and in backticks one of these:
 
-**Edits that are not judged:** the name is there, but in a string, as a property (`redis.eval()`), or as something the file defines or imports itself; the code was there before the edit; the file is a document, data, a shell script, or in a language other than JavaScript, TypeScript, Python, Go, Java, Kotlin, Swift, Rust, C, C++, C#, CSS, SCSS or Less.
+- a built-in function or object: `eval`, `fetch`, `print`, `console.log`, `process.env`, `Date.now()`, `new Date()`; in Python also a function of an imported module, such as `os.system`
+- a method written with its dot and brackets, such as `.then()`, or `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `forEach`
+- `var`, `let`, `const`, `enum`, `class`, `interface`, `namespace`, `any`, `unknown`, `as any`, `==`, `!=`, `export default`, `import *`, `!important`
+- a package: with `import`, with the word "library" or "package", with a name like `date-fns`, or a well-known one such as `moment`
+- the ending of file names, such as `.min.js`
 
-The rule text is all the plugin knows. It cannot see an exception that is written elsewhere in CLAUDE.md, and it can mistake a sentence on a page that looks exactly like code.
+It may add a replacement, a short reason, and a place that the path proves: a language, `.ts` files, `src` or another folder, or tests.
+
+**Rules that are not judged**
+
+- Rules that forbid nothing, such as ``Prefer `const` over `let` ``, and rules without code in backticks.
+- Rules about an action that an edit does not show: ``Never commit to `main` ``, ``Never run `npm install` ``.
+- Rules about a function, type or component of your own or of a package: the plugin cannot know which one the rule means.
+- Rules with a condition, an exception, or a place that the path does not prove: `unless`, `directly`, `in production`, `in unit tests`. This includes text on the next lines, items under the rule, a section title such as `Backend`, and other lines of the file that allow the code or limit the section.
+- Rules that forbid a combination (``Never use `a` and `b` ``), or whose replacement contains the forbidden code.
+
+A change to a rule, to its exceptions or to a section title that limits it makes it a new rule with its own counts. An exception that CLAUDE.md states in words the plugin does not know can still be missed.
 
 ## One scorecard per project
 
@@ -77,9 +90,9 @@ node ~/.claude/plugins/marketplaces/claude-code-hooks/plugins/dead-rules-audit/d
 
 Delete the file when you no longer want it, and the line goes away.
 
-### Verdicts from before 1.0.6
+### Counts from before 1.0.6
 
-Versions up to 1.0.5 could count a rule as violated when its replacement was added. Those verdicts cannot be judged again, so they are not counted any more: `viol` and `comp` start over, and `rel`, diffs and sessions go on. The old numbers stay in the project's ledger file, under `earlier`.
+Versions up to 1.0.5 could count a rule as violated when its replacement was added. Those counts cannot be judged again, so each rule starts from zero. Diffs and sessions go on. The old counts stay in the project's ledger file, under `earlier`.
 
 ## Configuration
 

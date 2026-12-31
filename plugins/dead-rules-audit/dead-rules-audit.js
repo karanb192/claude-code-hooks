@@ -58,7 +58,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { readLines, banOf, plainText } = require('./lib/bans.js');
+const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
 
 function home() {
@@ -100,18 +100,6 @@ function log(data) {
 
 // Directive-y lines that read as an actual instruction, not prose/headings.
 const DIRECTIVE_RE = /\b(always|never|do not|don'?t|must|should|prefer|avoid|use|don'?t use|ensure|require[sd]?|no |only |use only|make sure|keep|write|run)\b/i;
-
-// Strip markdown scaffolding but KEEP inline `code` backticks: they carry the
-// highest-signal tokens for relevance matching (see ruleKeywords).
-function stripMarkdown(line) {
-  return line
-    .replace(/^\s*[-*+]\s+/, '')       // bullet, nested or not
-    .replace(/^\s*\d+[.)]\s+/, '')     // ordered list "1. "
-    .replace(/^#{1,6}\s+/, '')         // heading marker
-    .replace(/^\s*>\s+/, '')           // blockquote
-    .replace(/[*_]/g, '')              // inline emphasis (leave ` for ruleKeywords)
-    .trim();
-}
 
 // Human-facing rule text: strip the leftover backticks for display.
 function displayText(cleaned) {
@@ -183,13 +171,16 @@ function parseRules(mdText) {
     if (!isListItem && display.split(/\s+/).length > 18) continue;
     n += 1;
     if (n > MAX_RULES) break;
+    const entry = read.get(index);            // none for a line that goes on with another rule
+    const ban = isProhibition(display) ? banOf(entry, read) : null;
     rules.push({
       id: n,
-      key: ruleKey({ text: display }),          // from the whole text, not the shortened one
+      // The whole rule with what limits it: another exception or section is another rule.
+      key: ruleKey({ text: JSON.stringify([entry ? entry.text : cleaned, ban]) }),
       text: display.length > 240 ? display.slice(0, 237) + '...' : display,
       prohibition: isProhibition(display),
-      keywords: ruleKeywords(plainText(rawLine)), // code spans as written, `snake_case` too
-      ban: isProhibition(display) ? banOf(read.get(index)) : null,
+      keywords: ruleKeywords(cleaned),          // parse tokens from ticked text
+      ban,
     });
   }
   return rules;
@@ -380,8 +371,8 @@ function containsToken(hay, token) {
 //   - prohibitions that lib/bans.js cannot read to the last word, such as one about
 //     an action ("Never commit to `main`") or with an exception;
 //   - edits in which the token is there, but not clearly as the forbidden thing.
-// `change` is what changeOf() returns; without it the text is taken for an edit.
-function judge(rule, filePath, addedText, change = { added: addedText || '', before: '', after: addedText || '', kind: 'edit' }) {
+// `change` is what changeOf() returns; without it the text is taken for a new file.
+function judge(rule, filePath, addedText, change = { added: addedText || '', before: '', after: addedText || '', kind: 'create' }) {
   const result = verdict(rule.ban, filePath, change);
   if (result === 'violated') return { relevant: true, violated: true, judged: true };
   if (!isRelevant(rule, filePath, addedText)) return { relevant: false, violated: false };
@@ -389,37 +380,26 @@ function judge(rule, filePath, addedText, change = { added: addedText || '', bef
 }
 
 // The file before and after an edit. Claude Code sends the earlier content with the
-// tool's result, so text that an edit only repeats, moves or takes away is not taken
-// for an addition. Without it, the replaced and the new text are compared.
+// tool's result. Without it nothing says what the edit added: the new text of an Edit
+// may be inside a string, or may only repeat what was there.
 function changeOf(data, folder) {
   const input = data.tool_input || {};
   const response = data.tool_response && typeof data.tool_response === 'object' ? data.tool_response : {};
   const original = typeof response.originalFile === 'string' ? response.originalFile : null;
-  const added = extractAddedText(input);
-  const change = { added, before: '', after: added, kind: 'edit', folder };
+  const change = { added: extractAddedText(input), before: original, after: null, kind: null, folder };
   if (data.tool_name === 'Write') {
-    change.kind = response.type === 'create' ? 'create' : response.type === 'update' || original ? 'overwrite' : undefined;
-    if (change.kind === 'overwrite') {
-      change.before = original;
-      if (original === null) change.after = null;
-    }
+    if (response.type === 'create' && original === null) Object.assign(change, { kind: 'create', before: '' });
+    else if (original !== null) change.kind = 'overwrite';
+    if (change.kind && typeof input.content === 'string') change.after = input.content;
     return change;
   }
-  const edits = [input, ...(Array.isArray(input.edits) ? input.edits : [])]
-    .filter(e => e && typeof e.new_string === 'string');
-  // An empty old_string makes a new file, or fills an empty one.
-  if (edits.some(e => e.old_string === '')) change.kind = undefined;
-  change.before = edits.map(e => (typeof e.old_string === 'string' ? e.old_string : '')).join('\n');
-  let whole = original;
+  const edits = Array.isArray(input.edits) ? input.edits : [input];
+  let text = original;
   for (const e of edits) {
-    if (whole === null || !e.old_string || !whole.includes(e.old_string)) { whole = null; break; }
-    whole = e.replace_all ? whole.split(e.old_string).join(e.new_string) : whole.replace(e.old_string, () => e.new_string);
+    if (text === null || !e || typeof e.new_string !== 'string' || !e.old_string || !text.includes(e.old_string)) return change;
+    text = e.replace_all ? text.split(e.old_string).join(e.new_string) : text.replace(e.old_string, () => e.new_string);
   }
-  if (whole !== null && edits.length) {
-    change.before = original;
-    change.after = whole;
-  }
-  return change;
+  return Object.assign(change, { kind: 'edit', after: text });
 }
 
 // Ledger entries are keyed by a stable hash of the full rule TEXT, not the rule's
@@ -488,19 +468,13 @@ function readLedger(file) {
 }
 
 // Up to 1.0.5 a rule counted as violated when any code named in it was added, its
-// replacement too. Those verdicts cannot be judged again, so they are set aside in
-// the file as `earlier` and the counting of verdicts starts over.
+// replacement too, and two rules could share one entry. Those counts cannot be judged
+// again, so they stay in the file as `earlier` and the rules are counted afresh.
 function loadLedger(project) {
   const ledger = readLedger(ledgerPath(project));
   if (ledger.judgement === JUDGEMENT) return ledger;
-  for (const entry of Object.values(ledger.rules)) {
-    if (!entry.judged && !entry.violated) continue;
-    entry.earlier = { judged: entry.judged, violated: entry.violated };
-    entry.judged = 0;
-    entry.violated = 0;
-  }
-  ledger.judgement = JUDGEMENT;
-  return ledger;
+  if (Object.keys(ledger.rules).length) ledger.earlier = ledger.rules;
+  return { ...ledger, rules: {}, judgement: JUDGEMENT };
 }
 
 // Write-temp-then-rename so a concurrent reader never sees a torn file. This
