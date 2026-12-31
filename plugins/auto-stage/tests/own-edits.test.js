@@ -509,6 +509,15 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       }
     });
 
+    it('does the same when the staged file was gone and the edit creates it again', async () => {
+      const r = repository();
+      r.write('x.js', 'let   x = 1;\n');
+      r.git('add', 'x.js');
+      fs.rmSync(r.full('x.js'));
+      await tool.create(r, 'x.js', 'let   x = 1;\n', { order: ['format-code'] });
+      assert.equal(r.staged('x.js'), 'let x = 1;\n');
+    });
+
     // The filter hides the value only as it is written before formatting. Git
     // prints three of these names also for a file that has no filter.
     for (const name of ['hide', 'unset', 'unspecified', 'set']) {
