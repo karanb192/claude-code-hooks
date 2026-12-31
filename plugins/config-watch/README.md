@@ -10,6 +10,8 @@ One caveat, straight from the docs: the hooks reference guarantees ConfigChange 
 
 ## Install
 
+Claude Code only. Its only hook is `ConfigChange`, an event Codex doesn't have. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install config-watch@claude-code-hooks

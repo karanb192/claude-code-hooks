@@ -6,6 +6,8 @@ On `Stop`, `SubagentStop`, and `PreCompact` the hook mines the session transcrip
 
 ## Install
 
+Claude Code only. It mines the transcript Claude Code writes and checks Claude Code's edit events. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install dead-end-registry@claude-code-hooks

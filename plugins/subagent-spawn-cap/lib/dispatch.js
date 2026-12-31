@@ -40,7 +40,7 @@ const GUARDS = [
       if (!r.blocked) return null;
       return {
         id: r.id, level: r.level, ask: mod.ASK[r.level] === true,
-        reason: `[${r.id}] ${r.reason}. Guardrail config is protected; if this change is intentional and human-approved, set CONFIG_GUARD_ALLOW=true for this call or edit the file yourself.`,
+        reason: mod.formatReason(r),
       };
     },
   },
