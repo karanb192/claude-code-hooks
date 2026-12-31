@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Context Hogs - PostToolUse + SessionEnd Hook (cost attribution)
+ * Context Hogs - PostToolUse + SessionEnd + SessionStart Hook (cost attribution)
  *
  * Attributes every tool result's byte/token weight to the file path(s) it pulled
  * into the context window, and aggregates a cross-session, repo-level leaderboard
@@ -14,6 +14,8 @@
  *     belongs to, appends a ledger row.
  *   SessionEnd - aggregates the whole ledger and renders the leaderboard card
  *     (surfaced via systemMessage) + writes suggested-claude-md.txt for the repo.
+ *   SessionStart (startup, resume, clear) - shows the card and writes nothing.
+ *     Claude Code discards the SessionEnd one.
  *
  * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl
  * Meaningful events also log to ~/.claude/hooks-logs/<date>.jsonl
@@ -33,13 +35,18 @@
  *     }],
  *     "SessionEnd": [{
  *       "hooks": [{ "type": "command", "command": "node /path/to/context-hogs.js" }]
+ *     }],
+ *     "SessionStart": [{
+ *       "matcher": "startup|resume|clear",
+ *       "hooks": [{ "type": "command", "command": "node /path/to/context-hogs.js" }]
  *     }]
  *   }
  * }
  *
  * The PostToolUse entry only appends a ledger row (its stdout is ignored), so
  * "async": true is safe and gives zero added latency per tool call. Keep the
- * SessionEnd entry synchronous: its systemMessage is what renders the card.
+ * SessionStart entry synchronous: its systemMessage is what shows the card, and that
+ * of an async hook goes to the model instead of the screen.
  *
  * Install as a plugin: /plugin install context-hogs@claude-code-hooks
  * The plugin also adds /context-hogs:leaderboard to render the board on demand.
@@ -645,6 +652,27 @@ function handleSessionEnd(data) {
   return { systemMessage: card };
 }
 
+/**
+ * Whether a person will see a systemMessage from this session start. `claude -p` does
+ * not display one, and compact and fork do not start a new session in front of the
+ * person. Neither variable is documented: both were read from a running 2.1.358, and
+ * the second is for a version that does not set the first.
+ */
+function isForPerson(data, env = process.env) {
+  const headless = env.CLAUDE_CODE_SESSION_ATTENDED
+    ? env.CLAUDE_CODE_SESSION_ATTENDED === '0'
+    : /^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+  return !headless && ['startup', 'resume', 'clear'].includes(data.source);
+}
+
+/** Shows the card /context-hogs:leaderboard prints for this folder. */
+function handleSessionStart(data) {
+  if (!isForPerson(data)) return {};
+  const rows = readLedger(data.cwd);
+  if (!rows.length) return {};
+  return { systemMessage: renderCard(aggregate(rows), { repo: path.basename(data.cwd || '') || undefined }) };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main
 // ─────────────────────────────────────────────────────────────────────────────
@@ -666,6 +694,8 @@ async function main() {
     let out = {};
     if (event === 'SessionEnd') {
       out = handleSessionEnd(data);
+    } else if (event === 'SessionStart') {
+      out = handleSessionStart(data);
     } else if (event === 'PostToolUse' || (!event && data.tool_response !== undefined)) {
       // branch on tool for PostToolUse; ignore tools we don't attribute
       if (['Read', 'Grep', 'Glob', 'Bash'].includes(data.tool_name)) {
@@ -728,6 +758,7 @@ if (require.main === module) {
     OFFENDER_PATTERNS,
     handlePostToolUse,
     handleSessionEnd,
+    handleSessionStart,
     renderCli,
     stateDir,
     readLedger,

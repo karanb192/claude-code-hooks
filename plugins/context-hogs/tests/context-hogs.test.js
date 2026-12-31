@@ -7,9 +7,9 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -1183,5 +1183,85 @@ describe('Integration: --render CLI', () => {
     const { code, stdout } = await runRender(home, repo);
     assert.strictEqual(code, 0);
     assert.doesNotMatch(stdout.trim(), /^\{/, 'render output is a human card, not JSON');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integration: the card is shown at the next session start
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Integration: the card at the next session start', () => {
+  let dir; // the project folder; the home folder of each test is inside it
+  let home;
+  let ledger;
+  const env = (extra) => ({ PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ATTENDED: '1', ...extra });
+  const run = (payload, extra = {}, args = []) => {
+    const r = spawnSync(process.execPath, [SCRIPT_PATH, ...args], { cwd: dir, env: env(extra), input: JSON.stringify({ cwd: dir, ...payload }), encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const start = (extra, source = 'startup') => run({ hook_event_name: 'SessionStart', source, session_id: 'next' }, extra);
+  const shown = (out) => (out ? JSON.parse(out).systemMessage : undefined);
+  const render = () => run({}, {}, ['--render']);
+  const session = (id) => {
+    run({ hook_event_name: 'PostToolUse', session_id: id, tool_name: 'Read', tool_use_id: `t-${id}`, tool_input: { file_path: path.join(dir, `${id}.js`) }, tool_response: 'x'.repeat(4000) });
+    run({ hook_event_name: 'SessionEnd', session_id: id });
+  };
+  /** Every file, folder and link in the project and home folders, with what is in it. */
+  const tree = (at = dir) => Object.fromEntries(fs.readdirSync(at, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(at, e.name);
+    if (e.isSymbolicLink()) return [[full, `link to ${fs.readlinkSync(full)}`]];
+    return e.isDirectory() ? [[full, 'folder'], ...Object.entries(tree(full))] : [[full, fs.readFileSync(full, 'utf8')]];
+  }));
+
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-next-start-')));
+    home = path.join(dir, 'home');
+    ledger = path.join(home, '.claude', 'context-hogs', repoKey(dir), 'ledger.jsonl');
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+  });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('shows what the slash command prints, at every start, resume and /clear', () => {
+    session('one');
+    assert.deepStrictEqual(JSON.parse(start()), { systemMessage: render().trimEnd() }, 'no field that reaches the model');
+    for (const source of ['startup', 'resume', 'clear']) assert.strictEqual(shown(start({}, source)), render().trimEnd(), source);
+    for (const source of ['compact', 'fork']) assert.strictEqual(shown(start({}, source)), undefined, source);
+  });
+
+  it('shows nothing in a headless run', () => {
+    session('one');
+    for (const extra of [{ CLAUDE_CODE_SESSION_ATTENDED: '0' }, { CLAUDE_CODE_SESSION_ATTENDED: '', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }]) {
+      assert.strictEqual(start(extra), '{}\n');
+    }
+    assert.ok(shown(start({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), 'an interactive session started inside a headless one');
+  });
+
+  it('changes no file', () => {
+    session('one');
+    const data = path.dirname(ledger);
+    fs.writeFileSync(path.join(data, 'notes.json'), '{"mine":true}');
+    fs.writeFileSync(`${ledger}.tmp`, 'not finished');
+    fs.mkdirSync(path.join(data, 'folder'));
+    fs.symlinkSync(path.join(data, 'notes.json'), path.join(data, 'link'));
+    const same = () => {
+      const before = tree();
+      for (const source of ['startup', 'resume', 'clear', 'compact', 'fork']) start({}, source);
+      assert.deepStrictEqual(tree(), before);
+    };
+    same();
+    // another ledger in its place: a link, with a last line that is not finished
+    const elsewhere = path.join(dir, 'elsewhere.jsonl');
+    fs.writeFileSync(elsewhere, fs.readFileSync(ledger, 'utf8') + '{"path":');
+    fs.unlinkSync(ledger);
+    fs.symlinkSync(elsewhere, ledger);
+    assert.ok(shown(start()));
+    same();
+  });
+
+  it('shows nothing when there is no ledger, and makes none', () => {
+    const before = tree();
+    assert.strictEqual(start(), '{}\n');
+    assert.deepStrictEqual(tree(), before);
   });
 });
