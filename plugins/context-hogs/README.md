@@ -46,9 +46,9 @@ There is no setting that turns only the card off. If you copied the script inste
 
 The repo is the nearest folder with a `.git` entry, at or above the folder Claude is in, so a session that starts in a subfolder or moves to one adds to the repo's ledger. A linked worktree, a submodule and a repo inside another one each have their own. Outside git, every folder has its own.
 
-A file read by its full path is listed from the repo's top folder (`src/a.js`). A relative path in a `Bash` command is listed as it was typed. After a `cd`, two lines with the same name are files in different folders, and one file can have a line for each way its path was written.
+Files are listed from the repo's top folder, also when Claude reads them from a subfolder: `a.js` in `src` is `src/a.js`, on the card and in the suggested rules. A file outside the repo keeps its full path. A relative path in a command run at the top is listed as it was typed, so `./a.js` and `a.js` are two lines. The hook learns only the folder a `Bash` command ended in: `cat a.js && cd src` run at the top is listed as `src/a.js`.
 
-**Upgrading from 1.0.7 or earlier.** Those versions kept a ledger for every folder Claude was in. In a subfolder the card shows the repo's ledger together with the older one of that subfolder; at the top it shows the repo's only. Older ledgers are read and never changed.
+**Upgrading from 1.0.7 or earlier.** Those versions kept a ledger for every folder Claude was in. In a subfolder the card shows the repo's ledger together with the older one of that subfolder, its files listed from the repo's top; at the top it shows the repo's only. Older ledgers are read and never changed.
 
 ## Images
 

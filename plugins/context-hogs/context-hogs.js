@@ -111,15 +111,18 @@ function estimateDollars(tokens, usdPerMTok = DOLLARS_PER_MTOK) {
 /**
  * The folder that the records of an event in cwd are kept for: the nearest folder at or
  * above it with a .git entry, which is the top of its repo, and cwd itself without one.
+ * Slashes that change nothing (/repo/, /a//b) and "." are dropped. All else is kept as it
+ * is: a space at the end is part of a name, and after a link ".." can lead elsewhere.
  */
 function repoTop(cwd) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
-  for (let dir = cwd; ; dir = path.dirname(dir)) {
+  const folder = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  for (let dir = folder; ; dir = path.dirname(dir)) {
     try {
       const entry = fs.statSync(path.join(dir, '.git'));
       if (entry.isDirectory() || entry.isFile()) return dir;
     } catch {} // no .git here
-    if (path.dirname(dir) === dir) return cwd;
+    if (path.dirname(dir) === dir) return folder;
   }
 }
 
@@ -133,8 +136,11 @@ function repoKey(cwd) {
   return `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}-${h.toString(16)}`;
 }
 
-/** Normalize a path relative to cwd for readable, groupable leaderboard rows. */
-function normalizePath(p, cwd) {
+/**
+ * Normalize a path for readable, groupable leaderboard rows: relative to top. cwd is the
+ * folder a relative path starts from.
+ */
+function normalizePath(p, cwd, top = cwd) {
   if (!p) return null;
   let s = String(p).trim();
   if (!s) return null;
@@ -143,12 +149,16 @@ function normalizePath(p, cwd) {
   // strip control chars (incl. newlines): paths are rendered into the
   // systemMessage card and the suggested CLAUDE.md block, so a hostile
   // filename must not be able to inject extra lines/directives there.
-  s = s.replace(/[\x00-\x1f\x7f]/g, '');
+  const clean = (text) => text.replace(/[\x00-\x1f\x7f]/g, '');
+  s = clean(s);
   if (!s) return null;
-  if (cwd && path.isAbsolute(s)) {
-    const rel = path.relative(cwd, s);
+  if (top && path.isAbsolute(s)) {
+    const rel = path.relative(top, s);
     // only relativize if it stays inside the repo (no leading ..)
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel;
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return clean(rel);
+  } else if (top !== cwd && path.relative(top, cwd) && !s.startsWith('~')) {
+    // from a subfolder; its name can have control chars too
+    return clean(path.relative(top, path.join(cwd, s))) || '.';
   }
   return s;
 }
@@ -332,10 +342,10 @@ function measureResponse(toolResponse, model) {
  * caller SPLITS the response bytes evenly across them: bytes are never
  * double-counted by attributing the full total to every path.
  */
-function attributePaths(toolName, toolInput, cwd) {
+function attributePaths(toolName, toolInput, cwd, top = cwd) {
   const ti = toolInput || {};
   const out = [];
-  const push = (p) => { const n = normalizePath(p, cwd); if (n) out.push(n); };
+  const push = (p) => { const n = normalizePath(p, cwd, top); if (n) out.push(n); };
 
   switch (toolName) {
     case 'Read':
@@ -421,9 +431,8 @@ function aggregate(rows, opts = {}) {
     totalBytes += bytes;
     if (unknown) unknownResults.add(r.result_id ? `${r.session_id}:${r.result_id}` : totalReads);
     if (r.upper_bound) anyUpperBound = true;
-    const file = r.folder ? `${r.folder}\0${r.path}` : r.path; // see handlePostToolUse()
-    let e = byPath.get(file);
-    if (!e) { e = { path: r.path, reads: 0, bytes: 0, tokens: 0, unknownReads: 0, upperBound: false, tools: {} }; byPath.set(file, e); }
+    let e = byPath.get(r.path);
+    if (!e) { e = { path: r.path, reads: 0, bytes: 0, tokens: 0, unknownReads: 0, upperBound: false, tools: {} }; byPath.set(r.path, e); }
     e.reads += 1;
     e.bytes += bytes;
     e.tokens += tokens;
@@ -586,7 +595,8 @@ function readLedger(cwd) {
 
 /**
  * What a card for cwd shows: the repo's own rows, then the ones that 1.0.7 and earlier,
- * which took every folder for a repo, kept for cwd. That older ledger is only read.
+ * which took every folder for a repo, kept for cwd. That older ledger is only read, and
+ * its paths, which start from cwd, are turned to start from the top.
  */
 function readRepo(cwd) {
   const top = repoTop(cwd);
@@ -595,7 +605,7 @@ function readRepo(cwd) {
   const have = new Set(own.map((r) => JSON.stringify(r)));
   const older = readLedger(cwd)
     .filter((r) => r && !have.has(JSON.stringify(r)))
-    .map((r) => (path.isAbsolute(String(r.path)) ? r : { ...r, folder: cwd }));
+    .map((r) => ({ ...r, path: normalizePath(r.path, cwd, top) }));
   return { top, own, rows: [...own, ...older] };
 }
 
@@ -620,7 +630,7 @@ function compactLedger(cwd, rows) {
 function handlePostToolUse(data) {
   const { tool_name, tool_input, tool_response, tool_use_id, cwd, session_id, model } = data;
   const top = repoTop(cwd);
-  const paths = attributePaths(tool_name, tool_input, top);
+  const paths = attributePaths(tool_name, tool_input, cwd, top);
   if (paths.length === 0) return {}; // nothing attributable → no-op
 
   const { bytes, tokens, images, unknownImages, upperBound } = measureResponse(tool_response, model);
@@ -633,9 +643,6 @@ function handlePostToolUse(data) {
     ...(upperBound ? { upper_bound: true } : {}),
   };
   const shared = paths.length > 1 ? { result_id: tool_use_id || `${Date.now()}-${process.pid}` } : {};
-  // A relative path is stored as it was typed. In a subfolder it is not the file of that
-  // name at the top, so the row says which folder it is from.
-  const typed = top === cwd ? [] : attributePaths(tool_name, tool_input).filter((p) => !path.isAbsolute(p));
   const share = (total) => splitEvenly(total, paths.length);
   const [perBytes, perTokens, perImages, perUnknown] = [bytes, tokens, images, unknownImages].map(share);
   paths.forEach((p, i) => {
@@ -649,7 +656,6 @@ function handlePostToolUse(data) {
       ...(unknownImages ? { unknown_images: perUnknown[i] } : {}),
       ...flags,
       ...shared,
-      ...(typed.includes(p) ? { folder: cwd } : {}),
       session_id: session_id || null,
     });
   });

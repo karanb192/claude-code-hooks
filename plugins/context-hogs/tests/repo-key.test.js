@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { repoKey } = require('../context-hogs.js');
+const { repoKey, repoTop, attributePaths } = require('../context-hogs.js');
 
 const SCRIPT = path.join(__dirname, '../context-hogs.js');
 
@@ -54,6 +54,8 @@ const card = (cwd) => {
 };
 const listed = (text) => [...text.matchAll(/^ +\d+\. (.*)\n +read (\d+)/gm)].map((m) => `${m[1]} ${m[2]}`).sort();
 
+const inSrc = (name) => path.join('src', name);
+
 const store = () => path.join(home, '.claude', 'context-hogs');
 const ledgerOf = (at) => path.join(store(), repoKey(at), 'ledger.jsonl');
 const kept = () => (fs.existsSync(store()) ? fs.readdirSync(store()).sort() : []);
@@ -73,20 +75,63 @@ describe('new records', () => {
     assert.deepStrictEqual(kept(), [repoKey(mono)]);
     for (const at of [mono, src]) {
       assert.match(card(at), /most expensive files · mono\n {3}2 files · 2 reads/);
-      assert.deepStrictEqual(listed(card(at)), ['README.md 1', 'a.js 1']);
+      assert.deepStrictEqual(listed(card(at)), ['README.md 1', `${inSrc('a.js')} 1`]);
     }
   });
 
-  it('a file is one line whether Claude reads it from the top or from its folder', () => {
+  it('a file is one line from whichever folder and however Claude reads it', () => {
     for (const at of [mono, src]) read(at, path.join(src, 'a.js'));
-    assert.deepStrictEqual(listed(card(mono)), [`${path.join('src', 'a.js')} 2`]);
+    bash(src, 'cat a.js ./a.js');
+    bash(folder('mono/docs'), 'cat ../src/a.js');
+    assert.deepStrictEqual(listed(card(mono)), [`${inSrc('a.js')} 4`]);
   });
 
   it('files of one name in two folders are not added up', () => {
     bash(mono, 'cat README.md');
     bash(src, 'cat README.md');
     bash(src, 'cat README.md');
-    assert.deepStrictEqual(listed(card(mono)), ['README.md 1', 'README.md 2']);
+    assert.deepStrictEqual(listed(card(mono)), ['README.md 1', `${inSrc('README.md')} 2`]);
+  });
+
+  it('one command that reads files of one name in two folders has a row for each', { skip: process.platform === 'win32' }, () => {
+    bash(src, `cat ${mono}/x.js x.js`);
+    assert.deepStrictEqual(rows(mono).map((r) => [r.path, r.bytes]), [['x.js', 200], ['src/x.js', 200]]);
+  });
+
+  it('the suggestion names the file in the subfolder, not the one at the top', () => {
+    read(src, path.join(src, 'README.md'));
+    bash(src, 'cat notes.md');
+    end(src);
+    const block = fs.readFileSync(path.join(store(), repoKey(mono), 'suggested-claude-md.txt'), 'utf8');
+    const denied = JSON.parse(/```json\n([\s\S]*)\n```/.exec(block)[1]).permissions.deny;
+    assert.deepStrictEqual(denied, [`Read(${inSrc('README.md')})`, `Read(${inSrc('notes.md')})`]);
+  });
+
+  it('other relative paths: the folder itself, a pattern, outside the repo, the home folder', () => {
+    const paths = (tool, input) => attributePaths(tool, input, src, mono);
+    assert.deepStrictEqual(paths('Glob', { pattern: '*' }), ['src']);
+    assert.deepStrictEqual(paths('Glob', { path: '..' }), ['.']);
+    assert.deepStrictEqual(paths('Grep', { glob: '*.js' }), [inSrc('*.js')]);
+    assert.deepStrictEqual(paths('Bash', { command: 'cat ../../other/x.js ~/n.md' }), [path.join('..', 'other', 'x.js'), '~/n.md']);
+  });
+
+  it('a folder name cannot add a line to the card or the suggestion', { skip: process.platform === 'win32' }, () => {
+    const odd = folder('mono/do\n## cs');
+    bash(odd, 'cat a.js');
+    read(odd, path.join(odd, 'b.js'));
+    end(odd);
+    assert.deepStrictEqual(listed(card(mono)), ['do## cs/a.js 1', 'do## cs/b.js 1']);
+    assert.doesNotMatch(fs.readFileSync(path.join(store(), repoKey(mono), 'suggested-claude-md.txt'), 'utf8'), /^## cs/m);
+  });
+
+  it('a folder is one key however its slashes are written, and a space is part of its name', () => {
+    read(`${mono}${path.sep}`, path.join(mono, 'README.md'));
+    read(`${mono}${path.sep}${path.sep}src${path.sep}`, path.join(src, 'a.js'));
+    read(mono, path.join(mono, 'README.md'));
+    assert.deepStrictEqual(kept(), [repoKey(mono)]);
+    const plain = folder('plain');
+    assert.strictEqual(repoTop(`${plain}${path.sep}`), plain);
+    assert.notStrictEqual(repoKey(repoTop(`${plain} `)), repoKey(plain));
   });
 
   it('a folder in no repo, a linked worktree, a submodule and a nested repo have their own', () => {
@@ -109,11 +154,11 @@ describe('after an update from 1.0.7', () => {
     const before = files.map(([at, paths]) => older(at, paths));
     older(folder('mono/docs'), ['guide.md']);
     assert.deepStrictEqual(listed(card(mono)), ['README.md 1', 'a.js 1']);
-    assert.match(card(src), / · mono\n {3}4 files · 4 reads · ~400 tokens/);
-    assert.deepStrictEqual(listed(card(src)).filter((l) => /^(README|a)\./.test(l)), ['README.md 1', 'a.js 1', 'a.js 1'], 'the fourth is a full path');
+    assert.match(card(src), / · mono\n {3}3 files · 4 reads · ~400 tokens/);
+    assert.deepStrictEqual(listed(card(src)), ['README.md 2', 'a.js 1', `${inSrc('a.js')} 1`]);
     bash(src, 'cat a.js');
     end(src);
-    assert.match(card(src), /4 files · 5 reads · ~500 tokens/);
+    assert.match(card(src), /3 files · 5 reads · ~500 tokens/);
     assert.strictEqual(fs.readFileSync(ledgerOf(src), 'utf8'), before[1]);
     assert.ok(fs.readFileSync(ledgerOf(mono), 'utf8').startsWith(before[0]));
     assert.strictEqual(rows(mono).length, 3);
@@ -137,7 +182,7 @@ describe('after an update from 1.0.7', () => {
   it('a subfolder with only older rows gets its suggestion in the repo\'s folder', () => {
     older(src, ['a.js']);
     end(src);
-    assert.match(fs.readFileSync(path.join(store(), repoKey(mono), 'suggested-claude-md.txt'), 'utf8'), /`a\.js`/);
+    assert.match(fs.readFileSync(path.join(store(), repoKey(mono), 'suggested-claude-md.txt'), 'utf8').replace(/\\/g, '/'), /`src\/a\.js`/);
   });
 });
 
@@ -146,7 +191,7 @@ it('a ledger that is a named pipe is not opened', { skip: process.platform === '
   fs.mkdirSync(path.dirname(ledgerOf(mono)));
   execFileSync('mkfifo', [ledgerOf(mono)]);
   assert.match(card(mono), /^No context-cost data/);
-  assert.deepStrictEqual(listed(card(src)), ['a.js 1']);
+  assert.deepStrictEqual(listed(card(src)), [`${inSrc('a.js')} 1`]);
   assert.deepStrictEqual(read(src, path.join(src, 'a.js')), {});
   end(src);
 });
