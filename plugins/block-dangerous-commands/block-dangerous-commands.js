@@ -1419,27 +1419,33 @@ function plainCommands(typed) {
 }
 
 // True when 777 on the line is only a file name or a port. Every chmod is the
-// program itself with a mode that gives others no write access, and the only
-// other programs are the calm ones and a file that an earlier chmod on the line
-// names (chmod +x run.sh && ./run.sh --port 777). mkdir -m 777 and
-// install -m 777 set a mode too, so no other program is let through.
+// program itself with a mode that gives others no write access. Beside it stand
+// ls, pwd and echo, and at most one other program: ./ and the exact characters
+// of a bare file name that an earlier chmod with no options was given
+// (chmod +x run.sh && ./run.sh --port 777). No path is compared in any other
+// spelling, and cd leaves the line to the rule, since text cannot tell whether
+// two spellings name one file. One program, because a shell with autocd set
+// enters a folder that is run; no options, because BSD chmod -R passes over a
+// link that running the name follows.
 const CHMOD_FLAG = /^(?:-[Rvfc]+|--(?:recursive|verbose|changes|silent|quiet))$/;
 const CHMOD_MODE = /^(?:0?[0-7]{2}[0145]|(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+)(?:,(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+))*)$/;
-const samePath = (w) => w.replace(/^(?:\.\/)+/, '');
+const bareName = (w) => /^\w[\w.-]*$/.test(w) && !w.includes('..');
 function chmodSparesAll(typed) {
   const cmds = plainCommands(typed);
   if (!cmds) return false;
-  const named = new Set();
+  const runnable = new Set();
+  let ran = false;
   return cmds.every(([program, ...args]) => {
     if (args.some((w) => /chmod/i.test(w))) return false;
     if (program === 'chmod') {
       const k = args.findIndex((w) => !CHMOD_FLAG.test(w));
       const files = args.slice(k + 1);
       if (k < 0 || !CHMOD_MODE.test(args[k]) || !files.length || !files.every(plainName)) return false;
-      for (const w of files) named.add(samePath(w));
+      if (k === 0) for (const w of files) if (bareName(w)) runnable.add('./' + w);
       return true;
     }
-    if (!CALM.has(program) && !(program.includes('/') && named.has(samePath(program)))) return false;
+    if (runnable.has(program) && !ran) ran = true;
+    else if (program === 'cd' || !CALM.has(program)) return false;
     return args.every((w, i) => PLAIN_ARG.test(w) && (!w.includes('777') || w === '--port=777' || (w === '777' && args[i - 1] === '--port') || (plainName(w) && /\D/.test(w))));
   });
 }

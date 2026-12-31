@@ -47,11 +47,11 @@ describe('chmod 777 only as the mode', () => {
 });
 
 describe('777 that is a file name or a port, not a mode', () => {
-  it('allows it on a line of chmod calls and the file they name', () => {
+  it('allows it on a line of chmod calls and the one file they name', () => {
     for (const c of [
-      'chmod +x run.sh && ./run.sh --port 777', 'chmod 600 notes-777.txt', 'chmod +x ./run.sh; ./run.sh --port=777 &',
-      'chmod +x bin/run && ./bin/run localhost:777', 'chmod +x ~/bin/run && ~/bin/run --port 777 >/dev/null 2>&1 &',
-      'chmod -R 0644 logs/777', 'chmod 644 777', 'chmod go-rwx,u+x run-777.sh', 'cd app && chmod 600 notes-777.txt && ls -l notes-777.txt',
+      'chmod +x run.sh && ./run.sh --port 777', 'chmod 600 notes-777.txt', 'chmod +x run.sh; ./run.sh --port=777 &',
+      'chmod +x run && ./run localhost:777', 'chmod u+x a b; ls -l; ./b --port 777 >/dev/null 2>&1 &', 'chmod 600 ~/notes-777.txt',
+      'chmod -R 0644 logs/777', 'chmod 644 777', 'chmod go-rwx,u+x run-777.sh', 'chmod 600 notes-777.txt && ls -l notes-777.txt',
       'chmod 600 notes-777.txt\nchmod u+x run.sh 2>/dev/null',
     ]) shouldAllow(c, 'strict');
   });
@@ -66,6 +66,17 @@ describe('777 that is a file name or a port, not a mode', () => {
   it('still blocks a mode that lets others write, beside a file named 777', () => {
     for (const c of ['chmod 666 notes-777.txt', 'chmod o+w notes-777.txt', 'chmod u=rwx,go=u notes-777.txt', 'chmod a+rw,a+x notes-777.txt', 'chmod +w notes-777.txt'])
       shouldBlock(c, 'chmod-777');
+  });
+  it('still blocks a run after a change of folder, and any spelling but ./ and the exact name', () => {
+    for (const c of [
+      'chmod +x run.sh && cd app && ./run.sh --port 777', 'chmod +x ~/run.sh && ./~/run.sh --port 777',
+      'cd app && chmod +x run.sh && ./run.sh --port 777', 'chmod +x run.sh; pushd app; ./run.sh --port 777', 'cd app && chmod 600 notes-777.txt',
+      'chmod +x ./run.sh && ./run.sh --port 777', 'chmod +x bin/run && ./bin/run --port 777', 'chmod +x bin/run && bin/run --port 777',
+      'chmod +x ~/run.sh && ~/run.sh --port 777', 'chmod +x /opt/run.sh && /opt/run.sh --port 777', 'chmod +x run.sh && ././run.sh --port 777',
+      'chmod +x run.sh && .//run.sh --port 777', 'chmod +x run.sh && ../run.sh --port 777', 'chmod +x .. && ./.. --port 777', 'chmod +x run.sh && ./run.sh/ --port 777',
+      'chmod +x run.sh/ && ./run.sh/ --port 777', 'chmod +x run.sh && ./Run.sh --port 777', 'chmod -R +x run.sh && ./run.sh --port 777',
+      'chmod +x app run.sh; ./app; ./run.sh --port 777', './run.sh --port 777; chmod +x run.sh; chmod 600 n-777',
+    ]) shouldBlock(c, 'chmod-777');
   });
   it('leaves a line it does not understand whole to the rule', () => {
     for (const c of [
