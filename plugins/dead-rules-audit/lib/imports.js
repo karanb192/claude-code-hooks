@@ -128,19 +128,22 @@ function placeOf(root, file) {
   return { real, why: isInOtherCheckout(root, real) ? OTHER_CHECKOUT : null };
 }
 
+// The project's folder is not the one any more that the card is about.
+class RootChanged extends Error {}
+
 const isSame = (a, b) => a.ino === b.ino && a.dev === b.dev;
 
 // Calls `use` with the descriptor of the file that was found at `real`. Something else can
 // be put in its place, or in that of a folder above it, at any time. So all that was looked
 // at before is looked at again, between two proofs that the open file is the one there.
-function withFile(root, file, real, found, use) {
+function withFile(file, real, found, look, use) {
   const { O_RDONLY, O_NONBLOCK = 0, O_NOFOLLOW = 0 } = fs.constants;
   const fd = fs.openSync(real, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
   try {
     const st = fs.fstatSync(fd);
     const isThere = () => isSame(st, fs.lstatSync(real));
     const wasThere = st.isFile() && isThere();
-    const now = placeOf(root, file);
+    const now = look(file);
     if (now.why) throw Object.assign(new Error(now.why), { leftOut: true });
     if (!wasThere || !isSame(st, found) || now.real !== real || !isThere()) throw new Error('it was replaced');
     return use(fd, st);
@@ -162,6 +165,8 @@ function readText(fd, size) {
  *
  *   source         where the CLAUDE.md is, `text` what is in it
  *   options.root   the project's own folder, as a real path, or null when there is none
+ *   options.isSameRoot  whether that folder is still the one, and the checkout, that it was
+ *                  when the project was found. If not, nothing is used.
  *   options.home   what `~/` stands for
  *   options.check  called at every step, throws when the time is up
  *
@@ -169,7 +174,7 @@ function readText(fd, size) {
  * and { target, why } for each import that is left out, as it is written.
  * Every limit, and every error on a file that exists, throws.
  */
-function readImports(source, text, { root, home, check = () => {} }) {
+function readImports(source, text, { root, isSameRoot, home, check = () => {} }) {
   const entries = new Map();
   const expanded = new Map();
   const files = [];
@@ -179,17 +184,26 @@ function readImports(source, text, { root, home, check = () => {} }) {
   let total = readBytes;
   const reject = (target, why) => unread.set(target, { target, why });
 
+  const rejectAll = (why) => {
+    for (const imp of importsOf(text, check)) reject(imp, TEXT_RE.test(imp) ? why : NOT_TEXT);
+  };
+  const look = (file) => {
+    if (!isSameRoot()) throw new RootChanged();
+    return placeOf(root, file);
+  };
+
   // Returns why the file is left out, or null when it is not there, or '' when it was used.
   const add = (file, depth = 0) => {
     check();
     let real;
     let st;
     try {
-      const place = placeOf(root, file);
+      const place = look(file);
       real = place.real;
       if (place.why && !entries.has(real)) return place.why;
       st = fs.lstatSync(real);
     } catch (e) {
+      if (e instanceof RootChanged) throw e;
       if (ABSENT.has(e.code)) return null;
       throw new Error(`cannot read ${file} (${e.code || e.message})`);
     }
@@ -207,7 +221,8 @@ function readImports(source, text, { root, home, check = () => {} }) {
         return readText(fd, size);
       };
       let content;
-      try { content = withFile(root, file, real, st, charge); } catch (e) {
+      try { content = withFile(file, real, st, look, charge); } catch (e) {
+        if (e instanceof RootChanged) throw e;
         if (e.leftOut) return e.message;
         throw new Error(`cannot read ${file} (${e.code || e.message})`);
       }
@@ -233,11 +248,19 @@ function readImports(source, text, { root, home, check = () => {} }) {
 
   const real = fs.realpathSync.native(source);
   if (root === null || !isInside(root, real) || isInOtherCheckout(root, real)) {
-    for (const imp of importsOf(text, check)) reject(imp, TEXT_RE.test(imp) ? FROM_OUTSIDE : NOT_TEXT);
-  } else {
-    entries.set(real, { content: text });
-    const linked = path.join(fs.realpathSync.native(path.dirname(source)), path.basename(source));
+    rejectAll(FROM_OUTSIDE);
+    return { files, unread: [...unread.values()] };
+  }
+  entries.set(real, { content: text });
+  const linked = path.join(fs.realpathSync.native(path.dirname(source)), path.basename(source));
+  try {
     add(isInside(root, linked) ? linked : real);
+    if (!isSameRoot()) throw new RootChanged();
+  } catch (e) {
+    if (!(e instanceof RootChanged)) throw e;
+    files.length = 0;
+    unread.clear();
+    rejectAll(OTHER_CHECKOUT);
   }
   return { files, unread: [...unread.values()] };
 }

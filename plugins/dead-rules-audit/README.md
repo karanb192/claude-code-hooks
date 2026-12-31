@@ -51,6 +51,8 @@ An import is `@` and a path, at the start of a line or behind a space, outside i
 
 An import of a Markdown or text file that is not there is not named.
 
+These checks are made while the card is built, and are repeated on the opened file. They are not a lock: a folder that another program is rearranging at that very moment can be read as it was an instant earlier. Imported rules are only listed, never judged, and nothing is written.
+
 **The list is complete or not there.** When something keeps the plugin from reading all imports, the card says "The list is not available this time" and why: a file that cannot be read or is no ordinary file, more than 500 ms of work, more than 64 imports in one file, a file of more than 2 MB, or more than 200 files or 16 MB together.
 
 **A card without rules says why:** there is no CLAUDE.md, the nearest one is empty, larger than 256 KB or cannot be read, or it has no rules of its own. `AGENTS.md` is read only when a CLAUDE.md imports it. `CLAUDE.local.md` and `.claude/rules/` are not read.

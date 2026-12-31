@@ -300,13 +300,40 @@ function configFolder(source) {
 // git it is the folder that has the CLAUDE.md. With only the personal one,
 // nothing says where a project begins, so all such folders are together in none.
 function resolveProject(folder, source) {
+  return placeProject(folder, source).project;
+}
+
+// The same with the project's own folder: the checkout, or outside git the folder that has
+// the CLAUDE.md. null for folders outside any project.
+function placeProject(folder, source) {
   const { repo, checkout } = locate(folder);
   const owner = source ? configFolder(source) : null;
   const config = owner ? locate(owner) : null;
   // A CLAUDE.md above the checkout covers several projects and names none, also
   // when that checkout is a worktree inside another checkout of the repository.
   const place = config && config.checkout === checkout ? config.path : repo ? '.' : null;
-  return { repo, path: place, name: projectName(repo, place) };
+  return { project: { repo, path: place, name: projectName(repo, place) }, root: repo ? checkout : place };
+}
+
+// Returns a function that tells whether `root` is still the folder it is now, with the same
+// repository or none. A card is made in steps, and all of it has to be about one project.
+function pinRoot(root, repo) {
+  const identity = () => {
+    const git = path.join(root, '.git');
+    const ids = [root, git].map((p) => {
+      try { const { dev, ino } = fs.lstatSync(p); return `${dev}:${ino}`; } catch (e) {
+        if (e.code === 'ENOENT') return '';
+        throw e;
+      }
+    });
+    return JSON.stringify([gitCommonDir(git), ...ids]);
+  };
+  let pinned = null;
+  try { pinned = identity(); } catch {}
+  if (pinned === null || JSON.parse(pinned)[0] !== repo) return () => false;
+  return () => {
+    try { return identity() === pinned; } catch { return false; }
+  };
 }
 
 // The name is printed on the card, which the skill puts in front of the model:
@@ -698,30 +725,22 @@ function pruneStaleSessionState() {
 function readProject(folder) {
   const cwd = realPath(folder || process.cwd());
   const source = findClaudeMd(cwd);
-  const project = resolveProject(cwd, source);
+  const { project, root } = placeProject(cwd, source);
+  const isSameRoot = root === null ? () => true : pinRoot(root, project.repo);
   let rules = [];
   let text = '';
   try {
     if (source) text = fs.readFileSync(source, 'utf-8');
     rules = parseRules(text, project.path ? project.name : '');
   } catch {}
-  return { cwd, project, source, rules, text };
+  return { cwd, project, source, rules, text, root, isSameRoot };
 }
 
 // The list of imported rules, as a second card below the first one, or ''. It is made when
 // everything about the rules of CLAUDE.md itself is done, and lib/imported.js cannot throw.
-function listOfImports({ cwd, project, source, rules, text }) {
+function listOfImports({ source, rules, text, root, isSameRoot }) {
   if (!text || !text.includes('@')) return ''; // no text: a session whose folder is another project by now
-  return importedCard({
-    source, text, rules, home, root: ownFolder(cwd, project), ruleLine, maxRules: MAX_RULES,
-  });
-}
-
-// The folder of a project, which imports are not followed out of: the checkout, or outside
-// git the folder that has the CLAUDE.md. A CLAUDE.md above several projects must not bring
-// the text of one onto the card of another. null for folders outside any project.
-function ownFolder(cwd, project) {
-  return project.repo ? locate(cwd).checkout : project.path;
+  return importedCard({ source, text, rules, home, root, isSameRoot, ruleLine, maxRules: MAX_RULES });
 }
 
 // The project the session started in, wherever a `cd` has taken it since and
@@ -883,7 +902,7 @@ if (require.main === module) {
     parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition, isRelevant, judge,
     containsToken, changeOf,
     scoreDiff, ruleKey, extractAddedText, extractFilePath, findClaudeMd,
-    realPath, resolveProject, ledgerPath,
+    realPath, resolveProject, pinRoot, ledgerPath,
     emptyLedger, compliancePct, shouldPromote, rankRules, renderScorecard,
     PROMOTE_MIN_VIOLATIONS, PROMOTE_RATE,
     handleSessionStart, handlePostToolUse, handleSessionEnd,

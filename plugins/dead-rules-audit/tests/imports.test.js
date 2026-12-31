@@ -17,7 +17,7 @@ const path = require('node:path');
 require('../../../tests/isolate.js');
 const { assertInStep, outOfStep, PARTS } = require('../../../tests/growth.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
-const { renderScorecard, emptyLedger, handleSessionStart, handlePostToolUse, handleSessionEnd } = require(SCRIPT);
+const { renderScorecard, emptyLedger, handleSessionStart, handlePostToolUse, handleSessionEnd, pinRoot } = require(SCRIPT);
 const { readImports, importsOf } = require('../lib/imports.js');
 const ORIGINAL = path.join(__dirname, '../../instructions-audit/instructions-audit.js');
 
@@ -43,7 +43,7 @@ function put(files, folder = app) {
 }
 const load = (options) => {
   const source = path.join(app, 'CLAUDE.md');
-  return readImports(source, fs.readFileSync(source, 'utf-8'), { root: app, home, ...options });
+  return readImports(source, fs.readFileSync(source, 'utf-8'), { root: app, isSameRoot: () => true, home, ...options });
 };
 const texts = (loaded) => loaded.files.map(text => text.trim());
 
@@ -137,7 +137,7 @@ describe('which files are read', () => {
     const opened = [];
     fs.openSync = (file, ...args) => { opened.push(path.basename(String(file))); return real(file, ...args); };
     let loaded;
-    try { loaded = readImports(path.join(app, 'CLAUDE.md'), '@env.md @tool.TXT @good.md @far.md @bare', { root: app, home }); } finally { fs.openSync = real; }
+    try { loaded = readImports(path.join(app, 'CLAUDE.md'), '@env.md @tool.TXT @good.md @far.md @bare', { root: app, isSameRoot: () => true, home }); } finally { fs.openSync = real; }
     assert.deepStrictEqual(texts(loaded), ['R']);
     assert.deepStrictEqual(opened, ['real.md']);
     assert.deepStrictEqual(loaded.unread.map(u => `${u.target}: ${u.why}`), ['env.md', 'tool.TXT', 'far.md', 'bare'].map(n => `${n}: not a Markdown or text file`));
@@ -199,7 +199,7 @@ describe('which files are read', () => {
   });
   it('each file is read once and counted, also one that is no text', () => {
     const size = 200 * 1024;
-    const reading = () => { const source = path.join(app, 'CLAUDE.md'); const text = fs.readFileSync(source, 'utf-8'); return () => readImports(source, text, { root: app, home }); };
+    const reading = () => { const source = path.join(app, 'CLAUDE.md'); const text = fs.readFileSync(source, 'utf-8'); return () => readImports(source, text, { root: app, isSameRoot: () => true, home }); };
     put({ 'CLAUDE.md': '@bin.dat.md\n'.repeat(60), 'bin.dat.md': Buffer.alloc(size, 0) });
     assert.strictEqual(watch(reading()).bytes, size);
     const names = Array.from({ length: 12 }, (_, i) => `${i}.md`);
@@ -222,7 +222,7 @@ describe('which files are read', () => {
         };
       }
       let out;
-      try { out = JSON.stringify(readImports(path.join(app, 'CLAUDE.md'), '@docs/a.md\n', { root: app, home })); } catch (e) { out = e.message; } finally { Object.assign(fs, real); }
+      try { out = JSON.stringify(readImports(path.join(app, 'CLAUDE.md'), '@docs/a.md\n', { root: app, isSameRoot: () => true, home })); } catch (e) { out = e.message; } finally { Object.assign(fs, real); }
       assert.ok(done);
       return out;
     };
@@ -261,9 +261,9 @@ describe('which files are read', () => {
       };
       // Runs the reader with a change before each of the calls in `when`. Returns what came
       // out, how many calls there were, and the bytes that were read of a file with SECRET.
-      const run = (change, when) => {
+      const run = (change, when, isSameRoot = () => true) => {
         const real = Object.fromEntries(CALLS.map(k => [k, fs[k]]));
-        let calls = 0; let busy = false; let secret = 0; let out;
+        let calls = 0; let busy = false; let secret = 0; let out; let closed = 0;
         const isSecret = (file) => real.readFileSync(file, 'utf-8').includes('SECRET');
         for (const k of CALLS) {
           fs[k] = (...args) => {
@@ -272,6 +272,7 @@ describe('which files are read', () => {
             try {
               if (when.includes(calls)) change();
               calls += 1;
+              if (k === 'closeSync') closed = calls;
               const got = real[k](...args);
               if (k === 'readSync' && args[1].includes('SECRET')) secret += got;
               if (k === 'readFileSync' && isSecret(args[0])) secret += got.length;
@@ -279,8 +280,8 @@ describe('which files are read', () => {
             } finally { busy = false; }
           };
         }
-        try { out = JSON.stringify(readImports(path.join(app, 'CLAUDE.md'), '@docs/a.md\n', { root: app, home })); } catch (e) { out = e.message; } finally { Object.assign(fs, real); }
-        return { out, calls, secret };
+        try { out = JSON.stringify(readImports(path.join(app, 'CLAUDE.md'), '@docs/a.md\n', { root: app, isSameRoot, home })); } catch (e) { out = e.message; } finally { Object.assign(fs, real); }
+        return { out, calls, secret, closed };
       };
       const CHANGES = {
         'the folder by another checkout': () => {
@@ -323,6 +324,53 @@ describe('which files are read', () => {
           }
         });
       }
+      describe('the checkout of the project itself', () => {
+        const NONE = '{"files":[],"unread":[{"target":"docs/a.md","why":"belongs to another checkout"}]}';
+        const GIT = path.join('.git', 'HEAD');
+        it('by another one', () => {
+          put({ [GIT]: 'x' });
+          put({ 'CLAUDE.md': '@docs/a.md\n', 'docs/a.md': 'SECRET', [GIT]: 'x' }, away());
+          const isSameRoot = pinRoot(app, path.join(app, '.git'));
+          const change = exchange(app);
+          const { out, calls } = run(change, [], isSameRoot);
+          assert.strictEqual(out, '{"files":["mine"],"unread":[]}');
+          for (const start of [0, 1]) {
+            for (let i = 0; i <= calls + 2; i += 1) {
+              for (let j = i; j <= calls + 3; j += 1) {
+                const isAway = () => !fs.readFileSync(path.join(docs(), 'a.md'), 'utf-8').includes('SECRET');
+                if (isAway() !== (start === 0)) change();
+                const when = j === i ? [i] : [i, j];
+                const got = run(change, when, isSameRoot);
+                assert.ok(got.secret === 0 && !got.out.includes('SECRET'), `${start} ${when}: ${got.secret} bytes, ${got.out}`);
+              }
+            }
+          }
+        });
+        for (const [name, before] of [['when its .git goes', true], ['when a .git comes to a folder without one', false]]) {
+          it(name, () => {
+            const git = path.join(app, '.git');
+            put({ [GIT]: 'x' }, before ? app : away());
+            const stored = before ? path.join(tmp, 'gone') : path.join(away(), '.git');
+            const change = () => { if (fs.existsSync(git)) fs.renameSync(git, stored); else fs.renameSync(stored, git); };
+            const isSameRoot = pinRoot(app, before ? git : null);
+            const { out, calls, closed } = run(change, [], isSameRoot);
+            assert.strictEqual(out, '{"files":["mine"],"unread":[]}');
+            assert.ok(closed > 10 && closed < calls);
+            // Whatever was read before it is not used either.
+            for (let i = 0; i < closed; i += 1) {
+              assert.strictEqual(run(change, [i], isSameRoot).out, NONE, String(i));
+              change();
+            }
+          });
+        }
+        it('and one that was not what it seemed when it was found', () => {
+          put({ [GIT]: 'x' });
+          assert.strictEqual(pinRoot(app, path.join(app, '.git'))(), true);
+          for (const repo of [null, path.join(tmp, '.git')]) assert.strictEqual(pinRoot(app, repo)(), false);
+          assert.strictEqual(pinRoot(path.join(app, 'docs'), null)(), true);
+          assert.strictEqual(pinRoot(path.join(app, 'gone'), path.join(app, '.git'))(), false);
+        });
+      });
       it('a checkout that comes after the first look is named as one', () => {
         const change = CHANGES['the folder by another checkout']();
         const { calls } = run(change, []);
@@ -559,6 +607,57 @@ describe('through the hook', () => {
         assert.deepStrictEqual(listed(card()), []);
         assert.match(card(), /@rules\.md \(named by a CLAUDE\.md outside the project\), @guide\.md \(named by/);
       });
+    });
+    describe('nor when the checkout changes while the card is made', () => {
+      // Runs the plugin, and moves something when it reads the ledger of the project.
+      const during = (from, to, cwd, args, input) => {
+        const preload = path.join(tmp, 'move.js');
+        fs.writeFileSync(preload, `const fs = require('fs'); const real = fs.readFileSync; let done = false;
+          fs.readFileSync = (file, ...args) => {
+            if (!done && /dead-rules-audit.projects.[^/]*\\.json$/.test(String(file))) { done = true; fs.renameSync(${JSON.stringify(from)}, ${JSON.stringify(to)}); }
+            return real(file, ...args);
+          };`);
+        const { stdout, stderr } = spawnSync(process.execPath, ['-r', preload, SCRIPT, ...args], { cwd, input, encoding: 'utf-8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+        assert.ok(!fs.existsSync(from) && fs.existsSync(to), stderr);
+        return args.length ? stdout : JSON.parse(stdout).systemMessage;
+      };
+      const say = (hook_event_name, cwd, more) => JSON.stringify({ hook_event_name, session_id: 's', cwd, ...more });
+      const CALLERS = {
+        'at the end of a session': cwd => [[], say('SessionEnd', cwd)],
+        'at the end of a session that was compacted': (cwd) => {
+          for (const source of ['startup', 'compact']) node([], say('SessionStart', cwd, { source }), cwd);
+          return [[], say('SessionEnd', cwd)];
+        },
+        'with --render': () => [['--render'], undefined],
+        'with a manual payload': cwd => [[], say('Manual', cwd)],
+      };
+      for (const [name, how] of Object.entries(CALLERS)) {
+        it(`${name}: its .git goes, and the repository around it is next`, () => {
+          const inner = path.join(app, 'inner');
+          put({ 'parent.md': OTHER });
+          put({ 'CLAUDE.md': '- Never use `var`\n\n@../parent.md\n@own.md\n', 'own.md': '- Never use `eval`\n' }, inner);
+          execFileSync('git', ['init', '-q'], { cwd: inner });
+          const before = card(inner);
+          assert.deepStrictEqual(listed(before), ['Never use eval']);
+          assert.match(before, /@\.\.\/parent\.md \(outside the project\)/);
+          const [args, input] = how(inner);
+          const out = during(path.join(inner, '.git'), path.join(tmp, 'gone'), inner, args, input);
+          assert.match(out, /project: inner\n/);
+          assert.deepStrictEqual(listed(out), []);
+          assert.match(out, /not listed: @\.\.\/parent\.md \(belongs to another checkout\), @own\.md \(belongs to another checkout\)\n/);
+          assert.doesNotMatch(out, /secret/);
+        });
+        it(`${name}: a .git comes to a folder without one`, () => {
+          const plain = path.join(tmp, 'plain');
+          put({ 'CLAUDE.md': '- Never use `var`\n\n@own.md\n', 'own.md': '- Never use `eval`\n' }, plain);
+          put({ '.git/HEAD': 'ref: refs/heads/main\n' }, path.join(tmp, 'new'));
+          assert.deepStrictEqual(listed(card(plain)), ['Never use eval']);
+          const [args, input] = how(plain);
+          const out = during(path.join(tmp, 'new', '.git'), path.join(plain, '.git'), plain, args, input);
+          assert.deepStrictEqual(listed(out), []);
+          assert.match(out, /not listed: @own\.md \(belongs to another checkout\)\n/);
+        });
+      }
     });
   });
   it('the personal CLAUDE.md brings in nothing, and the card says so', () => {

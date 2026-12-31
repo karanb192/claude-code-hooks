@@ -31,8 +31,8 @@ const printable = (text) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ''
 
 // The imported rules, each text once, and the imports that were not read. A rule that
 // CLAUDE.md has too is a rule of CLAUDE.md.
-function findRules({ source, text, rules, home, root, ruleLine, maxRules }, check) {
-  const { files, unread } = readImports(source, text, { root, home: home(), check });
+function findRules({ source, text, rules, home, root, isSameRoot, ruleLine, maxRules }, check) {
+  const { files, unread } = readImports(source, text, { root, isSameRoot, home: home(), check });
   const seen = new Set();
   // `rules` has only the start of a long text, so the whole of it is taken from the line.
   const own = new Set(rules.map(r => r.text));
