@@ -11,41 +11,84 @@ require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const SCRIPT_PATH = path.join(__dirname, '../block-dangerous-commands.js');
+const COPY_PATH = path.join(__dirname, '../../guard-pack/lib/block-dangerous-commands.js');
+const PACK_PATH = path.join(__dirname, '../../guard-pack/guard-pack.js');
 const { checkCommand } = require(SCRIPT_PATH);
+const copy = require(COPY_PATH);
 
 const FOLDERS = ['/var/tmp', '/dev/shm', '/var/folders/ab/cd/T', '/var/folders/zz/zyx_v+p-x0000gn/T'];
 const under = (...tails) => FOLDERS.flatMap((folder) => tails.map((tail) => folder + tail));
-const verdict = (command, level) => {
-  const { blocked, pattern } = checkCommand(command, level);
+const verdict = (command, level, check = checkCommand) => {
+  const { blocked, pattern } = check(command, level);
   return blocked ? pattern.id : 'allow';
 };
 function each(commands, expected) {
   for (const level of ['critical', 'high', 'strict']) for (const command of commands) {
     assert.strictEqual(verdict(command, level), expected, `${level}: ${JSON.stringify(command)}`);
+    assert.strictEqual(verdict(command, level, copy.checkCommand), expected, `guard-pack, ${level}: ${JSON.stringify(command)}`);
   }
+}
+function hook(script, command) {
+  const { stdout } = spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' });
+  return JSON.parse(stdout).hookSpecificOutput?.permissionDecisionReason ?? 'allow';
 }
 
 describe('a named entry in a temp folder', () => {
   it('can be deleted', () => {
     each(['rm -rf /var/folders/ab/cd/T/tmp.X1', 'rm -f /var/tmp/x.log', 'rm -rf /dev/shm/test-123'], 'allow');
-    each(under('/x', '/x/y', '/.hidden', '/a,b=c:d@e+f').flatMap((p) => [`rm ${p}`, `rm -rf ${p}`, `rm -rf -- ${p}`, `rm ${p} -rf`, `rm -rf ${p} 2>/dev/null`, `rm -rf ${p};`]), 'allow');
+    each(under('/x', '/.hidden', '/a,b=c:d@e+f').flatMap((p) => [`rm ${p}`, `rm -rf ${p}`, `rm -rf -- ${p}`, `rm ${p} -rf`, `rm -rf ${p} 2>/dev/null`, `rm -rf ${p};`]), 'allow');
   });
   it('can be quoted as a whole', () => {
     each(under('/x', '/my dir', '/a (1).pdf').flatMap((p) => [`rm -rf "${p}"`, `rm -rf '${p}'`]), 'allow');
   });
   it('can stand beside other operands that are plain names or temp entries', () => {
-    each(under('/x').flatMap((p) => [`rm -rf dist ${p}`, `rm -rf ${p} dist`, `rm -rf ${p} /var/tmp/y /tmp/z`]), 'allow');
+    each(under('/x').flatMap((p) => [`rm -rf dist ${p}`, `rm -rf ${p} a.txt dist`, `rm -rf ${p} /var/tmp/y /tmp/z`]), 'allow');
   });
   it('can be deleted on a line that is judged command by command', () => {
     each(under('/x').flatMap((p) => [`rm -rf ${p} && git add .`, `ls /etc; rm -rf ${p}`, `mkdir -p ${p} && cp -r a ${p} && rm -rf ${p}`, `rm -rf dist && rm -rf ${p} && cd ..`, `rm -rf ${p} | head -1`]), 'allow');
   });
   it('is allowed by the hook itself', () => {
-    const run = (command) => JSON.parse(spawnSync(process.execPath, [SCRIPT_PATH], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' }).stdout);
-    assert.deepStrictEqual(run('rm -rf /var/folders/ab/cd/T/tmp.X1'), {});
-    assert.match(run('rm -rf /var/folders/ab/cd/T').hookSpecificOutput.permissionDecisionReason, /\[rm-system\]/);
+    for (const script of [SCRIPT_PATH, PACK_PATH]) {
+      assert.strictEqual(hook(script, 'rm -rf /var/folders/ab/cd/T/tmp.X1'), 'allow');
+      assert.match(hook(script, 'rm -rf /var/folders/ab/cd/T'), /\[rm-system\]/);
+    }
+  });
+});
+
+describe('a path below an entry of a temp folder', () => {
+  const nested = under('/demo/data', '/demo/data/a.txt', '/demo/.x');
+  it('is refused, since the entry can be a link to any folder', () => {
+    each(nested.flatMap((p) => [`rm -rf ${p}`, `rm ${p}`, `rm -rf "${p}"`, `rm -rf '${p}'`]), 'rm-system');
+  });
+  it('is refused beside another operand', () => {
+    each(nested.flatMap((p) => [`rm -rf ${p} dist`, `rm -rf dist ${p}`, `rm -rf ${p} /var/tmp/x`, `rm -rf /var/tmp/x ${p}`, `rm -rf /tmp/x ${p}`]), 'rm-system');
+  });
+  it('is refused on a line that is judged command by command', () => {
+    each(nested.flatMap((p) => [`rm -rf ${p} && git add .`, `ls; rm -rf ${p}`, `rm -rf ${p} | head -1`, `rm -rf /var/tmp/x && rm -rf ${p}`]), 'rm-system');
+  });
+  it('is refused by the hook itself', () => {
+    for (const script of [SCRIPT_PATH, PACK_PATH]) assert.match(hook(script, 'rm -rf /var/tmp/demo/data'), /\[rm-system\]/);
+  });
+  it('is where rm reaches through a link, and the entry itself is not', { skip: process.platform === 'win32' }, () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-temp-folders-'));
+    try {
+      const kept = path.join(base, 'kept', 'data');
+      const entry = path.join(base, 'temp', 'demo');
+      const rm = (target) => {
+        fs.mkdirSync(kept, { recursive: true });
+        fs.mkdirSync(path.dirname(entry), { recursive: true });
+        if (!fs.existsSync(entry)) fs.symlinkSync(path.dirname(kept), entry);
+        assert.strictEqual(spawnSync('rm', ['-rf', target]).status, 0);
+        return fs.existsSync(kept);
+      };
+      assert.strictEqual(rm(entry + '/data'), false);
+      assert.strictEqual(rm(entry), true);
+    } finally { fs.rmSync(base, { recursive: true, force: true }); }
   });
 });
 
@@ -72,7 +115,7 @@ describe('still a system folder', () => {
 
 describe('another path on the line', () => {
   it('keeps the refusal when an rm names it', () => {
-    each(['/etc', '/var/log/x', '/etc/', '"/etc"', '/var/tmp/../log', '/opt/x', '/tmp', '/tmp/', '/tmp/a/', '~/x', '../x', 'a/../b', '--x=/etc'].flatMap((p) => under('/x').flatMap((e) => [`rm -rf ${e} ${p}`, `rm -rf ${p} ${e}`, `rm ${e} -rf ${p}`, `rm -rf ${e} && rm -rf ${p}`, `rm -rf ${p}; rm -rf ${e}`])), 'rm-system');
+    each(['/etc', '/var/log/x', '/etc/', '"/etc"', '/var/tmp/../log', '/opt/x', '/tmp', '/tmp/', '/tmp/a/', '~/x', '../x', 'a/../b', '--x=/etc', '/tmp/a/b', '/var/tmp/a/b', 'dist/', './dist', 'a/b', 'tmp//file'].flatMap((p) => under('/x').flatMap((e) => [`rm -rf ${e} ${p}`, `rm -rf ${p} ${e}`, `rm ${e} -rf ${p}`, `rm -rf ${e} && rm -rf ${p}`, `rm -rf ${p}; rm -rf ${e}`])), 'rm-system');
   });
   it('keeps the refusal of its own rule', () => {
     each(['rm -rf . /var/tmp/x && ls', 'rm -rf /var/tmp/x .'], 'rm-system');
