@@ -23,43 +23,40 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 `/dead-rules-audit:scorecard` renders the current project's worst-first compliance scorecard on demand, highlighting the worst offenders and any `promote→hook` rules.
 
-## When a rule counts as violated
+## Which rules it judges
 
-A rule is counted as violated only when the edit proves that the very code it forbids was added. When anything is in doubt, the rule is counted as relevant (`rel`) and not judged: `viol` and `comp` do not change. So real violations are missed, on purpose. A rule that was never judged shows `n/a` and `· advisory`.
+It judges few rules, and only when the edit proves that the forbidden code itself was added. All other rules are counted as relevant (`rel`) and not judged: they show `n/a` and `· advisory`, and `viol` and `comp` do not change. So it misses real violations, on purpose.
 
-| Rule | Violated by | Not judged, or followed |
-|------|-------------|-------------------------|
-| ``Never use `var`, use `const` instead`` | `var x = 1` | `const x = 1` |
-| ``Never use `console.log` in src`` | `console.log(x)` in a file under `src/` | `console.error(x)`, a file elsewhere, a parameter named `console` |
-| ``Never use `any` `` | `let v: any`, `x as any`, `any[]` | `{ a: any }`, `import { x as any }`, `z.any()` |
-| ``Never import from `fs` `` | `import { a } from 'fs'` | `import { fs } from 'memfs'` |
-| ``Never edit `.min.js` files`` | an edit of `app.min.js` | code that names the file |
+**The rule** says never, do not or avoid, with use, add, write, introduce, call, import, edit or create, and names one of these in backticks:
 
-**What an edit has to show**
+| In the rule | Violated by | In |
+|-------------|-------------|----|
+| `var`, `let`, `const`, `class`, `enum`, `interface`, `namespace` | a declaration with it | JavaScript, TypeScript |
+| `==`, `!=`, `export default`, `import *` | the same | JavaScript, TypeScript; `import *` also in Python |
+| `any`, `unknown`, `as any` | `let v: any`, `(v: any)`, `x as any`, `any[]` | TypeScript |
+| a built-in function or object: `eval`, `fetch`, `alert`, `console.log`, `process.env`, `Date.now()`, `new Date()` | a use of it | JavaScript, TypeScript |
+| `print`, `eval`, `open` and other built-in functions, or `os.system` with `import os` in the file | a use of it | Python |
+| a method with its dot and brackets: `.then()` | `x.then(...)` | JavaScript, TypeScript |
+| a package: after `import`, with the word "library" or "package", a name like `date-fns`, or a well-known one such as `moment` | an import from it | JavaScript, TypeScript, Python |
+| the ending of file names: `.min.js` | an edit of such a file, or a new one for "never add" | all files |
 
-- **One more use than before.** The file before the edit is compared with the file after it. Code that was there, was moved or was only reformatted does not count. When Claude Code does not send the earlier file, nothing is judged.
-- **In a file that can be read for certain:** JavaScript, TypeScript, Python, CSS, SCSS or Less. Files with JSX are not judged, because page text can look like code there. Neither are documents, data, shell scripts and other languages.
-- **In a form that means one thing.** Strings, comments and regular expressions do not count. A name does not count when the file may give it a meaning of its own, as a parameter, a variable or an import.
+The rule may add a replacement ("use `const` instead"), a short reason ("it is unsafe"), and a place that the path proves: a language, `.ts` files, or a folder of the project such as `src/ui`, spelled exactly like the path.
 
-**What a rule has to say.** Never, do not or avoid, with use, add, write, introduce, call, import, edit or create, and in backticks one of these:
+**The rest of CLAUDE.md** must not limit it. A rule is not judged
 
-- a built-in function or object: `eval`, `fetch`, `print`, `console.log`, `process.env`, `Date.now()`, `new Date()`; in Python also a function of an imported module, such as `os.system`
-- a method written with its dot and brackets, such as `.then()`, or `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `forEach`
-- `var`, `let`, `const`, `enum`, `class`, `interface`, `namespace`, `any`, `unknown`, `as any`, `==`, `!=`, `export default`, `import *`, `!important`
-- a package: with `import`, with the word "library" or "package", with a name like `date-fns`, or a well-known one such as `moment`
-- the ending of file names, such as `.min.js`
+- with any other words in it, on the next lines, or in the items under it: "unless", "directly", "in tests", "in production";
+- under a title or lead-in that may be a place or a topic, such as `Backend` or `Logging`. Titles such as `Code style` or `TypeScript conventions` are fine, and so is the project's own name as the title of the file;
+- in a section, or under a title, with other text than rules. The sentence that Claude Code writes at the top of a new CLAUDE.md is fine;
+- when another line allows the code, or speaks of exceptions or of "these rules".
 
-It may add a replacement, a short reason, and a place that the path proves: a language, `.ts` files, `src` or another folder, or tests.
+**The edit** must leave no doubt. Nothing is judged
 
-**Rules that are not judged**
+- when Claude Code does not send the file as it was before. Only code that is there more often afterwards counts, not code that was moved, laid out anew or spelled another way;
+- in files with JSX or other markup, and in other languages, style sheets, shell scripts, data and documents;
+- in a JavaScript or TypeScript file with two `/` on a line of code, because they may be a regular expression;
+- when the file may give the name another meaning, as a parameter, variable, import or property, or puts the name of an imported module together from parts.
 
-- Rules that forbid nothing, such as ``Prefer `const` over `let` ``, and rules without code in backticks.
-- Rules about an action that an edit does not show: ``Never commit to `main` ``, ``Never run `npm install` ``.
-- Rules about a function, type or component of your own or of a package: the plugin cannot know which one the rule means.
-- Rules with a condition, an exception, or a place that the path does not prove: `unless`, `directly`, `in production`, `in unit tests`. This includes text on the next lines, items under the rule, a section title such as `Backend`, and other lines of the file that allow the code or limit the section.
-- Rules that forbid a combination (``Never use `a` and `b` ``), or whose replacement contains the forbidden code.
-
-A change to a rule, to its exceptions or to a section title that limits it makes it a new rule with its own counts. An exception that CLAUDE.md states in words the plugin does not know can still be missed.
+A change to a rule, or to what limits it, makes it a new rule with its own counts. A sentence elsewhere in CLAUDE.md that limits a rule in other words than these can still be missed.
 
 ## One scorecard per project
 

@@ -7,8 +7,9 @@
  * that can mean nothing else in that language. Whatever needs a real parser to tell
  * apart gives null, and the rule is then not judged for that edit:
  *   - a name that the file may have given another meaning;
- *   - files with JSX, where text and code look alike;
- *   - strings, comments and regular expressions whose end is not certain.
+ *   - files with markup, where text and code look alike;
+ *   - a "/" that may open a regular expression, and a string without an end.
+ * Add a form here only if no reading of the language makes it anything else.
  */
 
 const path = require('path');
@@ -16,7 +17,7 @@ const path = require('path');
 const MAX_TEXT = 1024 * 1024;
 
 const LANGUAGE = {
-  '.js': 'js', '.mjs': 'js', '.cjs': 'js', '.ts': 'ts', '.mts': 'ts', '.cts': 'ts', '.py': 'py', '.css': 'css', '.scss': 'css', '.less': 'css',
+  '.js': 'js', '.mjs': 'js', '.cjs': 'js', '.ts': 'ts', '.mts': 'ts', '.cts': 'ts', '.py': 'py',
 };
 
 // Names that mean one thing in every file that does not redefine them.
@@ -34,31 +35,20 @@ const is = (t, ...values) => !!t && t.type !== 'string' && values.includes(t.val
 
 const NAME = /[#\p{L}_$][\p{L}\p{N}_$]*/uy;
 const NUMBER = /\d[\w.]*/y;
-const REGEX = /\/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+\/\w*/y;
 const MARK = /===|!==|==|!=|=>|->|\?\.(?!\d)|\+\+|--|\.\.\.|\+=|[^]/uy;
-// Words after which an expression starts, so that "/" opens a regular expression.
+// Words after which an expression starts.
 const BEFORE_VALUE = words('return await typeof void throw yield in of case else do new delete instanceof not and or if elif while assert is');
 
 // The tokens of a text, or null when strings and code cannot be told apart for certain.
-// `nl`: a line break stands before the token.
+// `nl`: a line break stands before the token. `plain`: a string that is what it says,
+// without escapes or parts to fill in.
 function tokenize(text, language) {
   const python = language === 'py';
   const out = [];
   const templates = []; // brace depth inside each open ${ }
   let i = 0;
   let nl = false;
-  const parens = [];
-  const push = (type, value) => {
-    const token = { type, value, nl };
-    nl = false;
-    if (type === 'mark' && value === '(') parens.push(out.length);
-    // `if (x) /re/` is the one case in which ")" does not end a value.
-    if (type === 'mark' && value === ')') {
-      const start = parens.pop();
-      token.condition = !!out[start - 1] && ['if', 'while', 'for', 'with', 'await'].includes(out[start - 1].value) && !is(out[start - 2], '.', '?.');
-    }
-    out.push(token);
-  };
+  const push = (type, value, plain) => { out.push({ type, value, nl, plain }); nl = false; };
   const match = (re) => { re.lastIndex = i; const m = re.exec(text); return m && m[0]; };
 
   // From inside a template: to its end, or into the next ${ }.
@@ -66,7 +56,7 @@ function tokenize(text, language) {
     let at = i;
     while (at < text.length && text[at] !== '`' && !(text[at] === '$' && text[at + 1] === '{')) at += text[at] === '\\' ? 2 : 1;
     if (at >= text.length) return false;
-    push('string', '');
+    push('string', '', false);
     if (text[at] === '`') { i = at + 1; return true; }
     push('mark', '(');
     templates.push(0);
@@ -102,31 +92,16 @@ function tokenize(text, language) {
       const value = text.slice(i + quote.length, end);
       // f"{x["key"]}": the string goes on after the inner quote.
       if (prefix && /[ft]/i.test(prefix.value) && value.split('{').length !== value.split('}').length) return null;
-      push('string', value);
+      push('string', value, !prefix && !value.includes('\\'));
       i = end + quote.length;
       continue;
     }
     if (!python && c === '`') { i += 1; if (!template()) return null; continue; }
+    // A regular expression ends on its line. A "/" with another one after it may open
+    // one, and only a parser knows. A single one divides.
     if (!python && c === '/') {
-      const last = out[out.length - 1];
-      // After "}" it depends on whether that was a block or an object, and after "!" on
-      // whether it is "not" or TypeScript's `value!`.
-      const value = out[out.length - 2];
-      const ambiguous = is(last, '}') || (is(last, '!') && !!value && (is(value, ')', ']') || (value.type === 'name' && !BEFORE_VALUE.has(value.value))));
-      const regex = !last || (last.type === 'mark' ? last.condition || ![')', ']', '}', '++', '--'].includes(last.value)
-        : last.type === 'name' && BEFORE_VALUE.has(last.value) && !is(out[out.length - 2], '.', '?.'));
-      if (regex || ambiguous) {
-        // One "/" alone on its line is a division. With another, only a parser knows.
-        const stop = text.indexOf('\n', i);
-        if (ambiguous && text.slice(i + 1, stop < 0 ? text.length : stop).includes('/')) return null;
-        if (regex && !ambiguous) {
-          const literal = match(REGEX);
-          if (!literal) return null;
-          push('string', '');
-          i += literal.length;
-          continue;
-        }
-      }
+      const end = text.indexOf('\n', i);
+      if (text.slice(i + 1, end < 0 ? text.length : end).includes('/')) return null;
     }
     const name = match(NAME);
     if (name && !(python && c === '#')) {
@@ -156,8 +131,8 @@ function tokenize(text, language) {
   return templates.length ? null : nest(out);
 }
 
-// Adds to each token the index of the bracket around it, and to each opening bracket
-// the index of its end. Null when the brackets do not match.
+// Adds to each token the index of the bracket around it, and to each bracket the index
+// of its other end. Null when the brackets do not match.
 function nest(tokens) {
   const pairs = { ')': '(', ']': '[', '}': '{' };
   const open = [];
@@ -166,6 +141,7 @@ function nest(tokens) {
       const start = open.pop();
       if (start === undefined || tokens[start].value !== pairs[t.value]) return null;
       tokens[start].close = i;
+      t.open = start;
     }
     t.parent = open.length ? open[open.length - 1] : -1;
     if (t.type === 'mark' && '([{'.includes(t.value)) open.push(i);
@@ -185,6 +161,10 @@ function bare(tokens, name) {
   return at;
 }
 
+// Whether the name is also a property or a whole string in the file: `window.fetch = mine`
+// and `global['fetch'] = mine` give `fetch` another meaning.
+const isAlsoProperty = (tokens, name) => tokens.some((t, i) => t.value === name && (t.type === 'string' || (t.type === 'name' && isMember(tokens, i))));
+
 // Whether an expression can start at i. After another name on the same line it is
 // that name's declaration: `function eval`, `def print`, `static fetch`.
 function startsValue(tokens, i) {
@@ -195,43 +175,32 @@ function startsValue(tokens, i) {
   return !['.', '?.', '@', '->'].includes(p.value);
 }
 
-// Whether the braces around i may hold members (a class, an interface, a type or an
-// object) and not statements. There `eval(x);` declares a method.
-function amongMembers(tokens, i) {
+// Whether the braces around i are certain to hold statements. In a class, an interface
+// or a type of TypeScript, `eval(x);` declares a method, after "=>" as well.
+function amongStatements(tokens, i) {
   const open = tokens[i].parent;
-  if (open < 0 || tokens[open].value !== '{') return false;
+  if (open < 0 || tokens[open].value !== '{') return true;
   const p = tokens[open - 1];
-  if (!p || is(p, ';', '{', '}', '=>', 'else', 'try', 'catch', 'finally', 'do')) return false;
-  if (p.value !== ')') return !afterReturnType(tokens, open);
-  for (let k = open - 1, n = 0; k >= 0 && !is(tokens[k], ';', '{', '}'); k -= 1, n += 1) {
-    if (n > 200 || is(tokens[k], 'class', 'interface', 'type', 'enum', 'declare', 'abstract', 'namespace')) return true;
-  }
-  return false;
-}
-
-// Whether a "{" follows `): Type`, which makes it the body of a function.
-function afterReturnType(tokens, open) {
-  if (!isName(tokens[open - 1]) && !is(tokens[open - 1], '>', ']')) return false;
-  let k = open - 1;
-  while (open - k < 60 && (is(tokens[k], '<', '>', ',', '.', '[', ']', '|')
-    || (isName(tokens[k]) && !is(tokens[k], 'class', 'interface', 'extends', 'implements')))) k -= 1;
-  return is(tokens[k], ':') && is(tokens[k - 1], ')');
+  if (is(p, 'else', 'try', 'finally', 'do')) return true;
+  if (!is(p, ')')) return false;
+  const [name, prev] = [tokens[p.open - 1], tokens[p.open - 2]];
+  return is(name, 'if', 'for', 'while', 'switch', 'catch', 'function') || (isName(name) && is(prev, 'function'));
 }
 
 function isCall(tokens, i, language) {
-  const open = tokens[i + 1];
-  if (!is(open, '(') || !startsValue(tokens, i)) return false;
+  const [p, open] = [tokens[i - 1], tokens[i + 1]];
+  if (!is(open, '(') || !startsValue(tokens, i) || (language === 'py' && is(p, 'case'))) return false;
   const next = tokens[open.close + 1];
-  if (is(next, '{', '=>', '->', '=') || (language !== 'py' && is(next, ':') && !is(tokens[i - 1], '?', 'case'))) return false;
+  if (is(next, '{', '=>', '->', '=') || (language !== 'py' && is(next, ':') && !is(p, '?'))) return false;
   if (isName(next) && !next.nl && !/^(?:in|of|instanceof|as|and|or|if|else|is|not|for|satisfies)$/.test(next.value)) return false;
-  return language === 'py' || !(is(tokens[i - 1], '{', '}', ';', ',') || tokens[i].nl) || !amongMembers(tokens, i);
+  return language !== 'ts' || !(!p || is(p, '{', '}', ';', ',') || tokens[i].nl) || amongStatements(tokens, i);
 }
 
 // ── One function for each kind of forbidden code: how often it is used, or null ──
 
 const LANGUAGES_OF = {
-  call: ['js', 'ts', 'py'], path: ['js', 'ts', 'py'], method: ['js', 'ts', 'py'], module: ['js', 'ts', 'py'], star: ['js', 'ts', 'py'],
-  assigned: ['js', 'ts'], keyword: ['js', 'ts'], operator: ['js', 'ts'], new: ['js', 'ts'], default: ['js', 'ts'], type: ['ts'],
+  call: ['js', 'ts', 'py'], path: ['js', 'ts', 'py'], method: ['js', 'ts'], module: ['js', 'ts', 'py'], star: ['js', 'ts', 'py'],
+  keyword: ['js', 'ts'], operator: ['js', 'ts'], new: ['js', 'ts'], default: ['js', 'ts'], type: ['ts'],
 };
 
 const COUNT = {
@@ -240,7 +209,7 @@ const COUNT = {
   call(tokens, { name }, language) {
     const at = bare(tokens, name);
     if (!at.length) return 0;
-    if (!(language === 'py' ? PY_FUNCTIONS : JS_FUNCTIONS).has(name) || hasStarImport(tokens, language)) return null;
+    if (!(language === 'py' ? PY_FUNCTIONS : JS_FUNCTIONS).has(name) || hasStarImport(tokens, language) || isAlsoProperty(tokens, name)) return null;
     return at.every(i => isCall(tokens, i, language)) ? at.length : null;
   },
   // `console.log`: the first name is a built-in object of JavaScript, or a module that
@@ -251,32 +220,42 @@ const COUNT = {
     if (!at.length) return 0;
     const imports = language === 'py' ? at.filter(i => isPlainImport(tokens, i)) : [];
     if (language === 'py' ? !imports.length || hasStarImport(tokens, language) : !JS_OBJECTS.has(root)) return null;
+    if (isAlsoProperty(tokens, root)) return null;
     let uses = 0;
     for (const i of at) {
       if (imports.includes(i)) continue;
       if (!is(tokens[i + 1], '.', '?.') || !startsValue(tokens, i)) return null;
       let end = i;
       if (!rest.every(part => { end += 2; return is(tokens[end - 1], '.', '?.') && isName(tokens[end]) && tokens[end].value === part; })) continue;
-      if (called ? is(tokens[end + 1], '(') : !is(tokens[end + 1], '=')) uses += 1;
+      // `console.log = mine` changes what every other use in the file means.
+      if (is(tokens[end + 1], '=')) return null;
+      if (called ? is(tokens[end + 1], '(') : !is(tokens[i - 1], 'typeof')) uses += 1;
     }
     return uses;
   },
-  method: (tokens, { name }) => tokens.filter((t, i) => isOthersMember(tokens, i, name) && is(tokens[i + 1], '(')).length,
-  assigned: (tokens, { name }) => tokens.filter((t, i) => isOthersMember(tokens, i, name) && is(tokens[i + 1], '=', '+=')).length,
+  // `value.then(`. A call through brackets, `value[key](`, may be of any method.
+  method(tokens, { name }) {
+    if (tokens.some((t, i) => is(t, ']') && is(tokens[i + 1], '(', '?.'))) return null;
+    return tokens.filter((t, i) => isOthersMember(tokens, i, name) && is(tokens[i + 1], '(')).length;
+  },
   // The source of an import, never the names that it brings in.
   module(tokens, { name }, language) {
     if (language === 'py') {
       return tokens.filter((t, i) => isName(t) && t.value === name && startsImport(tokens, i - 1, 'import', 'from')
         && (is(tokens[i + 1], 'import', 'as', ',', ';') || !tokens[i + 1] || tokens[i + 1].nl)).length;
     }
-    const required = bare(tokens, 'require').every(i => isCall(tokens, i, language));
-    return tokens.filter((t, i) => {
-      if (t.type !== 'string' || t.value !== name) return false;
-      const p = tokens[i - 1];
-      if (is(p, 'from')) return !isMember(tokens, i - 1);
-      if (is(p, 'import')) return !isMember(tokens, i - 1);
-      return is(p, '(') && !isMember(tokens, i - 2) && (is(tokens[i - 2], 'import') || (required && is(tokens[i - 2], 'require')));
-    }).length;
+    // Every import of the file has to name its module in one plain string. One that is put
+    // together may be any module, so the count would depend on the spelling.
+    if (!bare(tokens, 'require').every(i => isCall(tokens, i, language))) return null;
+    let uses = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!is(tokens[i], 'from', 'import', 'require') || isMember(tokens, i)) continue;
+      const call = !is(tokens[i], 'from') && is(tokens[i + 1], '(');
+      const source = tokens[call ? i + 2 : i + 1];
+      if (call ? !source.plain || tokens[i + 1].close !== i + 3 : source && source.type === 'string' && !source.plain) return null;
+      if (source && source.type === 'string' && source.value === name) uses += 1;
+    }
+    return uses;
   },
   keyword(tokens, { name }) {
     return tokens.filter((t, i) => {
@@ -292,7 +271,7 @@ const COUNT = {
   operator: (tokens, { name }) => tokens.filter(t => t.type === 'mark' && t.value === name).length,
   new(tokens, { name, empty }) {
     const at = bare(tokens, name);
-    if (at.some(i => !is(tokens[i - 1], 'new') && !is(tokens[i + 1], '.'))) return null;
+    if (isAlsoProperty(tokens, name) || at.some(i => !is(tokens[i - 1], 'new') && !is(tokens[i + 1], '.'))) return null;
     return at.filter(i => is(tokens[i - 1], 'new') && (!empty || (is(tokens[i + 1], '(') && tokens[i + 1].close === i + 2))).length;
   },
   default: (tokens) => tokens.filter((t, i) => is(t, 'default') && is(tokens[i - 1], 'export')).length,
@@ -317,8 +296,8 @@ function isPlainImport(tokens, i) {
 
 const hasStarImport = (tokens, language) => language === 'py' && COUNT.star(tokens, null, language) > 0;
 
-// The forms in which a name can only be a type. `{ a: any }` is not one of them: it is
-// a type in an interface and a value in an object.
+// The forms in which a name can only be a type: `x as any`, `any[]`, and the annotation
+// of a variable or a parameter. `{ a: any }` may be a value, `a < b, any > c` a comparison.
 function isTypeAt(tokens, i, castOnly) {
   const [p, next] = [tokens[i - 1], tokens[i + 1]];
   if (is(p, 'as')) {
@@ -330,47 +309,30 @@ function isTypeAt(tokens, i, castOnly) {
   }
   if (castOnly) return false;
   if (is(next, '[') && next.close === i + 2) return true;
-  if (is(next, '>') && isTypeArgument(tokens, i)) return true;
-  if (!is(p, ':')) return false;
   const at = is(tokens[i - 2], '?', '!') ? i - 3 : i - 2;
-  if (is(tokens[at], ')')) return is(next, '{');
-  if (!isName(tokens[at])) return false;
+  if (!is(p, ':') || !isName(tokens[at])) return false;
   const q = tokens[at - 1];
   if (is(q, 'let', 'const', 'var')) return !isMember(tokens, at - 1);
-  const open = tokens[tokens[at].parent];
-  // A parameter: an argument has no ":".
-  if (is(q, '(', ',') && is(open, '(')) return is(next, ',', ')', '=');
-  return is(open, '{') && isTypeBody(tokens, tokens[at].parent);
-}
-
-// The last of `Name<..., any>`. "<" and ">" may also compare, so what follows has to be
-// something that cannot be compared with.
-function isTypeArgument(tokens, i) {
-  if (!is(tokens[i + 2], '(', ')', ';', ',', '=', '>', '|', '&', '}') && !(is(tokens[i + 2], '[') && tokens[i + 2].close === i + 3)) {
-    return is(tokens[i + 2], '{') && afterReturnType(tokens, i + 2);
-  }
-  let k = i - 1;
-  while (i - k < 60 && (isName(tokens[k]) || is(tokens[k], ',', '.', '|', '[', ']'))) k -= 1;
-  return is(tokens[k], '<') && isName(tokens[k - 1]) && (k === i - 1 || is(tokens[i - 1], ','));
-}
-
-// `interface Name {`, `interface Name extends Other {`, `type Name = {`.
-function isTypeBody(tokens, open) {
-  if (is(tokens[open - 1], '=')) return isName(tokens[open - 2]) && is(tokens[open - 3], 'type');
-  const at = is(tokens[open - 2], 'extends') ? open - 4 : open - 2;
-  return isName(tokens[open - 1]) && is(tokens[at], 'interface');
+  // An argument has no ":".
+  return is(q, '(', ',') && is(tokens[tokens[at].parent], '(') && is(next, ',', ')', '=');
 }
 
 // ── The verdict ─────────────────────────────────────────────────────────────
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// Whether the code of the file has one more of each word of the forbidden code, in any
-// role. Moving or reformatting code never makes one more, so without it nothing was added.
-function wordsAdded({ kind, text, name }, before, after) {
-  const count = (tokens, w) => tokens.filter(t => t.value === w && (kind === 'module' || t.type !== 'string')).length;
-  const all = kind === 'module' || kind === 'operator' ? [name] : text.match(/[\p{L}\p{N}_$]+/gu);
-  return all.every(w => count(after, w) > count(before, w));
+// Whether the file has one more of each word of the forbidden code, both as code and in
+// its whole text with split strings joined. Moving code, laying it out anew or spelling a
+// string another way never makes one more, so without it nothing was added.
+function wordsAdded({ kind, text, name }, change) {
+  const all = kind === 'operator' ? [name] : text.match(/[\p{L}\p{N}_$]+/gu);
+  const joined = (s) => s.replace(/["'`]\s{0,99}\+?\s{0,99}[rbuft]{0,2}["'`]/gi, '');
+  const [oldText, newText] = [joined(change.before), joined(change.after)];
+  return all.every((w) => {
+    const inText = kind === 'operator' ? new RegExp(`(?<![=!<>])${w}(?!=)`, 'g') : new RegExp(`(?<![\\p{L}\\p{N}_$])${escape(w)}(?![\\p{L}\\p{N}_$])`, 'gu');
+    const asCode = (tokens) => tokens.filter(t => (t.type === 'string' ? kind === 'module' && t.value.includes(w) : t.value === w)).length;
+    return [...newText.matchAll(inText)].length > [...oldText.matchAll(inText)].length && asCode(change[READ].after) > asCode(change[READ].before);
+  });
 }
 
 // Whether the text has the forbidden code in any role, spaced in any way.
@@ -381,40 +343,12 @@ function mentions(code, text) {
   return new RegExp(/^[\p{L}\p{N}_$]/u.test(code) ? `(?<![\\p{L}\\p{N}_$])${body}(?![\\p{L}\\p{N}_$])` : body, 'u').test(text);
 }
 
-// `!important` in style sheets, outside comments and strings; null when one does not end.
-function countImportant(text, lineComments) {
-  let code = '';
-  let from = 0;
-  const start = /\/[*/]|["']/g;
-  for (let m = start.exec(text); m; m = start.exec(text)) {
-    if (m[0] === '//' && !lineComments) continue;
-    let end;
-    if (m[0] === '//') end = text.indexOf('\n', m.index);
-    else if (m[0] === '/*') end = text.indexOf('*/', m.index + 2) + 1;
-    else {
-      end = m.index + 1;
-      while (end < text.length && text[end] !== m[0] && text[end] !== '\n') end += text[end] === '\\' ? 2 : 1;
-      if (text[end] !== m[0]) return null;
-    }
-    if (m[0] === '//' && end < 0) end = text.length;
-    if (end <= 0) return null;
-    code += text.slice(from, m.index) + ' ';
-    from = end + 1;
-    start.lastIndex = from;
-  }
-  code += text.slice(from);
-  return code.includes('*/') ? null : [...code.matchAll(/!\s{0,50}important(?![\w-])/g)].length;
-}
-
-const TEST_FILE = /[._](?:test|spec)\.[^/.]+$|(?:^|\/)test_[^/]+\.py$|_test\.py$/i;
-
-// Whether the path shows that the rule covers this file.
+// Whether the path shows that the rule covers this file. Names that differ in case only
+// may be two folders.
 function inScope(scope, filePath, folder) {
   if (!scope) return true;
-  const file = filePath.replace(/\\/g, '/');
-  if (scope.ext && !scope.ext.some(e => file.toLowerCase().endsWith(e))) return false;
-  if (scope.tests && !TEST_FILE.test(file)) return false;
-  if (scope.folder) return !!folder && path.relative(folder, filePath).replace(/\\/g, '/').toLowerCase().startsWith(scope.folder + '/');
+  if (scope.ext && !scope.ext.some(e => filePath.endsWith(e))) return false;
+  if (scope.folder) return !!folder && path.relative(folder, filePath).split(path.sep).join('/').startsWith(scope.folder + '/');
   return true;
 }
 
@@ -428,35 +362,35 @@ function inScope(scope, filePath, folder) {
  */
 function verdict(ban, filePath, change) {
   if (!ban || !filePath || !inScope(ban.scope, filePath, change.folder)) return null;
+  if (typeof change.after === 'string' && change.before === change.after) return null;
   const followed = ban.partial ? null : 'followed';
   if (ban.action === 'edit' || ban.action === 'create') {
-    const name = path.basename(filePath).toLowerCase();
+    const name = path.basename(filePath);
     if (!change.kind) return null;
     // `.env` is a file, `.min.js` is the end of many: only "files" makes it both.
     if (!ban.ext.some(e => (ban.whole && !e.slice(1).includes('.') ? name === e : name.endsWith(e)))) return followed;
     if (ban.action === 'edit') return change.kind === 'create' ? null : 'violated';
     return change.kind === 'create' ? 'violated' : null;
   }
-  const language = LANGUAGE[path.extname(filePath).toLowerCase()];
+  const language = LANGUAGE[path.extname(filePath)];
   const { before, after, added } = change;
   if (!language || typeof before !== 'string' || typeof after !== 'string' || Math.max(before.length, after.length) > MAX_TEXT) return null;
   let clear = true;
   for (const code of ban.codes) {
-    const [old, now] = [count(change, 'before', code, language, filePath), count(change, 'after', code, language, filePath)];
+    const [old, now] = [count(change, 'before', code, language), count(change, 'after', code, language)];
     if (old === null || now === null) { clear = false; continue; }
-    if (now > old && (language === 'css' || wordsAdded(code, change[READ].before, change[READ].after))) return 'violated';
+    if (now > old && wordsAdded(code, change)) return 'violated';
   }
   return clear && !ban.codes.some(code => mentions(code.text, added)) ? followed : null;
 }
 
 // One edit is judged by every rule: each of its two files is read once.
 const READ = Symbol('read');
-function count(change, which, code, language, filePath) {
+function count(change, which, code, language) {
   const text = change[which];
-  if (language === 'css') return code.kind === 'important' ? countImportant(text, !/\.css$/i.test(filePath)) : null;
   if (!(LANGUAGES_OF[code.kind] || []).includes(language)) return null;
-  // JSX has text that looks like code. TypeScript allows it in .tsx only.
-  if (language === 'js' && /<\/|\/>/.test(text)) return null;
+  // JSX has text that looks like code, and `<!--` begins a comment in a script.
+  if (language !== 'py' && /<\/|\/>|<!--|-->/.test(text)) return null;
   if (!change[READ]) Object.defineProperty(change, READ, { value: {} });
   const cache = change[READ];
   if (!(which in cache)) cache[which] = tokenize(text, language);

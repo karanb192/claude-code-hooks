@@ -144,11 +144,13 @@ function isProhibition(text) {
   return /\b(never|do not|don'?t|avoid|no longer|must not|cannot)\b/i.test(text);
 }
 
-function parseRules(mdText) {
+// `projectName` is what titles may call the project: "# Acme Web" in acme-web.
+function parseRules(mdText, projectName = '') {
   const rules = [];
   if (!mdText || typeof mdText !== 'string') return rules;
   const lines = mdText.split(/\r?\n/);
   const read = readLines(lines);
+  const project = path.basename(projectName).toLowerCase().replace(/[^a-z0-9]+/g, '');
   let inFence = false;
   let n = 0;
   for (const [index, rawLine] of lines.entries()) {
@@ -172,7 +174,7 @@ function parseRules(mdText) {
     n += 1;
     if (n > MAX_RULES) break;
     const entry = read.get(index);            // none for a line that goes on with another rule
-    const ban = isProhibition(display) ? banOf(entry, read) : null;
+    const ban = isProhibition(display) ? banOf(entry, read, project) : null;
     rules.push({
       id: n,
       // The whole rule with what limits it: another exception or section is another rule.
@@ -649,9 +651,10 @@ function pruneStaleSessionState() {
 function readProject(folder) {
   const cwd = realPath(folder || process.cwd());
   const source = findClaudeMd(cwd);
+  const project = resolveProject(cwd, source);
   let rules = [];
-  try { if (source) rules = parseRules(fs.readFileSync(source, 'utf-8')); } catch {}
-  return { cwd, project: resolveProject(cwd, source), source, rules };
+  try { if (source) rules = parseRules(fs.readFileSync(source, 'utf-8'), project.path ? project.name : ''); } catch {}
+  return { cwd, project, source, rules };
 }
 
 // The project the session started in, wherever a `cd` has taken it since and

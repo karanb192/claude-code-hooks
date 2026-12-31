@@ -32,6 +32,8 @@ const CREATED = { type: 'create', originalFile: null };
 
 const SAMPLE_MD = `# Project Rules
 
+## About
+
 Some intro prose that should never be parsed as a rule even though it mentions never.
 
 ## Coding

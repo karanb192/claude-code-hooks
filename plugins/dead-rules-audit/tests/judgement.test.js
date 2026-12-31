@@ -47,14 +47,13 @@ const CLEAR = 'no violation';
 // Every kind of ban, with uses of it as separate tokens.
 const KINDS = [
   ['`eval`', 'a.js', ['eval ( x )', 'const r = eval ( x )', 'if ( a ) { eval ( x ) }', 'return eval ( x ) + 1']],
-  ['`fetch`', 'a.ts', ['fetch ( x )', 'const r = await fetch ( x )', 'function f ( ) : Promise < void > { fetch ( x ) }']],
+  ['`fetch`', 'a.ts', ['fetch ( x )', 'const r = await fetch ( x )', 'function f ( ) { fetch ( x ) }']],
   ['`print`', 'a.py', ['print ( x )', 'y = print ( x )']],
   ['`console.log`', 'a.js', ['console . log ( x )', 'p . then ( console . log )', 'a && console ?. log ( x )']],
   ['`process.env`', 'a.ts', ['const p = process . env . PORT']],
   ['`Date.now()`', 'a.js', ['const t = Date . now ( )']],
   ['`os.system`', 'a.py', ['import os \n os . system ( x )']],
   ['`.then()`', 'a.js', ['load ( ) . then ( go )']],
-  ['`innerHTML`', 'a.js', ['el . innerHTML = s', 'el . innerHTML += s']],
   ['`moment`', 'a.js', ["import moment from 'moment'", "const m = require ( 'moment' )", "import { a , b } from 'moment'"]],
   ['`date-fns`', 'a.ts', ["import { format } from 'date-fns'", "import ( 'date-fns' )"]],
   ['`requests`', 'a.py', ['import requests', 'from requests import get']],
@@ -67,11 +66,8 @@ const KINDS = [
   ['`export default`', 'a.js', ['export default a', 'export default function ( ) { }']],
   ['`import *`', 'a.ts', ["import * as a from 'a'"]],
   ['`import *`', 'a.py', ['from a import *']],
-  ['`any`', 'a.ts', ['let v : any = f ( )', 'g ( x as any )', 'function f ( a : any , b ? : any ) { }', 'type M = Record < string , any > ;', 'let v : any [ ]',
-    'interface A { b : any }', 'const s = new Set < any > ( )']],
+  ['`any`', 'a.ts', ['let v : any = f ( )', 'g ( x as any )', 'function f ( a : any , b ? : any ) { }', 'let v : any [ ]']],
   ['`as any`', 'a.ts', ['g ( x as any )', 'const v = ( x as any ) . y']],
-  ['`!important`', 'a.css', ['.a { color : red ! important ; }']],
-  ['`!important`', 'a.scss', ['.a { color : red ! important ; }']],
 ];
 
 describe('formatting', () => {
@@ -81,11 +77,11 @@ describe('formatting', () => {
     const mark = file.endsWith('.py') ? '#' : '//';
     const flat = code.replace(/\n/g, '');
     const word = /[a-zA-Z]+/.exec(flat)[0];
-    const line = file.endsWith('css') ? '.z { top : 0 ; }' : 'other ( )';
+    const line = 'other ( )';
     const join = (gap) => code.split(' ').reduce((text, t) => text + (/[\w$]$/.test(text) && /^[\w$]/.test(t) ? gap || ' ' : gap) + t);
     const forms = ['', ' ', '\n', '  \t', '\n\n    ', '\r\n'].map(join);
     return forms.flatMap(f => [f, f + ';', `${f}\n${line}\n`, `${line}\n${f}\n`, `${line};\n    ${f};\n`, `${line}\n\n${f}`,
-      ...(file.endsWith('css') ? [] : [`${f}\n${mark} ${flat}\n`, `${f}\nz.${word}\n`, `z.${word};\n${f}\nz = "${flat.replace(/"/g, '')}"`])]);
+      `${f}\n${mark} ${flat}\n`, `${f}\nz.${word}\n`, `z.${word};\n${f}\nz = "${flat.replace(/"/g, '')}"`]);
   }
   it('of forbidden code that is there already is never a violation', () => {
     const bad = [];
@@ -103,6 +99,29 @@ describe('formatting', () => {
       }
     }
     assert.ok(pairs > 50000);
+    assert.deepStrictEqual(bad.slice(0, 5), []);
+  });
+  it('of a string, a path or a regular expression that is there already is never a violation', () => {
+    // Each group says one thing in several ways. Going from any of them to any other adds nothing.
+    const split = (q, m) => [`${q}${m}${q}`, `${q}${m.slice(0, 2)}${q} + ${q}${m.slice(2)}${q}`, `${q}${m.slice(0, 2)}${q}+${q}${m.slice(2)}${q}`, `${q}${q} + ${q}${m}${q}`, `(${q}${m}${q})`,
+      `${q}\\${m}${q}`, `${q}\\x${m.charCodeAt(0).toString(16)}${m.slice(1)}${q}`, `\`${m}\``, `\`\${'${m[0]}'}${m.slice(1)}\``];
+    const strings = (m) => ["'", '"'].flatMap(q => split(q, m));
+    const groups = [];
+    for (const m of ['moment', 'fs', 'date-fns']) {
+      for (const load of ['require', 'import']) groups.push([[`Never import \`${m}\``, `Never use the \`${m}\` package`], 'a.js', strings(m).map(x => `const a = ${load}(${x});`)]);
+      groups.push([[`Never import \`${m}\`, use \`${m}-es\``, `Never import \`${m}\``], 'a.ts', [...strings(`${m}-es`), ...[`'${m}' + '-es'`, `"${m}" + "-es"`, `'${m}'+'-es'`, `\`${m}\` + '-es'`, `'${m}'.concat('-es')`]].map(x => `const a = import(${x});`)]);
+    }
+    for (const [o, k, rest] of [['console', 'log', '(1);'], ['process', 'env', '.A;'], ['Date', 'now', '();'], ['p', 'then', '(f);']]) {
+      groups.push([[`Never use \`${o === 'p' ? '.then()' : `${o}.${k}`}\``], 'a.js', [`x = ${o}.${k}${rest}`, ...strings(k).map(q => `x = ${o}[${q}]${rest}`)]]);
+    }
+    for (const code of ['==', '!=']) {
+      groups.push([[`Never use \`${code}\``], 'a.js', [`r = /a${code}b/;`, `r = new RegExp('a${code}b');`, `r = new RegExp("a" + "${code}b");`, `r = RegExp(\`a${code}b\`);`, `r = /a[${code[0]}]${code[1]}b/;`]]);
+    }
+    for (const file of ['a.css', 'a.scss', 'a.less']) {
+      groups.push([['Never use `!important`'], file, ['"/i/a!important.svg"', "'/i/a!important.svg'", '/i/a!important.svg', ' /i/a!important.svg ', '/i/a\\!important.svg'].map(u => `.a { background: url(${u}); }`)]);
+    }
+    const bad = [];
+    for (const [rules, file, all] of groups) for (const rule of rules) for (const before of all) for (const after of all) if (outcome(rule, file, rewritten(before, after)) === V) bad.push([rule, before, after]);
     assert.deepStrictEqual(bad.slice(0, 5), []);
   });
   it('does not hide forbidden code that is new', () => {
@@ -181,7 +200,7 @@ describe('which role a name has', () => {
       'const { enabled: any } = flags; use({ on: any });', 'const any = 1; use(any, [any], any > 2);', 'use(a ? b : any);', 'use(a ? (b) : any);', 'use(a < b, any > c);',
       'use(a < any, b);', 'switch (x) { case any: go(); }', 'any: for (;;) break any;', 'expect.any(String); z.any();', 'x = { any: 1, b: any };', 'class A { any = 1; }',
       '// let v: any', '"let v: any"', '`x as any`', 'use(any[0]);', 'const o = { type: any };', 'const type = { a: any };'];
-    check(others.flatMap(text => ['Never use the `any` type', 'Never use `any`', 'Never use `as any`'].map(rule => [rule, 'a.ts', text, CLEAR])));
+    check([...others, 'x = <any>y;', 'interface A { b: any }', 'type M = Record<string, any>;', 'function f(): any { }'].flatMap(text => ['Never use the `any` type', 'Never use `any`', 'Never use `as any`'].map(rule => [rule, 'a.ts', text, CLEAR])));
     check(['a.js', 'a.py', 'a.tsx'].map(file => ['Never use `any`', file, 'let v: any = 1;', N]));
   });
   it('a rule about calling is broken by a call only', () => {
@@ -189,11 +208,12 @@ describe('which role a name has', () => {
     for (const name of ['fetch', 'alert', 'console.log', 'Date.now']) {
       const last = name.split('.').pop();
       for (const rule of [`Never call \`${name}\``, `Never use \`${name}()\``, `Never use the \`${name}\` function`]) {
+        rows.push([rule, 'a.ts', `class A extends mixin(B) { ${last}(1); }`, CLEAR]);
         for (const text of [`f(<Widget ${last}={true} />);`, `const o = { ${last}: true };`, `o.${last} = true;`, `const f = ${name};`, `use(${name});`, `x.${last}();`,
           `class A { ${last}() {} }`, `class A { static ${last}(x) { return x; } }`, `const o = { ${last}(x) { return x; } };`]) rows.push([rule, 'a.js', text, CLEAR]);
         for (const text of [`interface A { ${last}(x: string): void }`, `interface A { b: string; ${last}(); }`, `type A = { ${last}(); };`, `let a: { ${last}(); };`,
-          `declare function ${last}(x: string): void;`, `abstract class A { abstract ${last}(): void; }`, `class A { ${last}(x: string);\n ${last}(x) {} }`]) rows.push([rule, 'a.ts', text, CLEAR]);
-        rows.push([rule, 'a.js', `${name}(1);`, V], [rule, 'a.ts', `function f(): void { ${name}(1); }`, V]);
+          `declare function ${last}(x: string): void;`, `type F = () => { ${last}(); };`, `let f: (a: A) => { ${last}(x); b: B };`, `abstract class A { abstract ${last}(): void; }`, `class A { ${last}(x: string);\n ${last}(x) {} }`]) rows.push([rule, 'a.ts', text, CLEAR]);
+        rows.push([rule, 'a.js', `${name}(1);`, V], [rule, 'a.ts', `function f() { ${name}(1); }`, V]);
       }
     }
     for (const rule of ['Never call `debug`', 'Never use `debug()`', 'Never use `debug`']) for (const text of ['<W debug={true} />', 'debug(1);', 'o.debug = 1;']) rows.push([rule, 'a.js', text, CLEAR]);
@@ -203,6 +223,7 @@ describe('which role a name has', () => {
     const js = ['function send(NAME) { USE }', 'const send = (NAME) => { USE };', 'const send = NAME => { USE };', 'const send = async (a, { NAME }) => { USE };', 'const NAME = make(); USE',
       'const { NAME } = make(); USE', 'const { a: NAME } = make(); USE', 'let a, NAME; USE', 'function NAME() {} USE', 'class NAME {} USE', "import NAME from 'x'; USE", "import { NAME } from './x'; USE",
       "import { a as NAME } from 'x'; USE", "import * as NAME from 'x'; USE", 'try { a(); } catch (NAME) { USE }', 'for (const NAME of xs) { USE }', 'function f(NAME = a) { USE }', 'function f(...NAME) { USE }'];
+    js.push('globalThis.NAME = mine; USE', "window['NAME'] = mine; USE", 'Object.assign(global, { NAME: mine }); USE', "vi.stubGlobal('NAME', mine); USE");
     const ts = ['function send(NAME: Fetcher) { USE }', 'function send(a: A, NAME?: Fetcher): void { USE }', 'class A { constructor(private NAME: Fetcher) { USE } }', 'declare const NAME: X; USE',
       "import type { NAME } from 'x'; USE", 'enum NAME { A } USE', 'namespace NAME { } USE'];
     const py = ['def send(NAME):\n    USE', 'def send(a, NAME=None):\n    USE', 'def send(NAME: Printer):\n    USE', 'NAME = make()\nUSE', 'from x import NAME\nUSE', 'from x import a as NAME\nUSE',
@@ -240,22 +261,40 @@ describe('where a rule applies', () => {
       ['Never use `console.log` in src', 'packages/x/src/a.js', 'console.log(1);', N],
       ['Never use `console.log` in `src/api/`', 'src/api/a.js', 'console.log(1);', V],
       ['Never use `console.log` in `src/api/`', 'src/a.js', 'console.log(1);', N],
-      ['Never use `fetch` in tests', 'a.test.js', 'fetch(5);', V],
-      ['Never use `fetch` in tests', 'a.js', 'fetch(5);', N],
+      ['Never use `eval` in SRC', 'src/a.js', 'eval(1);', N],
     ]);
-    const narrow = ['in unit tests', 'in integration tests', 'in production', 'in production code', 'in prod', 'in component tests', 'in Go', 'in React', 'in new files', 'in shared code'];
+    const narrow = ['in tests', 'in unit tests', 'in integration tests', 'in production', 'in production code', 'in prod', 'in component tests', 'in Go', 'in React', 'in new files', 'in shared code'];
     const files = ['a.js', 'src/a.js', 'src/a.test.js', 'e2e/login.spec.js', 'cypress/login.cy.js', 'test/unit/a.test.js'];
     check(narrow.flatMap(place => files.map(file => [`Never use \`eval\` ${place}`, file, 'eval(1);', N])));
   });
-  it('titles keep their limits', () => {
-    const under = (title, file, want) => [`${title}\n\n- Never use \`eval\``, file, 'eval(1);', want];
-    check([
-      ...['# Python', '# Python style', '# App\n\n## Python', '# Python\n\n## Style', 'Python:', '**Python**', '# Python\n\n## TypeScript'].map(t => under(t, 'a.js', N)),
-      ...['# Python', '# App\n\n## Python', '# Python\n\n## Style'].map(t => under(t, 'a.py', V)),
-      ...['# Tests', '# Backend guide', '# App\n\n## Tests', '# App\n\n## Backend\n\n### Style', '# App\n\n## Payments', '# App\n\n# Scripts', '# App\n\n## Go', 'For migrations:', 'When a test needs it,', '**Tests**']
-        .map(t => under(t, 'a.js', N)),
-      ...['# App', '# App\n\n## Code style', '# App\n\n## Tests\n\n- Be quick\n\n## JavaScript', '# Acme Web\n\nThis file tells Claude Code how to work here.\n\n## Rules'].map(t => under(t, 'a.js', V)),
-    ]);
+  it('every title and paragraph above or beside a rule can limit it', () => {
+    const scopes = ['Production code only', 'Production', 'Tests', 'Unit tests', 'Backend', 'Backend guide', 'Browser bundle', 'Payments', 'Go', 'Logging', 'Error handling', 'For migrations', 'New modules', 'Legacy', 'Release scripts', 'Acme'];
+    const places = [(t) => `# ${t}\n\n`, (t) => `# ${t}\n\n## Style\n\n`, (t) => `# Project\n\n## ${t}\n\n`, (t) => `# Project\n\n## ${t}\n\n### Rules\n\n`, (t) => `## Style\n\n# ${t}\n\n`,
+      (t) => `${t}:\n\n`, (t) => `**${t}**\n\n`, (t) => `# Project\n\n${t}.\n\n`, (t) => `${t}\n\n## Rules\n\n`.replace(/^/, '# Project\n\n'), (t) => `- ${t}:\n  `, (t) => `- ${t}\n`, (t) => `###### ${t}\n\n`];
+    check(scopes.flatMap(t => places.flatMap(at => ['src/a.js', 'test/assert.test.js'].map(f => [`${at(t)}- Never use \`==\``, f, 'const empty = value==null;', N]))));
+    check(scopes.flatMap(t => [`- Never use \`==\`\n\n${t}.`, `- Never use \`==\`\n- ${t} is free.`, `- Never use \`==\`\n\n## More\n\n- Use whatever you like in ${t}`].map(md => [md, 'a.js', 'x = a==b;', N, 0])));
+    for (const t of ['# Python', '# Python style', '# Project\n\n## Python', '# Python\n\n## Style', 'Python:', '**Python**']) {
+      check([[`${t}\n\n- Never use \`eval\``, 'a.js', 'eval(1);', N], [`${t}\n\n- Never use \`eval\``, 'a.py', 'eval(1)', V]]);
+    }
+    const neutral = ['# CLAUDE.md', '# Project rules', '# Project\n\n## Code style', '# Project\n\n## Tests\n\n- Be quick\n\n## JavaScript',
+      '# CLAUDE.md\n\nThis file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.\n\n## Rules'];
+    check(neutral.map(t => [`${t}\n\n- Never use \`eval\``, 'a.js', 'eval(1);', V]));
+  });
+  it('a title may be the name of the project', () => {
+    const run = (title, name) => parseRules(`# ${title}\n\n- Never use \`eval\``, name)[0].ban !== null;
+    assert.deepStrictEqual([run('Acme Web', 'acme-web'), run('AcmeWeb', 'acme-web'), run('acme-web style guide', 'acme-web'), run('Acme Web rules', 'acme-web'), run('Acme Web', 'mono/acme-web')], [true, true, false, true, true]);
+    assert.deepStrictEqual([run('Acme Web', ''), run('Acme Web tests', 'acme-web'), run('Acme', 'shop'), run('Production', 'acme-production'), run('Project\n\n## Tests', 'tests')], [false, false, false, false, false]);
+  });
+  it('a path that differs in anything, case too, is another path', () => {
+    const rows = [];
+    for (const [folder, others] of [['src/ui', ['src/UI', 'Src/ui', 'SRC/UI', 'src/ui2', 'src/u', 'src', 'x/src/ui']], ['src/', ['Src', 'SRC', 'source', 'x/src']], ['Lib/Core', ['lib/core', 'Lib/core', 'lib/Core']]]) {
+      const dir = folder.replace(/\/$/, '');
+      rows.push([`Never use \`==\` in \`${folder}\``, `${dir}/page.js`, 'x = a==b;', V], ...others.map(o => [`Never use \`==\` in \`${folder}\``, `${o}/page.js`, 'x = a==b;', N]));
+    }
+    for (const [ext, others] of [['.ts', ['a.TS', 'a.Ts', 'a.ts.js', 'a.mts']], ['.js', ['a.JS', 'a.cjs']]]) rows.push([`Never use \`==\` in \`${ext}\` files`, `a${ext}`, 'x = a==b;', V], ...others.map(f => [`Never use \`==\` in \`${ext}\` files`, f, 'x = a==b;', N]));
+    const edit = { ...rewritten('x', 'y'), kind: 'edit' };
+    rows.push(['Never edit `.min.js` files', 'a.min.js', edit, V], ['Never edit `.min.js` files', 'a.MIN.js', edit, CLEAR], ['Never edit `.env`', '.ENV', edit, CLEAR], ['Never use `==` in Src', 'src/a.js', 'x = a==b;', N], ['Never use `==` in src/UI', 'src/ui/a.js', 'x = a==b;', N]);
+    check(rows);
   });
   it('a folder is looked for in the project, not in the path to it', () => {
     const [rule] = parseRules('- Never use `eval` in src');
@@ -277,6 +316,8 @@ describe('where a rule applies', () => {
       ['These rules apply to `api/` only.\n\n- Never use `eval`', 'a.js', 'eval(s);', N],
       ['- Never use `eval`\n- Exempt: tests', 'a.js', 'eval(s);', N, 0],
       ['## Rules\n\n- Never use `console.log`\n\n## Scripts\n\n- `console.log` is fine here', 'a.js', 'console.log(1);', N, 0],
+      ['## Rules\n\n- Never use `eval`\n\n## Exceptions\n\n- Tests', 'a.js', 'eval(1);', N, 0],
+      ['## Rules\n\n- Never use `eval`\n\n## Scripts\n\nThe style rules do not count here.', 'a.js', 'eval(1);', N, 0],
       ['- Never use `console.log`\n- Use `logger` instead of `console.log`', 'a.js', 'console.log(1);', V, 0],
       ['- When parsing input,\n  never use `eval`', 'a.js', 'eval(s);', N, 0],
       ['- Never use `eval`,\n  use `parse` instead', 'a.js', 'eval(s);', V, 0],
@@ -329,11 +370,28 @@ describe('text that only looks like code', () => {
       for (const file of ['README.md', 'a.txt', 'a.json', 'a.vue', 'a.html', 'a.go', 'a.unknown', 'Makefile']) rows.push([`Never use \`${code}\``, file, use, CLEAR]);
     }
     for (const t of ['# USE', '"USE"', '"""\nUSE\n"""', "'''USE'''", 'r"\\" + "USE"', 'f"{d["USE"]}"', "x = 'a' 'USE'", 'x = """a" USE"""']) rows.push(['Never use `eval`', 'a.py', t.replace('USE', 'eval(x)'), CLEAR]);
-    for (const t of ['/* !important */', '.a::after { content: "!important"; }', '.a { color: red; } /* !important']) rows.push(['Never use `!important`', 'a.css', t, CLEAR]);
     check(rows);
   });
+  it('a "/" is never taken for one or the other', () => {
+    const contexts = ['export default RE', 'x = RE', 'return RE', 'throw RE', 'f(RE)', '[RE]', 'a ? RE : b', '() => RE', 'x => RE', '!RE.test(s)', 'case RE: b()', 'yield RE', 'await RE', 'typeof RE', 'if (a) RE.test(s)', 'else RE.test(s)',
+      'do RE.test(s); while (a)', '{ a }\nRE.test(s)', '({ a }) RE', 'a++ RE', 'a = b\nRE.test(s)', 'a! RE', 'a as RE', 'of RE', 'in RE', 'RE', '; RE', 'x = a || RE', 'class A { b = RE }', '`${RE}`', 'a / b / RE', 'a[0] RE', '@d RE'];
+    const codes = [['==', 'a==b'], ['!=', 'a!=b'], ['eval', 'eval(x)'], ['console.log', 'console.log(x)'], ['var', 'var x = 1'], ['any', 'let v: any = 1'], ['.then()', 'a.then(b)']];
+    const rows = [];
+    for (const c of contexts) {
+      for (const [code, use] of codes) {
+        for (const re of [`/${use}/`, `/[/]${use}/g`, `/"/, "${use}", /"/`, `/'${use}/`, `/\\/${use}/`]) {
+          for (const file of ['a.js', 'a.ts']) {
+            const text = c.replace('RE', () => re);
+            rows.push([`Never use \`${code}\``, file, text, CLEAR], [`Never use \`${code}\``, file, rewritten(c.replace('RE', '/a=b/'), text), CLEAR]);
+          }
+        }
+      }
+    }
+    check(rows);
+    check([['Never use `eval`', 'a.js', 'x = a / 2;\neval(x);', V], ['Never use `eval`', 'a.js', '// a/b/c\neval(x); /* a/b */', V]]);
+  });
   it('code next to such text is still seen', () => {
-    check(['`${eval(x)}`', 'a = (b + c) / 2; eval(x); // half', 'if (a) /b/.test(c); eval(x);', '"it\'s"; eval(x);', '/* a */ eval(x);', '`a${{ b: 1 }.b}`; eval(x);', '#!/usr/bin/env node\neval(x);']
+    check(['`${eval(x)}`', 'a = (b + c) / 2;\neval(x); // half', '"it\'s"; eval(x);', '/* a */ eval(x);', '`a${{ b: 1 }.b}`; eval(x);', '#!/usr/bin/env node\neval(x);']
       .map(text => ['Never use `eval`', 'a.js', text, V]));
     check(['x = "#"; eval(x)', "'''a'''\neval(x)", 'f"{a}"\neval(x)', 'b"a" ; eval(x)'].map(text => ['Never use `eval`', 'a.py', text, V]));
   });
@@ -342,10 +400,12 @@ describe('text that only looks like code', () => {
       ['Never use `console.log`', 'a.js', "console.error('x');", F],
       ['Never use `console.log`', 'a.js', "logger.log('x');", F],
       ['Never use `console.log`', 'a.js', 'my.console.log(1);', N],
-      ['Never use `console.log`', 'a.js', 'console.log = spy();', N],
+      ['Never use `console.log`', 'a.js', 'console.log = spy();\nconsole.log(1);', N],
+      ['Never use `console.log`', 'a.ts', 'type L = typeof console.log;', N],
+      ['Never use `eval`', 'a.ts', 'f(a, eval(x));\nif (b) {\n  eval(y);\n}', V],
       ['Never use `Date.now()`', 'a.js', 'performance.now(); now();', F],
       ['Never use `==`', 'a.js', 'if (a === b || c !== d || e <= f) go(x => x);', F],
-      ['Never use `innerHTML`', 'a.js', 'this.innerHTML = 1;', N],
+      ['Never use `innerHTML`', 'a.js', 'el.innerHTML = 1;', N],
       ['Never use `.then()`', 'a.js', 'this.then(go);', N],
       ['Never use `my_call.run`', 'a.py', 'import mycall\nmycall.run()', CLEAR],
     ]);
@@ -408,11 +468,11 @@ describe('which rules are the same rule', () => {
   const keyOf = (md, which = 0) => parseRules(md)[which].key;
   it('anything that changes what is judged makes another rule', () => {
     const texts = ['- Never use `my_call.run`', '- Never use `mycall.run`', '- Never use `import *`', '- Never use `import`', '- Never use `eval`', '- Never use `eval`\n  except in tests', '- Never use `eval`\n\n  Except in tests.',
-      '- Never use `eval` in `.ts` files', '# Python\n\n- Never use `eval`', '# App\n\n## Tests\n\n- Never use `eval`', '- Never use `eval`\n\n  Use `parse` instead.'];
+      '- Never use `eval` in `.ts` files', '# Python\n\n- Never use `eval`', '# Project\n\n## Tests\n\n- Never use `eval`', '- Never use `eval`\n\n  Use `parse` instead.'];
     assert.strictEqual(new Set(texts.map(t => keyOf(t))).size, texts.length);
   });
   it('its place in the file does not', () => {
-    assert.strictEqual(keyOf('- Never use `eval`'), keyOf('# App\n\n## Style\n\n- Always run tests\n- Never use `eval`', 1));
+    assert.strictEqual(keyOf('- Never use `eval`'), keyOf('# Project\n\n## Style\n\n- Always run tests\n- Never use `eval`', 1));
     assert.strictEqual(keyOf('- Never use `eval`'), keyOf('* Never use `eval`'));
   });
   it('the card shows code as it is written', () => {
@@ -457,7 +517,7 @@ describe('through the hook', () => {
     const card = node(['--render']);
     assert.match(card, /#1 "Never use var, use const instead": violated 3\/3/);
     assert.match(card, /#2 "Never use console\.log in src": violated 3\/3/);
-    for (const changed of [`${text}\n  Except in \`src/log.js\`.\n`, `# Python\n\n${text}`, `# App\n\n## Tests\n\n${text}`]) {
+    for (const changed of [`${text}\n  Except in \`src/log.js\`.\n`, `# Python\n\n${text}`, `# Project\n\n## Tests\n\n${text}`]) {
       rules(changed);
       assert.doesNotMatch(node(['--render']), /#2 "Never use console/, changed);
     }
@@ -493,10 +553,10 @@ describe('long input', () => {
     const rules = parseRules(KINDS.map(([code]) => `- Never use ${code}`).join('\n'));
     assert.ok(rules.every(r => r.ban));
     const seeds = ['(', '=/', '=/[', ')/', '}/', '=/a/;', '*/', '/*', '`', '`${', '`${`', '"', '"\\', ' ', '\n', ' * ', 'as any ', '<any', ', any >', 'a<any>', ': any', 'eval(', 'eval(x)\n', 'console.log(',
-      'console.', '.then(', 'import ', 'import a from ', 'var a', 'enum A ', 'export  default', '= =', '==', 'new Date(', '([{', '! ', '!important', 'f"', '"""', 'x) : A {'];
+      'console.', '.then(', 'import ', 'import a from ', 'var a', 'enum A ', 'export  default', '= =', '==', 'new Date(', '([{', '! ', '"a" + ', 'f"', '"""', 'x) : A {'];
     for (const seed of seeds) {
       const text = seed.repeat(Math.ceil(1e5 / seed.length));
-      for (const file of ['a.ts', 'a.js', 'a.py', 'a.css', 'a.scss']) {
+      for (const file of ['a.ts', 'a.js', 'a.py']) {
         const change = created(text);
         for (const rule of rules) judge(rule, path.join(ROOT, file), text, change);
       }
