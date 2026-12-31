@@ -63,6 +63,9 @@ const ASK = {
 const ALLOWLIST = [
   /\.env\.example$/i, /\.env\.sample$/i, /\.env\.template$/i,
   /\.env\.schema$/i, /\.env\.defaults$/i, /env\.example$/i, /example\.env$/i,
+  // .env.dist, and one template per environment: .env.local.example, .env.production.dist.
+  // These count only when the file name starts with .env, so id_demo.env.dist is not one.
+  /(?:^|[\\/:])\.env(?:\.[\w-]+)*\.(?:example|sample|template|schema|defaults|dist)$/i,
 ];
 
 // Sensitive file patterns for Read, Edit, Write tools

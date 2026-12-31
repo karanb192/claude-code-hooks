@@ -59,6 +59,21 @@ const GIT = '\\bgit(?:\\s+(?:-[Cc]\\s*' + GIT_VAL + '|--' + GIT_LONG_VAL + '(?:=
 // gh pr|issue|release|repo <verb>, with group flags such as -R owner/repo between the two words.
 const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*(?:\\s+[^-\\s;&|][^\\s;&|]*)?)*\\s+' + verb + '\\b');
 
+// What is allowed on a protected branch besides main's own list: a call that only ends a merge
+// or a rebase, and the commands merge-base, merge-tree and commit-graph, which move no branch.
+// Each is allowed only when it is the whole line: one git call, written with letters, digits,
+// spaces and . / : = @ ^ ~ , + - only. With a quote, a variable, a substitution, a pipe, a list
+// operator or a second command on the line, what the call's output or the rest of the line does
+// is not known (git merge-base a b | tee .git/refs/heads/main), so that line is judged as
+// before. Three quiet redirects are taken out first.
+const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t])/g;
+const PLAIN_LINE = /^[\w \t.\/:=@^~,+-]*$/;
+const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
+// Set by checkCommand for the line it is judging.
+let plain = false;
+// Other commands whose names start like a rule's command.
+const OTHER = { commit: ['commit-graph'], merge: ['merge-base', 'merge-tree'] };
+
 const PATTERNS = [
   // STRICT - force-push is normally handled by block-dangerous-commands.js.
   // Only enforced here at 'strict' so git-safety is self-sufficient standalone.
@@ -79,10 +94,13 @@ const PATTERNS = [
   // --delete) and main or master as any whole branch word (-d -f main, -D old main, -D -- main).
   { level: 'high', id: 'branch-delete-protected',   segment: true, regex: new RegExp(GIT + 'branch\\b(?=[^;&|\\n]*\\s["\']?(?:-[A-CE-Za-ce-z]*[dD]|--delete\\b))[^;&|\\n]*[\\s"\'](?:main|master)(?=$|[\\s;&|)"\'<>])'), reason: 'Deleting a protected branch is not allowed' },
 
-  // Block direct changes when on a protected branch
-  { level: 'high', id: 'commit-on-protected',       regex: new RegExp(GIT + 'commit\\b'),                                reason: 'Committing directly on {branch} is not allowed', branchOnly: true },
-  { level: 'high', id: 'merge-on-protected',        regex: new RegExp(GIT + 'merge\\b'),                                 reason: 'Merging into {branch} is not allowed', branchOnly: true },
-  { level: 'high', id: 'rebase-on-protected',       regex: new RegExp(GIT + 'rebase\\b'),                                reason: 'Rebasing {branch} is not allowed', branchOnly: true },
+  // Block direct changes when on a protected branch. The patterns match every word that starts like
+  // the command (commit-graph, merge-base, merge-file); writesCommit then lets a line go when each such
+  // word is a call that writes no commit. commit-tree still counts as a commit: git update-ref can put
+  // what it writes on the branch.
+  { level: 'high', id: 'commit-on-protected',       regex: new RegExp(GIT + 'commit\\b'),                                reason: 'Committing directly on {branch} is not allowed', branchOnly: true, sub: 'commit', mention: 'commit\\b' },
+  { level: 'high', id: 'merge-on-protected',        regex: new RegExp(GIT + 'merge\\b'),                                 reason: 'Merging into {branch} is not allowed', branchOnly: true, sub: 'merge', mention: 'merge\\b' },
+  { level: 'high', id: 'rebase-on-protected',       regex: new RegExp(GIT + 'rebase\\b'),                                reason: 'Rebasing {branch} is not allowed', branchOnly: true, sub: 'rebase', mention: 'rebase\\b' },
   { level: 'high', id: 'reset-on-protected',        regex: new RegExp(GIT + 'reset\\b'),                                 reason: 'Resetting {branch} is not allowed', branchOnly: true },
   { level: 'high', id: 'push-on-protected',         regex: new RegExp(GIT + 'push\\b'),                                  reason: 'Pushing from {branch} is not allowed', branchOnly: true },
   // Other calls that write commits on the branch. -n/--no-commit and --abort/--quit write none (see commitFree).
@@ -620,19 +638,42 @@ function shellViews(cmd) {
 }
 // <<< shell-reading
 
+// The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
+// commit-graph hold only when the line is that one call: git as the first word, no global option
+// but -C, -P or --no-pager, and one of these subcommands, all typed out.
+const GIT_ALONE = /^(?:merge|rebase|merge-base|merge-tree|commit-graph)$/;
+function oneGitCall(read) {
+  if (!read.sure || read.frames.length !== 1 || read.frames[0].cmds.length !== 1) return false;
+  const cmd = read.frames[0].cmds[0];
+  const words = argv(cmd);
+  if (cmd.group || words.length !== cmd.words.length || words.some(x => x.dynamic || x.spans.length)) return false;
+  if (!words[0] || words[0].value !== 'git') return false;
+  let j = 1;
+  while (j < words.length && words[j].value.startsWith('-')) {
+    if (!GIT_INERT_GLOBALS.has(words[j].value)) return false;
+    j += words[j].value === '-C' ? 2 : 1;
+  }
+  return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
+}
+
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
 
 // cherry-pick or revert with -n/--no-commit only stages the change, and
-// --abort or --quit (also for am) ends the operation: none writes a commit.
+// --abort or --quit (also for am and merge) ends the operation: none writes a
+// commit. For rebase only --quit counts. A stopped rebase of main has HEAD
+// detached, so its --abort is allowed without this. With HEAD back on main,
+// --abort returns main to where the rebase began and drops any later commit.
 // An option value (-m 1, -X theirs) is skipped, and any other long option,
 // a -- or an expansion keeps the call a commit: git accepts abbreviations,
 // so --main is --mainline and takes the next word as its value.
-const NO_COMMIT = { 'cherry-pick': /^(?:-n|--no-commit|--abort|--quit)$/, revert: /^(?:-n|--no-commit|--abort|--quit)$/, am: /^(?:--abort|--quit|--show-current-patch(?:=[a-z]+)?)$/ };
+const NO_COMMIT = { 'cherry-pick': /^(?:-n|--no-commit|--abort|--quit)$/, revert: /^(?:-n|--no-commit|--abort|--quit)$/, am: /^(?:--abort|--quit|--show-current-patch(?:=[a-z]+)?)$/, merge: /^--(?:abort|quit)$/, rebase: /^--quit$/ };
 // Long options that take no separate value and keep a no-commit call free.
 const PICK_FLAGS = /^--(?:no-)?(?:edit|signoff|rerere-autoupdate|gpg-sign)$|^--(?:allow-empty|keep-redundant-commits|reference)$/;
 const SHORT_VALUE = { 'cherry-pick': /^-[A-Za-z]*[mX]$/, revert: /^-[A-Za-z]*[mX]$/, am: /^-[A-Za-z]*[Cp]$/ };
 function commitFree(sub, words) {
   if (!NO_COMMIT[sub]) return false;
+  // git merge and git rebase take these options only on their own, and only a plain line is trusted.
+  if (sub === 'merge' || sub === 'rebase') return plain && words.length === 1 && !words[0].dynamic && NO_COMMIT[sub].test(words[0].value);
   let free = false;
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
@@ -676,10 +717,14 @@ function pullMerges(words, branch) {
 }
 
 // The words after the subcommand of every git <sub> call in the views, and
-// whether every mention of <sub> was read as one of those calls.
-function gitCalls(views, sub) {
+// whether every mention of <sub> was read as one of those calls. others counts
+// the calls of another command with a similar name (OTHER), on a plain line
+// and only when the name is typed out and ends at a blank, an operator or the
+// end: text that only spells such a name (echo git merge-base) is a mention.
+function gitCalls(views, sub, mention = sub + '(?![\\w-])') {
   const calls = [];
   let sure = true;
+  let others = 0;
   for (const v of views) {
     const read = readShell(v.text);
     let found = 0;
@@ -690,12 +735,15 @@ function gitCalls(views, sub) {
       if (!words[k] || words[k].dynamic || base(words[k].value) !== 'git') continue;
       let j = k + 1;
       while (j < words.length && words[j].value.startsWith('-')) j += GIT_VALUE_OPTS.has(words[j].value) || words[j].value === '--attr-source' ? 2 : 1;
-      if (words[j] && words[j].value === sub) { calls.push(words.slice(j + 1)); found++; }
+      const w = words[j];
+      if (w && w.value === sub) { calls.push(words.slice(j + 1)); found++; }
+      else if (plain && w && !w.dynamic && (OTHER[sub] || []).includes(w.value) && v.text.slice(w.start, w.end) === w.value
+        && /^(?:|[ \t\n;&|)])$/.test(v.text.slice(w.end, w.end + 1))) { others++; found++; }
     }
-    const mentions = v.text.match(new RegExp('(?<![\\w-])' + sub + '(?![\\w-])', 'g')) || [];
+    const mentions = v.text.match(new RegExp('(?<![\\w-])' + mention, 'g')) || [];
     if (mentions.length !== found) sure = false;
   }
-  return { calls, sure };
+  return { calls, sure, others };
 }
 
 // After its pattern matched: false when the call writes no commit after all.
@@ -703,8 +751,12 @@ function gitCalls(views, sub) {
 // sudo git) or a mention that is not a plain git call keeps the refusal.
 function writesCommit(p, views, branch) {
   if (!p.sub) return true;
-  const { calls, sure } = gitCalls(views, p.sub);
-  if (!sure || !calls.length) return true;
+  // commit, merge and rebase count every word their pattern can match (merge-file, rebase-x), so
+  // one call that writes no commit never clears another command on the line.
+  const { calls, sure, others } = gitCalls(views, p.sub, p.mention);
+  if (!sure) return true;
+  // Only calls of another command, such as git merge-base.
+  if (!calls.length) return !others;
   return p.sub === 'pull' ? calls.some(w => pullMerges(w, branch)) : !calls.every(w => commitFree(p.sub, w));
 }
 
@@ -929,9 +981,13 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       if (!id) return;
       if (sub.value === 'pull') out.pulls++;
       const rest = words.slice(j + 1);
-      if (sub.value === 'pull' ? !pullMerges(rest, effective(switched.get(repo))) : commitFree(sub.value, rest)) return;
+      // A merge or rebase that writes no commit is listed too, as free: it is no
+      // reason to refuse, and a switch before it can still clear a line that
+      // names merge again (git switch feat && git merge --abort && echo merge).
+      const free = commitFree(sub.value, rest);
+      if (sub.value === 'pull' ? !pullMerges(rest, effective(switched.get(repo))) : free && sub.value !== 'merge' && sub.value !== 'rebase') return;
       const rec = switched.get(repo);
-      out.ops.push({ id, branch: effective(rec), certain: !!rec && rec.branch !== null && made(rec) });
+      out.ops.push({ id, branch: effective(rec), certain: !!rec && rec.branch !== null && made(rec), free });
     };
     f.cmds.forEach((c, n) => {
       let h = 0;
@@ -1010,6 +1066,8 @@ function plusIsPushOption(cmd) {
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
+  const typed = String(cmd).replace(QUIET, '$1');
+  plain = isPlain(cmd) && oneGitCall(readShell(typed));
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
@@ -1042,7 +1100,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
   }
 
   if (LEVELS.high <= threshold) {
-    const hit = resolve().ops.find(o => isProtectedBranch(o.branch));
+    const hit = resolve().ops.find(o => !o.free && isProtectedBranch(o.branch));
     if (hit) {
       const p = PATTERNS.find(x => x.id === hit.id);
       return { blocked: true, pattern: p, reason: p.reason.replace('{branch}', hit.branch) };

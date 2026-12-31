@@ -8,6 +8,7 @@
  * Run: node --test tests/fail-closed.test.js
  */
 
+require('./isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

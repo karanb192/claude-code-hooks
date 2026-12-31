@@ -47,7 +47,9 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install cache-tax@cl
 | UserPromptSubmit | sync, ~30 ms | Reads the newest usage block from the session transcript. If the cache has lapsed and the context is over `CACHE_TAX_BIG` tokens, shows the re-write cost as a warning. With `CACHE_TAX_BLOCK=1` it refuses the prompt once instead (exit 2); resend the same message to proceed, or `/clear` and start from a handoff note. |
 | SessionStart (`resume\|fork`) | sync | On a cold resume, prints the idle gap, the tokens the first message re-writes, and the dollar estimate Claude Code already computed (`estimated_cache_write_usd`, v2.1.251+). Falls back to the transcript on older versions. |
 
-`/cache-tax:status` renders the full card on demand: tier, warm or cold, context size, cold-comeback price, and this session's cache writes, reads and full re-writes so far. From a shell, `node cache-tax.js --render --transcript <path>` renders the same card for any transcript; without `--transcript` it picks the newest transcript for the current directory.
+`/cache-tax:status` renders the full card on demand: tier, warm or cold, context size, cold-comeback price, and this session's cache writes, reads and full re-writes so far. The skill uses `CLAUDE_CODE_SESSION_ID` to find this session under `CLAUDE_CONFIG_DIR` (default `~/.claude`), even after a `cd`. If that file is missing, it never shows another session's usage.
+
+From a shell, `node cache-tax.js --render --transcript <path>` renders the card for any transcript. With no explicit path, `CLAUDE_TRANSCRIPT_PATH` or session ID, `--render` picks the newest transcript for the current directory.
 
 The guard ignores slash commands, so `/clear` and `/compact` never trigger it. After a compaction (manual or auto) the old context no longer applies, so until the first new turn lands the status line reads `cache reset by /compact · 17k carried · next msg writes ≥ $0.34`, the card says the same, and the guard stays quiet: the summary has never been cached, so that first write is unavoidable and small.
 
