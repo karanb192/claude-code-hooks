@@ -56,7 +56,7 @@ Hook processes inherit the environment Claude Code was launched with: set these 
 |----------|---------|---------|
 | `SPAWN_CAP_ASK` | `20` | First spawn number that prompts. Positive integer. |
 | `SPAWN_CAP_ASK_STEP` | `10` | Prompt again every this many spawns after `SPAWN_CAP_ASK`; `1` prompts on every spawn. Positive integer. |
-| `SPAWN_CAP_DENY` | `60` | Spawn number denied outright. Clamped up to `SPAWN_CAP_ASK` if set lower; equal to it skips the ask stage. |
+| `SPAWN_CAP_DENY` | `60` | Spawn number denied outright. Set at or below `SPAWN_CAP_ASK` (its default of `20` included), it skips the ask stage: `SPAWN_CAP_DENY=10` alone denies spawn 10. Left unset or invalid, it rises to `SPAWN_CAP_ASK` when that is above `60`. |
 | `SPAWN_CAP_ALLOW` | unset | The literal string `true` lets spawns through past both thresholds while set; each is still recorded and logged `ALLOW_OVERRIDE`. |
 | `HOOK_FAIL_OPEN` | unset (deny) | The literal string `true` lets the call through when the guard's own check throws, instead of denying it. See [When the guard fails](#when-the-guard-fails). |
 
@@ -77,7 +77,7 @@ One append-only JSONL per session at `~/.claude/subagent-spawn-cap/<session_id>.
 - Only spawns through the `Agent` tool are seen; a Workflow script or other non-tool path is invisible to `PreToolUse`.
 - Counts key on `session_id`, so a resumed session continues its count.
 - Parallel calls in one turn each read the count before any appends; a batch can overshoot a threshold by up to the native concurrency limit, and the next call is judged on the full count.
-- The ledger is a plain file; an agent with Bash could delete it. [config-guard](../config-guard) does not cover that directory yet.
+- The ledger is a plain file, and this plugin alone does not protect it. [config-guard](../config-guard) (also in [guard-pack](../guard-pack)) refuses an agent's attempt to delete, truncate or rewrite it.
 - Session ids are sanitised to `[A-Za-z0-9._-]` for the file name (real ids are UUIDs); `O_APPEND` atomicity holds on macOS and Linux, Windows makes no cross-process guarantee.
 
 ## Uninstall
