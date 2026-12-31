@@ -471,6 +471,14 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+  // Not blocking: when no lookup is waiting, opening it would block this process for good.
+  function letReturn(fifo) {
+    try {
+      fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+    } catch (e) {
+      if (e.code !== 'ENXIO') throw e;
+    }
+  }
   const needsFifo = { skip: process.platform === 'win32' && 'needs mkfifo' };
 
   it("gives up on a name lookup that never returns: Node's own lookup", needsFifo, () => withFifo(async (fifo) => {
@@ -488,7 +496,7 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
         onCommandLine,
         // The hook cannot end before the lookup does. It ends here only because its answer
         // came first and lets the lookup return.
-        onOutput: () => fs.closeSync(fs.openSync(fifo, 'w')),
+        onOutput: () => letReturn(fifo),
       });
       assertOutcome(run, 'NONE', TIMED_OUT);
       assert.strictEqual(run.lookups.length, 0);
