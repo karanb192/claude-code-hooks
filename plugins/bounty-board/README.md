@@ -2,7 +2,7 @@
 
 > Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and pays out the bounties whose markers are gone.
 
-On SessionStart it scans your git-tracked files, matches comment markers (TODO/FIXME/HACK/XXX/BUG), skipped tests, and lint suppressions, and prices each as a "wanted poster" bounty whose XP scales with git-blame age and severity: older debt pays more. It renders the board as a card and injects the top 3 as side quests via `additionalContext`. A PostToolUse hook re-checks touched files after each edit and pays out bounties whose markers are gone (rewording transfers the bounty instead of paying; see [What pays](#what-pays)). SessionEnd builds a payout card (XP earned, bounties cleared, and the remaining burn-down) and logs the totals; Claude Code does not display it (see the table). Scanning is cost-bounded (400 files, 256KB/file, ~1.8s total) so it stays cheap on large repos.
+On SessionStart it scans your git-tracked files, matches comment markers (TODO/FIXME/HACK/XXX/BUG), skipped tests, and lint suppressions, and prices each as a "wanted poster" bounty whose XP scales with git-blame age and severity: older debt pays more. It shows you the board as a card, and gives Claude the board and the top 3 as side quests via `additionalContext`. A PostToolUse hook re-checks touched files after each edit and pays out bounties whose markers are gone (rewording transfers the bounty instead of paying; see [What pays](#what-pays)). Each payout shows you the payout card: XP earned this session, bounties cleared, and the remaining burn-down. SessionEnd logs the totals. Scanning is cost-bounded (400 files, 256KB/file, ~1.8s total) so it stays cheap on large repos.
 
 ## Install
 
@@ -19,11 +19,40 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 | Event | Runs | What happens |
 | --- | --- | --- |
-| SessionStart | sync | Scans tracked files, prices each TODO/FIXME/HACK/skip/lint-suppression as an aging bounty, and gives Claude the board with the top 3 as side quests via `additionalContext` (the model reads it; it is not printed on your screen). Re-fires on resume/compact without resetting earnings. |
-| PostToolUse (`Edit\|MultiEdit\|Write\|NotebookEdit\|Bash`) | sync | After a file is touched, re-checks that file's bounties and pays out any whose marker is gone from it. Sync because it returns an `additionalContext` payout message. |
-| SessionEnd | sync | Builds the payout card (XP earned this session, bounties cleared, the remaining board burn-down) and logs the totals to `~/.claude/hooks-logs/`. Claude Code discards a hook's output at SessionEnd, so the payout card is not shown. During the session Claude is told of each payout through `additionalContext`, and `/bounty-board:board` shows you the open board. |
+| SessionStart | sync | Scans tracked files, prices each TODO/FIXME/HACK/skip/lint-suppression as an aging bounty, and gives Claude the board with the top 3 as side quests via `additionalContext`. Shows you the same board on your screen. Re-fires on resume/compact; earnings are kept until SessionEnd. |
+| PostToolUse (`Edit\|MultiEdit\|Write\|NotebookEdit\|Bash`) | sync | After a file is touched, re-checks that file's bounties and pays out any whose marker is gone from it. Then Claude is told of the payout through `additionalContext`, and you see the payout card. Sync because it returns both. |
+| SessionEnd | sync | Builds the payout card (XP earned this session, bounties cleared, the remaining board burn-down) and logs the totals to `~/.claude/hooks-logs/`. Claude Code discards a hook's output at SessionEnd, so this card is not shown: you see it at each payout instead. |
 
 `/bounty-board:board` renders the current bounty board on demand and calls out the fattest open bounties.
+
+## When you see the cards
+
+- **The board**: each time a session starts, resumes or is cleared, if there are open bounties. If nothing changed, you see the same board again.
+- **The payout card**: each time a bounty is paid, with everything this session has earned so far.
+
+```
+PostToolUse:Bash says:
+╔══════════════════════════════════════════════════════════════╗
+║  🏆 BOUNTY PAYOUT                                            ║
+╠══════════════════════════════════════════════════════════════╣
+║  Bounties cleared this session: 2                            ║
+║  XP earned:                     2,400                        ║
+║  Bounties remaining on board:   2                            ║
+╠══════════════════════════════════════════════════════════════╣
+║  ✓ HACK           util.js:2                          +990    ║
+║  ✓ FIXME          auth.js:1                          +1410   ║
+╚══════════════════════════════════════════════════════════════╝
+```
+
+- The card lists the eight bounties paid last. The totals count all of them.
+- SessionEnd removes the session's ledger, so a session that you leave and resume counts from zero again.
+- A bounty that a subagent clears is paid, but Claude Code does not show that card in your conversation. The next payout card counts it.
+- No card is shown when the session's ledger could not be saved, so XP that was not stored is not shown as earned.
+- An invisible or text-reordering character in a file name is shown as `�`.
+- `claude -p` does not display the cards.
+- Showing a card changes no XP, no price and nothing that is stored.
+
+There is no setting that turns only the cards off.
 
 ## What pays
 
