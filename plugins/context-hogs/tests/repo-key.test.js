@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { repoKey, repoTop, attributePaths } = require('../context-hogs.js');
+const { repoKey, locate, attributePaths } = require('../context-hogs.js');
 
 const SCRIPT = path.join(__dirname, '../context-hogs.js');
 
@@ -28,8 +28,15 @@ const put = (name, text = 'x') => {
 };
 const folder = (name) => path.dirname(put(`${name}/file.txt`));
 
+/** src, written in every way that leads to it. */
+const sameFolders = () => {
+  const [all, one] = [path.join(dir, 'all'), path.join(dir, 'one')];
+  if (!fs.existsSync(all)) { fs.symlinkSync(dir, all); fs.symlinkSync(src, one); }
+  return [src, `${src}/`, `${dir}//mono/./src`, `${dir}/other/../mono/src`, `${src}/../../mono/src/.`, one, `${one}/`, `${all}/mono/src`, `${all}/other/../mono//src/`];
+};
+
 beforeEach(() => {
-  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-repo-key-')));
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-repo-key-')));
   home = folder('home');
   mono = folder('mono');
   put('mono/.git/HEAD', 'ref: refs/heads/main\n');
@@ -108,7 +115,7 @@ describe('new records', () => {
   });
 
   it('other relative paths: the folder itself, a pattern, outside the repo, the home folder', () => {
-    const paths = (tool, input) => attributePaths(tool, input, src, mono);
+    const paths = (tool, input) => attributePaths(tool, input, src, locate(src));
     assert.deepStrictEqual(paths('Glob', { pattern: '*' }), ['src']);
     assert.deepStrictEqual(paths('Glob', { path: '..' }), ['.']);
     assert.deepStrictEqual(paths('Grep', { glob: '*.js' }), [inSrc('*.js')]);
@@ -130,8 +137,8 @@ describe('new records', () => {
     read(mono, path.join(mono, 'README.md'));
     assert.deepStrictEqual(kept(), [repoKey(mono)]);
     const plain = folder('plain');
-    assert.strictEqual(repoTop(`${plain}${path.sep}`), plain);
-    assert.notStrictEqual(repoKey(repoTop(`${plain} `)), repoKey(plain));
+    assert.strictEqual(locate(`${plain}${path.sep}`).top, plain);
+    assert.notStrictEqual(repoKey(locate(`${plain} `).top), repoKey(plain));
   });
 
   it('a folder in no repo, a linked worktree, a submodule and a nested repo have their own', () => {
@@ -164,9 +171,16 @@ describe('after an update from 1.0.7', () => {
     assert.strictEqual(rows(mono).length, 3);
   });
 
-  it('a row that is in both ledgers counts once', () => {
+  it('rows that differ only in the folder they are from are two reads', () => {
     older(mono, ['a.js', 'b.js']);
     older(src, ['a.js', 'b.js', 'c.js']);
+    assert.match(card(src), /5 files · 5 reads · ~500 tokens/);
+    assert.deepStrictEqual(listed(card(src)), ['a.js 1', 'b.js 1', ...['a.js', 'b.js', 'c.js'].map((name) => `${inSrc(name)} 1`)]);
+  });
+
+  it('a row that is in both ledgers counts once, also when each writes its path in its own way', () => {
+    older(mono, [inSrc('a.js'), 'b.js']);
+    older(src, ['a.js', path.join(mono, 'b.js'), 'c.js']);
     assert.match(card(src), /3 files · 3 reads · ~300 tokens/);
   });
 
@@ -184,6 +198,33 @@ describe('after an update from 1.0.7', () => {
     end(src);
     assert.match(fs.readFileSync(path.join(store(), repoKey(mono), 'suggested-claude-md.txt'), 'utf8').replace(/\\/g, '/'), /`src\/a\.js`/);
   });
+});
+
+it('one folder has one ledger, and its files one line, however the path is written', { skip: process.platform === 'win32' }, () => {
+  folder('other/app');
+  for (const at of sameFolders()) {
+    bash(at, 'cat a.js');
+    read(at, `${at}/a.js`);
+    read(at, path.join(src, 'a.js'));
+  }
+  assert.deepStrictEqual(kept(), [repoKey(mono)]);
+  assert.deepStrictEqual(listed(card(mono)), [`src/a.js ${3 * sameFolders().length}`]);
+});
+
+it('a repo that the written path only passes through does not get the records', { skip: process.platform === 'win32' }, () => {
+  const app = folder('other/app');
+  const written = `${mono}/../other/app`;
+  read(written, path.join(app, 'a.js'));
+  fs.symlinkSync(app, path.join(mono, 'link'));
+  read(path.join(mono, 'link'), path.join(app, 'b.js'));
+  assert.deepStrictEqual(kept(), [repoKey(written), repoKey(path.join(mono, 'link'))].sort(), 'each as before, none in mono');
+  bash(src, 'cat ../link/../a.js'); // the folder above app, not mono
+  assert.deepStrictEqual(rows(mono).map((r) => r.path), ['../other/a.js']);
+});
+
+it('a folder that is gone keeps its own records', () => {
+  const gone = path.join(mono, 'worktree');
+  assert.deepStrictEqual(locate(gone), { top: gone, folder: gone });
 });
 
 it('a ledger that is a named pipe is not opened', { skip: process.platform === 'win32' }, () => {
@@ -204,6 +245,6 @@ it('a .git that is a pipe is no repo and is not opened', { skip: process.platfor
 });
 
 it('the three plugins find the repo with the same code', () => {
-  const code = (name) => /^function repoTop[\s\S]*?^}$/m.exec(fs.readFileSync(path.join(__dirname, '..', '..', name, `${name}.js`), 'utf8'))[0];
+  const code = (name) => /^function locate[\s\S]*?^}$/m.exec(fs.readFileSync(path.join(__dirname, '..', '..', name, `${name}.js`), 'utf8'))[0];
   for (const name of ['dead-end-registry', 'standup-autopilot']) assert.strictEqual(code(name), code('context-hogs'), name);
 });

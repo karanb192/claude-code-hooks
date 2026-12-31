@@ -44,7 +44,7 @@ There is no setting that turns only the card off. If you copied the script inste
 
 ## One ledger per repo
 
-The repo is the nearest folder with a `.git` entry, at or above the folder Claude is in, so a session that starts in a subfolder or moves to one adds to the repo's ledger. A linked worktree, a submodule and a repo inside another one each have their own. Outside git, every folder has its own.
+The repo is the nearest folder with a `.git` entry, at or above the folder Claude is in, with links followed, so a session that starts in a subfolder or moves to one adds to the repo's ledger. A linked worktree, a submodule and a repo inside another one each have their own. Outside git, every folder has its own.
 
 Files are listed from the repo's top folder, also when Claude reads them from a subfolder: `a.js` in `src` is `src/a.js`, on the card and in the suggested rules. A file outside the repo keeps its full path. A relative path in a command run at the top is listed as it was typed, so `./a.js` and `a.js` are two lines. The hook learns only the folder a `Bash` command ended in: `cat a.js && cd src` run at the top is listed as `src/a.js`.
 

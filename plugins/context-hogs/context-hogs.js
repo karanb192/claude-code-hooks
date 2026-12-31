@@ -109,21 +109,29 @@ function estimateDollars(tokens, usdPerMTok = DOLLARS_PER_MTOK) {
 }
 
 /**
- * The folder that the records of an event in cwd are kept for: the nearest folder at or
- * above it with a .git entry, which is the top of its repo, and cwd itself without one.
- * Slashes that change nothing (/repo/, /a//b) and "." are dropped. All else is kept as it
- * is: a space at the end is part of a name, and after a link ".." can lead elsewhere.
+ * Where an event in cwd belongs.
+ *   top:    the folder its records are kept for: the nearest folder at or above it with a
+ *           .git entry, which is the top of its repo, and cwd itself without one
+ *   folder: cwd as seen from there
+ * The folders above cwd are those of the real folder, with links and ".." followed: the
+ * written path can lead through a repo that the folder is not in. Outside a repo, and for
+ * a folder that cannot be resolved, cwd stays as it is written, but for slashes that
+ * change nothing (/a/, /a//b).
  */
-function repoTop(cwd) {
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
-  const folder = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
-  for (let dir = folder; ; dir = path.dirname(dir)) {
-    try {
-      const entry = fs.statSync(path.join(dir, '.git'));
-      if (entry.isDirectory() || entry.isFile()) return dir;
-    } catch {} // no .git here
-    if (path.dirname(dir) === dir) return folder;
-  }
+function locate(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { top: cwd, folder: cwd };
+  try {
+    const folder = fs.realpathSync.native(cwd);
+    for (let dir = folder; ; dir = path.dirname(dir)) {
+      try {
+        const entry = fs.statSync(path.join(dir, '.git'));
+        if (entry.isDirectory() || entry.isFile()) return { top: dir, folder };
+      } catch {} // no .git here
+      if (path.dirname(dir) === dir) break;
+    }
+  } catch {} // no such folder
+  const same = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  return { top: same, folder: same };
 }
 
 /** A stable, filesystem-safe key for a folder so ledgers are per-project. */
@@ -136,11 +144,16 @@ function repoKey(cwd) {
   return `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}-${h.toString(16)}`;
 }
 
+/** A path with links and ".." in its folder followed. The file's own name stays. */
+function realFile(file) {
+  try { return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)); } catch { return path.normalize(file); }
+}
+
 /**
- * Normalize a path for readable, groupable leaderboard rows: relative to top. cwd is the
- * folder a relative path starts from.
+ * Normalize a path for readable, groupable leaderboard rows: relative to the top that
+ * locate() found for cwd. A relative path starts from the folder.
  */
-function normalizePath(p, cwd, top = cwd) {
+function normalizePath(p, cwd, { top, folder } = { top: cwd, folder: cwd }) {
   if (!p) return null;
   let s = String(p).trim();
   if (!s) return null;
@@ -153,12 +166,15 @@ function normalizePath(p, cwd, top = cwd) {
   s = clean(s);
   if (!s) return null;
   if (top && path.isAbsolute(s)) {
-    const rel = path.relative(top, s);
+    let rel = path.relative(top, s);
+    // when Claude's folder is written another way than the top, so are its files
+    if (rel.startsWith('..') && folder !== cwd) rel = path.relative(top, realFile(s));
     // only relativize if it stays inside the repo (no leading ..)
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return clean(rel);
-  } else if (top !== cwd && path.relative(top, cwd) && !s.startsWith('~')) {
+  } else if (top !== folder && !s.startsWith('~')) {
     // from a subfolder; its name can have control chars too
-    return clean(path.relative(top, path.join(cwd, s))) || '.';
+    const full = s.includes('..') ? realFile(`${folder}/${s}`) : path.join(folder, s);
+    return clean(path.relative(top, full)) || '.';
   }
   return s;
 }
@@ -342,10 +358,10 @@ function measureResponse(toolResponse, model) {
  * caller SPLITS the response bytes evenly across them: bytes are never
  * double-counted by attributing the full total to every path.
  */
-function attributePaths(toolName, toolInput, cwd, top = cwd) {
+function attributePaths(toolName, toolInput, cwd, place) {
   const ti = toolInput || {};
   const out = [];
-  const push = (p) => { const n = normalizePath(p, cwd, top); if (n) out.push(n); };
+  const push = (p) => { const n = normalizePath(p, cwd, place); if (n) out.push(n); };
 
   switch (toolName) {
     case 'Read':
@@ -596,16 +612,18 @@ function readLedger(cwd) {
 /**
  * What a card for cwd shows: the repo's own rows, then the ones that 1.0.7 and earlier,
  * which took every folder for a repo, kept for cwd. That older ledger is only read, and
- * its paths, which start from cwd, are turned to start from the top.
+ * its paths, which start from cwd, are turned to start from the top. Only then can a row
+ * be told to be in both: a.js of cwd is not the a.js of the top.
  */
 function readRepo(cwd) {
-  const top = repoTop(cwd);
+  const place = locate(cwd);
+  const { top } = place;
   const own = readLedger(top);
   if (top === cwd) return { top, own, rows: own };
   const have = new Set(own.map((r) => JSON.stringify(r)));
   const older = readLedger(cwd)
-    .filter((r) => r && !have.has(JSON.stringify(r)))
-    .map((r) => ({ ...r, path: normalizePath(r.path, cwd, top) }));
+    .map((r) => ({ ...r, path: r && normalizePath(r.path, cwd, place) }))
+    .filter((r) => !have.has(JSON.stringify(r)));
   return { top, own, rows: [...own, ...older] };
 }
 
@@ -629,8 +647,8 @@ function compactLedger(cwd, rows) {
 
 function handlePostToolUse(data) {
   const { tool_name, tool_input, tool_response, tool_use_id, cwd, session_id, model } = data;
-  const top = repoTop(cwd);
-  const paths = attributePaths(tool_name, tool_input, cwd, top);
+  const place = locate(cwd);
+  const paths = attributePaths(tool_name, tool_input, cwd, place);
   if (paths.length === 0) return {}; // nothing attributable → no-op
 
   const { bytes, tokens, images, unknownImages, upperBound } = measureResponse(tool_response, model);
@@ -646,7 +664,7 @@ function handlePostToolUse(data) {
   const share = (total) => splitEvenly(total, paths.length);
   const [perBytes, perTokens, perImages, perUnknown] = [bytes, tokens, images, unknownImages].map(share);
   paths.forEach((p, i) => {
-    appendLedger(top, {
+    appendLedger(place.top, {
       ts: new Date().toISOString(),
       path: p,
       tool: tool_name,
@@ -793,7 +811,7 @@ if (require.main === module) {
     estimateTokens,
     estimateDollars,
     repoKey,
-    repoTop,
+    locate,
     normalizePath,
     responseBytes,
     measureResponse,
