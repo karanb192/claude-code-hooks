@@ -9,6 +9,7 @@
  * prune stamp never leak between tests or into the real ~/.claude.
  */
 
+require('../../../tests/isolate.js');
 const { test, describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
@@ -114,9 +115,17 @@ describe('readThresholds: env validation', () => {
     });
   }
 
-  it('clamps deny up to ask when set lower, and says so', () => {
-    assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_ASK: '100' }), { ask: 100, step: 10, deny: 100, clamped: true });
-    assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_ASK: '10', SPAWN_CAP_DENY: '3' }), { ask: 10, step: 10, deny: 10, clamped: true });
+  it('a deny cap set below the ask threshold is kept, and the ask threshold comes down to it', () => {
+    assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_DENY: '10' }), { ask: 10, step: 10, deny: 10, clamped: false });
+    assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_ASK: 'x', SPAWN_CAP_DENY: '10' }), { ask: 10, step: 10, deny: 10, clamped: false });
+    assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_ASK: '10', SPAWN_CAP_DENY: '3' }), { ask: 3, step: 10, deny: 3, clamped: true });
+    assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_ASK: '100', SPAWN_CAP_DENY: '60' }), { ask: 60, step: 10, deny: 60, clamped: true });
+  });
+
+  it('the default deny cap rises to a higher ask threshold, and says so', () => {
+    for (const deny of [undefined, '0', '-3', 'lots']) {
+      assert.deepStrictEqual(mod.readThresholds({ SPAWN_CAP_ASK: '100', SPAWN_CAP_DENY: deny }), { ask: 100, step: 10, deny: 100, clamped: true });
+    }
   });
 
   it('ask equal to deny is allowed (skips the ask stage)', () => {
@@ -239,6 +248,16 @@ describe('Thresholds', () => {
     assert.match(reasonOf(output), /^🚨 \[spawn-cap\] Subagent spawn #2 in this session hit the hard cap \(SPAWN_CAP_DENY=2\)\. Do not retry/);
     assert.doesNotMatch(reasonOf(output), /subagent-spawn-cap\/|sess-1\.jsonl/);
     assert.match(reasonOf(output), /raising SPAWN_CAP_DENY/);
+  });
+
+  it('SPAWN_CAP_DENY=10 alone denies spawn 10 and names the cap that was set', async () => {
+    const home = freshHome();
+    const env = { SPAWN_CAP_DENY: '10' };
+    assert.deepStrictEqual(await spawnN(home, 9, 'sess-1', env), Array(9).fill('allow'));
+    const { output } = await runHook(home, spawnPayload(), env);
+    assert.strictEqual(decisionOf(output), 'deny');
+    assert.match(reasonOf(output), /spawn #10 in this session hit the hard cap \(SPAWN_CAP_DENY=10\)/);
+    assert.deepStrictEqual(logLines(home).filter((l) => l.level === 'WARN'), []);
   });
 
   it('denied calls are not counted: the ledger stops growing at deny', async () => {
@@ -368,13 +387,15 @@ describe('Session scoping', () => {
     assert.match(warns[0].msg, /without session_id/);
   });
 
-  it('a clamped SPAWN_CAP_DENY leaves a WARN in hooks-logs', async () => {
-    const home = freshHome();
-    await runHook(home, spawnPayload('sess-clamp'), { SPAWN_CAP_ASK: '5', SPAWN_CAP_DENY: '2' });
-    const warns = logLines(home).filter((l) => l.level === 'WARN');
-    assert.strictEqual(warns.length, 1);
-    assert.match(warns[0].msg, /clamped/);
-    assert.strictEqual(warns[0].deny, 5);
+  it('a set SPAWN_CAP_ASK that conflicts with the deny cap leaves a WARN with the thresholds in force', async () => {
+    for (const [env, inForce] of [[{ SPAWN_CAP_ASK: '5', SPAWN_CAP_DENY: '2' }, 2], [{ SPAWN_CAP_ASK: '100' }, 100]]) {
+      const home = freshHome();
+      await runHook(home, spawnPayload('sess-clamp'), env);
+      const warns = logLines(home).filter((l) => l.level === 'WARN');
+      assert.strictEqual(warns.length, 1);
+      assert.match(warns[0].msg, /clamped/);
+      assert.deepStrictEqual([warns[0].ask, warns[0].deny], [inForce, inForce]);
+    }
   });
 
   it('ASK and BLOCKED log lines carry count, thresholds, and subagent_type', async () => {

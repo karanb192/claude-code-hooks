@@ -67,6 +67,13 @@ Before matching, the guard reads the command the way bash splits it, so the spel
 - A command substitution, the program given to `sh -c` or `eval`, and a heredoc fed to a shell are read as commands too.
 - Flags count in any spelling git and sudo accept: inside a short-flag cluster (`git push -uf origin main`), as a long form or abbreviation (`git clean --force`, `git reset --har`), and with other options in between (`git clean -d -f`, `sudo -n rm`).
 
+Two harmless forms are allowed only on a line the guard understands to its end. Every word is typed out with letters, digits and `. / : @ = ~ , + -`, and the commands are joined by `;`, `&`, `&&`, `||` or a line break. `ls`, `pwd` and `echo` may stand beside them, and a command may end in `2>&1`, `>&2` or a redirect to `/dev/null`:
+
+- A `777` that is a file name or a port and not a mode: `chmod 600 notes-777.txt`, `chmod +x run.sh && ./run.sh --port 777`. Each `chmod` must give others no write access. At most one other program may run, spelled as `./` and the exact bare file name that an earlier `chmod` without options was given. With a `cd` on the line or any other spelling of the path, the guard cannot know which file runs, so `chmod +x bin/run && bin/run --port 777` is refused. So are `chmod 666 notes-777.txt` and `chmod +x run.sh && mkdir -m 777 out`.
+- A dry run of `git clean` however its flags are grouped: `git clean -nfd`, `git clean -fdn`, `git clean -f -n`. `--no-dry-run`, `-i`, `--`, or an `-e` inside a group of flags (`-fden`, where `n` is the pattern) leaves the line to the rule. `cd` may stand beside a dry run.
+
+With a quote, a variable, a glob, a pipe or a redirect to a file on the line, the rule reads the line as before.
+
 Text that only mentions a command, on a line where no command can run it, is not matched:
 
 - The body of a quoted heredoc fed to a reader that never runs it (`cat`, `tee`, `head`, `git commit -F -` and similar). `cat > notes.md <<'EOF'` with a body that mentions `git push --force` is allowed.
@@ -76,7 +83,11 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
+<<<<<<< HEAD
 The `rm` rules read the line as text, so a path of another command can look like a target. That refusal is dropped only for a line that needs no reading. The command as received may hold only letters, digits, spaces, `_ . - / ~`, and the operators `;`, `&&`, `||`, `|` and `> /dev/null`. Every command on it must be one of these: `rm` and `cp` on plain paths below the current directory or below a directory in `/tmp`, `git add`, `git rm --cached`, commands that only read (`ls`, `cat`, `head`, `tail`, `wc`, `du`, `pwd`, `echo`, `grep`, `true`), and `cd` when only such commands follow it. `rm -rf dist && cd ..` and `rm -f a.txt && ls /` are allowed. Anything else keeps the refusal: a quote, a backslash, a line break, a variable, a glob, any other character or program, or a match of any other rule at any level. Running the `rm` and the other command as two separate calls avoids the refusal when each is allowed alone.
+=======
+The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.
+>>>>>>> origin/main
 
 ### What it does not catch
 

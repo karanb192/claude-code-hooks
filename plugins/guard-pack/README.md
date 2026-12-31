@@ -12,6 +12,8 @@ The pack also guards its own install. Through config-guard, the agent cannot edi
 
 ## Install
 
+The agent needs Node 18 or later on its `PATH`. The pack is a Node script. Without `node` it cannot start, and Claude Code v2.1.295 or later then refuses the calls it covers (`Bash`, `Read`, `Edit`, `MultiEdit`, `Write`, `Grep` and agent spawns) until the agent can find `node`; see [When the pack fails](#when-the-pack-fails).
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks
 /plugin install guard-pack@claude-code-hooks
@@ -31,6 +33,8 @@ In 1.7.0, block-dangerous-commands, git-safety and protect-secrets share a shell
 codex plugin marketplace add karanb192/claude-code-hooks
 codex plugin add guard-pack@claude-code-hooks
 ```
+
+Codex needs Node 18 or later on its `PATH` too; without `node` the pack's command fails and Codex blocks the call.
 
 Then open `/hooks` in Codex and approve guard-pack. Codex skips a hook nobody has approved, and it skips the pack again after every update until you approve the new version.
 
@@ -52,9 +56,9 @@ The pack adds no configuration of its own; the guards' env vars pass straight th
 
 - `HOOK_SAFETY_LEVEL` = `critical` | `high` | `strict`: applies to the six pattern guards uniformly (each falls back to its own default on an invalid value). Want different levels per guard? Install the individual guard plugins instead. `subagent-spawn-cap` does not read it; see its own knobs below.
 - `HOOK_ASK_CRITICAL` / `HOOK_ASK_HIGH` / `HOOK_ASK_STRICT` = `true`: ask instead of deny, for the guards that support ask mode (config-guard, block-dangerous-commands, protect-secrets, case-insensitive-guard). protect-tests and git-safety always deny.
-- `CONFIG_GUARD_ALLOW` = `true`: skips config-guard for an intentional, human-approved config edit. The other six guards still run.
+- `CONFIG_GUARD_ALLOW` = `true`: skips config-guard for an intentional, human-approved config edit. Set it for the one launch that needs it, in front of the command that starts the session, not with `export` (an exported value also reaches every later session started from that shell). It lasts until that session ends, and setting it inside the refused command changes nothing. The other six guards still run.
 - `HOOK_FAIL_OPEN` = `true`: a guard whose check throws is skipped, as before 1.5.0, instead of denying the call. See [When the pack fails](#when-the-pack-fails).
-- `SPAWN_CAP_ASK` (default 20) / `SPAWN_CAP_ASK_STEP` (default 10) / `SPAWN_CAP_DENY` (default 60): per session, the pack asks at spawn 20 and every 10 after that (30, 40, 50) and denies at 60. `SPAWN_CAP_ALLOW` = `true` lets spawns through for as long as it is set; each is still counted and logged `ALLOW_OVERRIDE`. Unattended (`-p` or `dontAsk`) runs cannot answer an ask, so there the ask threshold is the hard stop: set `SPAWN_CAP_ASK` equal to `SPAWN_CAP_DENY` for those. Details in the [subagent-spawn-cap README](../subagent-spawn-cap).
+- `SPAWN_CAP_ASK` (default 20) / `SPAWN_CAP_ASK_STEP` (default 10) / `SPAWN_CAP_DENY` (default 60): per session, the pack asks at spawn 20 and every 10 after that (30, 40, 50) and denies at 60. A `SPAWN_CAP_DENY` set below the ask threshold denies at its own number, with no asks before it. `SPAWN_CAP_ALLOW` = `true` lets spawns through for as long as it is set; each is still counted and logged `ALLOW_OVERRIDE`. Unattended (`-p` or `dontAsk`) runs cannot answer an ask, so there the ask threshold is the hard stop: set `SPAWN_CAP_ASK` equal to `SPAWN_CAP_DENY` for those. Details in the [subagent-spawn-cap README](../subagent-spawn-cap).
 
 ## When the pack fails
 

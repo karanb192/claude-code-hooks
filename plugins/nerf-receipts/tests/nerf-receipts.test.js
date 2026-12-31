@@ -6,6 +6,7 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
@@ -25,9 +26,11 @@ const {
   extractMeta,
   mean,
   sparkline,
+  wrapText,
   detectShifts,
   renderTrendCard,
   MIN_SESSIONS_FOR_TREND,
+  COUNTING,
   MAX_TRANSCRIPT_BYTES,
 } = require('../nerf-receipts.js');
 
@@ -92,23 +95,67 @@ describe('Unit: isToolFailure()', () => {
     assert.strictEqual(isToolFailure(null), false);
     assert.strictEqual(isToolFailure(undefined), false);
   });
-  it('detects success:false', () => assert.strictEqual(isToolFailure({ success: false }), true));
-  it('detects is_error / isError', () => {
-    assert.strictEqual(isToolFailure({ is_error: true }), true);
-    assert.strictEqual(isToolFailure({ isError: true }), true);
+  it('never reads the text of a string result', () => {
+    for (const text of [
+      '{"checks":12,"summary":"All checks passed, no error found"}',
+      'Error: file not found',
+      'Traceback (most recent call last)',
+      'all tests passed',
+    ]) {
+      assert.strictEqual(isToolFailure(text, 'mcp__checks__run'), false, text);
+      assert.strictEqual(isToolFailure(text, 'Bash'), false, text);
+    }
   });
-  it('detects an error field', () => assert.strictEqual(isToolFailure({ error: 'boom' }), true));
-  it('detects non-zero exit_code', () => assert.strictEqual(isToolFailure({ exit_code: 1 }), true));
-  it('detects non-zero status', () => assert.strictEqual(isToolFailure({ status: 127 }), true));
-  it('treats exit_code 0 as success', () => assert.strictEqual(isToolFailure({ exit_code: 0, stdout: 'ok' }), false));
-  it('detects stderr-only bash error', () => assert.strictEqual(isToolFailure({ stderr: 'bash: foo: command not found' }), true));
-  it('does not fail on benign stderr with stdout', () => assert.strictEqual(isToolFailure({ stdout: 'done', stderr: 'note' }), false));
-  it('detects error-ish strings', () => {
-    assert.strictEqual(isToolFailure('Error: file not found'), true);
-    assert.strictEqual(isToolFailure('Traceback (most recent call last)'), true);
+  it('never reads the text of stdout or stderr', () => {
+    assert.strictEqual(isToolFailure({ exit_code: 0, stdout: '', stderr: 'no error found' }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ stdout: '', stderr: 'bash: foo: command not found' }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ stdout: 'done', stderr: 'note' }, 'Bash'), false);
   });
-  it('passes benign strings', () => assert.strictEqual(isToolFailure('all tests passed'), false));
-  it('ignores plain success objects', () => assert.strictEqual(isToolFailure({ stdout: 'ok', exit_code: 0 }), false));
+  it('treats a numeric status as data, not as an exit code', () => {
+    assert.strictEqual(isToolFailure({ success: true, status: 200 }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ status: 200, json: '{}' }, 'RemoteTrigger'), false);
+    assert.strictEqual(isToolFailure({ code: 404, codeText: 'Not Found', result: '' }, 'WebFetch'), false);
+  });
+  it('leaves an MCP tool\'s own fields alone', () => {
+    const data = { success: false, error: 'last deploy failed', status: 500, exit_code: 2 };
+    assert.strictEqual(isToolFailure(data, 'mcp__deploys__last'), false);
+    assert.strictEqual(isToolFailure({ is_error: true }, 'mcp__deploys__last'), false);
+    assert.strictEqual(isToolFailure({ isError: true }, 'mcp__deploys__last'), false);
+    assert.strictEqual(isToolFailure([{ type: 'text', text: '0 failed, permission denied: none' }], 'mcp__deploys__last'), false);
+  });
+  it('detects success:false from a built-in tool', () => {
+    // SendMessage result captured from Claude Code 2.1.358, delivered as PostToolUse.
+    assert.strictEqual(isToolFailure({
+      success: false,
+      message: "No agent named 'nobody' is reachable.",
+      display: "Not sent: no agent named 'nobody' is reachable.",
+    }, 'SendMessage'), true);
+    assert.strictEqual(isToolFailure({ success: false, taskId: '9', updatedFields: [], error: 'Task not found' }, 'TaskUpdate'), true);
+  });
+  it('detects an error string from a built-in tool', () => {
+    assert.strictEqual(isToolFailure({ status: 'async_launched', taskId: 't', error: 'SyntaxError' }, 'Workflow'), true);
+    assert.strictEqual(isToolFailure({ cell_id: 'a', error: 'Cell not found' }, 'NotebookEdit'), true);
+  });
+  it('an empty or null error field is not a failure', () => {
+    assert.strictEqual(isToolFailure({ error: '' }, 'NotebookEdit'), false);
+    assert.strictEqual(isToolFailure({ error: null }, 'NotebookEdit'), false);
+  });
+  it('detects is_error / isError from a built-in tool', () => {
+    assert.strictEqual(isToolFailure({ is_error: true }, 'Bash'), true);
+    assert.strictEqual(isToolFailure({ isError: true }, 'Bash'), true);
+  });
+  it('detects a non-zero exit_code from a shell tool only', () => {
+    assert.strictEqual(isToolFailure({ exit_code: 1 }, 'Bash'), true);
+    assert.strictEqual(isToolFailure({ exit_code: 0, stdout: 'ok' }, 'Bash'), false);
+    assert.strictEqual(isToolFailure({ exit_code: 1 }, 'Read'), false);
+  });
+  it('a search that matched nothing is a success', () => {
+    // grep with no match, captured from Claude Code 2.1.358.
+    assert.strictEqual(isToolFailure({
+      stdout: '', stderr: '', interrupted: false, isImage: false,
+      returnCodeInterpretation: 'No matches found', exitMeaning: 'no_match', noOutputExpected: false,
+    }, 'Bash'), false);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -158,6 +205,14 @@ describe('Unit: applyToolEvent() and churn', () => {
     assert.strictEqual(totalChurn(s), 0);
   });
 
+  it('text in a successful edit result does not start a churn loop', () => {
+    const s = {};
+    applyToolEvent(s, 'Edit', { file_path: '/a.js' }, 'updated: throw new Error("failed")');
+    applyToolEvent(s, 'Edit', { file_path: '/a.js' }, { newString: 'error', stderr: 'failed' });
+    assert.strictEqual(s.toolFailures || 0, 0);
+    assert.strictEqual(totalChurn(s), 0);
+  });
+
   it('accumulates multiple churn loops', () => {
     const s = {};
     applyToolEvent(s, 'Edit', { file_path: '/a' }, { error: 'x' });
@@ -174,9 +229,9 @@ describe('Unit: applyToolEvent() and churn', () => {
 describe('Unit: foldState()', () => {
   it('folds tool/stop/meta events preserving churn order', () => {
     const state = foldState([
-      { t: 'tool', failed: true, target: '/a' },
-      { t: 'tool', failed: false, target: '/a' }, // re-edit after fail => +1 churn
-      { t: 'tool', failed: false, target: null },
+      { t: 'tool', counting: COUNTING, failed: true, target: '/a' },
+      { t: 'tool', counting: COUNTING, failed: false, target: '/a' }, // re-edit after fail => +1 churn
+      { t: 'tool', counting: COUNTING, failed: false, target: null },
       { t: 'stop' },
       { t: 'meta', model: 'claude-m', cc_version: '2.0.1' },
     ]);
@@ -189,9 +244,79 @@ describe('Unit: foldState()', () => {
   });
 
   it('skips junk events without throwing', () => {
-    const state = foldState([null, 42, { t: 'wat' }, { t: 'tool', failed: false, target: 7 }]);
+    const state = foldState([null, 42, { t: 'wat' }, { t: 'tool', counting: COUNTING, failed: false, target: 7 }]);
     assert.strictEqual(state.toolCalls, 1);
     assert.strictEqual(totalChurn(state), 0);
+  });
+
+  it('counts one call when both events arrive for the same tool_use_id', () => {
+    for (const order of [[true, false], [false, true]]) {
+      const state = foldState([
+        ...order.map((failed) => ({ t: 'tool', counting: COUNTING, id: 'toolu_1', failed, target: '/a' })),
+        { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: '/a' },
+      ]);
+      assert.strictEqual(state.toolCalls, 2);
+      assert.strictEqual(state.toolFailures, 1);
+      assert.strictEqual(totalChurn(state), 1);
+    }
+  });
+
+  it('merges the targets of both events for one call, in either order', () => {
+    const next = { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: '/a' };
+    const pairs = [
+      [{ failed: true, target: '/a' }, { failed: false, target: null }],
+      [{ failed: true, target: null }, { failed: false, target: '/a' }],
+      [{ failed: true, target: '/a' }, { failed: false, target: '/b' }],
+    ];
+    for (const pair of pairs) {
+      for (const order of [pair, [...pair].reverse()]) {
+        const state = foldState([...order.map((e) => ({ t: 'tool', counting: COUNTING, id: 'toolu_1', ...e })), next]);
+        assert.strictEqual(state.toolCalls, 2, JSON.stringify(order));
+        assert.strictEqual(state.toolFailures, 1, JSON.stringify(order));
+        assert.strictEqual(totalChurn(state), 1, JSON.stringify(order));
+      }
+    }
+  });
+
+  it('gives the same churn for one call in any order, whatever its events say', () => {
+    const variants = [];
+    for (const failed of [true, false]) for (const target of [null, '/a', '/b']) variants.push({ failed, target });
+    const run = (events, retry) => {
+      const state = foldState([
+        ...events.map((e) => ({ t: 'tool', counting: COUNTING, id: 'toolu_1', ...e })),
+        { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: retry },
+      ]);
+      return [state.toolCalls, state.toolFailures, totalChurn(state)];
+    };
+    for (const retry of ['/a', '/b']) {
+      for (const a of variants) for (const b of variants) {
+        assert.deepStrictEqual(run([a, b], retry), run([b, a], retry), JSON.stringify([a, b, retry]));
+        for (const c of variants) {
+          const expected = run([a, b, c], retry);
+          for (const order of [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+            assert.deepStrictEqual(run(order, retry), expected, JSON.stringify([order, retry]));
+          }
+        }
+      }
+    }
+  });
+
+  it('leaves out tool events an older version classified', () => {
+    const state = foldState([
+      { t: 'tool', failed: true, target: '/a' },
+      { t: 'tool', counting: COUNTING, id: 'toolu_2', failed: false, target: '/a' },
+      { t: 'stop' },
+    ]);
+    assert.strictEqual(state.oldCounting, true);
+    assert.strictEqual(state.toolFailures, 0);
+    assert.strictEqual(totalChurn(state), 0);
+    assert.strictEqual(state.stopEvents, 1);
+  });
+
+  it('keeps counting events that carry no id', () => {
+    const state = foldState([{ t: 'tool', counting: COUNTING, failed: true }, { t: 'tool', counting: COUNTING, failed: true }]);
+    assert.strictEqual(state.toolCalls, 2);
+    assert.strictEqual(state.toolFailures, 2);
   });
 
   it('handles empty/undefined event lists', () => {
@@ -298,6 +423,173 @@ describe('Unit: parseTranscript()', () => {
       JSON.stringify({ type: 'user', isMeta: true, message: { role: 'user', content: 'meta line' } }),
     ].join('\n');
     assert.strictEqual(parseTranscript(jsonl).userPrompts, 1);
+  });
+
+  it('counts only rows whose own type is user', () => {
+    // Row shapes captured from Claude Code 2.1.358.
+    const jsonl = [
+      { type: 'queue-operation', operation: 'enqueue', content: 'check it' },
+      { type: 'user', isSidechain: false, promptSource: 'sdk', message: { role: 'user', content: 'check it' } },
+      { type: 'api-request-blob', hash: 'h', message: { role: 'user', content: [{ type: 'text', text: '<system-reminder>context</system-reminder>' }] } },
+      { type: 'assistant', message: { id: 'a', role: 'assistant', model: 'claude-x', usage: { input_tokens: 63000, output_tokens: 180 } } },
+      { type: 'last-prompt', lastPrompt: 'check it' },
+    ].map((r) => JSON.stringify(r)).join('\n');
+    const r = parseTranscript(jsonl);
+    assert.strictEqual(r.userPrompts, 1);
+    assert.strictEqual(r.totalTokens, 63180);
+  });
+
+  it('counts what a person sent and nothing Claude Code wrote itself', () => {
+    const human = { origin: { kind: 'human' } };
+    const rows = (list) => list.map(([extra, content]) =>
+      JSON.stringify({ type: 'user', ...extra, message: { role: 'user', content } })).join('\n');
+    const prompts = [
+      [human, 'typed'],
+      [{}, 'from claude -p'],
+      [{ origin: { kind: 'channel', server: 'chat' } }, 'from a channel'],
+      [human, '<command-message>hey</command-message>\n<command-name>/hey</command-name>'],
+      [human, [{ type: 'image', source: {} }]],
+      [human, [{ type: 'text', text: '<ide_opened_file>a.js</ide_opened_file>' }, { type: 'text', text: 'fix this' }]],
+    ];
+    const notPrompts = [
+      [{ origin: { kind: 'task-notification' } }, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
+      [{}, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
+      [{ origin: { kind: 'peer', from: 'x' } }, 'from another agent'],
+      [{ isCompactSummary: true, isVisibleInTranscriptOnly: true }, 'This session is being continued'],
+      [{}, '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>'],
+      [{}, '<local-command-stdout>Compacted</local-command-stdout>'],
+      [{}, '<bash-input>echo shell</bash-input>'],
+      [{}, '<bash-stdout>shell</bash-stdout><bash-stderr></bash-stderr>'],
+      [{ interruptedMessageId: 'msg_3' }, [{ type: 'text', text: '[Request interrupted by user for tool use]' }]],
+      [{}, '[Request interrupted by user]'],
+      [{}, ''],
+      [{}, '  \n'],
+      [{}, []],
+      [{}, [{ type: 'text', text: '' }]],
+      [{}, undefined],
+    ];
+    prompts.push(
+      [{}, '[Request interrupted by user] sorry, use the other file'],
+      [{}, '[Request interrupted by user for tool use]\nwhy did that happen?'],
+      [{}, '<task-notification> is showing up in my logs, why?'],
+      [{}, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>\nwhat does this mean?'],
+      [{}, '<bash-stdout>shell</bash-stdout> is what I got'],
+      [human, '[Request interrupted by user]'],
+      [human, '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
+    );
+    for (const p of prompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 1, JSON.stringify(p));
+    for (const p of notPrompts) assert.strictEqual(parseTranscript(rows([p])).userPrompts, 0, JSON.stringify(p));
+    assert.strictEqual(parseTranscript(rows([...prompts, ...notPrompts])).userPrompts, prompts.length);
+  });
+
+  describe('a text without an origin is left out only when nothing but generated blocks is in it', () => {
+    const TAGS = ['bash-input', 'bash-stdout', 'bash-stderr', 'local-command-stdout', 'local-command-stderr',
+      'local-command-caveat', 'command-name', 'task-notification'];
+    const BLOCKS = [
+      ...TAGS.map((t) => `<${t}>body of ${t}\nline 2</${t}>`),
+      '<command-name>/compact</command-name>\n   <command-message>compact</command-message>\n   <command-args></command-args>',
+      '<bash-stdout></bash-stdout>',
+      '[Request interrupted by user]',
+      '[Request interrupted by user for tool use]',
+    ];
+    const PROSE = 'Explain the change';
+    const count = (text, extra = {}) =>
+      parseTranscript(JSON.stringify({ type: 'user', ...extra, message: { role: 'user', content: text } })).userPrompts;
+    const expectCount = (text, expected) => {
+      if (count(text) !== expected) assert.fail(`expected ${expected} prompt(s) for ${JSON.stringify(text)}`);
+    };
+
+    // Every sequence of up to three blocks.
+    const sequences = [[]];
+    for (let from = 0, n = 1; n <= 3; n++) {
+      const to = sequences.length;
+      for (; from < to; from++) for (const b of BLOCKS) sequences.push([...sequences[from], b]);
+    }
+    const join = (blocks, gaps) => gaps[0] + blocks.map((b, i) => b + gaps[i + 1]).join('');
+
+    it('whitespace around the blocks changes nothing', () => {
+      assert.strictEqual(sequences.length, 1 + 12 + 144 + 1728);
+      for (const blocks of sequences) {
+        for (const gap of ['', ' ', '\n\n']) expectCount(join(blocks, Array(blocks.length + 1).fill(gap)), 0);
+      }
+    });
+
+    it('words before, between or after the blocks make it a prompt', () => {
+      for (const blocks of sequences) {
+        for (let at = 0; at <= blocks.length; at++) {
+          for (const gap of ['', '\n']) {
+            const gaps = Array(blocks.length + 1).fill(gap);
+            gaps[at] = `${gap}${PROSE}${gap}`;
+            expectCount(join(blocks, gaps), 1);
+          }
+        }
+      }
+    });
+
+    it('a block that does not end at its own closing tag is not a generated block', () => {
+      for (const open of TAGS) {
+        const whole = `<${open}>x</${open}>`;
+        const broken = [`<${open}>x`, `x</${open}>`, `<${open}>`, `</${open}>`];
+        for (const close of TAGS) {
+          if (close === open) continue;
+          broken.push(`<${open}>x</${close}>`, `<${open}>x</${close}> ${PROSE} ${whole}`);
+        }
+        for (const text of broken) {
+          expectCount(text, 1);
+          for (const b of BLOCKS) {
+            expectCount(`${b}\n${text}`, 1);
+            // A later block of the same kind would supply the missing closing tag.
+            expectCount(`${text}\n${b}`, 1);
+          }
+        }
+      }
+    });
+
+    it('a custom command is a prompt, also behind other blocks', () => {
+      const custom = '<command-message>hey</command-message>\n<command-name>/hey</command-name>\n<command-args>bob</command-args>';
+      expectCount(custom, 1);
+      for (const b of BLOCKS.filter((x) => !x.startsWith('<command-name>'))) expectCount(`${b}\n${custom}`, 1);
+    });
+
+    it('a person\'s own row counts whatever it holds', () => {
+      for (const blocks of sequences.filter((q) => q.length && q.length < 3)) {
+        assert.strictEqual(count(join(blocks, Array(blocks.length + 1).fill('\n')), { origin: { kind: 'human' } }), 1);
+      }
+    });
+
+    it('reads a long run of unclosed tags without slowing down', () => {
+      const started = Date.now();
+      expectCount('<bash-stdout>'.repeat(200000), 1);
+      expectCount('<bash-stdout>x</bash-stdout>'.repeat(100000), 0);
+      assert.ok(Date.now() - started < 5000);
+    });
+  });
+
+  it('counts a prompt queued while Claude was working once', () => {
+    const queued = (commandMode, kind) => JSON.stringify({
+      type: 'attachment', isSidechain: false,
+      attachment: { type: 'queued_command', prompt: 'and the tests', commandMode, origin: { kind } },
+    });
+    const jsonl = [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'first' } }),
+      JSON.stringify({ type: 'queue-operation', operation: 'enqueue', content: 'and the tests' }),
+      queued('prompt', 'human'),
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'user', content: [{ type: 'text', text: 'The user sent a new message: and the tests' }] } }),
+      queued('task-notification', 'task-notification'),
+    ].join('\n');
+    assert.strictEqual(parseTranscript(jsonl).userPrompts, 2);
+  });
+
+  it('takes model and usage from assistant rows only', () => {
+    const jsonl = [
+      JSON.stringify({ type: 'assistant', message: { id: 'a', role: 'assistant', model: 'claude-main', usage: { input_tokens: 10, output_tokens: 5 } } }),
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'assistant', model: 'claude-other', usage: { input_tokens: 900, output_tokens: 1 } } }),
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'assistant', model: 'claude-other' } }),
+      JSON.stringify({ type: 'progress', usage: { input_tokens: 900, output_tokens: 1 } }),
+    ].join('\n');
+    const r = parseTranscript(jsonl);
+    assert.strictEqual(r.model, 'claude-main');
+    assert.strictEqual(r.totalTokens, 15);
   });
 
   it('returns null model/version when transcript lacks them', () => {
@@ -438,7 +730,7 @@ describe('Unit: mean() and sparkline()', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function sess(model, failure_rate, tokens_per_task) {
-  return { model, failure_rate, tokens_per_task, edit_churn: 0 };
+  return { counting: COUNTING, model, failure_rate, tokens_per_task, edit_churn: 0 };
 }
 
 describe('Unit: detectShifts()', () => {
@@ -518,6 +810,32 @@ describe('Unit: detectShifts()', () => {
     assert.deepStrictEqual(detectShifts([...unknown, ...known]), []);
   });
 
+  it('needs enough measured sessions per metric, not enough sessions', () => {
+    const recs = [
+      sess('m1', 0.10, 1000), sess('m1', 0.10, null), sess('m1', 0.10, null),
+      sess('m2', 0.20, 9000), sess('m2', 0.20, null), sess('m2', 0.20, null),
+    ];
+    const shifts = detectShifts(recs);
+    assert.deepStrictEqual(shifts.map((s) => [s.metric, s.n]), [['failure_rate', 6]]);
+  });
+
+  it('reports n as the sessions that measured the metric', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess('m1', 0.10, 1000)), sess('m1', 0.10, null),
+      ...Array.from({ length: 4 }, () => sess('m2', 0.20, 2000)), sess('m2', 0.20, null),
+    ];
+    assert.deepStrictEqual(detectShifts(recs).map((s) => [s.metric, s.n]), [['failure_rate', 9], ['tokens_per_task', 7]]);
+  });
+
+  it('a session without tool calls is not a failure-rate sample', () => {
+    const idle = (model) => ({ ...sess(model, 0, 1000), tool_calls: 0 });
+    const recs = [
+      sess('m1', 0.10, 1000), sess('m1', 0.10, 1000), sess('m1', 0.10, 1000),
+      sess('m2', 0.10, 1000), idle('m2'), idle('m2'),
+    ];
+    assert.deepStrictEqual(detectShifts(recs), []);
+  });
+
   it('honors explicit zero-ish option overrides', () => {
     const recs = [
       sess('m1', 0.10, 1000), sess('m1', 0.10, 1000), sess('m1', 0.10, 1000),
@@ -559,6 +877,23 @@ describe('Unit: renderTrendCard()', () => {
     assert.ok(card.toLowerCase().includes("not in your head"));
   });
 
+  // The warning rows of a card, without the frame, joined back into one line each.
+  function warnings(card) {
+    const text = card.split('\n').map((l) => l.slice(2, -2).trimEnd()).join('\n');
+    return text.split('\n⚠ ').slice(1).map((w) => w.split(/\n(?!  \S)|\n  it's not/)[0].replace(/\n  /g, ' '));
+  }
+
+  it('names both models in full and the sample count in every warning', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess('claude-opus-5-5', 0.05, 100000)),
+      ...Array.from({ length: 3 }, () => sess('claude-opus-5-6', 0.09, 180000)),
+    ];
+    assert.deepStrictEqual(warnings(renderTrendCard(recs)), [
+      'retry/failure rate +80% (5.0% → 9.0%) vs claude-opus-5-5 since claude-opus-5-6, n=6',
+      'tokens per task +80% (100000 → 180000) vs claude-opus-5-5 since claude-opus-5-6, n=6',
+    ]);
+  });
+
   it('is honest about unknown-model sessions instead of claiming shifts', () => {
     const recs = [
       ...Array.from({ length: 4 }, () => sess('claude-x-1', 0.10, 1000)),
@@ -570,6 +905,79 @@ describe('Unit: renderTrendCard()', () => {
     assert.ok(card.includes('4/8'));
   });
 
+  it('leaves sessions counted by older versions out of the card and says so', () => {
+    const old = Array.from({ length: 6 }, () => ({ ...sess('claude-x-1', 0.50, 500), counting: undefined }));
+    const recent = Array.from({ length: 6 }, () => sess('claude-x-2', 0.10, 1000));
+    assert.strictEqual(renderTrendCard(old), null);
+    const card = renderTrendCard([...old, ...recent]);
+    assert.ok(!card.includes('⚠'), 'a change in counting is not a model shift');
+    assert.ok(card.includes('avg 10.0%'));
+    assert.ok(card.includes('sessions left out, recorded before 1.0.5: 6'));
+    assert.ok(!renderTrendCard(recent).includes('left out'));
+  });
+
+  // Sessions that measured nothing: tool figures blank, or no tool calls at all.
+  const blank = (model) => ({ ...sess(model, null, null), tool_calls: null, edit_churn: null });
+  const idle = (model) => ({ ...sess(model, 0, null), tool_calls: 0 });
+
+  it('draws no card from sessions that measured nothing', () => {
+    for (const empty of [blank, idle]) {
+      assert.strictEqual(renderTrendCard(Array.from({ length: 12 }, () => empty('m'))), null);
+      const five = Array.from({ length: MIN_SESSIONS_FOR_TREND - 1 }, () => sess('m', 0.1, 1000));
+      assert.strictEqual(renderTrendCard([...five, empty('m')]), null);
+    }
+  });
+
+  it('gives sessions that measured nothing no place in the window or between two runs', () => {
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess('claude-x-1', 0.10, 1000)),
+      ...Array.from({ length: 3 }, () => sess('claude-x-2', 0.20, 1000)),
+    ];
+    const card = renderTrendCard([...recs, ...Array.from({ length: 250 }, (_, i) => (i % 2 ? blank : idle)('claude-x-3'))]);
+    assert.deepStrictEqual(warnings(card), ['retry/failure rate +100% (10.0% → 20.0%) vs claude-x-1 since claude-x-2, n=6']);
+    assert.match(card, /sessions recorded: 6 +window: last 6 /);
+    assert.ok(card.includes('sessions left out, nothing measured: 250'));
+  });
+
+  it('needs enough measured sessions for each average, not enough sessions', () => {
+    const recs = [
+      ...Array.from({ length: 6 }, () => sess('m', 0.10, null)),
+      ...Array.from({ length: 5 }, () => ({ ...sess('m', 0, 1000), tool_calls: 0 })),
+    ];
+    const card = renderTrendCard(recs);
+    assert.match(card, /failure rate .*avg 10\.0%/);
+    assert.match(card, /tokens\/task +not enough data: 5 of 6 sessions/);
+    assert.ok(!card.includes('n/a'));
+    // Six usable sessions, but no signal that six of them measured.
+    assert.strictEqual(renderTrendCard(recs.slice(3, 9)), null);
+  });
+
+  it('does not report "no shift" for metrics it could not compare', () => {
+    const before = Array.from({ length: 6 }, () => sess('claude-x-1', 0.10, 1000));
+    const none = /no meaningful model\/version shift/;
+
+    const early = renderTrendCard([...before, sess('claude-x-2', 0.10, 1000)]);
+    assert.doesNotMatch(early, none);
+    assert.match(early, /not enough data to compare models: failure rate, tokens\/task /);
+
+    const partly = renderTrendCard([...before, ...Array.from({ length: 3 }, () => sess('claude-x-2', 0.10, null))]);
+    assert.match(partly, none);
+    assert.match(partly, /not enough data to compare models: tokens\/task /);
+
+    const full = renderTrendCard([...before, ...Array.from({ length: 3 }, () => sess('claude-x-2', 0.10, 1000))]);
+    assert.match(full, none);
+    assert.doesNotMatch(full, /not enough data/);
+    assert.match(renderTrendCard(before), none);
+  });
+
+  it('averages the failure rate over sessions that made tool calls', () => {
+    const recs = [
+      ...Array.from({ length: 6 }, () => ({ ...sess('m', 0.10, 1000), tool_calls: 10 })),
+      ...Array.from({ length: 3 }, () => ({ ...sess('m', 0, 1000), tool_calls: 0 })),
+    ];
+    assert.ok(renderTrendCard(recs).includes('avg 10.0%'));
+  });
+
   it('keeps every card row the same width even with long values', () => {
     const recs = [
       ...Array.from({ length: 4 }, () => sess('claude-extremely-long-model-name-4-6-20260601-preview', 0.1, 98765432)),
@@ -578,6 +986,33 @@ describe('Unit: renderTrendCard()', () => {
     const card = renderTrendCard(recs);
     const widths = new Set(card.split('\n').map((l) => [...l].length));
     assert.strictEqual(widths.size, 1, `expected uniform row width, got ${[...widths]}`);
+    for (const w of warnings(card)) {
+      assert.ok(w.includes('claude-extremely-long-model-name-4-6-20260601-preview'), w);
+      assert.ok(w.includes('claude-another-very-long-model-name-5-0-20260901-rc'), w);
+      assert.ok(w.endsWith('n=8'), w);
+    }
+    assert.strictEqual(warnings(card).length, 2);
+  });
+
+  it('continues a model id longer than a row instead of cutting it', () => {
+    const arn = (n) => `arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/${'abcdefghij'.repeat(n)}`;
+    const recs = [
+      ...Array.from({ length: 3 }, () => sess(arn(1), 0.05, 1000)),
+      ...Array.from({ length: 3 }, () => sess(arn(6), 0.09, 1000)),
+    ];
+    const card = renderTrendCard(recs);
+    assert.strictEqual(new Set(card.split('\n').map((l) => [...l].length)).size, 1);
+    const joined = card.split('\n').map((l) => l.slice(2, -2).trim()).join('');
+    assert.ok(joined.includes(arn(1)));
+    assert.ok(joined.includes(arn(6)));
+    assert.ok(joined.includes('n=6'));
+  });
+
+  it('wrapText fills rows, indents the rest and loses nothing', () => {
+    assert.deepStrictEqual(wrapText('aa bb cc', 5), ['aa bb', '  cc']);
+    assert.deepStrictEqual(wrapText('aa bb', 60), ['aa bb']);
+    assert.deepStrictEqual(wrapText('a bcdefghij k', 6), ['a', '  bcde', '  fghi', '  j k']);
+    assert.deepStrictEqual(wrapText('', 5), []);
   });
 });
 
@@ -655,6 +1090,76 @@ describe('Integration: event routing', () => {
     assert.strictEqual(rec.tool_calls, 2);
     assert.strictEqual(rec.tool_failures, 1);
     assert.strictEqual(rec.edit_churn, 1); // fail -> re-edit loop on /x.js
+  });
+
+  it('records no failure for successful calls whose results mention errors', async () => {
+    const home = makeTempHome();
+    const sid = 'int-words';
+    await runHook({
+      hook_event_name: 'PostToolUse', session_id: sid, tool_use_id: 'toolu_1',
+      tool_name: 'mcp__checks__run', tool_input: {},
+      tool_response: '{"checks":12,"summary":"All checks passed, no error found"}',
+    }, home);
+    await runHook({
+      hook_event_name: 'PostToolUse', session_id: sid, tool_use_id: 'toolu_2',
+      tool_name: 'Bash', tool_input: { command: 'npm test' },
+      tool_response: { stdout: '0 failed, no error', stderr: '', interrupted: false, isImage: false, noOutputExpected: false },
+    }, home);
+    await runHook({ hook_event_name: 'SessionEnd', session_id: sid }, home);
+    const rec = readLedgerFile(home)[0];
+    assert.strictEqual(rec.tool_calls, 2);
+    assert.strictEqual(rec.tool_failures, 0);
+    assert.strictEqual(rec.failure_rate, 0);
+  });
+
+  it('counts a call once when PostToolUse and PostToolUseFailure both report it', async () => {
+    const home = makeTempHome();
+    const call = { session_id: 'int-both', tool_use_id: 'toolu_1', tool_name: 'Bash', tool_input: { command: 'exit 3' } };
+    await runHook({ ...call, hook_event_name: 'PostToolUse', tool_response: 'Exit code 3' }, home);
+    await runHook({ ...call, hook_event_name: 'PostToolUseFailure', error: 'Exit code 3', is_interrupt: false }, home);
+    await runHook({ hook_event_name: 'SessionEnd', session_id: 'int-both' }, home);
+    const rec = readLedgerFile(home)[0];
+    assert.strictEqual(rec.tool_calls, 1);
+    assert.strictEqual(rec.tool_failures, 1);
+  });
+
+  it('leaves the tool figures blank when an older version counted part of the session', async () => {
+    const home = makeTempHome();
+    const sid = 'int-upgrade';
+    const transcript = path.join(home, 'transcript.jsonl');
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'go' } }),
+      JSON.stringify({ type: 'assistant', message: { id: 'a', model: 'claude-x', usage: { input_tokens: 900, output_tokens: 100 } } }),
+    ].join('\n'));
+    const stateFile = path.join(home, '.claude', 'nerf-receipts', 'sessions', `${sid}.jsonl`);
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({ t: 'tool', failed: true, target: null }) + '\n');
+    await runHook({ hook_event_name: 'PostToolUse', session_id: sid, tool_use_id: 'toolu_2', tool_name: 'Bash', tool_input: { command: 'x' }, tool_response: { stdout: 'ok' } }, home);
+    await runHook({ hook_event_name: 'SessionEnd', session_id: sid, transcript_path: transcript }, home);
+    const rec = readLedgerFile(home)[0];
+    assert.strictEqual(rec.counting, COUNTING);
+    assert.deepStrictEqual([rec.tool_calls, rec.tool_failures, rec.failure_rate, rec.edit_churn], [null, null, null, null]);
+    assert.strictEqual(rec.tokens_per_task, 1000);
+
+    const clean = Array.from({ length: MIN_SESSIONS_FOR_TREND }, () => sess('claude-x', 0.10, 1000));
+    assert.ok(renderTrendCard([...clean, rec]).includes('avg 10.0%'), 'the session is not a failure-rate sample');
+  });
+
+  it('gives no card for sessions that hold only older tool events and no transcript', async () => {
+    const home = makeTempHome();
+    const stateDir = path.join(home, '.claude', 'nerf-receipts', 'sessions');
+    fs.mkdirSync(stateDir, { recursive: true });
+    let last;
+    for (let i = 0; i < MIN_SESSIONS_FOR_TREND; i++) {
+      fs.writeFileSync(path.join(stateDir, `old-${i}.jsonl`), JSON.stringify({ t: 'tool', failed: true, target: '/a' }) + '\n');
+      last = await runHook({ hook_event_name: 'SessionEnd', session_id: `old-${i}` }, home);
+    }
+    assert.deepStrictEqual(last.output, {});
+    const start = await runHook({ hook_event_name: 'SessionStart', session_id: 'next' }, home);
+    assert.deepStrictEqual(start.output, {});
+    const { stdout } = await runRender(home);
+    assert.match(stdout, /Measured sessions so far: 0\./);
+    assert.match(stdout, /Left out: 6 that measured nothing/);
   });
 
   it('does not lose events when PostToolUse hooks fire concurrently', async () => {
@@ -891,6 +1396,19 @@ describe('Integration: --render CLI', () => {
     assert.doesNotMatch(stdout, /No nerf-receipts data recorded yet/i, 'should see the recorded session');
     assert.match(stdout, new RegExp(`at least ${MIN_SESSIONS_FOR_TREND}`));
     assert.doesNotMatch(stdout.trim(), /^\{/, 'render output is plain text, not JSON');
+  });
+
+  it('says when the recorded sessions predate the current counting', async () => {
+    const home = makeTempHome();
+    const ledgerFile = ledgerPath(home);
+    fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+    const rows = Array.from({ length: 8 }, () => JSON.stringify({ ...sess('claude-x-1', 0.5, 500), counting: undefined }));
+    fs.writeFileSync(ledgerFile, rows.join('\n') + '\n');
+
+    const { stdout } = await runRender(home);
+    assert.match(stdout, /Measured sessions so far: 0\./);
+    assert.match(stdout, /Left out: 8 recorded before 1\.0\.5/);
+    assert.strictEqual(readLedgerFile(home).length, 8, 'the old records stay in the ledger');
   });
 
   it('renders the full trend card once enough sessions are recorded', async () => {

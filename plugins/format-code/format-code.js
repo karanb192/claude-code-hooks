@@ -29,14 +29,26 @@ const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require
 const PRETTIER_EXTS = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
 const FORMATTERS = {
-  '.py': (fp) => [
-    ['uv', 'run', 'ruff', 'check', '--fix', '--exit-zero', '--quiet', fp],
-    ['uv', 'run', 'ruff', 'format', '--quiet', fp],
-  ],
+  // Format only: lint fixes delete code, such as an import whose first use comes
+  // in the next edit.
+  '.py': (fp) => [['ruff', 'format', '--no-cache', fp]],
 };
 
+function prettierIgnoreArgs(file) {
+  // Keep npx in the file's directory so it still selects the local Prettier.
+  const start = path.dirname(file);
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    const ignore = path.join(dir, '.prettierignore');
+    if (fs.existsSync(ignore)) {
+      // Explicit paths replace Prettier 3's defaults, including .gitignore.
+      return dir === start ? [] : ['--ignore-path', '.gitignore', '--ignore-path', ignore];
+    }
+    if (fs.existsSync(path.join(dir, '.git')) || path.dirname(dir) === dir) return [];
+  }
+}
+
 for (const ext of PRETTIER_EXTS) {
-  FORMATTERS[ext] = (fp) => [['npx', '--yes', 'prettier', '--write', fp]];
+  FORMATTERS[ext] = (fp) => [['npx', '--yes', 'prettier', ...prettierIgnoreArgs(fp), '--write', fp]];
 }
 
 function log(data) {
@@ -52,12 +64,62 @@ function getFormatter(filePath) {
   return FORMATTERS[ext] || null;
 }
 
-function formatFile(filePath, cwd, sessionId) {
-  const absPath = path.isAbsolute(filePath) ? filePath : path.join(cwd, filePath);
+// Where the file system says a path leads. `path.join`, `path.resolve` and plain
+// `fs.realpathSync` drop `link/..` as text, which can name a different file.
+const realPath = fs.realpathSync.native;
 
-  if (!fs.existsSync(absPath)) {
-    log({ level: 'SKIP', reason: 'file not found', file: absPath, session_id: sessionId });
-    return { success: false, error: 'file not found' };
+function isProgram(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// PATH is the user's own choice, so it is the only place to look: a program must not
+// run because the repository contains it. A relative entry would be looked up in the
+// edited file's folder.
+function findRuff() {
+  const name = process.platform === 'win32' ? 'ruff.exe' : 'ruff';
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)) {
+    try {
+      const program = path.join(realPath(dir), name);
+      if (isProgram(program)) return program;
+    } catch {}
+  }
+  return null;
+}
+
+function failure(command, result) {
+  if (result.error) {
+    const missing = result.error.code === 'ENOENT' && !path.isAbsolute(command);
+    return `Could not start ${command}: ${missing ? 'not found on PATH' : result.error.message}`;
+  }
+  if (result.status === 0) return null;
+  return result.stderr.toString().trim()
+    || (result.signal ? `${command} was stopped by ${result.signal}` : `${command} exited with code ${result.status}`);
+}
+
+// The one file to format, at its real path. Formatters walk into a folder named like
+// a file, write through a link, and change every name of a file that has several.
+function locate(given) {
+  try {
+    const stat = fs.lstatSync(given);
+    if (!stat.isFile()) return { reason: 'not a regular file' };
+    if (stat.nlink > 1) return { reason: 'the file has more than one name (hard links)' };
+    return { file: realPath(given) };
+  } catch {
+    return { reason: 'file not found' };
+  }
+}
+
+function formatFile(filePath, cwd, sessionId) {
+  const given = path.isAbsolute(filePath) ? filePath : `${cwd}${path.sep}${filePath}`;
+  const { file: absPath, reason } = locate(given);
+  if (reason) {
+    log({ level: 'SKIP', reason, file: given, session_id: sessionId });
+    return { success: false, error: reason };
   }
 
   const ext = path.extname(absPath).toLowerCase();
@@ -69,22 +131,27 @@ function formatFile(filePath, cwd, sessionId) {
 
   const formatterName = PRETTIER_EXTS.has(ext) ? 'prettier' : 'ruff';
   const dir = path.dirname(absPath);
+  let changed;
 
-  for (const args of getCommands(absPath)) {
+  for (const [command, ...args] of getCommands(absPath)) {
     try {
-      const result = spawnSync(args[0], args.slice(1), { cwd: dir, stdio: 'pipe' });
-      if (result.status !== 0) {
-        const msg = result.stderr?.toString().trim() || `Process exited with code ${result.status}`;
+      const before = fs.readFileSync(absPath);
+      const program = command === 'ruff' ? findRuff() : command;
+      const msg = program
+        ? failure(program, spawnSync(program, args, { cwd: dir, stdio: 'pipe' }))
+        : 'Could not start ruff: not found on PATH';
+      if (msg) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };
       }
+      changed = !before.equals(fs.readFileSync(absPath));
     } catch (e) {
       log({ level: 'ERROR', formatter: formatterName, file: absPath, error: e.message, session_id: sessionId });
       return { success: false, error: e.message, formatter: formatterName };
     }
   }
 
-  log({ level: 'FORMATTED', formatter: formatterName, file: absPath, session_id: sessionId });
+  log({ level: changed ? 'FORMATTED' : 'UNCHANGED', formatter: formatterName, file: absPath, session_id: sessionId });
   return { success: true, formatter: formatterName };
 }
 

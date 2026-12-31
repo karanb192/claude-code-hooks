@@ -6,6 +6,7 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { test, describe, it, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
@@ -112,11 +113,24 @@ describe('Integration: verdicts through the pack', () => {
     assert.match(reasonOf(output), /^🚨 \[rm-home\] rm targeting home directory \(via guard-pack\)$/);
   });
 
-  it('config-guard wins on a settings.json write and names its escape hatch', async () => {
+  it('block-dangerous-commands: an rm refusal on a line with another command says the rule reads the whole line', async () => {
+    const hint = 'This rule reads the whole line, so a path that belongs to another command on the line can trigger it.';
+    for (const [command, start] of [
+      ['rm -f a.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
+      ['rm -rf dist && cd ..', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
+      ['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', '🚨 [rm-system] rm targeting system directory'],
+    ]) {
+      const { output } = await runHook(payload('Bash', { command }));
+      assert.strictEqual(decisionOf(output), 'deny');
+      assert.strictEqual(reasonOf(output), `${start}. ${hint} (via guard-pack)`);
+    }
+  });
+
+  it('config-guard wins on a settings.json write and says what the user can do', async () => {
     const { output } = await runHook(payload('Write', { file_path: '.claude/settings.json', content: '{}' }));
     assert.strictEqual(decisionOf(output), 'deny');
     assert.match(reasonOf(output), /^🔒 \[settings-file\]/);
-    assert.match(reasonOf(output), /CONFIG_GUARD_ALLOW=true/);
+    assert.match(reasonOf(output), /The user can make this change in their own terminal or editor, or choose a config-guard setting that allows it\. \(via guard-pack\)$/);
   });
 
   it('protect-secrets: .env read denied with the Cannot-read phrasing', async () => {
@@ -309,7 +323,17 @@ describe('Integration: subagent-spawn-cap through the pack', () => {
     assert.deepStrictEqual([line.guard, line.id, line.count, line.ask, line.step, line.deny, line.subagent_type], ['subagent-spawn-cap', 'spawn-cap', 1, 1, 4, 9, 'general-purpose']);
   });
 
-  it('a clamped SPAWN_CAP_DENY is logged through the pack too', async () => {
+  it('a SPAWN_CAP_DENY below the default ask threshold denies at its own number', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-pack-spawn-'));
+    const env = { HOME: home, SPAWN_CAP_DENY: '2' };
+    const first = await runHook(spawnCall('pack-s10'), env);
+    assert.deepStrictEqual(first.output, {});
+    const { output } = await runHook(spawnCall('pack-s10'), env);
+    assert.strictEqual(decisionOf(output), 'deny');
+    assert.match(reasonOf(output), /spawn #2 in this session hit the hard cap \(SPAWN_CAP_DENY=2\)/);
+  });
+
+  it('a SPAWN_CAP_ASK above the deny cap is logged through the pack too', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-pack-spawn-'));
     await runHook(spawnCall('pack-s9'), { HOME: home, SPAWN_CAP_ASK: '5', SPAWN_CAP_DENY: '2' });
     assert.strictEqual(logLines(home).filter((l) => l.level === 'WARN' && /clamped/.test(l.msg)).length, 1);

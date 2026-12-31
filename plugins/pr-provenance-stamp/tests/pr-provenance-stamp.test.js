@@ -9,9 +9,10 @@
  * integration tests get a temp HOME. No ambient env, no real ~/.claude writes.
  */
 
-const { describe, it, before, after } = require('node:test');
+require('../../../tests/isolate.js');
+const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -34,8 +35,6 @@ const {
   isPrCreate,
   tokenizeShell,
   hasUnsafeShellConstruct,
-  sumNumstatAdditions,
-  totalBranchAddedLines,
   rewriteBodyArg,
   handlePostToolUse,
   handlePreToolUse,
@@ -58,6 +57,10 @@ function freshDir() {
 function seedSnapshot(ledger, dir) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(ledgerPath(ledger.session_id, dir), JSON.stringify(ledger));
+}
+
+function assertUsd(actual, expected) {
+  assert.ok(typeof actual === 'number' && Math.abs(actual - expected) < 1e-9, `expected $${expected}, got ${actual}`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -270,15 +273,15 @@ describe('Unit: parseTranscript()', () => {
     assert.strictEqual(r.inputTokens, 1_000_000);
     assert.strictEqual(r.outputTokens, 1_000_000);
     // sonnet: $3 in + $15 out per 1M => $18
-    assert.ok(Math.abs(r.dollars - 18) < 0.001, `dollars=${r.dollars}`);
+    assertUsd(r.dollars, 18);
     assert.deepStrictEqual(r.models, ['claude-sonnet']);
   });
 
-  it('includes cache tokens in input cost', () => {
-    const line = JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku', usage: { input_tokens: 0, cache_read_input_tokens: 1_000_000, output_tokens: 0 } } });
+  it('counts cache tokens as tokens and prices them at the cache-read rate', () => {
+    const line = JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-4-5', usage: { input_tokens: 0, cache_read_input_tokens: 1_000_000, output_tokens: 0 } } });
     const r = parseTranscript(line);
     assert.strictEqual(r.inputTokens, 1_000_000);
-    assert.ok(r.dollars > 0);
+    assertUsd(r.dollars, 0.10);
   });
 });
 
@@ -290,11 +293,342 @@ describe('Unit: pricing', () => {
   });
   it('passes through unknown model ids', () => assert.strictEqual(normalizeModel('gpt-x'), 'gpt-x'));
   it('handles non-string', () => assert.strictEqual(normalizeModel(null), null));
-  it('opus is priced higher than haiku', () => {
-    assert.ok(priceFor('claude-opus-4').output > priceFor('claude-haiku-4').output);
+
+  // Every row of the shipped table: [input, 5m write, 1h write, cache read, output].
+  const LISTED = {
+    'claude-fable-5-2': [8, 10, 16, 0.20, 40],
+    'claude-mythos-5-2': [8, 10, 16, 0.20, 40],
+    'claude-fable-5-1': [10, 12.50, 20, 0.25, 50],
+    'claude-mythos-5-1': [10, 12.50, 20, 0.25, 50],
+    'claude-fable-5': [10, 12.50, 20, 1, 50],
+    'claude-mythos-5': [10, 12.50, 20, 1, 50],
+    'claude-opus-5-6': [4, 5, 8, 0.20, 20],
+    'claude-opus-5-5': [4, 5, 8, 0.20, 20],
+    'claude-opus-5': [5, 6.25, 10, 0.50, 25],
+    'claude-opus-4-8': [5, 6.25, 10, 0.50, 25],
+    'claude-opus-4-7': [5, 6.25, 10, 0.50, 25],
+    'claude-opus-4-6': [5, 6.25, 10, 0.50, 25],
+    'claude-opus-4-5-20251101': [5, 6.25, 10, 0.50, 25],
+    'claude-opus-4-1-20250805': [15, 18.75, 30, 1.50, 75],
+    'claude-opus-4-20250514': [15, 18.75, 30, 1.50, 75],
+    'claude-sonnet-5-6': [2, 2.50, 4, 0.10, 10],
+    'claude-sonnet-5-5': [2, 2.50, 4, 0.10, 10],
+    'claude-sonnet-5': [2, 2.50, 4, 0.20, 10],
+    'claude-sonnet-4-6': [3, 3.75, 6, 0.30, 15],
+    'claude-sonnet-4-5-20250929': [3, 3.75, 6, 0.30, 15],
+    'claude-sonnet-4-20250514': [3, 3.75, 6, 0.30, 15],
+    'claude-haiku-5-5': [0.10, 0.125, 0.20, 0.01, 0.50],
+    'claude-haiku-4-5-20251001': [1, 1.25, 2, 0.10, 5],
+  };
+  for (const [model, [input, write5m, write1h, read, output]] of Object.entries(LISTED)) {
+    it(`prices ${model} at its own list rates`, () => {
+      assert.deepStrictEqual(priceFor(model), { input, write5m, write1h, read, output });
+    });
+  }
+
+  it('prices the provider ids and aliases that are written out', () => {
+    const same = {
+      'anthropic.claude-opus-5-6': 'claude-opus-5-6',
+      'global.anthropic.claude-opus-5-6': 'claude-opus-5-6',
+      'global.anthropic.claude-opus-4-6-v1': 'claude-opus-4-6',
+      'us.anthropic.claude-opus-4-1-20250805-v1:0': 'claude-opus-4-1',
+      'anthropic.claude-haiku-4-5-20251001-v1:0': 'claude-haiku-4-5',
+      'claude-sonnet-4-5@20250929': 'claude-sonnet-4-5',
+      'claude-opus-4-0': 'claude-opus-4',
+      'claude-sonnet-4-0': 'claude-sonnet-4',
+    };
+    for (const [id, base] of Object.entries(same)) {
+      assert.ok(priceFor(base), base);
+      assert.deepStrictEqual(priceFor(id), priceFor(base), id);
+    }
   });
-  it('unknown model gets default pricing', () => {
-    assert.deepStrictEqual(priceFor('mystery'), priceFor('some-other'));
+
+  it('has no price for a model that is not listed, even in a known family', () => {
+    for (const id of ['mystery', 'claude-opus-9', 'claude-opus', 'claude-3-5-sonnet', 'claude-opus-5-6-20990101', 'opus-5-6', 'constructor', '', null]) {
+      assert.strictEqual(priceFor(id), null, String(id));
+    }
+  });
+
+  it('never turns an unlisted id into a listed one', () => {
+    const unlisted = [
+      'claude-opus-5@6', 'claude-opus@5-6', 'claude-sonnet-4@6', 'claude-opus-4@20251101',
+      'anthropic.claude-opus-5-6-v1:0', 'global.anthropic.claude-opus-4-6', 'anthropic.claude-opus-4-5',
+      'us.anthropic.claude-opus-5-6', 'eu.anthropic.claude-sonnet-4-6', 'claude-opus-5-6[1m]', 'Claude-Opus-5-6',
+    ];
+    for (const id of unlisted) assert.strictEqual(priceFor(id), null, id);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Spend estimate: exact list price of what the transcript records
+// ─────────────────────────────────────────────────────────────────────────────
+
+const assistantRow = (model, usage, id) => JSON.stringify({ type: 'assistant', message: { id, role: 'assistant', model, usage } });
+
+describe('Unit: spend estimate', () => {
+  const M = 1_000_000;
+  const spend = (...rows) => parseTranscript(rows.join('\n'));
+
+  const CATEGORIES = [
+    ['input', { input_tokens: M }, 4],
+    ['five-minute cache write', { cache_creation_input_tokens: M, cache_creation: { ephemeral_5m_input_tokens: M, ephemeral_1h_input_tokens: 0 } }, 5],
+    ['one-hour cache write', { cache_creation_input_tokens: M, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: M } }, 8],
+    ['cache read', { cache_read_input_tokens: M }, 0.20],
+    ['output', { output_tokens: M }, 20],
+  ];
+  for (const [name, usage, usd] of CATEGORIES) {
+    it(`prices one million ${name} tokens on Opus 5.6 at $${usd}`, () => {
+      const r = spend(assistantRow('claude-opus-5-6', usage));
+      assertUsd(r.dollars, usd);
+      assert.strictEqual(r.inputTokens + r.outputTokens, M);
+    });
+  }
+
+  it('prices a message with both cache-write lifetimes, counting the aggregate once', () => {
+    const r = spend(assistantRow('claude-opus-5-6', {
+      cache_creation_input_tokens: 300_000,
+      cache_creation: { ephemeral_5m_input_tokens: 100_000, ephemeral_1h_input_tokens: 200_000 },
+    }));
+    assertUsd(r.dollars, 0.5 + 1.6);
+    assert.strictEqual(r.inputTokens, 300_000);
+  });
+
+  it('charges a message stored as several rows once, at its latest usage', () => {
+    const r = spend(
+      assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 1 }, 'msg_a'),
+      assistantRow('claude-opus-5-6', { input_tokens: 2000, output_tokens: 100 }, 'msg_b'),
+      assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 500 }, 'msg_a'),
+    );
+    assert.strictEqual(r.inputTokens, 3000);
+    assert.strictEqual(r.outputTokens, 600);
+    assertUsd(r.dollars, 0.024);
+  });
+
+  it('keeps identical rows without a message id apart', () => {
+    const row = assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 500 });
+    assertUsd(spend(row, row).dollars, 0.028);
+  });
+
+  it('picks the Haiku 5.5 rate per request, by its whole prompt', () => {
+    const at = { input_tokens: 1000, cache_read_input_tokens: 99_000, output_tokens: 1000 };
+    const over = { ...at, input_tokens: 1001 };
+    assertUsd(spend(assistantRow('claude-haiku-5-5', at, 'a')).dollars, 0.00159);
+    assertUsd(spend(assistantRow('claude-haiku-5-5', over, 'b')).dollars, 0.0079505);
+    // Two short prompts do not add up to a long one.
+    assertUsd(spend(assistantRow('claude-haiku-5-5', at, 'a'), assistantRow('claude-haiku-5-5', at, 'c')).dollars, 0.00318);
+  });
+
+  it('counts cache writes towards the Haiku 5.5 prompt size', () => {
+    const r = spend(assistantRow('claude-haiku-5-5', {
+      cache_creation_input_tokens: 200_000,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 200_000 },
+    }));
+    assertUsd(r.dollars, 0.20);
+  });
+
+  it('adds up a session that used several models', () => {
+    const usage = { input_tokens: 10_000, output_tokens: 10_000 };
+    assertUsd(spend(assistantRow('claude-fable-5-2', usage), assistantRow('claude-sonnet-5-6', usage)).dollars, 0.48 + 0.12);
+  });
+
+  const usage = { input_tokens: 1000, output_tokens: 500 };
+  const priced = assistantRow('claude-opus-5-6', usage);
+  const NOT_PRICED = [
+    ['an unknown model', assistantRow('claude-opus-9', usage)],
+    ['no model', assistantRow(undefined, usage)],
+    ['fast mode', assistantRow('claude-opus-5-6', { ...usage, speed: 'fast' })],
+    ['an unknown speed', assistantRow('claude-opus-5-6', { ...usage, speed: 'future' })],
+    ['US-only inference', assistantRow('claude-opus-5-6', { ...usage, inference_geo: 'us' })],
+    ['an unknown inference region', assistantRow('claude-opus-5-6', { ...usage, inference_geo: 'eu' })],
+    ['a service tier other than standard', assistantRow('claude-opus-5-6', { ...usage, service_tier: 'batch' })],
+    ['a cache write with no recorded lifetime', assistantRow('claude-opus-5-6', { input_tokens: 0, cache_creation_input_tokens: 1000, output_tokens: 500 })],
+  ];
+  for (const [name, row] of NOT_PRICED) {
+    it(`gives no dollar figure, not a partial one, for ${name}`, () => {
+      for (const r of [spend(row, priced), spend(priced, row)]) {
+        assert.strictEqual(r.dollars, null);
+        assert.strictEqual(r.inputTokens + r.outputTokens, 3000);
+      }
+    });
+  }
+
+  it('prices standard-speed, standard-tier, global rows, the values Claude Code records', () => {
+    assertUsd(spend(assistantRow('claude-opus-5-6', { ...usage, speed: 'standard', service_tier: 'standard', inference_geo: 'global' })).dollars, 0.014);
+  });
+
+  for (const [name, restricted] of [['fast-mode', { speed: 'fast' }], ['US-only', { inference_geo: 'us' }]]) {
+    it(`gives no dollar figure for a message with a ${name} row, whichever row comes last`, () => {
+      const marked = assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 1, ...restricted }, 'msg_a');
+      const plain = assistantRow('claude-opus-5-6', { input_tokens: 1000, output_tokens: 500 }, 'msg_a');
+      const plainLast = spend(marked, plain, plain);
+      assert.strictEqual(plainLast.dollars, null);
+      assert.strictEqual(plainLast.outputTokens, 500, 'tokens still follow the latest row');
+      const markedLast = spend(plain, marked);
+      assert.strictEqual(markedLast.dollars, null);
+      assert.strictEqual(markedLast.outputTokens, 1);
+      const zero = assistantRow('claude-opus-5-6', { input_tokens: 0, output_tokens: 0, ...restricted }, 'msg_a');
+      assert.strictEqual(spend(zero, plain).dollars, null);
+      assert.strictEqual(spend(plain, zero).dollars, null);
+    });
+  }
+
+  for (const [name, aggregate, split] of [['below', 1000, 2000], ['above', 2000, 1000], ['zero against', 0, 2000]]) {
+    it(`gives no dollar figure when the cache-write total is ${name} its lifetimes, and counts the total`, () => {
+      const r = spend(assistantRow('claude-haiku-5-5', {
+        input_tokens: 99_000,
+        cache_creation_input_tokens: aggregate,
+        cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: split },
+      }));
+      assert.strictEqual(r.dollars, null);
+      assert.strictEqual(r.inputTokens, 99_000 + aggregate);
+    });
+  }
+
+  it('gives no dollar figure for contradictory cache writes that add no tokens', () => {
+    const neighbour = assistantRow('claude-opus-5-6', { input_tokens: 10_000, output_tokens: 1000 }, 'msg_a');
+    const contradictory = assistantRow('claude-opus-5-6', {
+      input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 2000 },
+      output_tokens: 0,
+    }, 'msg_b');
+    assertUsd(spend(neighbour).dollars, 0.06);
+    for (const r of [spend(neighbour, contradictory), spend(contradictory, neighbour)]) {
+      assert.strictEqual(r.dollars, null);
+      assert.strictEqual(r.inputTokens + r.outputTokens, 11_000);
+      const stamp = renderStamp(buildProvenance(emptyLedger('s'), r));
+      assert.ok(stamp.includes('not estimated: some usage has no known list price (11.0K tokens)'), stamp);
+      assert.ok(!stamp.includes('$'), stamp);
+    }
+  });
+
+  const whole = {
+    input_tokens: 10_000,
+    cache_read_input_tokens: 3000,
+    cache_creation_input_tokens: 3000,
+    cache_creation: { ephemeral_5m_input_tokens: 1000, ephemeral_1h_input_tokens: 2000 },
+    output_tokens: 1500,
+  };
+  const DISAGREEING = [
+    ['leaves the input side out', { output_tokens: 1500 }],
+    ['has another input count', { ...whole, input_tokens: 9000 }],
+    ['has another cache-read count', { ...whole, cache_read_input_tokens: 0 }],
+    ['has another cache-write count', { ...whole, cache_creation_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 } }],
+    ['has other cache-write lifetimes', { ...whole, cache_creation: { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 } }],
+  ];
+  for (const [name, other] of DISAGREEING) {
+    it(`gives no dollar figure when a row of the same message ${name}`, () => {
+      const a = assistantRow('claude-opus-5-6', whole, 'msg_a');
+      const b = assistantRow('claude-opus-5-6', other, 'msg_a');
+      for (const r of [spend(a, b), spend(b, a), spend(a, b, a)]) {
+        assert.strictEqual(r.dollars, null);
+        assert.strictEqual(r.inputTokens, 16_000);
+        assert.strictEqual(r.outputTokens, 1500);
+      }
+    });
+  }
+
+  it('gives no dollar figure when rows of the same message name different models', () => {
+    assert.strictEqual(spend(assistantRow('claude-opus-5-6', usage, 'msg_a'), assistantRow('claude-haiku-4-5', usage, 'msg_a')).dollars, null);
+  });
+
+  it('keeps the output count when a later row of the message has none', () => {
+    const r = spend(assistantRow('claude-opus-5-6', usage, 'msg_a'), assistantRow('claude-opus-5-6', { input_tokens: 1000 }, 'msg_a'));
+    assert.strictEqual(r.outputTokens, 500);
+    assertUsd(r.dollars, 0.014);
+  });
+
+  const COUNTERS = {
+    input_tokens: (v) => ({ input_tokens: v }),
+    cache_read_input_tokens: (v) => ({ cache_read_input_tokens: v }),
+    cache_creation_input_tokens: (v) => ({ cache_creation_input_tokens: v }),
+    ephemeral_5m_input_tokens: (v) => ({ cache_creation: { ephemeral_5m_input_tokens: v } }),
+    ephemeral_1h_input_tokens: (v) => ({ cache_creation: { ephemeral_1h_input_tokens: v } }),
+    output_tokens: (v) => ({ output_tokens: v }),
+  };
+  for (const [name, withValue] of Object.entries(COUNTERS)) {
+    it(`gives no dollar figure when ${name} is not a non-negative number`, () => {
+      for (const bad of ['-1', '"1000"', '"many"', 'true', '{}', '1e999']) {
+        const row = assistantRow('claude-opus-5-6', withValue('BAD'), 'msg_b').replace('"BAD"', bad);
+        const r = spend(priced, row);
+        assert.strictEqual(r.dollars, null, bad);
+        assert.strictEqual(r.inputTokens + r.outputTokens, 1500, bad);
+      }
+    });
+  }
+
+  it('reads usage from assistant messages only', () => {
+    const real = assistantRow('claude-opus-5-6', usage, 'msg_a');
+    for (const type of ['user', 'system', 'progress']) {
+      const other = JSON.stringify({ type, message: { id: 'msg_a', model: 'claude-opus-5-6', usage: { input_tokens: 9, output_tokens: 9 } } });
+      const alone = JSON.stringify({ type, usage: { input_tokens: 9, output_tokens: 9 } });
+      const r = spend(real, other, alone);
+      assertUsd(r.dollars, 0.014);
+      assert.strictEqual(r.inputTokens + r.outputTokens, 1500);
+    }
+  });
+
+  it('is not put off by the zero-usage rows Claude Code writes itself', () => {
+    assertUsd(spend(priced, assistantRow('<synthetic>', { input_tokens: 0, output_tokens: 0 })).dollars, 0.014);
+  });
+});
+
+describe('Integration: spend in the stamped PR body', () => {
+  let dir;
+  before(() => { dir = freshDir(); });
+  after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const stampedCommand = (rows) => {
+    const transcriptPath = path.join(dir, 'spend.jsonl');
+    fs.writeFileSync(transcriptPath, [JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix the bug' } }), ...rows].join('\n'));
+    return handlePreToolUse({
+      tool_name: 'Bash',
+      tool_input: { command: 'gh pr create --title "x" --body "Fixes the bug"' },
+      session_id: 'spend',
+      transcript_path: transcriptPath,
+    }, dir).hookSpecificOutput.updatedInput.command;
+  };
+  const expected = (headline, rows) => `gh pr create --title "x" --body 'Fixes the bug
+
+${STAMP_BEGIN}
+---
+### 🔎 Provenance
+
+> **Built with Claude Code: ${headline}**
+
+| Signal | Value |
+| --- | --- |
+${rows.join('\n')}
+
+<sub>Generated by the pr-provenance-stamp Claude Code hook.</sub>
+${STAMP_END}'`;
+
+  const usage = {
+    input_tokens: 10,
+    cache_creation_input_tokens: 1000,
+    cache_read_input_tokens: 200_000,
+    output_tokens: 500,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 1000 },
+  };
+
+  it('stamps about $0.06 for a cached Opus 5.6 message stored as two rows', () => {
+    const row = assistantRow('claude-opus-5-6', usage, 'msg_1');
+    assertUsd(parseTranscript([row, row].join('\n')).dollars, 0.05804);
+    assert.strictEqual(stampedCommand([row, row]), expected('1 prompt · ~$0.06', [
+      '| Prompts | 1 |',
+      '| Spend (est.) | ~$0.06 (201.5K tokens) |',
+      '| Models | opus |',
+    ]));
+  });
+
+  it('stamps the token count and no dollar figure for an unknown model', () => {
+    const command = stampedCommand([assistantRow('claude-nova-9', usage, 'msg_1')]);
+    assert.strictEqual(command, expected('1 prompt', [
+      '| Prompts | 1 |',
+      '| Spend (est.) | not estimated: some usage has no known list price (201.5K tokens) |',
+      '| Models | nova-9 |',
+    ]));
+    assert.ok(!command.includes('$'), command);
   });
 });
 
@@ -306,7 +640,6 @@ describe('Unit: buildProvenance() + render', () => {
   function sampleLedger() {
     const l = emptyLedger('s');
     l.agent_lines = 92;
-    l.human_lines = 8;
     l.tests = [
       { cmd: 'npm test', exit: 0, ok: true },
       { cmd: 'npm run typecheck', exit: 0, ok: true },
@@ -314,9 +647,9 @@ describe('Unit: buildProvenance() + render', () => {
     return l;
   }
 
-  it('computes agent percentage', () => {
+  it('counts the agent lines and the test runs', () => {
     const p = buildProvenance(sampleLedger(), parseTranscript(''));
-    assert.strictEqual(p.agentPct, 92);
+    assert.strictEqual(p.agentLines, 92);
     assert.strictEqual(p.testsPassed, 2);
     assert.strictEqual(p.testsTotal, 2);
   });
@@ -327,9 +660,10 @@ describe('Unit: buildProvenance() + render', () => {
     assert.strictEqual(p.prompts, 1);
   });
 
-  it('null agentPct when no lines', () => {
-    const p = buildProvenance(emptyLedger('s'), parseTranscript(''));
-    assert.strictEqual(p.agentPct, null);
+  it('says nothing about lines when none were tracked', () => {
+    const stamp = renderStamp(buildProvenance(emptyLedger('s'), parseTranscript('')));
+    assert.ok(stamp.includes('> **Built with Claude Code: session receipt**'), stamp);
+    assert.doesNotMatch(stamp, /\bline/, stamp);
   });
 
   it('summary line contains signals', () => {
@@ -341,7 +675,7 @@ describe('Unit: buildProvenance() + render', () => {
     const line = renderSummaryLine(p);
     assert.ok(line.includes('2 prompts'), line);
     assert.ok(line.includes('tests 2/2 green'), line);
-    assert.ok(line.includes('92% agent-authored'), line);
+    assert.ok(line.includes('92 lines tracked as agent edits this session'), line);
   });
 
   it('summary shows failing count', () => {
@@ -800,87 +1134,155 @@ describe('Unit: handlePreToolUse() defers on heredoc bodies', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// must-fix #2: real human/agent line split via git numstat
+// The line count: what the hook recorded, and nothing else
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('Unit: sumNumstatAdditions()', () => {
-  it('sums the added column across rows', () => {
-    assert.strictEqual(sumNumstatAdditions('10\t2\ta.js\n5\t0\tb.js'), 15);
+const trackedRow = (count) => `| Tracked as agent edits | ${count} in the Edit and Write calls of this session, whether or not they are in this pull request |`;
+
+describe('The receipt states the tracked lines and no split', () => {
+  const stampFor = (ledger) => renderStamp(buildProvenance({ ...emptyLedger('s'), ...ledger }, parseTranscript('')));
+
+  it('shows the tracked lines and what they are', () => {
+    const stamp = stampFor({ agent_lines: 60 });
+    assert.ok(stamp.includes('> **Built with Claude Code: 60 lines tracked as agent edits this session**'), stamp);
+    assert.ok(stamp.includes(trackedRow('60 non-blank lines')), stamp);
+    assert.doesNotMatch(stamp, /%|human|authored|\d+ of \d+/i);
   });
-  it('skips binary (-) rows', () => {
-    assert.strictEqual(sumNumstatAdditions('-\t-\timg.png\n7\t1\tc.js'), 7);
+
+  it('writes one line in the singular', () => {
+    const stamp = stampFor({ agent_lines: 1 });
+    assert.ok(stamp.includes('1 line tracked'), stamp);
+    assert.ok(stamp.includes(trackedRow('1 non-blank line')), stamp);
   });
-  it('returns 0 for empty/non-string', () => {
-    assert.strictEqual(sumNumstatAdditions(''), 0);
-    assert.strictEqual(sumNumstatAdditions(null), 0);
+
+  it('ignores a human count in an old ledger', () => {
+    assert.strictEqual(stampFor({ agent_lines: 6, human_lines: 4 }), stampFor({ agent_lines: 6 }));
   });
 });
 
-describe('Unit: totalBranchAddedLines() with injected git', () => {
-  it('computes committed + staged + unstaged additions', () => {
-    const fakeGit = (args) => {
-      const j = args.join(' ');
-      if (j.startsWith('symbolic-ref')) return 'refs/remotes/origin/main\n';
-      if (j.startsWith('merge-base')) return 'abc123\n';
-      if (j === 'diff --numstat abc123...HEAD') return '40\t3\tsrc.js\n';
-      if (j === 'diff --numstat HEAD') return '5\t0\twork.js\n';
-      if (j === 'diff --numstat --cached') return '5\t0\tstaged.js\n';
-      return '';
-    };
-    assert.strictEqual(totalBranchAddedLines('/repo', fakeGit), 50);
+describe('Integration: the receipt is the same whatever the repository holds', () => {
+  let root;
+  let home;
+  let hub;
+  let repo;
+  let made = 0;
+  const gitIn = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args],
+    { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const git = (...args) => gitIn(repo, ...args);
+  const lines = (count, word) => Array.from({ length: count }, (_, i) => `${word} ${i}\n`).join('');
+  const put = (name, count) => fs.writeFileSync(path.join(repo, name), lines(count, name));
+  const commit = (name, count) => { put(name, count); git('add', '.'); git('commit', '-qm', name); };
+
+  const run = (args, env, input) => execFileSync(process.execPath, [SCRIPT_PATH, ...args],
+    { cwd: repo, encoding: 'utf-8', input, env: { ...process.env, HOME: home, ...env } });
+  const runHook = (payload, env) => JSON.parse(run([], env, JSON.stringify({ cwd: repo, ...payload })));
+  const write = (session_id, count) => runHook({
+    hook_event_name: 'PostToolUse', session_id, tool_name: 'Write', tool_input: { file_path: 'a.js', content: lines(count, 'a') }, tool_response: {},
+  });
+  const block = (text) => text.slice(text.indexOf(STAMP_BEGIN), text.indexOf(STAMP_END) + STAMP_END.length);
+  const stamp = (session_id, command = 'gh pr create --title t --body "b"', env) => block(runHook({
+    hook_event_name: 'PreToolUse', session_id, tool_name: 'Bash', tool_input: { command },
+  }, env).hookSpecificOutput.updatedInput.command);
+  const receipt = (headline, rows) => [STAMP_BEGIN, '---', '### 🔎 Provenance', '', `> **Built with Claude Code: ${headline}**`, '',
+    '| Signal | Value |', '| --- | --- |', ...rows, '', '<sub>Generated by the pr-provenance-stamp Claude Code hook.</sub>', STAMP_END].join('\n');
+  const TEN = receipt('10 lines tracked as agent edits this session', [trackedRow('10 non-blank lines')]);
+  const EMPTY = receipt('session receipt', []);
+
+  before(() => {
+    root = fs.realpathSync(freshDir());
+    home = path.join(root, 'home');
+    hub = path.join(root, 'hub.git');
+    repo = path.join(root, 'seed');
+    fs.mkdirSync(home);
+    fs.mkdirSync(repo);
+    git('init', '-q');
+    git('checkout', '-qb', 'main');
+    commit('base.txt', 3);
+    gitIn(root, 'clone', '-q', '--bare', repo, hub);
+    write('ten', 10);
+  });
+  // A fresh clone whose branch "feature" adds ten lines in a.js.
+  beforeEach(() => {
+    repo = path.join(root, `repo${++made}`);
+    gitIn(root, 'clone', '-q', hub, repo);
+    git('remote', 'set-head', 'origin', 'main');
+    git('checkout', '-qb', 'feature');
+    commit('a.js', 10);
+  });
+  after(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+  const STATES = [
+    ['a clean branch', () => {}],
+    ['staged work', () => { put('b.js', 5); git('add', '.'); }],
+    ['a commit that is changed again', () => put('a.js', 25)],
+    ['a working tree equal to the merge base', () => git('rm', '-q', 'a.js')],
+    ['--head named from a clean main', () => { git('update-ref', 'refs/remotes/origin/feature', 'feature'); git('checkout', '-q', 'main'); }, 'gh pr create --head feature --title t --body "b"'],
+    ['a push of another branch before the command', () => {
+      git('update-ref', 'refs/remotes/origin/feature', 'feature');
+      git('checkout', '-qb', 'next');
+      commit('b.js', 5);
+      git('checkout', '-q', 'feature');
+    }, 'git push origin next:feature && gh pr create --head feature --title t --body "b"'],
+    ['a push that moves the base before the command', () => {}, 'git push origin feature:main && gh pr create --title t --body "b"'],
+    ['a custom fetch mapping', () => {
+      git('config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/trunk');
+      git('update-ref', 'refs/remotes/origin/trunk', 'feature');
+    }],
+    ['local attributes that mark JavaScript as binary', () => fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), '*.js -diff\n')],
+    ['a base named on the command line', () => git('update-ref', 'refs/remotes/origin/dev', 'feature'), 'gh pr create --base dev --title t --body "b"'],
+    ['another repository named', () => {}, 'gh pr create --repo some/other --title t --body "b"'],
+  ];
+  for (const [state, setup, command] of STATES) {
+    it(`states only the tracked lines with ${state}`, () => {
+      setup();
+      assert.strictEqual(stamp('ten', command), TEN);
+    });
+  }
+
+  it('needs no git and does not read GH_REPO', () => {
+    assert.strictEqual(stamp('ten', undefined, { PATH: root, GH_REPO: 'some/other' }), TEN);
   });
 
-  it('falls back to origin/master when origin/HEAD is missing', () => {
-    const fakeGit = (args) => {
-      const j = args.join(' ');
-      if (j.startsWith('symbolic-ref')) throw new Error('no head');
-      if (j === 'merge-base origin/main HEAD') throw new Error('no branch');
-      if (j === 'merge-base origin/master HEAD') return 'base\n';
-      if (j === 'diff --numstat base...HEAD') return '12\t0\tx.js\n';
-      return '';
-    };
-    assert.strictEqual(totalBranchAddedLines('/repo', fakeGit), 12);
+  it('gives no line count for lines from a Bash command or an earlier session', () => {
+    runHook({ hook_event_name: 'PostToolUse', session_id: 'bash', tool_name: 'Bash', tool_input: { command: 'make b.js' }, tool_response: { stdout: '', stderr: '' } });
+    assert.strictEqual(stamp('bash'), EMPTY);
+    assert.strictEqual(stamp('a-new-session'), EMPTY);
   });
 
-  it('returns null when git is unavailable', () => {
-    const fakeGit = () => { throw new Error('git not found'); };
-    assert.strictEqual(totalBranchAddedLines('/repo', fakeGit), null);
-  });
-});
-
-describe('Unit: buildProvenance() honest agent percentage', () => {
-  it('suppresses percentage when only agent lines are known (no fake 100%)', () => {
-    const l = emptyLedger('s'); l.agent_lines = 42;
-    const p = buildProvenance(l, parseTranscript('')); // no git total
-    assert.strictEqual(p.agentPct, null, 'must not claim 100%');
-    assert.strictEqual(p.agentLines, 42);
+  it('adds new events to a ledger an earlier version left', () => {
+    const dir = path.join(home, '.claude', 'pr-provenance-stamp');
+    fs.writeFileSync(path.join(dir, 'upgraded.json'), JSON.stringify({
+      session_id: 'upgraded', tool_calls: 2, edits: 1, writes: 1, agent_lines: 6, human_lines: 4, tests: [], models: [],
+    }));
+    fs.writeFileSync(path.join(dir, 'upgraded.jsonl'), '{"tool_calls":1,"writes":1,"agent_lines":3}\n{"tool_calls":1,"edits":1,"agent_lines":2}\n');
+    write('upgraded', 10);
+    assert.strictEqual(stamp('upgraded'), receipt('21 lines tracked as agent edits this session', [trackedRow('21 non-blank lines')]));
   });
 
-  it('computes a real split from a git total', () => {
-    const l = emptyLedger('s'); l.agent_lines = 80;
-    const p = buildProvenance(l, parseTranscript(''), 100); // 20 human lines
-    assert.strictEqual(p.humanLines, 20);
-    assert.strictEqual(p.agentPct, 80);
-  });
+  describe('the preview', () => {
+    const preview = (id) => run(['--render'], id ? { CLAUDE_CODE_SESSION_ID: id } : {});
 
-  it('git total below agent lines does not go negative or exceed 100', () => {
-    const l = emptyLedger('s'); l.agent_lines = 90;
-    const p = buildProvenance(l, parseTranscript(''), 50); // stale/smaller total
-    // totalAdded < agent → ignored, percentage suppressed rather than >100.
-    assert.strictEqual(p.agentPct, null);
-  });
+    it('shows the block that would be stamped, for any session', () => {
+      write('eight', 8);
+      runHook({ hook_event_name: 'PostToolUse', session_id: 'tests-only', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_response: { exit_code: 0 } });
+      write('newest', 41);
+      for (const id of ['ten', 'eight', 'tests-only', 'newest', 'no/ledger yet']) {
+        assert.strictEqual(block(preview(id)), stamp(id), id);
+      }
+    });
 
-  it('summary shows absolute agent lines when percentage unknown', () => {
-    const l = emptyLedger('s'); l.agent_lines = 7;
-    const line = renderSummaryLine(buildProvenance(l, parseTranscript('')));
-    assert.ok(line.includes('7 agent-authored lines'), line);
-    assert.ok(!line.includes('100%'), line);
-  });
+    it('says so when nothing is recorded for the session, and still shows the block', () => {
+      const text = preview('no-ledger');
+      assert.match(text, /^Nothing is recorded for this session yet\.\nPrompt count, spend and models are added when the receipt is stamped\.\n\n/);
+      assert.strictEqual(block(text), EMPTY);
+    });
 
-  it('renderStamp shows real denominator when git total present', () => {
-    const l = emptyLedger('s'); l.agent_lines = 60;
-    const stamp = renderStamp(buildProvenance(l, parseTranscript(''), 75));
-    assert.ok(stamp.includes('80% (60 of 75 added lines)'), stamp);
+    it('names the session it shows when the current one is not known', () => {
+      write('newest', 1);
+      const text = preview();
+      assert.match(text, /^Session newest: the newest ledger on this machine\. The current session is not known here/);
+      assert.strictEqual(block(text), stamp('newest'));
+    });
   });
 });
 
@@ -905,7 +1307,7 @@ describe('Unit: handlePreToolUse()', () => {
     // Seed a ledger for this session.
     const sid = 'pre-1';
     const l = emptyLedger(sid);
-    l.agent_lines = 90; l.human_lines = 10;
+    l.agent_lines = 90;
     l.tests = [{ cmd: 'npm test', exit: 0, ok: true }];
     seedSnapshot(l, dir);
 
@@ -926,11 +1328,15 @@ describe('Unit: handlePreToolUse()', () => {
     const cmd = out.hookSpecificOutput.updatedInput.command;
     assert.ok(cmd.includes('hello'), 'preserves original body');
     assert.ok(cmd.includes('Provenance'), 'includes stamp');
-    assert.ok(cmd.includes('90% agent-authored') || cmd.includes('90%'), cmd);
+    assert.ok(cmd.includes('90 lines tracked as agent edits this session'), cmd);
     // Documented schema: updatedInput under hookSpecificOutput with "ask",
     // which shows the rewritten command instead of auto-approving it.
     assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'ask');
-    assert.ok(typeof out.hookSpecificOutput.permissionDecisionReason === 'string');
+    // In an unattended run this reason is all Claude gets back, as an error.
+    const reason = out.hookSpecificOutput.permissionDecisionReason;
+    assert.match(reason, /needs your approval/);
+    assert.match(reason, /did not run/);
+    assert.doesNotMatch(reason, /\bappended\b/, 'must not read as if the receipt was already added');
   });
 
   it('asks, never allows, so a chained command cannot skip the prompt', () => {
@@ -1042,7 +1448,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.ok(cmd.includes('Provenance'), cmd);
     assert.ok(cmd.includes('2 prompts'), cmd);
     assert.ok(cmd.includes('tests 1/1'), cmd);
-    assert.ok(/\$\d/.test(cmd), 'includes a dollar figure: ' + cmd);
+    assert.ok(cmd.includes('| Spend (est.) | ~$13.50 (2.5M tokens) |'), cmd);
   });
 
   it('PreToolUse non-PR bash returns {}', async () => {
@@ -1115,8 +1521,8 @@ describe('Integration: --render CLI', () => {
     });
   }
 
-  // Spawn `--render` with a real cwd. The receipt reads the newest ledger under
-  // HOME/.claude/pr-provenance-stamp; cwd only affects the git denominator.
+  // Spawn `--render` without a session id, so the receipt reads the newest ledger
+  // under HOME/.claude/pr-provenance-stamp.
   function runRender(homeDir, cwd) {
     return new Promise((resolve) => {
       const child = spawn('node', [SCRIPT_PATH, '--render'], {
@@ -1131,16 +1537,15 @@ describe('Integration: --render CLI', () => {
     });
   }
 
-  it('prints a friendly no-ledger message and exits 0 when nothing is recorded', async () => {
-    // realpathSync: macOS mktemp lives under /var → /private/var; canonicalize the
-    // spawned cwd so any git-denominator lookup is stable (observed live).
+  it('says that nothing is recorded, shows the empty receipt and exits 0', async () => {
     const emptyHome = fs.realpathSync(freshDir());
     const cwd = fs.realpathSync(freshDir());
     try {
       const { code, stdout } = await runRender(emptyHome, cwd);
       assert.strictEqual(code, 0);
-      assert.match(stdout, /No provenance ledger recorded yet/i);
-      assert.doesNotMatch(stdout.trim(), /^\{/, 'friendly message is plain text, not JSON');
+      assert.match(stdout, /^Nothing is recorded on this machine yet\./);
+      assert.ok(stdout.includes('session receipt') && stdout.includes(STAMP_END), stdout);
+      assert.doesNotMatch(stdout.trim(), /^\{/, 'the preview is plain text, not JSON');
     } finally {
       fs.rmSync(emptyHome, { recursive: true, force: true });
       fs.rmSync(cwd, { recursive: true, force: true });
@@ -1533,7 +1938,7 @@ describe('--render reads an append-only ledger', () => {
       let printed = '';
       const write = process.stdout.write;
       process.stdout.write = (chunk) => { printed += chunk; return true; };
-      try { mod.renderCli(dir, dir, () => null); } finally { process.stdout.write = write; }
+      try { mod.renderCli(dir); } finally { process.stdout.write = write; }
       assert.ok(printed.includes('tests 1/1 green'), printed);
       assert.ok(printed.includes('- `pytest` → exit 0 ✓'), printed);
     } finally {

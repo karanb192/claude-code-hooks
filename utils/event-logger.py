@@ -11,16 +11,14 @@ Output: ~/.claude/hooks-logs/YYYY-MM-DD.jsonl
 Setup in .claude/settings.json (add to any/all events you want to inspect):
 {
   "hooks": {
-    "PreToolUse": [{"hooks": [{"type": "command", "command": "python /path/to/event-logger.py"}]}],
-    "PostToolUse": [{"hooks": [{"type": "command", "command": "python /path/to/event-logger.py"}]}],
-    "Notification": [{"hooks": [{"type": "command", "command": "python /path/to/event-logger.py"}]}]
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "python3 /path/to/event-logger.py"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "python3 /path/to/event-logger.py"}]}],
+    "Notification": [{"hooks": [{"type": "command", "command": "python3 /path/to/event-logger.py"}]}]
   }
 }
 
-All 13 supported events:
-  SessionStart, SessionEnd, UserPromptSubmit, PreToolUse, PostToolUse,
-  PostToolUseFailure, PermissionRequest, SubagentStart, SubagentStop,
-  Stop, PreCompact, Setup, Notification
+It works with any event. The current list of events is in the hooks
+reference: https://code.claude.com/docs/en/hooks
 
 View logs:
   cat ~/.claude/hooks-logs/$(date +%Y-%m-%d).jsonl | jq

@@ -2,9 +2,18 @@
 
 > A personal flight recorder for Claude Code quality: records your own per-session failure rate, edit churn, and tokens/task by model version, and flags real shifts when a model changes.
 
-nerf-receipts registers on six hook events. As you work, `PostToolUse` and `PostToolUseFailure` count every tool call, its failures, and same-file edit churn; `Stop` and `SubagentStop` count turn-end events, all async, so they add no latency. At `SessionEnd` it parses token usage from the session transcript, finalizes four per-session signals (tool-failure rate, edit churn, turn-end count, tokens-per-completed-task), and appends one record to a JSONL ledger. At `SessionStart` it renders a trend card (a sparkline per metric, keyed by model id and Claude Code version) and flags meaningful shifts (>=25% relative change in the mean) that coincide with a model change. The same card is available on demand via `/nerf-receipts:receipts`.
+nerf-receipts registers on six hook events. As you work, `PostToolUse` and `PostToolUseFailure` count every tool call, its failures, and same-file edit churn; `Stop` and `SubagentStop` count turn-end events, all async, so they add no latency. At `SessionEnd` it parses token usage from the session transcript, finalizes four per-session signals (tool-failure rate, edit churn, turn-end count, tokens-per-completed-task), and appends one record to a JSONL ledger. At `SessionStart` it renders a trend card (a sparkline per metric, keyed by model id and Claude Code version) and flags meaningful shifts (>=25% relative change in the mean) that coincide with a model change. A shift needs at least 3 sessions on each side that measured that metric, and `n` is how many did across both. The warning names both models in full:
+
+```
+│ ⚠ retry/failure rate +80% (5.0% → 9.0%) vs claude-opus-5-5   │
+│   since claude-opus-5-6, n=6                                 │
+```
+
+The same card is available on demand via `/nerf-receipts:receipts`.
 
 ## Install
+
+Claude Code only. It reads the transcript Claude Code writes and counts Claude Code's edit events. Codex CLI will install this plugin, but it is not supported there.
 
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
@@ -17,20 +26,37 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipt
 
 | Event | Runs | What happens |
 | ----- | ---- | ------------ |
-| `PostToolUse` | async (zero added latency) | Counts every tool call; records failures and same-file edit churn |
-| `PostToolUseFailure` | async (zero added latency) | Counts tool-call failures and edit churn |
+| `PostToolUse` | async (zero added latency) | Counts every tool call and same-file edit churn; see below for the results that count as failures |
+| `PostToolUseFailure` | async (zero added latency) | Counts the call as failed, and its edit churn |
 | `Stop` | async (zero added latency) | Counts turn-end events |
 | `SubagentStop` | async (zero added latency) | Counts subagent turn-end events |
 | `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger |
-| `SessionStart` | sync | Renders the trend card and flags model-change shifts via `additionalContext` |
+| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. That text goes to the model, not to your screen: run `/nerf-receipts:receipts` to see the card |
 
 `/nerf-receipts:receipts` renders the model-quality trend card on demand (failure rate, edit churn, tokens/task by model version, each with a sparkline).
+
+### What counts as a failed tool call
+
+- Every `PostToolUseFailure` event. Claude Code sends it when a tool throws (a non-zero Bash exit, a file that does not exist) and when an MCP tool returns an error result.
+- A `PostToolUse` result in which a built-in tool itself reports a refusal: `success: false` (`SendMessage`, `TaskUpdate`), an `error` string (`NotebookEdit`, `Workflow`), an `is_error` flag, or a non-zero `exit_code` from a shell tool.
+
+The wording of a result is never read, so output such as "0 failed, no error found" is a success. Neither are the fields of an MCP tool's own data: `{"status": 500}` from an MCP tool that ran fine is a success. A call Claude Code rejects before running it (an `Edit` whose old string is not in the file, a denied permission) sends neither event, so it is not counted at all.
+
+### What counts as a prompt
+
+Tokens per task is the session's tokens divided by its prompts. A prompt is a message you sent: typed, queued while Claude was working, passed to `claude -p`, arriving on a channel, or a custom slash command. These are not prompts: tool results, subagent and other agents' messages, background-task notices, compaction summaries, built-in commands such as `/compact`, `!` shell commands, interrupt markers, empty messages, and transcript rows that only repeat what was sent to the API. A message that quotes such text next to your own words is a prompt.
+
+A session without a prompt or without token data has no tokens-per-task figure, and one without tool calls has no failure rate or edit churn. Neither enters that metric's average. Each average needs 6 sessions that measured it; until then the card says there is not enough data for it. It says the same when a model change has too few measured sessions to compare. A session that measured nothing takes no place on the card, which says how many it left out.
+
+### Sessions recorded before 1.0.5
+
+Versions up to 1.0.4 counted some successful calls as failures and some transcript rows as prompts, so their failure rate and edit churn can be too high and their tokens per task too low. The error differs per session and cannot be worked out from the ledger. Comparing those sessions with newer ones could show a shift no model caused, so the trend card leaves them out and says how many. The records stay in the ledger. After an update the card returns once 6 new sessions have measured the same signal. If the earlier version had already counted tool calls in a session that was still open during the update, that session keeps its token figures and its failure rate and edit churn are left blank. Any other open session is measured in full.
 
 ## Configuration
 
 No environment variables. Tuning constants live at the top of `nerf-receipts.js`:
 
-- `MIN_SESSIONS_FOR_TREND` = 6: sessions required before a trend or shift is reported
+- `MIN_SESSIONS_FOR_TREND` = 6: sessions that must have measured a signal before its trend is reported
 - `TREND_WINDOW` = 200: most recent sessions the trend card considers
 - `MAX_TRANSCRIPT_LINES` = 20000 and `MAX_TRANSCRIPT_BYTES` = 16 MiB: caps on transcript parsing
 
@@ -38,7 +64,7 @@ State is stored as a JSONL ledger under `~/.claude/nerf-receipts/` (per-session 
 
 ## Data & privacy
 
-Only counts and edited file paths are recorded: tool inputs, commands, and transcript text are never persisted, so secrets in commands cannot land in the ledger. The script makes no network calls (it requires only `fs`, `path`, and `os`); everything stays on your local machine.
+Only counts, tool call ids and edited file paths are recorded: tool inputs, commands, and transcript text are never persisted, so secrets in commands cannot land in the ledger. The script makes no network calls (it requires only `fs`, `path`, and `os`); everything stays on your local machine.
 
 ## Uninstall
 

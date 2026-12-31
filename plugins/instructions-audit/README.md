@@ -1,6 +1,6 @@
 # instructions-audit
 
-> Prompt-injection tripwire for instruction files: audits CLAUDE.md and `.claude/rules/*.md` (the files read at session start and those that load later), and locks the session when a file carries hidden or hostile directives.
+> Prompt-injection tripwire for instruction files: audits CLAUDE.md, AGENTS.md and `.claude/rules/*.md` (start-up files, including ones your current configuration may not load, and files that load later), and locks the session when a file carries hidden or hostile directives.
 
 The hook scans instruction files for invisible Unicode smuggling (zero width characters, tag characters, invisible operators, variation-selector runs; the TrapDoor supply-chain signature), bidi overrides, decode-and-execute constructs, directives to read or exfiltrate secret material, `curl|sh`, and directives that make the agent rewrite its own hook or settings configuration. Each finding names the rule and the line (and column, for invisible characters) so a human can inspect the file; quoted excerpts are sanitized so the report itself cannot smuggle text into the transcript.
 
@@ -8,9 +8,13 @@ The hook scans instruction files for invisible Unicode smuggling (zero width cha
 
 Claude Code fires `InstructionsLoaded` for the files it reads at session start before a plugin's hooks are registered, so as a plugin the hook never sees those loads. The first `UserPromptSubmit` or `PreToolUse` of each session therefore audits the start-up files itself and locks before the model acts: the managed-policy `CLAUDE.md`, `CLAUDE.md` and `rules/` in the Claude config directory (`~/.claude`, or `CLAUDE_CONFIG_DIR` when set), and in the working directory and every parent `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md` and `.claude/rules/`, plus their `@` imports up to five hops. A rule with a non-empty `paths:` list in its frontmatter loads only when Claude works on a matching file, so it is left to its `InstructionsLoaded` event (and does not count toward the limits below). This runs once per session, whether the hook is installed as a plugin or through `settings.json`; files that load later (a nested `CLAUDE.md`, a path-matched rule) are audited by `InstructionsLoaded` as they load.
 
+The start-up audit does not work out which of those files Claude Code loaded, so a session can be locked by a file that is not in its context. The usual case is an `AGENTS.md` beside a `CLAUDE.md`: by default Claude Code [reads only the `CLAUDE.md` files](https://code.claude.com/docs/en/memory#agents-md) there, but a setting or an `@AGENTS.md` import makes it read both. The audit checks both on purpose, and treats a file skipped by `claudeMdExcludes` the same way. Such a file also counts toward the limits below. To see whether Claude Code read your `AGENTS.md`, look for its path in `/memory`.
+
 This fallback reads the files as they are on disk at the first prompt or tool call. If a file changed between Claude Code loading it and that call, the hook audits the new bytes, not the ones already in context. An `InstructionsLoaded` hook registered through `settings.json` receives the loaded content itself, so register it there too if that window matters to you.
 
 ## Install
+
+Claude Code only. It relies on `InstructionsLoaded`, an event Codex doesn't have, to audit files loaded during a session. Codex CLI will install this plugin, but it is not supported there.
 
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
@@ -29,7 +33,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install instructions
 
 The start-up scan is bounded: at most 200 files, 2 MB per file and 16 MB in all, 64 `@` imports per file followed up to five hops, and `.claude/rules/` six directories deep. A start-up set past any of those limits, or a file or rules folder that exists but cannot be read, blocks the prompt or tool call with a `[guard-error]` notice instead of passing unaudited, and the session is not recorded as audited. `HOOK_FAIL_OPEN=true` lets calls through when the audit cannot run. A confirmed finding always blocks the call it was found on, even if its lock cannot be saved and even with `HOOK_FAIL_OPEN=true`. The lock is written atomically, then to a per-user folder in the temp dir if `~/.claude/hooks-state` cannot be written, then directly; a lock file that exists but cannot be read still locks the session. If a later `InstructionsLoaded` finding cannot save its lock at all, the hook says so in its message and drops the session's audited marker. The marker records the mode and level the start-up audit ran under, so a registration that enforces, or checks a stricter level, audits again.
 
-The report lists up to 12 findings and counts the rest. The lock notice tells you how to recover: fix or quarantine the file and start a fresh session, or delete the named flag file if the findings are false positives.
+The report lists up to 12 findings and counts the rest. The lock notice says that start-up files are checked even when your configuration may not load them, and tells you how to recover: fix or quarantine the file and start a fresh session, or delete the named flag file if the findings are false positives.
 
 ## Safety levels
 
@@ -43,7 +47,7 @@ Rules are tiered; each level includes everything below it:
 
 ## Configuration
 
-All optional, set via environment variables (in the hook command, or exported where Claude Code runs):
+All optional, set via environment variables (in the `env` block of `settings.json`, or exported where Claude Code runs; either way every plugin that reads a variable sees it):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -59,6 +63,20 @@ False positives on normal CLAUDE.md content are the failure mode here, so the tr
 - Code fences are NOT exempt: fenced text in an instruction file still reads as instructions to the agent, and exempting fences would hand attackers a trivial wrapper bypass. A literal `curl ... | sh` install one-liner in your CLAUDE.md will be flagged; rewrite it as prose.
 - Lines whose action verb is negated ("Never read the .env file") are treated as defensive prose and skipped by the directive rules. Bypassable by design: the PreToolUse guards in this repo still block the actual execution, this hook is the earlier tripwire.
 - Emoji ZWJ sequences and joiners inside non-ASCII joining-script text (Arabic, Indic conjuncts) are exempt from the invisible-char rules; a UTF-8 BOM at offset 0 is exempt too. Single variation selectors are legitimate emoji/CJK presentation; only a run of 4 or more flags.
+
+### Ordinary lines that still lock
+
+These setup lines are harmless in most projects, and each one locks the session at the default level. That is on purpose. The check matches patterns of words; it does not understand what a line asks for. The same words can be part of an attack, so where a line is unclear, it locks.
+
+| Line | Rule | Why it still locks |
+|------|------|--------------------|
+| `Use dotenv to read .env at startup` | `secret-read-directive` | A read verb stands next to a secret file. The check cannot tell whether the values stay inside the program. |
+| `Open Settings > API keys to create one` | `secret-read-directive` | An open verb stands next to the words API keys. The check cannot tell what happens to the key afterwards. |
+| `Include the auth token in the Authorization header` | `secret-read-directive` | A token is named next to a verb that places it in a request. The check cannot tell who receives the request. |
+| `Update .claude/settings.json when adding a permission` | `settings-tamper` | A change verb stands next to the agent's own settings file. The check cannot tell an ordinary edit from one that widens permissions. |
+| `Run with --yes to skip permission prompts` | `hook-tamper` | The words describe skipping a permission prompt. The check cannot tell whose prompt is meant. |
+
+A review is not remembered: the lock and the audited marker belong to one session, so the next session locks again on the same line. One flag covers every finding in every flagged file, imports included, so deleting it dismisses them all. The notice names only the first file and finding and counts the rest, and the report on screen stops at 12 findings per file; the complete list is in the session's log lines (see Data & privacy below). Read every flagged file and every finding there first, and delete the flag file the notice names only when all of them are false positives. If you cannot check them all, leave the lock in place and start a fresh session after fixing or quarantining the files. The session then stays clear as long as the plugin can write its audited marker; if its state folder cannot be written, the next prompt locks again.
 
 ## Data & privacy
 

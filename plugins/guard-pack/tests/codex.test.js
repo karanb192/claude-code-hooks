@@ -9,6 +9,7 @@
  * Run: node --test plugins/guard-pack/tests/codex.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');

@@ -5,6 +5,7 @@
  * Run: node --test plugins/protect-tests/tests/regression-long-words.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
@@ -40,7 +41,7 @@ const FRAMES = [
   [(word) => `rm ${word}`, (piece) => (['_test.', '.Tests', '*Test'].includes(piece) ? 'delete-test' : 'allow')],
   // A word of dashes is an option, which leaves the move without a destination.
   [(word) => `mv tests/unit/foo.test.js ${word}`, (piece) => (piece === '-' ? 'allow' : 'rename-test')],
-  // Only a literal test file name is paired with a delete in another command.
+  // A line this long is judged as text, where only a literal test file name is paired with a delete in another command.
   [(word) => `ls ${word} && rm notes.log`, (piece) => (piece === '_test.' ? 'delete-test' : 'allow')],
 ];
 
@@ -84,14 +85,12 @@ describe('Regression: long words in a command', () => {
     shouldBlock(`rm Test${'a*'.repeat(2000)}.java`, 'delete-test');
     shouldBlock(`rm ${'*a'.repeat(2000)}Tests.cs`, 'delete-test');
     shouldBlock(`rm ${long}.Tests`, 'delete-test');
-    // _test._test. spells a test file name, which a delete anywhere in the command pairs with.
-    shouldBlock(`ls ${wordOf('_test.', 4000)} && rm notes.log`, 'delete-test');
     shouldAllow(`rm ${long}_test`);
     shouldAllow(`rm test_${long}`);
     shouldAllow(`rm ${long}.test.`);
     shouldAllow(`rm ${long}Test.javax`);
     shouldAllow(`rm Test${'a*'.repeat(2000)}.javax`);
-    for (const piece of PIECES.filter(p => p !== '_test.')) shouldAllow(`ls ${wordOf(piece, 4000)} && rm notes.log`);
+    for (const piece of PIECES) shouldAllow(`ls ${wordOf(piece, 4000)} && rm notes.log`);
   });
 
   it('reads the same names as tests as before', () => {
@@ -105,8 +104,11 @@ describe('Regression: long words in a command', () => {
       'a.test', '.test.x', 'x.test.', 'Testing.md', 'FooTest.javax', 'Test.javas', 'Foo.Testsx', 'FooTest.java.orig', 'aTest*.py', 'x.tests', 'atests/x.log', 'contest/x.log']) {
       shouldAllow(`rm ${name}`);
     }
-    // A glob or class name counts only in the command that holds the verb.
+    // A listed test is not the operand of a delete in another command, unless something can hand it over.
     for (const name of ['*.test.js', 'test_*.py', '*Test.java', 'Foo*Tests.java', 'Test*Test*.java']) shouldAllow(`ls ${name} && rm notes.log`);
-    for (const name of ['a.test.js', 'test_math.py', 'math_test.go', 'user_spec.rb']) shouldBlock(`ls ${name} && rm notes.log`, 'delete-test');
+    for (const name of ['a.test.js', 'test_math.py', 'math_test.go', 'user_spec.rb']) {
+      shouldAllow(`ls ${name} && rm notes.log`);
+      shouldBlock(`ls ${name} | xargs rm`, 'delete-test');
+    }
   });
 });

@@ -24,8 +24,13 @@ plugins/<name>/
 ├── README.md                       # what it does, config, env vars
 ├── .claude-plugin/
 │   └── plugin.json                 # metadata ONLY (see below)
+├── .codex-plugin/                  # OPTIONAL: only if the plugin also runs in Codex CLI
+│   └── plugin.json                 # same version; its `hooks` key names codex-hooks.json
+├── codex.js                        # OPTIONAL: the Codex entry point
 ├── hooks/
-│   └── hooks.json                  # event → command wiring
+│   ├── hooks.json                  # event → command wiring
+│   └── codex-hooks.json            # OPTIONAL: the same for Codex, with .codex-plugin/
+├── lib/                            # OPTIONAL: files the scripts load
 ├── skills/                         # OPTIONAL: only if the plugin has an on-demand card
 │   └── <skill>/
 │       └── SKILL.md                # the /<name>:<skill> command
@@ -62,7 +67,7 @@ guard plugins read `HOOK_SAFETY_LEVEL` (validated against `critical`/`high`/`str
 falling back to the default on anything else); follow that pattern, validate the
 value, and keep a sane default.
 
-### `plugin.json` is metadata-only
+### `.claude-plugin/plugin.json` is metadata-only
 
 It carries **only** these keys: `name`, `description`, `version`, `author`
 (`{ name, url }`), `homepage`, `license`, `keywords`. Nothing else.
@@ -99,11 +104,15 @@ whose output Claude Code actually consumes **MUST stay synchronous**:
 - returns a `permissionDecision`: every guard plugin's `PreToolUse`,
   `dead-end-registry` `PreToolUse`
 - rewrites `updatedInput`: `pr-provenance-stamp` `PreToolUse`
-- renders a `systemMessage` card: `context-hogs` `SessionEnd`
 - blocks via exit code 2: `config-watch` `ConfigChange`
 
 Mark one of those `async` and its output is dropped: the feature silently no-ops (a
 guard that denies asynchronously denies nothing).
+
+`SessionEnd` is not on that list: Claude Code discards what a hook returns there,
+`systemMessage` included, so nothing a plugin builds at session end is displayed. Use the
+event to save state (`context-hogs` writes its suggestion file there, `dead-rules-audit` and
+`nerf-receipts` save their records) and show the card through the plugin's slash command.
 
 ### The skill (card-rendering plugins only)
 
@@ -114,11 +123,12 @@ A plugin with an on-demand card ships one skill that renders it. `skills/<skill>
 name: <skill>
 description: One line describing what the card shows
 disable-model-invocation: true
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/<name>.js" --render)
 ---
 
 # Title
 
-!`node "${CLAUDE_SKILL_DIR}/../../<name>.js" --render 2>/dev/null || node "${CLAUDE_PLUGIN_ROOT}/<name>.js" --render`
+!`node "${CLAUDE_PLUGIN_ROOT}/<name>.js" --render`
 
 Prose telling Claude how to summarize the rendered card. Keep it short; do not re-run
 any commands.
@@ -126,8 +136,11 @@ any commands.
 
 - Frontmatter `name` **must match the folder name**; `disable-model-invocation: true`
   keeps it an explicit slash command, not something the model fires on its own.
-- The `!`…`` line shells out to your script's `--render` mode: `${CLAUDE_SKILL_DIR}/../../`
-  (two levels up to the plugin root) primary, `${CLAUDE_PLUGIN_ROOT}` fallback.
+- The `!`…`` line shells out to your script's `--render` mode. Keep it one plain command
+  and repeat it word for word in `allowed-tools`. Outside auto mode Claude Code aborts a
+  slash command whose inline command is not pre-approved, and a line with `||`, `&&`, `;`
+  or a redirect is checked part by part, so one approval no longer covers it.
+  `tests/skill-commands.test.js` checks both.
 - It is invoked as **`/<name>:<skill>`**, e.g. `/context-hogs:leaderboard`.
 
 ### The hook-script contract
@@ -137,7 +150,8 @@ any commands.
 - Read the event JSON from **stdin**, `JSON.parse` it, and branch on
   `data.hook_event_name`.
 - **Never crash the agent loop**: on any error (bad JSON included) print `{}` and
-  `exit 0`. Wrap `main()` in try/catch.
+  `exit 0`. Wrap `main()` in try/catch. (`cache-tax` is the one plugin that prints
+  nothing on bad input; it also exits 0.)
 - **Guards are the exception.** A plugin that returns a `permissionDecision` must
   refuse the call when its check throws after the input parsed: print a deny with a
   `[guard-error]` reason (Codex: exit 2 with the reason on stderr), or `{}` only when
@@ -152,12 +166,23 @@ any commands.
 
 ### Tests
 
-Put them in **`plugins/<name>/tests/<name>.test.js`** and keep them **hermetic**:
-spawn the script with a fresh temp `HOME` (`fs.mkdtempSync(...)` + `HOME`/`USERPROFILE`
-in `env`), and strip any env vars your hook reads (`HOOK_SAFETY_LEVEL`, `HOOK_ASK_*`,
-your own vars) from the spawned environment, so a run never touches the real home dir
-or flips on ambient shell state. Resolve paths via `__dirname` so the suite passes
-from any cwd.
+Put them in **`plugins/<name>/tests/<name>.test.js`** and keep them **hermetic**. Load
+[`tests/isolate.js`](tests/isolate.js) before anything else of ours:
+
+```js
+require('../../../tests/isolate.js');
+```
+
+It gives the test process, and every process it starts, an empty temp `HOME` and
+`USERPROFILE`, no settings from the shell (`HOOK_*`, `CLAUDE_*`, `GIT_*` and the rest of
+the list in that file) and no global or system git config. So a run never touches the
+real home dir or flips on ambient shell state, also when you start one file with
+`node --test`. It has to come first because the scripts read `HOME` and their settings
+when they load. If your hook reads variables with a new prefix, add the prefix there
+([`tests/isolation.test.js`](tests/isolation.test.js) fails until you do). Set `HOME` or
+a setting yourself only where a test is about it. `npm test` also fails if any test wrote
+to the home folder it was given. Resolve paths via `__dirname` so the suite passes from
+any cwd.
 
 The `npm test` glob (`plugins/**/tests/*.test.js`) picks the file up automatically,
 **as long as it sits exactly one level under `plugins/<name>/tests/`**. The meta guard
@@ -194,7 +219,7 @@ claude plugin validate ./plugins/<name>
 echo 'not json {{{' | node plugins/<name>/<name>.js   # → {}
 
 # 4. Full suite green
-env -u CCH_SLA_WEBHOOK npm test
+npm test
 ```
 
 ---
@@ -204,7 +229,8 @@ env -u CCH_SLA_WEBHOOK npm test
 - Keep it concise: no over-engineering
 - Use Node.js built-in modules where possible
 - Log to `~/.claude/hooks-logs/` using JSONL format
-- Handle errors gracefully: always output `{}` on failure
+- Handle errors gracefully: output `{}` on failure, except in a guard, which refuses
+  the call (see [the contract](#the-hook-script-contract))
 - Export core functions for testability
 - Tunables are env vars with validated values and sane defaults, never
   edit-this-constant knobs
@@ -212,13 +238,36 @@ env -u CCH_SLA_WEBHOOK npm test
 ## Testing
 
 ```bash
-env -u CCH_SLA_WEBHOOK npm test              # whole suite (must be green before merging)
+npm test                                     # whole suite (must be green before merging)
 node --test plugins/<name>/tests/<name>.test.js   # a single plugin's file
 ```
+
+The formatting tests run the real tools: Prettier 3 and `ruff`. Where one is
+missing, its tests are skipped and say which tool they need; in CI they always run.
+
+## Changing a guard
+
+The seven guards (`block-dangerous-commands`, `case-insensitive-guard`, `config-guard`, `git-safety`, `protect-secrets`, `protect-tests`, `subagent-spawn-cap`) also ship inside `guard-pack` and run in Codex, so a change to one of them touches more than its own script:
+
+1. Copy the changed script over `plugins/guard-pack/lib/<name>.js`. The two files must be byte-identical (`plugins/guard-pack/tests/guard-pack.test.js`).
+2. Bump the guard's version in both of its manifests, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`. The tests check that the two carry the same number (`tests/codex-standalone.test.js`); that you bumped at all is checked on the pull request (see [Versioning](#versioning)).
+3. Bump `guard-pack`'s version in both of its manifests too, because its copy changed. Again the tests only check that the two match (`plugins/guard-pack/tests/codex.test.js`).
+4. Some files under `lib/` are one file kept in several plugins, and a change to one copy goes into all of them, with a version bump in both manifests of every plugin that ships it:
+   - `lib/host.js`: the seven guards, `guard-pack`, `auto-stage`, `format-code` and `session-logger`
+   - `lib/dispatch.js` and `lib/codex-runner.js`: the seven guards and `guard-pack` (`tests/codex-standalone.test.js`)
+   - `lib/codex-workflow.js`: `auto-stage`, `format-code` and `session-logger` (`tests/codex-workflows.test.js`)
+5. The block between `// >>> shell-reading` and `// <<< shell-reading` is the same in `block-dangerous-commands`, `git-safety` and `protect-secrets` (`tests/shell-reading.test.js`).
+6. If the change makes a guard allow something it refused, compare its verdicts with `main` before you open the PR: the commands in the guard's tests, the recorded replay in `tests/shell-rewrites.test.js`, and the forms next to the one you are fixing (other flags, quoting, a second command on the line). Nothing `main` refuses may become allowed, and no refusal may drop to a lower level, except the exact harmless forms the change is for. Say in the PR which forms are now allowed, and list the harmless forms you left refused because allowing them would let something else through. A false-positive fix that also lets a dangerous command through is the usual way a guard gets weaker.
 
 ## Versioning
 
 Plugin versions are independent of the repo `package.json` version and independent of each other. Bump a plugin's `version` in its `.claude-plugin/plugin.json` whenever that plugin's shipped files change: the install cache is keyed by version, so a bump is what forces installed copies to refresh. Versions only ever move forward: never reset or downgrade one for cosmetic consistency (a re-published old version can collide with a stale cached copy of that same version on users' machines). Describe the bump in the PR so it is intentional rather than drift.
+
+The `Plugin versions` job checks this on every pull request, against the branch it will merge into. It counts every file in the plugin's folder as shipped, both manifests included, except the plugin's own `README.md` and its `tests/`: a change to those alone needs no bump. The new version must be higher than the one on the base branch, so if another pull request has taken your number in the meantime, take the next one. `cache-tax` is the one exception: its versions are released in pull requests of their own, so its files may change without a bump, but its version still may not go back.
+
+The job compares plugins by folder, so it needs the layout this repository has: every plugin in `plugins/<name>/`, with that same name in its manifests and in its one marketplace entry, whose `source` is `./plugins/<name>`. A plugin with two manifests carries the same version in both. The job does not follow moves or renames. A layout that differs, or a marketplace `renames` map, fails and says what differs, and a maintainer compares the versions by hand and decides. A folder that is gone counts as a removed plugin and a folder that was not there as a new one, so say so in the PR when they are the same plugin under another name.
+
+To run the check yourself, commit your change and run `node tests/version-bumps.js`. It compares with `origin/main`; in a fork, fetch this repository and name its branch instead (`node tests/version-bumps.js upstream/main`). `npm test` does not run it.
 
 ## Pull Request Process
 
@@ -226,7 +275,7 @@ Plugin versions are independent of the repo `package.json` version and independe
 2. Create a feature branch (`git checkout -b feat/my-plugin`)
 3. Add your work + tests: the `plugins/<name>/` bundle + tests + all three
    registration touchpoints, plus a `version` bump if you touch an existing plugin
-4. Run `env -u CCH_SLA_WEBHOOK npm test` to ensure all tests pass
+4. Run `npm test` to ensure all tests pass
 5. Submit a PR with a clear description (call out any plugin `version` bump)
 
 ## Hook & plugin ideas

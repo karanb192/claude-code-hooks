@@ -9,7 +9,8 @@
  * script with a fresh temp HOME so the real home dir is never polluted.
  */
 
-const { describe, it, before, after } = require('node:test');
+require('../../../tests/isolate.js');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -148,7 +149,7 @@ describe('Unit: redactSecrets', () => {
   it('redacts GitHub tokens', () => {
     const out = redactSecrets('export GITHUB_TOKEN=ghp_abcdefghij1234567890KLMNOP && npm test');
     assert.ok(!out.includes('ghp_abcdefghij'), out);
-    assert.ok(out.includes('[REDACTED]'), out);
+    assert.ok(out.includes('[redacted]'), out);
     assert.ok(out.includes('npm test'), out);
   });
   it('redacts sk- style API keys', () => {
@@ -158,7 +159,118 @@ describe('Unit: redactSecrets', () => {
   it('redacts key=value secrets', () => {
     const out = redactSecrets('login with token=supersecret123 now');
     assert.ok(!out.includes('supersecret123'), out);
-    assert.ok(out.includes('token=[REDACTED]'), out);
+    assert.ok(out.includes('token=[redacted]'), out);
+  });
+  it('redacts the credential after an auth scheme, not only the scheme', () => {
+    const cases = [
+      'Authorization: Bearer DEMO_PRIVATE_VALUE',
+      'authorization: Basic DEMO_PRIVATE_VALUE',
+      'Proxy-Authorization: Custom DEMO_PRIVATE_VALUE',
+      'Authorization: DEMO_PRIVATE_VALUE',
+      'curl -H "Authorization: Bearer DEMO_PRIVATE_VALUE" https://example.com',
+      '{"Authorization": "Bearer DEMO_PRIVATE_VALUE"}',
+      '{\\"Authorization\\": \\"Basic DEMO_PRIVATE_VALUE\\"}',
+      'sent Bearer DEMO_PRIVATE_VALUE and got 401',
+      'Authorization: [REDACTED] DEMO_PRIVATE_VALUE', // left by earlier versions
+    ];
+    for (const c of cases) {
+      const out = redactSecrets(c);
+      assert.ok(!out.includes('DEMO_PRIVATE_VALUE'), out);
+      assert.ok(out.includes('[redacted]'), out);
+    }
+    assert.ok(redactSecrets(cases[4]).endsWith('https://example.com'));
+  });
+  it('redacts secrets given as flag values', () => {
+    for (const [cmd, want] of [
+      ['run --password foo', 'run --password [redacted]'],
+      ['run --password=foo', 'run --password=[redacted]'],
+      ['run --token foo && npm test', 'run --token [redacted] && npm test'],
+      ['run --token=foo -v', 'run --token=[redacted] -v'],
+      ['run --secret foo --api-key bar --api_key=baz', 'run --secret [redacted] --api-key [redacted] --api_key=[redacted]'],
+      ['run --passwd foo --pwd bar --auth baz', 'run --passwd [redacted] --pwd [redacted] --auth [redacted]'],
+      ['run -token foo -password=bar', 'run -token [redacted] -password=[redacted]'],
+      ['run --db-password foo --client-secret=bar', 'run --db-password [redacted] --client-secret=[redacted]'],
+      ['run --password "foo bar" -v', 'run --password [redacted] -v'],
+      ["run --password='foo bar' -v", 'run --password=[redacted] -v'],
+      ['run --password "foo ba', 'run --password [redacted]'], // cut off by the length limit
+      ['login --password-stdin --token foo', 'login --password-stdin --token [redacted]'],
+    ]) {
+      assert.strictEqual(redactSecrets(cmd), want);
+      assert.strictEqual(redactSecrets(want), want);
+    }
+  });
+  it('drops what follows the marker of an earlier version, which may be the rest of the secret', () => {
+    for (const [old, want] of [
+      ['run --password=[REDACTED] DEMO_SECRET"', 'run --password=[redacted]'],
+      ['run --password=[REDACTED] DEMO_SECRET" -v', 'run --password=[redacted]'],
+      ['run --password=[REDACTED] DEMO_SECRET cut off here', 'run --password=[redacted]'],
+      ['run --password [REDACTED] DEMO_SECRET\\"', 'run --password [redacted]'],
+      ['PASSWORD=[REDACTED] DEMO_SECRET" npm test', 'PASSWORD=[redacted]'],
+      ['{"token": [REDACTED] DEMO_SECRET"}', '{"token": [redacted]'],
+    ]) assert.strictEqual(redactSecrets(old), want);
+  });
+  it('redacts a value to the end of the shell argument', () => {
+    for (const name of ['--password ', '--password=', 'PASSWORD=']) {
+      for (const value of [
+        'first\\ DEMO_SECRET', 'first\\ second\\ DEMO_SECRET', '"first"DEMO_SECRET', 'first" DEMO_SECRET"',
+        '"first "\'DEMO_SECRET last\'', '"first \\" DEMO_SECRET"', '\\"first DEMO_SECRET\\"', "'first DEMO_SECRET'",
+      ]) {
+        assert.strictEqual(redactSecrets(`run ${name}${value} -v`), `run ${name}[redacted] -v`);
+      }
+    }
+  });
+  it('redacts --authorization and other names that begin like --author', () => {
+    for (const flag of ['--authorization', '--authority', '--author-token']) {
+      assert.strictEqual(redactSecrets(`run ${flag} DEMO_SECRET -v`), `run ${flag} [redacted] -v`);
+    }
+  });
+  it('redacts a bearer credential that begins like an ordinary word', () => {
+    for (const value of ['auth_DEMO_SECRET', 'auth-DEMO_SECRET', 'auth.DEMO_SECRET', 'token_DEMO_SECRET', 'tokens/DEMO_SECRET', 'authDEMO_SECRET']) {
+      assert.strictEqual(redactSecrets(`sent Bearer ${value} twice`), 'sent Bearer [redacted] twice');
+    }
+  });
+  it('a second pass changes nothing, for every rule', () => {
+    for (const [text, want] of [
+      ['run --password=[REDACTED] DEMO"', 'run --password=[redacted]'],
+      [`saw ghp_${'a'.repeat(20)} on staging`, 'saw [redacted] on staging'],
+      [`saw github_pat_${'a'.repeat(20)} on staging`, 'saw [redacted] on staging'],
+      [`saw sk-${'a'.repeat(20)} on staging`, 'saw [redacted] on staging'],
+      [`saw xoxb-${'1'.repeat(12)} on staging`, 'saw [redacted] on staging'],
+      ['saw AKIAIOSFODNN7EXAMPLE on staging', 'saw [redacted] on staging'],
+      [`saw eyJ${'a'.repeat(12)}.${'b'.repeat(12)}.${'c'.repeat(12)} on staging`, 'saw [redacted] on staging'],
+      ['Authorization: Bearer DEMO expired on staging', 'Authorization: [redacted] expired on staging'],
+      ['Authorization: Basic DEMO expired on staging', 'Authorization: [redacted] expired on staging'],
+      ['curl -H "Authorization: DEMO" expired on staging', 'curl -H "Authorization: [redacted]" expired on staging'],
+      ['{\\"Authorization\\": \\"Basic DEMO\\"} expired on staging', '{\\"Authorization\\": \\"[redacted] expired on staging'],
+      ['sent Bearer DEMO expired on staging', 'sent Bearer [redacted] expired on staging'],
+      ['run --token DEMO expired on staging', 'run --token [redacted] expired on staging'],
+      ['run --token=DEMO expired on staging', 'run --token=[redacted] expired on staging'],
+      ['PASSWORD=DEMO expired on staging', 'PASSWORD=[redacted] expired on staging'],
+      ['"token": "DEMO" expired on staging', '"token": [redacted] expired on staging'],
+      ['Authorization: DEMO Bearer DEMO --token DEMO', 'Authorization: [redacted] [redacted] --token [redacted]'],
+    ]) {
+      const once = redactSecrets(text);
+      assert.strictEqual(once, want);
+      assert.strictEqual(redactSecrets(once), once);
+    }
+  });
+  it('leaves flags that carry no secret alone', () => {
+    for (const s of ['git log --author foo', 'git log --author=foo -v', 'npm test -- --grep foo --bail', 'the pre-auth check failed']) {
+      assert.strictEqual(redactSecrets(s), s);
+    }
+  });
+  it('flag redaction stays fast on long input', () => {
+    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000),
+      'token=' + '\\'.repeat(100000), 'token=\\"'.repeat(10000), 'authorization: x' + ' '.repeat(100000)]) {
+      const t = process.hrtime.bigint();
+      redactSecrets(s);
+      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2000);
+    }
+  });
+  it('leaves prose about bearer tokens alone', () => {
+    for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here', 'no bearer auth.']) {
+      assert.strictEqual(redactSecrets(s), s);
+    }
   });
   it('redacts JWTs', () => {
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N';
@@ -170,6 +282,126 @@ describe('Unit: redactSecrets', () => {
   it('leaves benign text untouched', () => {
     const s = 'ran npm test, 14 passing, refactored the auth module';
     assert.strictEqual(redactSecrets(s), s);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit: redaction never shows what the first released rules hid. The rules below
+// are a frozen copy of those: do not update them along with the plugin.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BASELINE_RES = [
+  /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}/g, // GitHub tokens
+  /\bsk-[A-Za-z0-9_-]{16,}/g, // OpenAI/Anthropic-style keys
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
+  /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key ids
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g, // JWTs
+  /((?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|authorization|bearer)["']?\s*[=:]\s*)["']?[^\s"']{6,}/gi,
+];
+
+function baselineRedact(text) {
+  if (!text) return text;
+  let out = text;
+  for (const re of BASELINE_RES) {
+    out = out.replace(re, (match, g1) => (typeof g1 === 'string' ? g1 + '[REDACTED]' : '[REDACTED]'));
+  }
+  return out;
+}
+
+// Seeded, so a failure can be repeated. Every secret value in a line is unique.
+function lineGenerator(seed) {
+  const rnd = (n) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const pick = (list) => list[rnd(list.length)];
+  let count = 0;
+  let secrets;
+  const secret = () => {
+    const v = pick(['Q', 'QxQ', 'Qlonger', 'Q_much-longer.value/x+']) + (count++).toString(36) + 'Z' + pick(['', '', '==']);
+    secrets.push(v);
+    return v;
+  };
+  const known = () => {
+    const v = pick(['ghp_', 'sk-', 'xoxb-', 'github_pat_']) + 'A1b2C3d4E5f6G7h8' + (count++).toString(36);
+    secrets.push(v);
+    return v;
+  };
+  const names = ['token', 'password', 'secret', 'api_key', 'access_key', 'passwd', 'apikey', 'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'private_key', 'pwd', 'authorization', 'bearer'];
+  const value = () => pick([
+    secret, secret, known, () => `"${secret()}"`, () => `'${secret()}'`, () => `"${secret()} ${secret()}"`,
+    () => `${secret()}\\ ${secret()}`, () => `"${secret()}"'${secret()} x'`, () => `\\"${secret()}\\"`,
+  ])();
+  const json = () => {
+    const [q, colon, comma] = [pick(['"', '"', '\\"']), pick([':', ': ']), pick([',', ', '])];
+    const fields = Array.from({ length: 2 + rnd(3) }, () => `${q}${pick([...names, 'user'])}${q}${colon}${q}${pick([secret, known])()}${q}`);
+    return `{${fields.join(comma)}}`;
+  };
+  const part = () => pick([
+    json, json, known,
+    () => `--${pick(names)}${pick([' ', '='])}${value()}`,
+    () => `-${pick(names)} ${value()}`,
+    () => `${pick(names)}${pick(['=', ': ', ' = ', ':'])}${value()}`,
+    () => `Authorization: ${pick(['Bearer ', 'Basic ', 'Custom ', ''])}${secret()}`,
+    () => `-H "Authorization: ${pick(['Bearer ', 'Basic ', ''])}${secret()}"`,
+    () => `-H '${pick(names)}: ${secret()}'`,
+    () => `Bearer ${value()}`,
+    () => `https://example.com/?token=${secret()}&secret=${secret()}`,
+  ])();
+  return () => {
+    secrets = [];
+    let text = pick(['', 'run ', 'Error: ', 'tests failing: npm test -- ']);
+    for (let i = 1 + rnd(4); i > 0; i--) text += part() + pick([' ', ' ', ' ', '', ',', ' && npm test ', ' expired on staging ']);
+    if (rnd(4) === 0) text = text.slice(0, 1 + rnd(text.length));
+    return { text, secrets };
+  };
+}
+
+describe('Unit: redaction against the first released rules', () => {
+  const { redactSecrets } = mod;
+
+  for (const name of ['password', 'secret', 'api_key', 'access_key', 'token']) {
+    it(`masks ${name} as the field right after another secret`, () => {
+      const out = redactSecrets(`{"token": "abc123","${name}": "DEMO_PASSWORD"}`);
+      assert.ok(!out.includes('DEMO_PASSWORD'), out);
+      assert.ok(!out.includes('abc123'), out);
+      assert.strictEqual(redactSecrets(out), out);
+    });
+  }
+
+  it('hides everything they hid, on the first and the second pass', () => {
+    const next = lineGenerator(20261228);
+    let compared = 0;
+    for (let i = 0; i < 20000; i++) {
+      const { text, secrets } = next();
+      const before = baselineRedact(text);
+      const once = redactSecrets(text);
+      const twice = redactSecrets(once);
+      for (const s of secrets) {
+        if (!text.includes(s) || before.includes(s)) continue;
+        compared++;
+        assert.ok(!once.includes(s) && !twice.includes(s), JSON.stringify({ text, before, once, twice }));
+      }
+      // Stronger: every piece left visible was visible before, secret or not.
+      for (const piece of once.split('[redacted]')) {
+        assert.ok(before.includes(piece), JSON.stringify({ text, before, once, piece }));
+      }
+      assert.strictEqual(twice, once, text);
+    }
+    assert.ok(compared > 20000, `only ${compared} values compared`);
+  });
+
+  it('a new mask is not taken for the marker of an earlier version', () => {
+    assert.strictEqual(
+      redactSecrets('PASSWORD=DEMO_SECRET npm test -- --grep login'),
+      'PASSWORD=[redacted] npm test -- --grep login'
+    );
+    assert.strictEqual(
+      redactSecrets('PASSWORD=[REDACTED] DEMO_SECRET" npm test -- --grep login'),
+      'PASSWORD=[redacted]'
+    );
   });
 });
 
@@ -321,6 +553,17 @@ describe('Unit: buildDigest', () => {
     assert.ok(!persisted.includes(token), persisted);
     assert.ok(!persisted.includes('abc123secretvalue'), persisted);
     assert.ok(d.tests[0].command.includes('npm test'), d.tests[0].command);
+  });
+
+  it('redacts flag secrets from the task, test commands and blockers before they are stored', () => {
+    const d = buildDigest([
+      toolUse('Bash', { command: 'npm test -- --token DEMO_A --password=DEMO_B' }),
+      toolResult('Error: login --password "DEMO_C DEMO_D" refused', true),
+      assistantText('Ran the deploy with --api-key DEMO_E'),
+    ], { session_id: 's15' });
+    assert.strictEqual(d.tests[0].command, 'npm test -- --token [redacted] --password=[redacted]');
+    assert.strictEqual(d.blockers.length, 2);
+    assert.ok(!JSON.stringify(d).includes('DEMO_'), JSON.stringify(d));
   });
 
   it('records branch and diffstat from ctx', () => {
@@ -525,9 +768,9 @@ function hasGit() {
   }
 }
 
-function runHook(payload, extraArgs = [], home) {
+function runHook(payload, extraArgs = [], home, nodeArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [SCRIPT_PATH, ...extraArgs], {
+    const child = spawn('node', [...nodeArgs, SCRIPT_PATH, ...extraArgs], {
       env: { ...process.env, HOME: home, USERPROFILE: home },
     });
     let stdout = '';
@@ -613,6 +856,194 @@ describe('Integration: spawn with temp HOME', () => {
     } finally {
       fs.rmSync(freshHome, { recursive: true, force: true });
     }
+  });
+
+  describe('SessionStart output, pinned', () => {
+    const START = { hook_event_name: 'SessionStart', session_id: 'start-pin', source: 'startup' };
+    const day = '2026-06-18';
+    const prev = '2026-06-17';
+    const RealDate = Date;
+    // Every spawned hook sees 09:00 on `day`, so a run over midnight changes nothing.
+    const CLOCK = `const D = Date; globalThis.Date = class extends D {
+      constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+    const CARD_TOP = [
+      '',
+      '┌─────────────────────────────────────────────────────────┐',
+      `│  📋 STANDUP · ${prev}${' '.repeat(32)}│`,
+      '└─────────────────────────────────────────────────────────┘',
+      'Yesterday:',
+      '  • [payments] debug CI: PR #7: tests 3/3',
+    ];
+    const CLEAN_CARD = [...CARD_TOP, 'Blocked on: nothing 🎉'].join('\n');
+    const BLOCKED_CARD = [...CARD_TOP, 'Blocked on:', '  ⚠ [payments] flaky CI'].join('\n');
+    const INJECTED = {
+      hookEventName: 'SessionStart',
+      additionalContext: [
+        'Unresolved blockers / open threads from your last standup session(s):',
+        '- [payments] flaky CI',
+        'If any of these are still relevant to the current work, consider resuming them.',
+      ].join('\n'),
+    };
+
+    let home;
+    let clock;
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    beforeEach(() => {
+      home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-start-'));
+      clock = path.join(home, 'clock.js');
+      fs.writeFileSync(clock, CLOCK);
+      process.env.HOME = process.env.USERPROFILE = home; // for the in-process cases
+    });
+    afterEach(() => {
+      globalThis.Date = RealDate;
+      for (const k of Object.keys(saved)) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+
+    const inStandup = (name) => path.join(home, '.claude', 'standup', name);
+    function seedRaw(date, text) {
+      fs.mkdirSync(path.dirname(inStandup('x')), { recursive: true });
+      fs.writeFileSync(inStandup(`${date}.jsonl`), text);
+    }
+    function seed(date, blockers, task = 'debug CI') {
+      const row = { session_id: 'p', repo: 'payments', task, prs: ['#7'], blockers, tests: [{ passed: 3, failed: 0 }] };
+      seedRaw(date, JSON.stringify(row) + '\n');
+    }
+    async function start() {
+      const { code, stdout, stderr } = await runHook(START, [], home, ['--require', clock]);
+      assert.strictEqual(code, 0);
+      assert.strictEqual(stderr, '');
+      return JSON.parse(stdout);
+    }
+
+    it('first session of the day with blockers: card for the user, blockers for the model', async () => {
+      seed(prev, ['flaky CI']);
+      assert.deepStrictEqual(await start(), { systemMessage: BLOCKED_CARD, hookSpecificOutput: INJECTED });
+    });
+
+    it('first session of the day without blockers: the card alone', async () => {
+      seed(prev, []);
+      assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+    });
+
+    it('later session the same day with blockers: blockers only, even if no session finished a turn', async () => {
+      seed(prev, ['flaky CI']);
+      await start();
+      assert.deepStrictEqual(await start(), { hookSpecificOutput: INJECTED });
+    });
+
+    it('later session the same day without blockers: {}', async () => {
+      seed(prev, []);
+      await start();
+      assert.deepStrictEqual(await start(), {});
+    });
+
+    it('no ledger: {} and nothing is claimed', async () => {
+      assert.deepStrictEqual(await start(), {});
+      assert.ok(!fs.existsSync(path.join(home, '.claude', 'standup')));
+    });
+
+    it('work past midnight does not use up the morning card', async () => {
+      seed(prev, []);
+      seed(day, []);
+      assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+    });
+
+    it('sessions starting together show one card', async () => {
+      seed(prev, []);
+      const outs = await Promise.all(Array.from({ length: 6 }, start));
+      assert.strictEqual(outs.filter((o) => o.systemMessage).length, 1);
+    });
+
+    it('credentials in an existing ledger are not shown or injected', async () => {
+      seed(prev, [
+        'Error: Authorization: Bearer DEMO_PRIVATE_VALUE',
+        'Error: Authorization: [REDACTED] DEMO_PRIVATE_VALUE',
+        'tests failing: curl -H "Authorization: Bearer DEMO_PRIVATE_VALUE" && npm test',
+      ], 'sent Bearer DEMO_PRIVATE_VALUE to staging');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('sent Bearer [redacted] to staging'), out.systemMessage);
+      assert.ok(out.systemMessage.includes('tests failing: curl'), out.systemMessage);
+      assert.ok(!JSON.stringify(out).includes('DEMO_PRIVATE_VALUE'), JSON.stringify(out));
+    });
+
+    it('the rest of a half redacted secret in an existing ledger is not shown or injected', async () => {
+      seed(prev, ['Error: login --password=[REDACTED] DEMO_SECRET" refused'], 'Ran login --password=[REDACTED] DEMO_SECRET"');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('• [payments] Ran login --password=[redacted]: PR #7'), out.systemMessage);
+      assert.ok(out.hookSpecificOutput.additionalContext.includes('- [payments] Error: login --password=[redacted]\n'));
+      assert.ok(!JSON.stringify(out).includes('DEMO_SECRET'), JSON.stringify(out));
+    });
+
+    it('flag secrets in an existing ledger are not shown or injected', async () => {
+      seed(prev, [
+        'tests failing: npm test -- --token DEMO_A (2 failed)',
+        'Error: login --password=DEMO_B refused',
+      ], 'Ran the deploy with --api-key DEMO_C');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('Ran the deploy with --api-key [redacted]'), out.systemMessage);
+      for (const text of [out.systemMessage, out.hookSpecificOutput.additionalContext]) {
+        assert.ok(text.includes('npm test -- --token [redacted] (2 failed)'), text);
+        assert.ok(text.includes('login --password=[redacted] refused'), text);
+        assert.ok(!text.includes('DEMO_'), text);
+      }
+    });
+
+    for (const [what, text] of [['truncated', '{"session_id":"p","repo":"pay'], ['malformed', 'not json\n[]\n{}\n7\n'], ['empty', '']]) {
+      it(`no usable rows (${what} ledger): no card, day unclaimed`, async () => {
+        seedRaw(prev, text);
+        assert.deepStrictEqual(await start(), {});
+        seed(prev, []);
+        assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+      });
+    }
+
+    it('a failed ledger read leaves the day unclaimed', async () => {
+      fs.mkdirSync(inStandup(`${prev}.jsonl`), { recursive: true }); // reading a directory throws
+      assert.deepStrictEqual(await start(), {});
+      fs.rmdirSync(inStandup(`${prev}.jsonl`));
+      seed(prev, []);
+      assert.deepStrictEqual(await start(), { systemMessage: CLEAN_CARD });
+    });
+
+    it('a start that crosses midnight claims the day it began on', () => {
+      seed(prev, []);
+      let reads = 0;
+      globalThis.Date = class extends RealDate {
+        constructor(...a) {
+          if (a.length) super(...a);
+          else super(reads++ ? '2026-06-19T00:00:00' : `${day}T23:59:59`);
+        }
+      };
+      assert.deepStrictEqual(JSON.parse(mod.handleSessionStart(START)), { systemMessage: CLEAN_CARD });
+      assert.ok(fs.existsSync(inStandup(`${day}.card`)));
+      assert.ok(!fs.existsSync(inStandup('2026-06-19.card')));
+    });
+
+    it('a marker that cannot be created: card on every start, failure logged', (t) => {
+      seed(mod.shiftDate(mod.today(), -1), []);
+      const write = fs.writeFileSync;
+      t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+        if (String(file).endsWith('.card')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        return write(file, ...rest);
+      });
+      for (let i = 0; i < 2; i++) assert.ok(JSON.parse(mod.handleSessionStart(START)).systemMessage);
+      const logs = path.join(home, '.claude', 'hooks-logs');
+      const lines = fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n'));
+      const failures = lines.map((l) => JSON.parse(l)).filter((l) => l.level === 'ERROR');
+      assert.strictEqual(failures.length, 2);
+      assert.match(failures[0].error, /card marker not created: EACCES/);
+    });
+
+    it('a card marker is not read as a ledger day', async () => {
+      seed('2026-06-15', []);
+      fs.writeFileSync(inStandup(`${prev}.card`), '');
+      const out = await start();
+      assert.ok(out.systemMessage.includes('2026-06-15'), out.systemMessage);
+    });
   });
 
   it('--card CLI renders a standup card from the ledger', async () => {

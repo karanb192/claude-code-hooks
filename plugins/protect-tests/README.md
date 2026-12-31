@@ -42,6 +42,11 @@ The markers recognised include pytest `@pytest.mark.skip`/`skipif`/`xfail` (also
 
 Markers are counted, not just detected, so adding a second `it.skip(` to a file that already has one still counts. Direct edits that remove skips are allowed. For `Write` and shell redirects the hook reads the target file (relative paths resolve against the session's working directory; files over 2 MB are not read). Each complete command joined by `;`, `&&`, `||` or `&` is judged on its own, in the directory an earlier `cd` or `pushd` in the same command moved to: after `cd tests`, `rm -r unit` is a delete of tests and `> a.test.js` writes `tests/a.test.js`. Clearing build and cache output there (`__pycache__`, `*.pyc`, `node_modules`, `coverage`, `*.log`) is allowed. Groups and continued pipelines, including a comment after `|`, keep their output with the destination. Literal braces in command arguments do not join unrelated commands.
 
+A test file name in one command and `rm` or `mv` in another are read as a delete or rename of that test, and the line is refused. There are two exceptions:
+
+- **A plain line is judged command by command.** It passes when each of its commands passes on its own: `npx vitest run tests/a.test.js && rm -rf coverage`, `cat tests/a.test.js | grep rm`. A plain line has at most 4,096 characters, only literal words, no redirect but `2>&1`, `>/dev/null` and `2>/dev/null`, no command that changes the shell for the next one (`cd`, `alias`, `export`, an assignment, a loop), and only `;`, `&&` and `||` between commands, or a pipe into `head`, `tail`, `wc`, `cat` or `grep` that names no file. If the check of any command after the first looks at the disk, as it does for `mv`, the line is judged as a whole.
+- **A plain single command that only mentions the verb is judged without the mention.** That is `--rm` of `docker run` with no other option but `-i` and `-t`, the quoted text of `git commit -m` (with `-a`, `-q` or `-s`), and the pattern of `grep`: `docker run --rm node:22 npm test`, `grep -rn "rm " tests/`.
+
 For a small, literal `sed` substitution, `perl -pe` substitution, or `grep` filter with one source file and one redirect or `tee` destination, the hook reads the source and compares the resulting content. This allows a command that removes all skips while still denying a positive `grep` that copies skipped tests. Output inference supports a restricted pattern syntax and ASCII text, with limits on command length, matching work and output size. Unsupported commands use the command-text heuristic, so they may be conservatively denied. Search-looking text inside `printf` arguments or heredocs is always treated as literal content, not stripped away.
 
 An in-place replacement counts when it completes a marker with the text around it (`s/test/test.skip/` on `test(`) or through a backreference (`s/^(it)\(/\1.skip(/`, `s/^it/x&/`). The script is read for `s` commands with any delimiter and perl's `s{}{}`, sed `a`, `i` and `c` text commands, perl `print`, and ruby or awk `sub`/`gsub`. This remains a guardrail, not a shell evaluator or sandbox: arbitrary language scripts, `cp` of a skipped file over a test, and a heredoc that creates a brand-new skipped file still pass at `high`.
@@ -58,11 +63,11 @@ Anything at or below the active safety level is denied with a reason Claude sees
 
 ## Configuration
 
-One optional environment variable:
+Optional environment variables:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `HOOK_SAFETY_LEVEL` | `high` | Safety level: `critical`, `high`, or `strict`. Any other value falls back to `high`. Set it via env (shell profile, or inline in a hook command), not by editing the installed script: plugin updates overwrite plugin files. |
+| `HOOK_SAFETY_LEVEL` | `high` | Safety level: `critical`, `high`, or `strict`. Any other value falls back to `high`. Set it in the `env` block of `settings.json` or your shell profile, not by editing the installed script or its hook command: plugin updates overwrite plugin files. Every guard that reads `HOOK_SAFETY_LEVEL` sees the same value. |
 | `HOOK_FAIL_OPEN` | unset (deny) | The literal string `true` lets the call through when the guard's own check throws, instead of denying it. See [When the guard fails](#when-the-guard-fails). |
 
 ## How it registers

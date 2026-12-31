@@ -47,13 +47,13 @@ All optional, set via environment variables:
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `HOOK_SAFETY_LEVEL` | `high` | Safety level: `critical`, `high`, or `strict`. Invalid values fall back to `high`. Env-only on purpose: plugin updates overwrite installed files, so never edit the script. |
-| `CONFIG_GUARD_ALLOW` | unset | Escape hatch for an intentional, human-approved config change: the literal string `true` lets the call through (anything else still denies). Export it for one shell call, or prefix a single hook command with it in settings.json. |
+| `CONFIG_GUARD_ALLOW` | unset | Escape hatch for an intentional, human-approved config change: the literal string `true` lets every call through (anything else still denies). Set it for the one launch that needs it, in front of the command that starts Claude Code or Codex, and it lasts until that session ends. Do not `export` it: an exported value stays in that shell, and every later session started from it runs without this guard. The guard gets its environment from there, before a command runs, so setting the variable inside the refused command changes nothing. |
 | `HOOK_ASK_CRITICAL` | unset | `true` prompts the user instead of denying for `critical`-level matches. |
 | `HOOK_ASK_HIGH` | unset | `true` prompts instead of denying for `high`-level matches. |
 | `HOOK_ASK_STRICT` | unset | `true` prompts instead of denying for `strict`-level matches. |
 | `HOOK_FAIL_OPEN` | unset (deny) | The literal string `true` lets the call through when the guard's own check throws, instead of denying it. See [When the guard fails](#when-the-guard-fails). |
 
-Ask mode is strictly per level and opt-in: everything defaults to deny.
+Ask mode is strictly per level and opt-in: everything defaults to deny. Codex hooks cannot ask, so on Codex a match in ask mode is still blocked, and the reason says so.
 
 ## Installing and updating plugins
 
@@ -62,6 +62,15 @@ The guard sees only the agent's own tool calls. Installing, updating or removing
 ## Known limits
 
 Deliberately not a full shell parser: a mutation verb and a protected path in the same Bash command block it even if the verb technically targets another argument. That includes copying a protected file out (`cp ~/.claude/plugins/.../x.js /tmp/`) and an unrelated delete chained after a listing (`ls ~/.claude && rm /tmp/x`).
+
+The words `install`, `cp`, `mv`, `ln`, `rsync` and `ditto` are the exception when they are not a program on the line: a search term, part of a file name, or the `install` of `npm`, `pnpm`, `yarn` or `bun`. So `grep -rn install ~/.claude/plugins`, `cat .claude/hooks/pre-install.sh` and `npm install && cat .claude/settings.json` pass. This holds only when the whole line has this form:
+
+- Every command is `cat`, `diff`, `egrep`, `fgrep`, `grep`, `head`, `ls`, `tail` or `wc`, or a bare `npm install`, `pnpm install`, `yarn install` or `bun install`. The commands are joined by `&&`, `||`, `;`, `|` or a newline.
+- The bare install names no package and may carry only `--silent`, `--no-audit`, `--no-fund`, `--legacy-peer-deps`, `--ignore-scripts` and `--frozen-lockfile`.
+- Every word is made of ASCII letters, digits and `_ . / + @ : , = -`, and does not start with `=`. A word may start with `~/`, and then holds no `=`. A word wholly inside one pair of single or double quotes may also hold spaces and `~`. So `grep -E "install.+" .claude/settings.json` passes, and `grep "install.*" .claude/settings.json` is refused.
+- The only redirects are `2>&1`, `>&2`, `>/dev/null` and `2>/dev/null`, each with a space in front.
+
+Any other line that has one of these words and a protected path is refused, `npm install lodash && cat .claude/settings.json` included: the guard cannot tell a registry name from a local file.
 
 Text in a heredoc is not read as a command when the whole command has one of two shapes: `cat` or `tee` writing a heredoc (`cat > report.md <<'EOF' ... EOF`), or a `git`/`gh` message passed as `"$(cat <<'EOF'`, the text, then `EOF` and `)"` on their own lines. A report or commit message that names a protected path next to a word such as `install` or `rm` therefore passes. Everything else on those lines is still checked, and the exemption drops when the delimiter is unquoted and the body has `$` or a backtick, or when anything else follows the heredoc. Mentions outside a heredoc, as in `echo` or `git commit -m "..."`, are still refused when the command also contains a mutation verb.
 

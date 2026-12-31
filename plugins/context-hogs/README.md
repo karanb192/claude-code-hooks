@@ -2,9 +2,11 @@
 
 > Per-file context-cost leaderboard: attributes every tool result's tokens to the files it loaded, so you know which files cost you the most.
 
-A `PostToolUse` hook fires after every `Read`, `Grep`, `Glob`, and `Bash` call, measures the tool result's bytes, resolves the file path(s) that result belongs to, and appends a ledger row. Tokens are estimated from bytes (~4 bytes/token) and dollars from a configurable input-token rate (hooks don't receive real token counts, so nothing is fabricated). At `SessionEnd`, or on demand via the skill, it aggregates the ledger into your repo's most token-expensive files (read count, cumulative tokens, estimated cost, plus repeat-offender flags for lockfiles, generated code, and giant utils) and renders that leaderboard.
+A `PostToolUse` hook fires after every `Read`, `Grep`, `Glob`, and `Bash` call, measures the tool result, resolves the file path(s) that result belongs to, and appends a ledger row. Hooks don't receive real token counts, so text tokens are estimated from bytes (~4 bytes/token), [image tokens from width and height](#images), and dollars from a configurable input-token rate. At `SessionEnd`, or on demand via the skill, it aggregates the ledger into your repo's most token-expensive files (read count, cumulative tokens, estimated cost, plus repeat-offender flags for lockfiles, generated code, and giant utils) and renders that leaderboard.
 
 ## Install
+
+Claude Code only. It measures the results of Claude Code's `Read`, `Grep`, `Glob` and `Bash` tools, and Codex has no Read or Grep tool. Codex CLI will install this plugin, but it is not supported there.
 
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
@@ -17,10 +19,24 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install context-hogs
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| PostToolUse (`Read\|Grep\|Glob\|Bash`) | async (zero added latency) | Measures the tool result's bytes, resolves the file path(s) it belongs to, appends a ledger row. |
-| SessionEnd | sync | Aggregates the whole ledger, renders the leaderboard card via `systemMessage`, and writes a suggested CLAUDE.md ignore block for the top offenders. |
+| PostToolUse (`Read\|Grep\|Glob\|Bash`) | async (zero added latency) | Measures the tool result (text in bytes, images by width and height), resolves the file path(s) it belongs to, appends a ledger row. |
+| SessionEnd | sync | Aggregates the ledger rows it has kept, builds the leaderboard card, and writes a suggested CLAUDE.md ignore block when files qualify. Claude Code discards a hook's output at SessionEnd, so the card is not shown then: run `/context-hogs:leaderboard` to see it. |
 
 `/context-hogs:leaderboard` renders this repo's context-cost leaderboard on demand.
+
+## Images
+
+Claude counts an image by its width and height, not its file size: [one token per 28x28-pixel patch](https://platform.claude.com/docs/en/build-with-claude/vision), so a 700x700 screenshot is 25 x 25 = 625 tokens however many bytes it takes. The hook uses the size Claude Code reports for the image it sent, or reads it from the image header (PNG, JPEG, GIF, WebP). Images in a `Read`, in `Bash` output, in a notebook or in extracted PDF pages are counted this way, and text next to them is still counted as text.
+
+| On the card | Meaning |
+|-------------|---------|
+| `~625 tok` | The image fits the model's limits, so its patches are counted as they are. |
+| `up to ~1.6K tok` | The image is over the model's limits (1,568 px and 1,568 tokens; 2,576 px and 4,784 tokens from Claude 4.7 on), or over the smaller limits when the model id is not one the plugin knows (the larger limits then apply). The API shrinks a larger image before counting it, so this is the most it can cost, rounded up. |
+| `image cost unknown in 1 read` | The width and height could not be found. The image adds nothing to the totals, so a figure next to this text covers only what could be measured. The image is not suggested for an ignore rule because of its cost. The totals line says `in 1 result`: a result shared by several files counts once there. |
+
+**Upgrading from 1.0.5 or earlier.** Those versions counted an image's encoded file as text, which could be hundreds of times too high. The width and height were not recorded, so the old count cannot be corrected: `Read` rows for `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files now show as `image cost unknown`, and the ignore block rebuilt at the next SessionEnd no longer lists them because of that count. Old rows for images in notebooks, PDF pages or `Bash` output look like any other row and keep their old count. To drop them too, delete the repo's `ledger.jsonl` (path below); that clears the whole leaderboard for the repo.
+
+A whole PDF read in one go is still counted as text from its encoded bytes, so do not rely on that number.
 
 ## Configuration
 
@@ -28,7 +44,7 @@ All optional, set via environment variables:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `CONTEXT_HOGS_BYTES_PER_TOKEN` | `4` | Bytes-per-token ratio used to estimate tokens. |
+| `CONTEXT_HOGS_BYTES_PER_TOKEN` | `4` | Bytes-per-token ratio used to estimate text tokens. Images do not use it. |
 | `CONTEXT_HOGS_USD_PER_MTOK` | `3.0` | Input $/1M tokens used to estimate cost. Set to your model's current input rate. |
 | `CONTEXT_HOGS_TOP_N` | `10` | Number of files shown on the leaderboard. |
 | `CONTEXT_HOGS_LEDGER_CAP` | `50000` | Max ledger rows kept; older rows are compacted at SessionEnd. |
