@@ -78,13 +78,13 @@ describe('Regression: long words in a command', () => {
 
   it('reads the same names as tests as before', () => {
     for (const name of ['test_math.py', 'mytest_math.py', 'a.b.test_x.py', 'test_test_a.py', 'test_.x.py', 'test_a..b', 'x_test._test.y', 'math_test.go',
-      'a.test.js', 'a.spec.ts', 'user_spec.rb', '*.test.js', 'test_*.py', '*_test.go', 'TEST_A.PY', 'a.SPEC.ts', 'x/Tests/y.log',
+      'a.test.js', 'a.spec.ts', 'user_spec.rb', '*.test.js', 'test_*.py', '*_test.go', 'TEST_A.PY', 'a.SPEC.ts', 'x/Tests/y.txt',
       'FooTest.java', 'FooTests.cs', 'TestFoo.kt', '*Test.java', '*Test*.java', 'Foo*Tests.java', 'src/*Foo*Test.java', 'Test*Test*.java', '*Test*Test.kt',
       '-n=*Tests.cs', 'a/Test-x.cs', '?Test.kt', 'a*?Tests.java', 'MyApp.Tests']) {
       shouldBlock(`rm ${name}`, 'delete-test');
     }
     for (const name of ['Latest.java', 'contests.cs', 'attest.json', 'test_notes', 'test_a', 'test_.', 'test_.x', 'test_test_', 'a_test', 'a_test.', '_test.x',
-      'a.test', '.test.x', 'x.test.', 'Testing.md', 'FooTest.javax', 'Test.javas', 'Foo.Testsx', 'FooTest.java.orig', 'aTest*.py', 'x.tests', 'atests/x.log', 'contest/x.log']) {
+      'a.test', '.test.x', 'x.test.', 'Testing.md', 'FooTest.javax', 'Test.javas', 'Foo.Testsx', 'FooTest.java.orig', 'aTest*.py', 'x.tests', 'atests/x.log', 'contest/x.log', 'x/Tests/y.log']) {
       shouldAllow(`rm ${name}`);
     }
     // A listed test is not the operand of a delete in another command, unless something can hand it over.

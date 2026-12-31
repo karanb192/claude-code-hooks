@@ -656,6 +656,88 @@ function oneGitCall(read) {
   return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
 }
 
+// One more line is allowed on a protected branch: a commit on a branch the line itself creates, with
+// its message in a quoted heredoc.
+//
+//   git checkout -b new && git commit -m "$(cat <<'EOF' ... EOF
+//   )"
+//   git switch -c new && git commit -F - <<'EOF' ... EOF
+//
+// Outside the message the line is plain words joined by &&, and every command is one of: cd as the
+// first, git add, git status, git log, the one switch and, after it, the one commit. A line with
+// anything else on it is judged without this.
+const NAME = /^\w[\w.\/-]*$/;
+const FILE = /^[\w.\/][\w.\/@+,-]*$/;
+const CALL_WORDS = {
+  add: (w) => /^(?:-A|--all|-u|--update|-v|--verbose|--)$/.test(w) || FILE.test(w),
+  status: (w) => /^(?:-s|-b|-sb|--short|--branch|--porcelain)$/.test(w),
+  log: (w) => /^(?:--oneline|--stat|-\d+)$/.test(w),
+};
+const COMMIT_FLAG = /^(?:-[aqs]+|--all|--quiet|--signoff|--allow-empty)$/;
+
+// With cat, the message sits inside "$( )", and shells do not agree on how to read every text there. So
+// it is allowed only when it is short and made of characters that every shell the tests know hands to
+// cat unchanged, with one of a few delimiters that are not the name of a command. No quote, bracket ( ),
+// backslash, backtick, $ or << is among them. A message read from standard input needs none of this.
+const CAT_TEXT = /^(?!.*<<)[A-Za-z0-9 \n.,:;\/_+=@#%&*?![\]<>-]{0,4000}$/s;
+const CAT_DELIMITER = /^(?:EOF|EOT|EOM|END|MSG|COMMIT_MSG)$/;
+
+// false, or { onStdin, flag } for a line of the form above. onStdin is empty when the line is allowed.
+// When the cat form is refused for its message or delimiter alone, it is the same line with the message
+// on standard input, which the refusal can suggest. flag is the option that carries the message, -m or
+// a cluster such as -asm.
+function commitsOnNewBranch(typed) {
+  const open = /^([\w \t\n\\.\/@+,&-]+)("\$\(cat[ \t]+)?<<[ \t]*(['"])([A-Za-z_]\w*)\3([^\n]*)\n/.exec(typed);
+  if (!open || /[\x00-\x08\x0b-\x1f\x7f]/.test(typed)) return false;
+  const [all, before, cat, , delim, rest] = open;
+  const lines = typed.slice(all.length).split('\n');
+  // A line that only starts with the delimiter is refused too: it leaves the end of the message in doubt.
+  const end = lines.findIndex((l) => l.trimStart().startsWith(delim));
+  if (end < 0 || lines[end] !== delim) return false;
+  const after = lines.slice(end + 1).join('\n');
+  const message = lines.slice(0, end).join('\n');
+  let onStdin = '';
+  let flag = '';
+  // The line with " or < where the message was: neither can be typed in the rest of it.
+  let line;
+  if (cat) {
+    const close = /^[ \t]*\)"([\w \t\n\\.\/@+,&-]*)$/.exec(after);
+    if (!close || /[^ \t]/.test(rest)) return false;
+    line = before + '"' + close[1];
+    if (!CAT_TEXT.test(message) || !CAT_DELIMITER.test(delim)) onStdin = `${before.replace(/m[ \t]*$/, 'F -')} <<'EOF'${close[1].trimEnd()}\n${message}\nEOF`;
+  } else {
+    if (/[^ \t\n]/.test(after) || !/^(?:[ \t&]|$)/.test(rest) || !/^[\w \t.\/&-]*$/.test(rest)) return false;
+    line = before + ' <' + rest;
+  }
+  const value = cat ? [/^-[aqs]*m$/, '"'] : [/^-[aqs]*F$/, '-', '<'];
+  let created = false;
+  let committed = false;
+  // A line may break after &&, with or without a backslash. Any other line break stays in its word,
+  // which then is none of the words known here.
+  const calls = line.trim().split('&&').map((c, i) => (i ? c.replace(/^[ \t]*\\?\n/, '') : c).split(/[ \t]+/).filter(Boolean));
+  for (const [i, [program, sub, ...args]] of calls.entries()) {
+    if (program === 'cd' && i === 0) {
+      if (args.length || !FILE.test(sub || '')) return false;
+    } else if (program !== 'git') {
+      return false;
+    } else if (sub === 'checkout' || sub === 'switch') {
+      const [flag, name, start] = args;
+      if (created || args.length > 3 || !(sub === 'checkout' ? /^-b$/ : /^(?:-c|--create)$/).test(flag || '')) return false;
+      if (!NAME.test(name || '') || PROTECTED_BRANCHES.includes(name.toLowerCase()) || (start !== undefined && !NAME.test(start))) return false;
+      created = true;
+    } else if (sub === 'commit') {
+      const given = args.splice(-value.length);
+      if (!created || committed || given.length !== value.length || !given.every((w, k) => (k ? w === value[k] : value[0].test(w)))) return false;
+      if (!args.every((w) => COMMIT_FLAG.test(w))) return false;
+      flag = given[0];
+      committed = true;
+    } else if (!Object.hasOwn(CALL_WORDS, sub || '') || !args.every(CALL_WORDS[sub])) {
+      return false;
+    }
+  }
+  return committed && { onStdin, flag };
+}
+
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
 
 // cherry-pick or revert with -n/--no-commit only stages the change, and
@@ -1068,6 +1150,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
   const typed = String(cmd).replace(QUIET, '$1');
   plain = isPlain(cmd) && oneGitCall(readShell(typed));
+  const asTyped = String(cmd);
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
@@ -1080,10 +1163,13 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
+    let heredoc = false;
     if (p.branchOnly) {
       if (!branch) branch = getCurrentBranch(cwd);
       if (!isProtectedBranch(branch)) continue;
       if (!writesCommit(p, views, branch)) continue;
+      heredoc = p.sub === 'commit' && commitsOnNewBranch(asTyped);
+      if (heredoc && !heredoc.onStdin) continue;
       // The session is on a protected branch, but every such call in the line
       // runs only after a switch to a branch that is not protected.
       const r = resolve();
@@ -1096,7 +1182,9 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     }
 
     const reason = p.reason.replace('{branch}', branch || '');
-    return { blocked: true, pattern: p, reason };
+    const hint = heredoc && !checkCommand(heredoc.onStdin, branch, safetyLevel, cwd).blocked
+      ? `. The same commit works with ${heredoc.flag.replace(/m$/, 'F')} - <<'EOF' in place of ${heredoc.flag} and its value; keep the other options` : '';
+    return { blocked: true, pattern: p, reason: reason + hint };
   }
 
   if (LEVELS.high <= threshold) {
