@@ -120,23 +120,23 @@ const COMMIT = 'commit-on-protected';
 const PUSH = 'push-on-protected';
 
 const ALLOWED = () => [
-  `git -C ${dir('worktree')} commit --allow-empty -m x`,
-  `git -C ${dir('other-feature')} commit --allow-empty -m x`,
-  'git -C ../worktree commit --allow-empty -m "fix: a thing (it\'s small); then b && c"',
+  `git -C "${dir('worktree')}" commit --allow-empty -m x`,
+  `git -C "${dir('other-feature')}" commit --allow-empty -m x`,
+  'git -C "../worktree" commit --allow-empty -m "fix: a thing (it\'s small); then b && c"',
   "git -C '../with space' commit --allow-empty -m 'x'",
   'git -C "../with space" commit --allow-empty --message="a b" 2>&1',
-  'git -C ./inside commit --allow-empty -m x >/dev/null',
-  'git -C inside commit --allow-empty -m x',
-  'git -C link commit --allow-empty -m x',
-  'git -C ../unborn commit --allow-empty -m x',
-  'git -C ../packed commit --allow-empty -m x',
-  'git -C ../super/module commit --allow-empty -m x',
+  'git -C "./inside" commit --allow-empty -m x >/dev/null',
+  'git -C "inside" commit --allow-empty -m x',
+  'git -C "link" commit --allow-empty -m x',
+  'git -C "../unborn" commit --allow-empty -m x',
+  'git -C "../packed" commit --allow-empty -m x',
+  'git -C "../super/module" commit --allow-empty -m x',
 ];
 
 describe('a commit in a folder on another branch', () => {
   it('is allowed as the whole line', () => { for (const c of ALLOWED()) allows(c); });
   it('is allowed by guard-pack too', () => { for (const c of ALLOWED().slice(0, 2)) allows(c, { script: PACK }); });
-  it('is allowed from a session on master', () => allows('git -C ../worktree commit -m x', { cwd: dir('other-master') }));
+  it('is allowed from a session on master', () => allows('git -C "../worktree" commit -m x', { cwd: dir('other-master') }));
   it('moves no protected branch when it runs', { skip: process.platform === 'win32' }, () => {
     const tips = () => [git(session, 'rev-parse', 'main'), git(dir('remote.git'), 'rev-parse', 'main'), git(dir('other-feature'), 'rev-parse', 'main')].join();
     const start = tips();
@@ -148,22 +148,60 @@ describe('a commit in a folder on another branch', () => {
   });
 });
 
+describe('the folder is in one pair of quotes', () => {
+  for (const [name, hook] of [['git-safety', GUARD], ['guard-pack', PACK]]) {
+    it(`or the line keeps its refusal (${name})`, () => {
+      for (const f of ['../worktree', dir('worktree'), 'inside', './inside', '../"worktree"', '"../work"tree', '"../worktree"/.', "''../worktree"]) refuses(`git -C ${f} commit --allow-empty -m x`, COMMIT, { script: hook });
+      for (const f of ['"../worktree"', "'../worktree'", `"${dir('worktree')}"`, "'inside'"]) allows(`git -C ${f} commit --allow-empty -m x`, { script: hook });
+    });
+  }
+
+  // A stand-in for git writes down the folder it is given, by the guard and then by a shell where the
+  // folder's name is an alias for the session folder. It never commits.
+  for (const [shell, ...options] of [['/bin/zsh', '-f'], ['/bin/bash', '--noprofile', '--norc']]) {
+    it(`so ${path.basename(shell)} gives git the folder the guard asked about`, { skip: !fs.existsSync(shell) }, () => {
+      const bin = dir(`stand-in-${path.basename(shell)}`);
+      const log = path.join(bin, 'log');
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n[ "$1" = -C ] && echo "$2 $3" >> '${log}'\n[ "$3" = commit ] && exit\nPATH='${env.PATH}' exec git "$@"\n`, { mode: 0o755 });
+      const seen = () => { const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim() : ''; fs.rmSync(log, { force: true }); return text; };
+      const PATH = `${bin}:${env.PATH}`;
+      const run = (line) => {
+        const setUp = shell.endsWith('zsh') ? 'alias -g inside=.' : 'shopt -s expand_aliases; alias inside=.';
+        const r = spawnSync(shell, [...options, '-c', `${setUp}\neval "$LINE"`], { cwd: session, env: { ...env, PATH, LINE: line }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+        assert.strictEqual(r.status, 0, r.stderr);
+        return seen();
+      };
+      for (const line of ["git -C 'inside' commit --allow-empty -m x", 'git -C "inside" commit --allow-empty -m x']) {
+        allows(line, { extra: { PATH } });
+        assert.strictEqual(seen(), 'inside symbolic-ref');
+        assert.strictEqual(run(line), 'inside commit');
+      }
+      // Without quotes zsh gives git the session folder, and the guard does not even ask.
+      const bare = 'git -C inside commit --allow-empty -m x';
+      refuses(bare, COMMIT, { extra: { PATH } });
+      assert.strictEqual(seen(), '');
+      assert.strictEqual(run(bare), shell.endsWith('zsh') ? '. commit' : 'inside commit');
+    });
+  }
+});
+
 describe('the verdict is the one of the folder', () => {
   it('refuses a folder on main or master and names that branch', () => {
-    assert.match(refuses('git -C ../other-main commit -m x', COMMIT), /on main /);
-    assert.match(refuses('git -C ../other-master commit -m x', COMMIT), /on master /);
-    refuses('git -C link-main commit -m x', COMMIT);
-    refuses('git -C . commit -m x', COMMIT);
+    assert.match(refuses('git -C "../other-main" commit -m x', COMMIT), /on main /);
+    assert.match(refuses('git -C "../other-master" commit -m x', COMMIT), /on master /);
+    refuses('git -C "link-main" commit -m x', COMMIT);
+    refuses('git -C "." commit -m x', COMMIT);
   });
   it('keeps the refusal when the branch there is in doubt', () => {
     for (const f of ['../missing', '../plain', '../detached', '../other-case', '../symbolic', '../not-git', '../packed/bare.git', '../ends/x', '../tagged', '..'])
-      refuses(`git -C ${f} commit -m x`, COMMIT);
+      refuses(`git -C "${f}" commit -m x`, COMMIT);
   });
   it('finds the repository git finds', { skip: process.platform === 'win32' }, () => {
     for (const [f, name] of [['../other-main/nested', 'other-main'], ['../pointer', 'pointer']]) {
       const at = path.join(session, f);
       assert.strictEqual(git(at, 'symbolic-ref', 'HEAD'), 'refs/heads/main', name);
-      assert.match(refuses(`git -C ${f} commit --allow-empty -m x`, COMMIT), /on main /);
+      assert.match(refuses(`git -C "${f}" commit --allow-empty -m x`, COMMIT), /on main /);
       // The commit itself moves main, so the refusal is the right answer.
       const before = git(at, 'rev-parse', 'refs/heads/main');
       if (name === 'pointer') git(dir('data '), 'config', 'core.worktree', at);
@@ -174,50 +212,50 @@ describe('the verdict is the one of the folder', () => {
   it('reads a repository with another ref format', (t) => {
     const made = spawnSync('git', ['init', '-q', '-b', 'main', '--ref-format=reftable', dir('reftable')], { env, encoding: 'utf8' });
     if (made.status !== 0) return t.skip('this git has no reftable');
-    refuses('git -C ../reftable commit -m x', COMMIT);
+    refuses('git -C "../reftable" commit -m x', COMMIT);
     git(dir('reftable'), 'symbolic-ref', 'HEAD', 'refs/heads/feat');
-    allows('git -C ../reftable commit -m x');
+    allows('git -C "../reftable" commit -m x');
   });
   it('keeps the refusal when the session branch cannot be read', () =>
-    refuses(`git -C ${dir('worktree')} commit -m x`, COMMIT, { cwd: dir('missing') }));
+    refuses(`git -C "${dir('worktree')}" commit -m x`, COMMIT, { cwd: dir('missing') }));
 });
 
 describe('any other line keeps the refusal', () => {
   it('a second command, before or after', () => {
     for (const c of [
-      'git -C ../worktree commit -m x && git commit -m y', 'git -C ../worktree commit -m x; git commit -m y', 'git -C ../worktree commit -m x || git commit -m y',
-      'git -C ../worktree commit -m x & git commit -m y', 'git -C ../worktree commit -m x\ngit commit -m y', 'git -C ../worktree commit -m x | git commit -F -',
-      'git restore -- link && git -C link commit -m x', 'rm link; git -C link commit -m x', 'cd ../worktree && cd ../session && git commit -m x',
+      'git -C "../worktree" commit -m x && git commit -m y', 'git -C "../worktree" commit -m x; git commit -m y', 'git -C "../worktree" commit -m x || git commit -m y',
+      'git -C "../worktree" commit -m x & git commit -m y', 'git -C "../worktree" commit -m x\ngit commit -m y', 'git -C "../worktree" commit -m x | git commit -F -',
+      'git restore -- link && git -C "link" commit -m x', 'rm link; git -C "link" commit -m x', 'cd ../worktree && cd ../session && git commit -m x',
       'cd ../worktree && git add -A && git commit -m x', 'cd ../worktree; git commit -m x', 'cd ../worktree || git commit -m x', 'cd ../worktree & git commit -m x',
-      'cd ../worktree\ngit commit -m x', '(cd ../worktree) && git commit -m x', '(git -C ../worktree commit -m x)', '{ git -C ../worktree commit -m x; }',
-      'git worktree add ../new -b feat/y && cd ../new && git commit -m x', 'cd ../worktree && git -C ../session commit -m x', 'pushd ../worktree && git commit -m x',
+      'cd ../worktree\ngit commit -m x', '(cd ../worktree) && git commit -m x', '(git -C "../worktree" commit -m x)', '{ git -C "../worktree" commit -m x; }',
+      'git worktree add ../new -b feat/y && cd ../new && git commit -m x', 'cd ../worktree && git -C "../session" commit -m x', 'pushd ../worktree && git commit -m x',
     ]) refuses(c, COMMIT);
   });
   it('a word the shell rewrites', () => {
     for (const c of [
       'git -C $D commit -m x', 'git -C "$D" commit -m x', 'git -C "${D:-../worktree}" commit -m x', 'git -C $(echo ../worktree) commit -m x', 'git -C `echo ../worktree` commit -m x',
       'git -C ../work* commit -m x', 'git -C ../{worktree,x} commit -m x', 'git -C ~/worktree commit -m x', 'git -C ../work\\tree commit -m x', "git -C $'../worktree' commit -m x",
-      "git -C '../work''tree' commit -m x", 'git -C ../worktree commit -m "$(git commit -m y)"', 'git -C ../worktree commit -m "a\nb"', "git -C ../worktree commit -F - <<'EOF'\nx\nEOF",
-      'git -C ../worktree commit -m x > out', 'git -C ../worktree commit -F < in', 'git -C ../worktree commit -m x # y', 'git -C ../worktree commit -m =git', 'git -C ../worktree commit -m "x',
+      "git -C '../work''tree' commit -m x", 'git -C "../worktree" commit -m "$(git commit -m y)"', 'git -C "../worktree" commit -m "a\nb"', "git -C '../worktree' commit -F - <<'EOF'\nx\nEOF",
+      'git -C "../worktree" commit -m x > out', 'git -C "../worktree" commit -F < in', 'git -C "../worktree" commit -m x # y', 'git -C "../worktree" commit -m =git', 'git -C "../worktree" commit -m "x',
     ]) refuses(c, COMMIT);
   });
   it('another option, assignment or program in front', () => {
     for (const c of [
-      'git -C ../worktree -C ../session commit -m x', 'git --git-dir=.git -C ../worktree commit -m x', 'git -C ../worktree --git-dir=../session/.git commit -m x', 'git -C ../worktree --work-tree . commit -m x',
-      'git -C ../worktree -c core.x=y commit -m x', 'git -c core.x=y -C ../worktree commit -m x', 'git -C ../worktree --namespace=n commit -m x', 'git -C ../worktree --no-pager commit -m x', 'git -C "" commit -m x',
-      'GIT_DIR=.git git -C ../worktree commit -m x', 'cd ../worktree && GIT_DIR=../session/.git git commit -m x', 'env git -C ../worktree commit -m x', 'command git -C ../worktree commit -m x', 'sh -c "git -C ../worktree commit -m x"',
+      'git -C "../worktree" -C ../session commit -m x', 'git --git-dir=.git -C "../worktree" commit -m x', 'git -C "../worktree" --git-dir=../session/.git commit -m x', 'git -C "../worktree" --work-tree . commit -m x',
+      'git -C "../worktree" -c core.x=y commit -m x', 'git -c core.x=y -C ../worktree commit -m x', 'git -C "../worktree" --namespace=n commit -m x', 'git -C "../worktree" --no-pager commit -m x', 'git -C "" commit -m x',
+      'GIT_DIR=.git git -C "../worktree" commit -m x', 'cd ../worktree && GIT_DIR=../session/.git git commit -m x', 'env git -C "../worktree" commit -m x', 'command git -C "../worktree" commit -m x', `sh -c "git -C '../worktree' commit -m x"`,
     ]) refuses(c, COMMIT);
-    refuses('git -C ../worktree commit -m x', COMMIT, { extra: { GIT_DIR: path.join(session, '.git') } });
+    refuses('git -C "../worktree" commit -m x', COMMIT, { extra: { GIT_DIR: path.join(session, '.git') } });
   });
   it('a cd, wherever it leads', () => {
     for (const c of [
       `cd ${dir('worktree')} && git commit -m x`, 'cd ../worktree && git commit -m x', 'cd ./inside && git commit -m x', 'cd inside && git commit -m x', 'cd - && git commit -m x', 'cd -P ../worktree && git commit -m x',
-      'cd "../with space" && git commit -m x', 'cd ./link && git commit -m x', 'cd ../other-main && git commit -m x', 'cd ../worktree && git -C ../worktree commit -m x', 'cd .. && git -C worktree commit -m x',
+      'cd "../with space" && git commit -m x', 'cd ./link && git commit -m x', 'cd ../other-main && git commit -m x', 'cd ../worktree && git -C "../worktree" commit -m x', 'cd .. && git -C worktree commit -m x',
     ]) refuses(c, COMMIT);
   });
   it('another subcommand', () => {
     for (const [sub, id] of [['reset --hard HEAD~1', 'reset-on-protected'], ['merge other', 'merge-on-protected'], ['rebase other', 'rebase-on-protected'], ['cherry-pick abc', 'cherry-pick-on-protected'], ['revert HEAD', 'revert-on-protected'], ['am x.patch', 'am-on-protected'], ['pull --rebase', 'pull-merge-on-protected']]) {
-      refuses(`git -C ../worktree ${sub}`, id);
+      refuses(`git -C "../worktree" ${sub}`, id);
       refuses(`cd ../worktree && git ${sub}`, id);
     }
   });
@@ -226,11 +264,11 @@ describe('any other line keeps the refusal', () => {
 describe('a push in another folder', () => {
   it('keeps the refusal of a session on main', () => {
     for (const w of ['', ' origin', ' -u origin feat/x', ' origin HEAD', ' origin feat/x:feat/x', ' --all', ' origin --delete feat/x']) {
-      assert.match(refuses(`git -C ../worktree push${w}`, PUSH), /Pushing from main is not allowed/, w);
+      assert.match(refuses(`git -C "../worktree" push${w}`, PUSH), /Pushing from main is not allowed/, w);
       refuses(`cd ${dir('worktree')} && git push${w}`, PUSH);
     }
-    refuses('git -C ../worktree push -u origin feat/x', PUSH, { script: PACK });
-    refuses('git -C ../worktree push origin HEAD:main', 'push-main');
+    refuses('git -C "../worktree" push -u origin feat/x', PUSH, { script: PACK });
+    refuses('git -C "../worktree" push origin HEAD:main', 'push-main');
   });
 });
 
@@ -238,8 +276,8 @@ describe('on Codex', () => {
   const codex = (args, command) => spawnSync(process.execPath, [...UNLIMITED, ...args], { cwd: session, env, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: session }) });
   for (const [name, args] of [['git-safety', [path.join(ROOT, 'plugins/git-safety/codex.js')]], ['guard-pack', [PACK, '--host', 'codex']]]) {
     it(`${name} allows a folder given by its full path and refuses a relative one`, () => {
-      for (const c of [`git -C ${dir('worktree')} commit -m x`]) assert.strictEqual(codex(args, c).status, 0, c);
-      for (const c of ['git -C ../worktree commit -m x', `cd ${dir('worktree')} && git commit -m x`]) {
+      for (const c of [`git -C "${dir('worktree')}" commit -m x`]) assert.strictEqual(codex(args, c).status, 0, c);
+      for (const c of ['git -C "../worktree" commit -m x', `cd ${dir('worktree')} && git commit -m x`]) {
         const r = codex(args, c);
         assert.strictEqual(r.status, 2, c);
         assert.match(r.stderr, /commit-on-protected/);
@@ -269,20 +307,20 @@ describe('what the guard starts for such a line', () => {
   const ask = (folder) => new RegExp(`^execFileSync /[^ ]*/git -C ${folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} symbolic-ref --quiet HEAD ${session}$`);
   it('is git once, by its full path, in the session folder and with the folder as typed', { skip: process.platform === 'win32' }, () => {
     const lines = ['../worktree', dir('worktree'), 'link', '../other-main', '../missing'];
-    for (const [i, [blocked, calls]] of started(lines.map((f) => [`git -C ${f} commit -m x`, 'main'])).entries()) {
+    for (const [i, [blocked, calls]] of started(lines.map((f) => [`git -C "${f}" commit -m x`, 'main'])).entries()) {
       assert.strictEqual(blocked, i > 2);
       assert.strictEqual(calls.length, 1, calls.join('\n'));
       assert.match(calls[0], ask(lines[i]));
     }
     // The branch of the session is read as before, first.
-    const [[, calls]] = started([['git -C ../worktree commit -m x', null]]);
+    const [[, calls]] = started([['git -C "../worktree" commit -m x', null]]);
     assert.strictEqual(calls.length, 2);
     assert.strictEqual(calls[0], `execFileSync git branch --show-current ${session}`);
   });
   it('is nothing for any other line', () => {
-    const lines = ['git commit -m x', 'cd ../worktree && git commit -m x', 'git -C ../worktree push origin feat/x', 'git -C ../worktree reset --hard', 'git -C ../worktree commit -m x; ls', 'git -C ../worktree -C . commit -m x', 'git -C ../worktree status'].map((c) => [c, 'main']);
+    const lines = ['git commit -m x', 'cd ../worktree && git commit -m x', 'git -C "../worktree" push origin feat/x', 'git -C "../worktree" reset --hard', 'git -C "../worktree" commit -m x; ls', 'git -C "../worktree" -C . commit -m x', 'git -C "../worktree" status'].map((c) => [c, 'main']);
     assert.deepStrictEqual(started(lines).map(([, calls]) => calls), lines.map(() => []));
-    assert.deepStrictEqual(started([['git -C ../worktree commit -m x', 'feature']]), [[false, []]]);
+    assert.deepStrictEqual(started([['git -C "../worktree" commit -m x', 'feature']]), [[false, []]]);
   });
 });
 
@@ -290,7 +328,7 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
   const marker = dir('MARKER');
   const script = (file, body) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return file; };
   const ran = () => { const yes = fs.existsSync(marker); fs.rmSync(marker, { force: true }); return yes; };
-  const COMMIT_THERE = 'git -C ../trapped commit -m x';
+  const COMMIT_THERE = 'git -C "../trapped" commit -m x';
 
   it('is never one that a relative or empty PATH entry names', () => {
     const fake = `echo ran >> '${marker}'; echo refs/heads/feat`;
@@ -302,7 +340,7 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
       // The control: a shell in the folder does run the planted git.
       spawnSync('/bin/sh', ['-c', 'git status'], { cwd: dir('planted'), env: { ...env, ...extra } });
       assert.ok(ran(), `control: ${first}`);
-      refuses('git -C ../planted commit -m x', COMMIT, { extra });
+      refuses('git -C "../planted" commit -m x', COMMIT, { extra });
       assert.ok(!ran(), first);
     }
   });
@@ -321,9 +359,9 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
         // The control: a shell takes the git beside the linked folder, or passes the entry over.
         spawnSync('/bin/sh', ['-c', 'git --version'], { cwd: session, env: { ...env, ...extra } });
         assert.strictEqual(calls(), found ? '--version\n' : '');
-        refuses('git -C ../other-main commit -m x', COMMIT, { script: hook, extra });
+        refuses('git -C "../other-main" commit -m x', COMMIT, { script: hook, extra });
         assert.strictEqual(/^-C \.\.\/other-main symbolic-ref --quiet HEAD$/m.test(calls()), found);
-        allows('git -C ../worktree commit -m x', { script: hook, extra });
+        allows('git -C "../worktree" commit -m x', { script: hook, extra });
         assert.ok(!fs.existsSync(planted), 'the git of the flattened path ran');
       });
     }
@@ -332,11 +370,11 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
     fs.mkdirSync(dir('path-folder', 'git'), { recursive: true });
     fs.mkdirSync(dir('path-text'));
     fs.writeFileSync(dir('path-text', 'git'), 'not a program', { mode: 0o644 });
-    allows('git -C ../worktree commit -m x', { extra: { PATH: [dir('path-folder'), dir('path-text'), env.PATH].join(':') } });
+    allows('git -C "../worktree" commit -m x', { extra: { PATH: [dir('path-folder'), dir('path-text'), env.PATH].join(':') } });
     for (const answer of ['', 'exit 1', 'echo feat', 'echo refs/tags/feat', 'echo "refs/heads/a b"', 'printf "refs/heads/feat\\nrefs/heads/main\\n"', 'printf refs/heads/feat', 'echo refs/heads/feat; exit 3', 'yes refs/heads/feat', 'echo refs/heads/Main', 'echo refs/heads/x/main']) {
       // The stand-in is the only git the guard finds, and it answers the session read with main.
       script(dir('answers', 'git'), `if [ "$1" = branch ]; then echo main; exit; fi\n${answer}`);
-      refuses('git -C ../worktree commit -m x', COMMIT, { extra: { PATH: `${dir('answers')}:${env.PATH}` } });
+      refuses('git -C "../worktree" commit -m x', COMMIT, { extra: { PATH: `${dir('answers')}:${env.PATH}` } });
     }
   });
 
@@ -383,7 +421,7 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
     // The control: git itself waits for the pipe.
     assert.strictEqual(spawnSync('git', ['symbolic-ref', 'HEAD'], { cwd: at, env, timeout: 1000, killSignal: 'SIGKILL' }).error?.code, 'ETIMEDOUT');
     const start = process.hrtime.bigint();
-    refuses('git -C ../blocked commit -m x', COMMIT, { limited: true });
+    refuses('git -C "../blocked" commit -m x', COMMIT, { limited: true });
     const seconds = Number(process.hrtime.bigint() - start) / 1e9;
     assert.ok(seconds >= 3, `${seconds} s`);
     // Nothing is left behind.

@@ -92,7 +92,7 @@ describe('checkCommand with a cwd', () => {
     assert.strictEqual(checkCommand('cd ../on-main && git commit -m x', null, 'high', dir('on-feature')).pattern?.id, 'commit-on-protected');
     assert.strictEqual(checkCommand('git -C ../on-main commit -m x', null, 'high', dir('on-feature')).pattern?.id, 'commit-on-protected');
     assert.strictEqual(checkCommand('cd sub && git commit -m x', null, 'high', dir('on-feature')).blocked, false);
-    assert.strictEqual(checkCommand('git -C ../on-feature commit -m x', null, 'high', dir('on-main')).blocked, false);
+    assert.strictEqual(checkCommand('git -C ../on-feature commit -m x', null, 'high', dir('on-main')).pattern?.id, 'commit-on-protected');
   });
   it('a switch to a new branch first still lifts the refusal from a cwd on main', () =>
     assert.strictEqual(checkCommand('git checkout -b fix && git commit -m x', null, 'high', dir('on-main')).blocked, false));

@@ -1095,9 +1095,10 @@ function resolveBranches(cmd, sessionBranch, cwd) {
 // From a session on a protected branch, one commit that git runs in another folder gets the verdict of
 // the branch it lands on. The line must be exactly
 //
-//   git -C <folder> commit ...
+//   git -C '<folder>' commit ...
 //
-// with every word typed out, so nothing on it can change what the folder is or run anything else.
+// with the folder in one pair of quotes, single or double, and every other word typed out. A shell can
+// rewrite a word without quotes before git sees it, and then git is in another folder than the one asked.
 // Any other line, and any branch in doubt, is judged without this. A cd is not here: where it leads
 // depends on CDPATH, links and the shell's own idea of its folder. Nor is a push: which branch it
 // updates depends on the configuration there.
@@ -1113,7 +1114,7 @@ function literalWords(text) {
   LITERAL_WORD.lastIndex = 0;
   for (let m; (m = LITERAL_WORD.exec(text)); end = LITERAL_WORD.lastIndex) {
     const quoted = m[2] ?? m[3];
-    words.push({ value: (m[1] || '') + (quoted ?? ''), typed: quoted === undefined, start: end });
+    words.push({ value: (m[1] || '') + (quoted ?? ''), typed: quoted === undefined, inQuotes: quoted !== undefined && m[1] === undefined, start: end });
   }
   return { words, rest: text.slice(end) };
 }
@@ -1123,7 +1124,7 @@ function commitInFolder(typed) {
   const is = (w, name) => !!w && w.typed && w.value === name;
   const { words, rest } = literalWords(typed);
   const [git, dashC, folder, sub] = words;
-  if (!is(git, 'git') || !is(dashC, '-C') || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
+  if (!is(git, 'git') || !is(dashC, '-C') || !folder?.inQuotes || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
   if (!folder.value || folder.value.startsWith('-') || folder.value.length > 4096) return null;
   return { folder: folder.value, call: 'git' + typed.slice(sub.start) };
 }
