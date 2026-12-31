@@ -38,6 +38,15 @@ It shares its command reader with [block-dangerous-commands](../block-dangerous-
 
 A word whose quotes hold a space keeps its quotes for the patterns, but the file check reads each operand as bash passes it, so `cat "my dir/.e"nv` is refused as a read of `.env`.
 
+## Variable names in `echo` and `printf`
+
+The rules for `echo` and `printf` look for a secret word anywhere in a variable's name, so `$AUTHOR` (AUTH) and `$monkey` (KEY) match too. Such a refusal is lifted, at every level, when the whole line is one `echo` or `printf` and every expansion on it is one of these:
+
+- A name made only of ordinary words: `$AUTHOR`, `$GIT_AUTHOR_NAME`, `$KEYWORDS`, `$monkey`, or `TOKENS` beside a counting word, as in `$TOKENS_USED` and `$MAX_TOKENS`. The words are a short fixed list in the script.
+- `${API_KEY:+yes}` or `${API_KEY+yes}` with a typed word, which prints the word and never the value. `${API_KEY:-none}` and `${API_KEY:+$API_KEY}` print the value and stay refused.
+
+A `printf` format must be quoted text with no conversion but `%s`. A second command, a pipe, a redirect, an assignment, a loop, a substitution, a glob or any other variable on the line keeps the refusal, and so does a line over 4,096 characters. A name in which a secret word stands as a part of its own (`$key`, `$CACHE_KEY`, `$AUTH_HEADER`) or is joined to a word that is not on the list (`$GITHUBTOKEN`, `$apiKey`) stays refused. That includes the variable of a loop over typed words, `for key in a b; do echo "$key"; done`: what it holds also depends on how the shell declared it earlier, which the line does not show.
+
 ## `xargs` and `find -exec`
 
 The guard does not see which files `git ls-files | xargs cat` or `find src -name '*.ts' -exec cat {} +` will print, and one may be a secret file, so both are refused at `high`, and the reason says so. The same rules refuse any line with `cat` after `xargs` or `find -exec` (or `less` after `find -exec`), unless the guard understands the whole line and no listed file can reach that `cat`:
@@ -59,6 +68,16 @@ The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, s
 - A plain line has at most 4,096 characters and no variable, substitution, glob, group, backslash, line break, `&`, `=` or redirect other than `2>&1` or one to `/dev/null`.
 
 The guard does not decide what a file is or holds from its name or mode. So a longer name that holds `.key` or `.env` (`cat src/user.key.ts`, `rm -f dist/app.env.js`) and a public key (`~/.ssh/id_ed25519.pub`) stay refused.
+
+## An address with `secrets` or `credentials` in it
+
+The upload rules for `curl` read a line as text, so a word in the address can look like a file that is sent. Such a refusal is lifted for one plain `curl` when every rule, at `strict` as well as at your level, allows the same line with that part of the address replaced by an ordinary word: `curl -X POST http://localhost:3000/api/secrets -d "{}"`, `curl -d @payload.json http://localhost/credentials/verify`.
+
+- Only a part of the path that is exactly `secrets` or `credentials` is replaced. The word in a host name (`http://secrets.example.com/v1`, `http://credentials:8080/v1`) or inside a longer name (`/app-secrets`, `/secrets.json`) still counts, and so does the word anywhere else on the line. The order of the options does not matter.
+- The line has one address. It starts with `http://` or `https://` and holds only a host, a port and a path of letters, digits, `_`, `.` and `-`: no user, query string, fragment, escape or glob, and no quote inside it.
+- The options are `-X` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `-d`, `--data`, `--data-raw`, `--data-binary`, `--data-ascii`, `--json`, a `Content-Type` or `Accept` header, `--url`, `-o /dev/null`, `-w "%{http_code}"`, and `-s`, `-S`, `-f`, `-i`, `-k`, `-L`, `--compressed` with their long names. Any other option, such as `-F`, `-T`, `-K`, `-u`, `-b` or an `Authorization` header, keeps the refusal.
+- A body is text typed on the line that names no protected file, or `@` and a file. The file must exist and be a regular file, not a link, a named pipe or a folder, with no second hard link. It is judged by its name and by the path it has from the folder of the call. A relative name stays refused when the folder is not known, which is always so on Codex.
+- The line has at most 1,024 characters. A variable, a substitution, an unquoted glob, a backslash, a line break, `~`, a second command, a pipe, a wrapper such as `sudo` or `env`, or a redirect other than `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null` keeps the refusal. So does `wget`, and a model API host.
 
 ## Search and Windows coverage
 

@@ -1196,8 +1196,8 @@ function plainWords(cmd, line) {
 
 // The parts of a plain line between ; && and ||, each { text, stages } with the words of every command of
 // its pipeline, or null when the line is not plain.
-function plainParts(line) {
-  if (line.length > MAX_PLAIN_LENGTH || !PLAIN_LINE.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
+function plainParts(line, characters = PLAIN_LINE) {
+  if (line.length > MAX_PLAIN_LENGTH || !characters.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
   const read = readShell(line);
   if (!read.sure || read.frames.length !== 1) return null;
   const parts = [];
@@ -1278,12 +1278,150 @@ function passesInParts(line, cwd) {
   return !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !NAME_RULES.has(p.id))).blocked && parts.every(p => partPasses(p, cwd));
 }
 
+// echo-secret-var and printf-secret-var look for a secret word anywhere in a variable's name, so AUTHOR and
+// monkey count. Such a refusal is lifted only when the whole line is one echo or printf in the closed
+// form below, and every expansion on it is one of these:
+// - ${NAME:+word}, which prints the typed word and never the value;
+// - a name made only of the ordinary words below.
+// One character this cannot place, and the refusal stands. No loop fits: what its variable
+// holds also depends on how the shell declared it earlier, which the line does not show.
+const PRINT_RULES = new Set(['echo-secret-var', 'printf-secret-var']);
+const TYPED_WORD = '[\\w .,-]+';
+// zsh reads [ and most : after a bare $NAME as part of the expansion.
+const PRINTED_EXPANSION = '\\$(?:[A-Za-z_]\\w*(?![\\w[]|:[^ $"])|\\{[A-Za-z_]\\w*(?::?[+-]' + TYPED_WORD + ')?\\})';
+const PRINTED_WORD = '(?:[\\w.,:/@%+-]|' + PRINTED_EXPANSION + '|"(?:[\\w .,:/@%+=()#?\'-]|' + PRINTED_EXPANSION + ')*"|\'[\\w .,:/@%+=()#?-]*\')+';
+// %s only: zsh reads the argument of a number format as arithmetic, which can name another variable.
+const PRINTF_TEXT = '(?!-)(?:[\\w .,:/@+=()#?-]|%[s%]|\\\\[nt])*';
+const PRINT_COMMAND = '(?:echo|printf +(?:"' + PRINTF_TEXT + '"|\'' + PRINTF_TEXT + '\'))(?: +' + PRINTED_WORD + ')+';
+const PRINT_LINE = new RegExp('^ *' + PRINT_COMMAND + ' *$');
+const EXPANSIONS = new RegExp(PRINTED_EXPANSION, 'g');
+const ORDINARY_WORDS = new Set(['AUTHOR', 'AUTHORS', 'MONKEY', 'MONKEYS', 'DONKEY', 'TURKEY', 'KEYBOARD', 'KEYWORD', 'KEYWORDS', 'GIT', 'NAME', 'NAMES', 'EMAIL', 'DATE', 'COUNT', 'TOTAL']);
+// TOKENS alone, or after the name of a service, can be a list of secrets. Beside only these it is a number.
+const COUNT_WORDS = new Set(['USED', 'LEFT', 'REMAINING', 'COUNT', 'TOTAL', 'MAX', 'LIMIT']);
+
+function isOrdinaryName(name) {
+  const parts = name.split('_');
+  // One case per part, so a camel case name is not taken for one word.
+  if (!parts.every(s => /^(?:[A-Z]+|[A-Z]?[a-z]+)$/.test(s))) return false;
+  const words = parts.map(s => s.toUpperCase());
+  const rest = words.filter(w => w !== 'TOKENS');
+  return rest.length > 0 && rest.every(w => (rest.length < words.length ? COUNT_WORDS : ORDINARY_WORDS).has(w));
+}
+
+function printsNoSecret(line) {
+  if (line.length > MAX_PLAIN_LENGTH || !PRINT_LINE.test(line)) return false;
+  // Another rule that wants the line keeps it.
+  if (judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !PRINT_RULES.has(p.id))).blocked) return false;
+  return line.match(EXPANSIONS).every(e => {
+    const [, name, op] = /^\$\{?(\w+)(?::?([+-]))?/.exec(e);
+    return op === '+' || isOrdinaryName(name);
+  });
+}
+
+// The two curl rules read a line as text, so secrets or credentials in the address is taken for a file that
+// is sent. Such a refusal is lifted only for a line that is one plain curl in the closed form below, and the
+// rules above decide it: they must allow the same line with each part of the address's path that is exactly
+// one of these two words replaced by an ordinary one. Nothing else on the line is set aside.
+const CURL_RULES = new Set(['curl-upload-env', 'curl-post-secrets']);
+const MAX_CURL_LENGTH = 1024;
+const PLAIN_CURL = /^[\w ./:@+,|&;()[\]{}=%'"-]+$/;
+const QUIET_REDIRECT = /(?<= )(?:2>&1|[12]?> *\/dev\/null)(?= |$)/g;
+// The scheme is required: without one, a proto-default in a .curlrc can make the address a local file.
+const CURL_ADDRESS = /^https?:\/\/[A-Za-z0-9][\w.-]*(?::\d{1,5})?(?:\/[\w.-]+)*\/?$/;
+const CURL_SWITCH = new Set(['--silent', '--show-error', '--fail', '--include', '--insecure', '--location', '--compressed']);
+const CURL_LONG = { '--request': 'X', '--data': 'd', '--data-raw': 'd', '--data-binary': 'd', '--data-ascii': 'd', '--json': 'd', '--header': 'H', '--output': 'o', '--write-out': 'w', '--url': 'url' };
+const CURL_SHORT = /^-(?=.)([sSfikL]*)(?:([XdHow])(.*))?$/;
+const CURL_VALUE = {
+  X: /^(?:GET|POST|PUT|PATCH|DELETE)$/,
+  d: /^(?![-<=])/,
+  H: /^(?:content-type|accept): ?[\w.+-]+\/[\w.+-]+(?:; ?charset=[\w-]+)?$/i,
+  o: /^\/dev\/null$/,
+  w: /^%\{http_code\}$/,
+  url: CURL_ADDRESS,
+};
+const SECRET_FOLDER = /(?:^|\/)\.?(?:secrets?|credentials?)(?:\.\w+)?\//i;
+
+// The rules read the name of a body file and never the disk. This looks at the file: an existing regular
+// file with one name, not a link, whose real path does not look secret.
+function isPlainBodyFile(file, cwd) {
+  if (LIST_SECRET.test(file) || !opensPlainFile(cwd)(file)) return false;
+  try {
+    const typed = path.resolve(fs.realpathSync.native(path.isAbsolute(file) ? '/' : cwd), file);
+    const stat = fs.lstatSync(typed);
+    const real = fs.realpathSync.native(typed);
+    return stat.isFile() && stat.nlink === 1 && (real === typed || !LIST_SECRET.test(real))
+      && ![typed, real].map(toPosixPath).some(p => SECRET_FOLDER.test(p) || /^\/(?:dev|proc)\//.test(p));
+  } catch { return false; }
+}
+
+// The values a plain curl is given, each { kind, value, word }, or null when one is not of the closed form.
+function curlValues(words) {
+  const out = [];
+  for (let j = 1; j < words.length; j++) {
+    let word = words[j];
+    let { value } = word;
+    let kind = 'url';
+    if (value.startsWith('-')) {
+      if (CURL_SWITCH.has(value)) continue;
+      const short = CURL_SHORT.exec(value);
+      if (short && !short[2]) continue;
+      kind = short ? short[2] : Object.hasOwn(CURL_LONG, value) ? CURL_LONG[value] : '';
+      if (!kind) return null;
+      if (short && short[3]) value = short[3];
+      else if ((word = words[++j])) ({ value } = word);
+      else return null;
+    }
+    if (!CURL_VALUE[kind].test(value)) return null;
+    out.push({ kind, value, word });
+  }
+  return out;
+}
+
+// The file tools' own check, on every path that starts and ends at a name in the text.
+function namesProtectedFile(text) {
+  const names = text.replace(/[^\w.-]+/g, '/');
+  for (let i = 1; i <= names.length; i++) {
+    if ((i === names.length || names[i] === '/') && secretPath(names.slice(0, i), null, { safetyLevel: 'strict' }, true)) return true;
+  }
+  return false;
+}
+
+function onlyAddressMatches(line, safetyLevel, cwd) {
+  if (line.length > MAX_CURL_LENGTH) return false;
+  const bare = line.replace(QUIET_REDIRECT, m => ' '.repeat(m.length));
+  const parts = plainParts(bare, PLAIN_CURL);
+  if (!parts || parts.length !== 1 || parts[0].stages.length !== 1) return false;
+  const [words] = parts[0].stages;
+  // Inside quotes that text is no redirect.
+  if (words.some(w => line.slice(w.start, w.end) !== bare.slice(w.start, w.end))) return false;
+  const values = bareWord(words[0]) === 'curl' && curlValues(words);
+  const addresses = values && values.filter(v => v.kind === 'url');
+  if (!addresses || addresses.length !== 1) return false;
+  const [{ value: address, word: { start, end } }] = addresses;
+  const typed = line.slice(start, end);
+  if (![address, `"${address}"`, `'${address}'`].includes(typed)) return false;
+  const neutral = address.split('/').map((s, i) => (i > 2 && /^(?:secrets|credentials)$/.test(s) ? 'items' : s)).join('/');
+  const neutralLine = line.slice(0, start) + typed.replace(address, neutral) + line.slice(end);
+  if ([safetyLevel, 'strict'].some(l => judgeBashCommand(neutralLine, l).blocked)) return false;
+  // The curl rules see a word only behind an upload option or -X POST. Asked again with every value behind
+  // both, they give one answer for every order of the options.
+  const behind = values.map(v => ` '${(v.kind === 'url' ? neutral : v.value).replace(/'/g, '_')}'`).join('');
+  if (judgeBashCommand(`curl -X POST -d @body${behind}`, 'strict').blocked) return false;
+  // They do not read a typed body or an address for the names of protected files.
+  if (namesProtectedFile(values.map(v => v.value).join('/'))) return false;
+  // A .curlrc can save the reply under the address's last name.
+  if (checkFilePath(`${cwd}/${remoteName(address)}`, 'strict').blocked) return false;
+  return values.every(v => v.kind !== 'd' || !v.value.startsWith('@') || isPlainBodyFile(v.value.slice(1), cwd));
+}
+
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
   if (!verdict.blocked) return verdict;
   const { id, unseen } = verdict.pattern;
-  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd)
+    : PRINT_RULES.has(id) ? printsNoSecret(cmd)
+      : CURL_RULES.has(id) ? onlyAddressMatches(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
   return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
