@@ -639,9 +639,11 @@ function readRepo(cwd) {
   const own = readLedger(top);
   if (top === cwd) return { top, own, rows: own };
   const have = new Set(own.map((r) => JSON.stringify(r)));
-  const older = readLedger(cwd)
-    .map((r) => ({ ...r, path: r && normalizePath(r.path, cwd, place) }))
-    .filter((r) => !have.has(JSON.stringify(r)));
+  const turned = new Map(); // SessionEnd has 1.5 seconds, and a path can have thousands of rows
+  const older = readLedger(cwd).filter((r) => r && r.path).map((r) => {
+    if (!turned.has(r.path)) turned.set(r.path, normalizePath(r.path, cwd, place));
+    return { ...r, path: turned.get(r.path) };
+  }).filter((r) => !have.size || !have.has(JSON.stringify(r)));
   return { top, own, rows: [...own, ...older] };
 }
 
