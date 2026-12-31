@@ -5,15 +5,14 @@
  * Embeds a reviewer-facing provenance receipt into the PR body when Claude runs
  * `gh pr create` (or `glab mr create`). PostToolUse hooks append to a per-session
  * ledger under ~/.claude/pr-provenance-stamp/<session_id>.jsonl: a tool-call
- * counter, agent-authored line count, and every test/typecheck command with its
+ * counter, the lines in Edit and Write calls, and every test/typecheck command with its
  * result (PostToolUseFailure supplies the exit code of a failed one; a
  * PostToolUse means the command line exited 0). When `gh pr create` fires, the PreToolUse branch reads the
- * transcript for the real prompt count / token+dollar spend / models, asks git
- * for the branch's total added lines to derive a TRUTHFUL agent-vs-human split,
- * then rewrites the `--body` argument via hookSpecificOutput.updatedInput,
- * appending a stamp like:
+ * transcript for the real prompt count / token+dollar spend / models, then
+ * rewrites the `--body` argument via hookSpecificOutput.updatedInput, appending
+ * a stamp like:
  *
- *   Built with Claude Code: 23 prompts · $3.84 · tests 4/4 green · 92% agent-authored
+ *   Built with Claude Code: 23 prompts · $3.84 · tests 4/4 green · 92 lines tracked as agent edits this session
  *
  * SAFE-OUTPUT GUARANTEE: if the command uses a heredoc, `$(...)` command
  * substitution, backticks, or process substitution to build the body (the
@@ -22,10 +21,12 @@
  * corrupt the real description. A missed stamp is acceptable; a mangled PR body
  * is not.
  *
- * HONEST PERCENTAGES: the agent-authored % is computed only when git yields a
- * real total-added-lines denominator (human_lines = git_total − agent_lines).
- * When git is unavailable the percentage is SUPPRESSED (never defaulted to
- * 100%); the stamp shows the absolute agent line count instead.
+ * ONLY WHAT WAS RECORDED: the line count is the text of this session's Edit and
+ * Write calls. The hook does not see who wrote a line that came from a Bash
+ * command, an earlier session or a person, so it gives no percentage and calls
+ * nothing human. It gives no size for the pull request either: the hook runs
+ * before the command, and what the command will propose cannot be told reliably
+ * from its text and the state of the checkout. The pull request page shows it.
  *
  * Logs to: ~/.claude/hooks-logs/   State: ~/.claude/pr-provenance-stamp/
  *
@@ -90,7 +91,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
 
 const HOME = process.env.HOME || require('os').homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
@@ -204,9 +204,6 @@ function emptyLedger(sessionId) {
     edits: 0,
     writes: 0,
     agent_lines: 0,
-    // Human-authored added lines. Left 0 here; the truthful value is derived at
-    // stamp time from the git branch diff (see buildProvenance).
-    human_lines: 0,
     tests: [], // { cmd, exit, ok }
     models: [], // list of model ids seen
   };
@@ -592,81 +589,6 @@ function readTranscript(transcriptPath) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Human-line detection: agent-authored % needs a real total from the git diff.
-//
-// The ledger only ever sees lines the AGENT wrote (via Edit/Write tool calls),
-// so agent_lines alone can never yield a non-100% split. To get a truthful
-// denominator we ask git for the TOTAL added lines on this branch vs its merge
-// base, then attribute the remainder to humans:
-//     human_lines = max(0, totalBranchAdded - agent_lines)
-// This is a real, computed signal (pre-existing hand edits, teammate commits,
-// or lines the agent added before the hook was installed all surface as human).
-//
-// Injectable via the `runGit` param so tests never shell out. Degrades to null
-// (→ percentage suppressed, absolute agent count shown instead) whenever git is
-// unavailable, this isn't a repo, or numstat can't be parsed.
-// ─────────────────────────────────────────────────────────────────────────────
-
-function defaultRunGit(args, cwd) {
-  return execFileSync('git', args, {
-    cwd: cwd || process.cwd(),
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 3000, // latency guard
-    maxBuffer: 8 * 1024 * 1024,
-  });
-}
-
-/** Sum added lines across a `git diff --numstat` blob (binary rows → skipped). */
-function sumNumstatAdditions(numstat) {
-  if (typeof numstat !== 'string') return 0;
-  let total = 0;
-  for (const line of numstat.split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
-    const cols = t.split('\t');
-    // format: <added>\t<removed>\t<path>. Binary files show '-'.
-    const added = parseInt(cols[0], 10);
-    if (Number.isFinite(added)) total += added;
-  }
-  return total;
-}
-
-/**
- * Total lines ADDED on the current branch relative to its merge base with the
- * default remote branch (origin/HEAD → main/master). Returns null on any
- * failure so callers can degrade gracefully. `runGit(args, cwd)` is injectable.
- */
-function totalBranchAddedLines(cwd, runGit = defaultRunGit) {
-  const bases = [];
-  // Prefer the symbolic default branch; fall back to common names.
-  try {
-    const ref = runGit(['symbolic-ref', 'refs/remotes/origin/HEAD'], cwd).trim();
-    if (ref) bases.push(ref.replace(/^refs\/remotes\//, '').trim());
-  } catch {}
-  bases.push('origin/main', 'origin/master', 'main', 'master');
-
-  for (const base of bases) {
-    try {
-      const mergeBase = runGit(['merge-base', base, 'HEAD'], cwd).trim();
-      if (!mergeBase) continue;
-      const numstat = runGit(['diff', '--numstat', `${mergeBase}...HEAD`], cwd);
-      const committed = sumNumstatAdditions(numstat);
-      // Include not-yet-committed work so a stamp created before the final
-      // commit still reflects the real diff.
-      let uncommitted = 0;
-      try { uncommitted = sumNumstatAdditions(runGit(['diff', '--numstat', 'HEAD'], cwd)); } catch {}
-      let staged = 0;
-      try { staged = sumNumstatAdditions(runGit(['diff', '--numstat', '--cached'], cwd)); } catch {}
-      return committed + uncommitted + staged;
-    } catch {
-      // try next candidate base
-    }
-  }
-  return null;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Stamp rendering
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -684,16 +606,8 @@ function fmtTokens(n) {
   return String(n);
 }
 
-/**
- * Build the provenance summary object from a ledger + parsed transcript.
- *
- * `totalAddedLines` (optional): total lines added on the branch per git. When
- * provided (and >= agent lines) it becomes the denominator for a TRUTHFUL
- * agent-authored percentage: human_lines = totalAddedLines - agent_lines.
- * When absent/unusable, we do NOT fabricate a 100% figure: agentPct stays null
- * and callers surface the absolute agent line count instead.
- */
-function buildProvenance(ledger, transcript, totalAddedLines = null) {
+/** Build the provenance summary object from a ledger + parsed transcript. */
+function buildProvenance(ledger, transcript) {
   const tests = Array.isArray(ledger.tests) ? ledger.tests : [];
   // A run with no captured result (backgrounded, or cut off by a pipe) is
   // neither green nor failing.
@@ -703,25 +617,6 @@ function buildProvenance(ledger, transcript, totalAddedLines = null) {
 
   // Prefer transcript-derived prompt count; fall back to ledger proxy.
   const prompts = transcript && transcript.userPrompts > 0 ? transcript.userPrompts : null;
-
-  const agent = Math.max(0, ledger.agent_lines || 0);
-
-  // Determine a real human line count. Precedence:
-  //   1. An explicit ledger.human_lines (e.g. a future explicit detector/tests).
-  //   2. git branch total minus agent lines.
-  //   3. Unknown → no percentage (avoid the always-100% lie).
-  let human = null;
-  if (Number.isFinite(ledger.human_lines) && ledger.human_lines > 0) {
-    human = Math.max(0, ledger.human_lines);
-  } else if (Number.isFinite(totalAddedLines) && totalAddedLines >= agent && (totalAddedLines > 0 || agent > 0)) {
-    human = Math.max(0, totalAddedLines - agent);
-  }
-
-  // A percentage is only meaningful when we have a real denominator that isn't
-  // just the agent's own lines. If human is unknown, suppress the percentage.
-  let agentPct = null;
-  const denom = human == null ? null : agent + human;
-  if (denom != null && denom > 0) agentPct = Math.round((agent / denom) * 100);
 
   const models = (transcript && transcript.models.length ? transcript.models : ledger.models || [])
     .map((m) => String(m).replace(/^claude-/, ''));
@@ -735,11 +630,13 @@ function buildProvenance(ledger, transcript, totalAddedLines = null) {
     testsTotal: total,
     testsNotCaptured: tests.length - total,
     tests,
-    agentPct,
-    agentLines: agent,
-    humanLines: human,
+    agentLines: Math.max(0, ledger.agent_lines || 0),
     models: [...new Set(models)],
   };
+}
+
+function fmtLines(n, kind = '') {
+  return `${n} ${kind}line${n === 1 ? '' : 's'}`;
 }
 
 /** One-line human summary (used in the header / logs / viral screenshot line). */
@@ -755,8 +652,7 @@ function renderSummaryLine(p) {
   } else if (missing) {
     parts.push(`tests ${missing}`);
   }
-  if (p.agentPct != null) parts.push(`${p.agentPct}% agent-authored`);
-  else if (p.agentLines > 0) parts.push(`${p.agentLines} agent-authored lines`);
+  if (p.agentLines > 0) parts.push(`${fmtLines(p.agentLines)} tracked as agent edits this session`);
   return `Built with Claude Code: ${parts.length ? parts.join(' · ') : 'session receipt'}`;
 }
 
@@ -785,8 +681,9 @@ function renderStamp(p) {
   } else if (missing) {
     lines.push(`| Tests | ${missing} |`);
   }
-  if (p.agentPct != null) lines.push(`| Agent-authored | ${p.agentPct}% (${p.agentLines} of ${p.agentLines + (p.humanLines || 0)} added lines) |`);
-  else if (p.agentLines > 0) lines.push(`| Agent-authored | ${p.agentLines} lines |`);
+  if (p.agentLines > 0) {
+    lines.push(`| Tracked as agent edits | ${fmtLines(p.agentLines, 'non-blank ')} in the Edit and Write calls of this session, whether or not they are in this pull request |`);
+  }
   if (p.tests.length > 0) {
     lines.push('');
     lines.push('<details><summary>Test commands & exit codes</summary>');
@@ -1138,21 +1035,15 @@ function handlePostToolUseFailure(data, dir = STATE_DIR) {
   return {};
 }
 
-function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
-  const { tool_name, tool_input, session_id, transcript_path, cwd } = data;
+function handlePreToolUse(data, dir = STATE_DIR) {
+  const { tool_name, tool_input, session_id, transcript_path } = data;
   if (tool_name !== 'Bash') return {};
   const command = tool_input && tool_input.command;
   if (!isPrCreate(command)) return {};
 
   const ledger = loadLedger(session_id, dir);
   const transcript = parseTranscript(readTranscript(transcript_path) || '');
-  // Real human/agent split needs a git denominator. Degrades to
-  // null → percentage suppressed rather than a fake 100%.
-  let totalAdded = null;
-  if (cwd) {
-    try { totalAdded = totalBranchAddedLines(cwd, runGit); } catch { totalAdded = null; }
-  }
-  const prov = buildProvenance(ledger, transcript, totalAdded);
+  const prov = buildProvenance(ledger, transcript);
   const stampBlock = renderStamp(prov);
   const { command: newCommand, changed, deferred, reason } = rewriteBodyArg(command, stampBlock);
 
@@ -1168,7 +1059,7 @@ function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
     prompts: prov.prompts,
     dollars: prov.dollars == null ? null : Number(prov.dollars.toFixed(4)),
     tests: `${prov.testsPassed}/${prov.testsTotal}`,
-    agentPct: prov.agentPct,
+    agentLines: prov.agentLines,
   });
 
   // "ask", never "allow": see the updatedInput SCHEMA caveat in the header.
@@ -1218,15 +1109,13 @@ async function main() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// --render CLI: preview the receipt for the most recent session ledger.
+// --render CLI: preview the receipt of the current session.
 //
-// Powers `/pr-provenance-stamp:provenance`. Prints the EXACT stamp block the
-// PreToolUse branch would splice into a PR body, built from the newest ledger
-// under STATE_DIR (via the same buildProvenance/renderStamp helpers: no logic
-// is duplicated). There is no transcript at render time, so prompt/spend/model
-// figures degrade to omitted rather than faked; the git denominator is taken
-// from the current repo so the agent-authored % is still real when available.
-// Never throws; falls back to a friendly no-ledger-yet message on empty state.
+// Powers `/pr-provenance-stamp:provenance`. Prints the stamp block `gh pr create`
+// would get from the same ledger, also when nothing is recorded yet. Notes above it
+// say what the preview cannot know. Claude Code gives the session to commands it
+// runs as CLAUDE_CODE_SESSION_ID; without it the newest ledger is shown, by name.
+// Never throws.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Absolute path of the most-recently-modified ledger file, or null. */
@@ -1246,25 +1135,19 @@ function findLatestLedger(dir = STATE_DIR) {
   }
 }
 
-function renderCli(dir = STATE_DIR, cwd = process.cwd(), runGit = defaultRunGit) {
+function renderCli(dir = STATE_DIR, current = process.env.CLAUDE_CODE_SESSION_ID) {
   try {
-    const file = findLatestLedger(dir);
-    if (!file) {
-      process.stdout.write(
-        'No provenance ledger recorded yet.\n' +
-        'Keep working in Claude Code (the PostToolUse hook records edits and test\n' +
-        'runs as you go), then run /pr-provenance-stamp:provenance again: or just\n' +
-        '`gh pr create` and the receipt is stamped into the PR body automatically.\n'
-      );
-      return;
+    const latest = current ? null : findLatestLedger(dir);
+    const session = current || (latest && path.basename(latest).replace(/\.jsonl?$/, ''));
+    const recorded = session && [eventsPath(session, dir), ledgerPath(session, dir)].some((f) => fs.existsSync(f));
+    const notes = [];
+    if (!recorded) notes.push(`Nothing is recorded ${current ? 'for this session' : 'on this machine'} yet.`);
+    else if (!current) {
+      notes.push(`Session ${session}: the newest ledger on this machine. The current session is not known here, so its receipt may differ.`);
     }
-    const ledger = loadLedger(path.basename(file).replace(/\.jsonl?$/, ''), dir);
-    // Real human/agent split needs a git denominator; degrades to null (→ the
-    // absolute agent line count is shown instead of a fabricated percentage).
-    let totalAdded = null;
-    try { totalAdded = totalBranchAddedLines(cwd, runGit); } catch { totalAdded = null; }
-    const prov = buildProvenance(ledger, parseTranscript(''), totalAdded);
-    process.stdout.write(renderStamp(prov) + '\n');
+    notes.push('Prompt count, spend and models are added when the receipt is stamped.');
+    const ledger = recorded ? loadLedger(session, dir) : emptyLedger(session);
+    process.stdout.write(`${notes.join('\n')}\n\n${renderStamp(buildProvenance(ledger, parseTranscript('')))}\n`);
   } catch (e) {
     process.stdout.write('pr-provenance-stamp: could not render receipt (' + (e && e.message) + ')\n');
   }
@@ -1304,8 +1187,6 @@ if (require.main === module) {
     findUnsafeConstruct,
     bodyValueRegionSafe,
     findCreateCommand,
-    sumNumstatAdditions,
-    totalBranchAddedLines,
     rewriteBodyArg,
     handlePostToolUse,
     handlePostToolUseFailure,
