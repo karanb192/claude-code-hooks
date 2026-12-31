@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Context Hogs - PostToolUse + SessionEnd Hook (cost attribution)
+ * Context Hogs - PostToolUse + SessionEnd + SessionStart Hook (cost attribution)
  *
  * Attributes every tool result's byte/token weight to the file path(s) it pulled
  * into the context window, and aggregates a cross-session, repo-level leaderboard
@@ -12,8 +12,10 @@
  *   PostToolUse (matcher: Read|Grep|Glob|Bash) - measures the tool_response (text
  *     in bytes, images by width and height), resolves the file path(s) the result
  *     belongs to, appends a ledger row.
- *   SessionEnd - aggregates the whole ledger and renders the leaderboard card
- *     (surfaced via systemMessage) + writes suggested-claude-md.txt for the repo.
+ *   SessionEnd - aggregates the whole ledger, saves the leaderboard card for the
+ *     next session + writes suggested-claude-md.txt for the repo.
+ *   SessionStart (startup, resume, clear) - shows the saved card, once, via
+ *     systemMessage: the person sees it, the model does not.
  *
  * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl
  * Meaningful events also log to ~/.claude/hooks-logs/<date>.jsonl
@@ -33,13 +35,18 @@
  *     }],
  *     "SessionEnd": [{
  *       "hooks": [{ "type": "command", "command": "node /path/to/context-hogs.js" }]
+ *     }],
+ *     "SessionStart": [{
+ *       "matcher": "startup|resume|clear",
+ *       "hooks": [{ "type": "command", "command": "node /path/to/context-hogs.js" }]
  *     }]
  *   }
  * }
  *
  * The PostToolUse entry only appends a ledger row (its stdout is ignored), so
  * "async": true is safe and gives zero added latency per tool call. Keep the
- * SessionEnd entry synchronous: its systemMessage is what renders the card.
+ * SessionStart entry synchronous: Claude Code gives the systemMessage of an async
+ * hook to the model and does not show it.
  *
  * Install as a plugin: /plugin install context-hogs@claude-code-hooks
  * The plugin also adds /context-hogs:leaderboard to render the board on demand.
@@ -566,6 +573,102 @@ function compactLedger(cwd, rows) {
   } catch {}
 }
 
+// >>> waiting-cards
+// Claude Code discards what a hook returns at SessionEnd. So the card is saved
+// there, and the next SessionStart returns it as `systemMessage`, which is shown
+// to the person and is not sent to the model. This block is the same in every
+// plugin that carries it (tests/waiting-cards.test.js); each plugin installs alone.
+
+const MAX_WAITING = 20; // a setup without the SessionStart entry must not pile up files
+
+/**
+ * Whether a person is looking at this session. `claude -p` does not display a
+ * systemMessage, so it must not use up a card. Neither variable is documented:
+ * both were read from a running 2.1.358, and the second is for a version that
+ * does not set the first. Without both the answer is yes.
+ */
+function isAttended(env = process.env) {
+  if (env.CLAUDE_CODE_SESSION_ATTENDED) return env.CLAUDE_CODE_SESSION_ATTENDED !== '0';
+  return !/^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+}
+
+const waitingFiles = (dir) => {
+  try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return []; }
+};
+
+/**
+ * Save the card of the session that is ending. Each card is a file of its own, so
+ * sessions that end together cannot overwrite each other. `totals` names what the
+ * card adds up: of the waiting cards with the same totals only the newest is
+ * printed. Leave it out for a card that covers one session only.
+ */
+function saveCard(dir, card, data, totals = null) {
+  if (!isAttended()) return false;
+  const endedAt = new Date().toISOString();
+  const file = path.join(dir, `${endedAt.replace(/[:.]/g, '-')}-${process.pid}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({
+    session_id: data.session_id || null,
+    folder: path.basename(process.env.CLAUDE_PROJECT_DIR || data.cwd || ''), // where it started, not where a `cd` led
+    ended_at: endedAt, totals, card,
+  }));
+  fs.renameSync(`${file}.tmp`, `${file}.json`); // a reader never sees half a card
+  for (const old of waitingFiles(dir).slice(0, -MAX_WAITING)) fs.rmSync(path.join(dir, old), { force: true });
+  return true;
+}
+
+/** Take the waiting cards, oldest first. A rename has one winner, so no card is shown twice. */
+function takeCards(dir, data) {
+  // compact and fork do not start a new session in front of the person
+  if (!isAttended() || !['startup', 'resume', 'clear'].includes(data.source)) return [];
+  const cards = [];
+  for (const name of waitingFiles(dir)) {
+    const taken = path.join(dir, `${name}.${process.pid}`);
+    try { fs.renameSync(path.join(dir, name), taken); } catch { continue; } // another session has it
+    try {
+      const c = JSON.parse(fs.readFileSync(taken, 'utf8'));
+      if (c && typeof c.card === 'string') cards.push(c);
+    } catch {}
+    try { fs.rmSync(taken, { force: true }); } catch {}
+  }
+  return cards;
+}
+
+/** The text to show for the taken cards: each says which session it is from and when that ended. */
+function cardsMessage(plugin, cards) {
+  const time = (iso) => {
+    const d = new Date(iso);
+    return isNaN(d) ? 'at an unknown time' : new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16).replace('T', ' ');
+  };
+  const from = (c) => `session ${c.session_id || '(no id)'}${c.folder ? ` in ${c.folder}` : ''}, ended ${time(c.ended_at)}`
+    .replace(/\s+/g, ' ');
+  const groups = new Map();
+  for (const c of cards) {
+    const key = c.totals || c; // without totals a card stands alone
+    groups.set(key, [...(groups.get(key) || []), c]);
+  }
+  return [...groups.values()].map((group) => {
+    const newest = group[group.length - 1];
+    const earlier = group.slice(0, -1);
+    const named = earlier.slice(-5).map((c) => `  ${from(c)}`);
+    if (earlier.length > named.length) named.unshift(`  ${earlier.length - named.length} older`);
+    return [
+      `${plugin}: card from ${from(newest)}`,
+      ...(named.length ? ['Earlier cards of the same totals, not repeated:', ...named] : []),
+      newest.card,
+    ].join('\n');
+  }).join('\n\n').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ''); // names must not carry terminal codes
+}
+// <<< waiting-cards
+
+/**
+ * Where this project's cards wait. Keyed by the folder the session started in: `cwd`
+ * follows Claude's `cd`, so the next session would not look where this one ended.
+ */
+function waitingDir(data) {
+  return path.join(stateDir(process.env.CLAUDE_PROJECT_DIR || data.cwd), 'waiting-cards');
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Event handlers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -606,8 +709,17 @@ function handlePostToolUse(data) {
 }
 
 function handleSessionEnd(data) {
-  const { cwd, session_id } = data;
-  const rows = readLedger(cwd);
+  const { session_id } = data;
+  const fromThisSession = (r) => !!r && (r.session_id || null) === (session_id || null);
+  let cwd = data.cwd;
+  let rows = readLedger(cwd);
+  // Claude may have moved to another folder after its reads: the ledger they went to
+  // is then the one of the folder the session started in.
+  const startDir = process.env.CLAUDE_PROJECT_DIR;
+  if (startDir && startDir !== cwd && !rows.some(fromThisSession)) {
+    const startRows = readLedger(startDir);
+    if (startRows.some(fromThisSession)) { cwd = startDir; rows = startRows; }
+  }
   if (rows.length === 0) return {};
   if (rows.overCap) compactLedger(cwd, rows); // bound on-disk growth
 
@@ -638,11 +750,16 @@ function handleSessionEnd(data) {
     top: agg.rows.slice(0, 3).map((r) => ({ path: r.path, reads: r.reads, tokens: r.tokens, ...certainty(r) })),
   });
 
-  // NOTE: at SessionEnd, additionalContext is NOT honored by Claude Code
-  // (it only surfaces for SessionStart/UserPromptSubmit), and SessionEnd has
-  // no decision control at all: so `systemMessage` is the only output field
-  // that does anything here. Emit just that; no no-op hookSpecificOutput.
-  return { systemMessage: card };
+  // A session that read nothing has nothing to add to the card already shown.
+  if (rows.some(fromThisSession)) saveCard(waitingDir(data), card, data, repoKey(cwd));
+  return {};
+}
+
+function handleSessionStart(data) {
+  const cards = takeCards(waitingDir(data), data);
+  if (!cards.length) return {};
+  log({ level: 'CARD_SHOWN', session_id: data.session_id, from: cards.map((c) => c.session_id) });
+  return { systemMessage: cardsMessage('context-hogs', cards) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -666,6 +783,8 @@ async function main() {
     let out = {};
     if (event === 'SessionEnd') {
       out = handleSessionEnd(data);
+    } else if (event === 'SessionStart') {
+      out = handleSessionStart(data);
     } else if (event === 'PostToolUse' || (!event && data.tool_response !== undefined)) {
       // branch on tool for PostToolUse; ignore tools we don't attribute
       if (['Read', 'Grep', 'Glob', 'Bash'].includes(data.tool_name)) {
@@ -680,8 +799,8 @@ async function main() {
 }
 
 // On-demand leaderboard for the CURRENT repo: invoked by the /context-hogs
-// command (`node context-hogs.js --render`). Prints the same card the SessionEnd
-// hook renders, straight to stdout, so you never have to wait for session end.
+// command (`node context-hogs.js --render`). Prints the same card the hooks show at
+// the next session start, straight to stdout, so you never have to wait for it.
 function renderCli() {
   try {
     const cwd = process.cwd();
@@ -728,6 +847,10 @@ if (require.main === module) {
     OFFENDER_PATTERNS,
     handlePostToolUse,
     handleSessionEnd,
+    handleSessionStart,
+    saveCard,
+    takeCards,
+    cardsMessage,
     renderCli,
     stateDir,
     readLedger,

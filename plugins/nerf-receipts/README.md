@@ -2,7 +2,7 @@
 
 > A personal flight recorder for Claude Code quality: records your own per-session failure rate, edit churn, and tokens/task by model version, and flags real shifts when a model changes.
 
-nerf-receipts registers on six hook events. As you work, `PostToolUse` and `PostToolUseFailure` count every tool call, its failures, and same-file edit churn; `Stop` and `SubagentStop` count turn-end events, all async, so they add no latency. At `SessionEnd` it parses token usage from the session transcript, finalizes four per-session signals (tool-failure rate, edit churn, turn-end count, tokens-per-completed-task), and appends one record to a JSONL ledger. At `SessionStart` it renders a trend card (a sparkline per metric, keyed by model id and Claude Code version) and flags meaningful shifts (>=25% relative change in the mean) that coincide with a model change. A shift needs at least 3 sessions on each side that measured that metric, and `n` is how many did across both. The warning names both models in full:
+nerf-receipts registers on six hook events. As you work, `PostToolUse` and `PostToolUseFailure` count every tool call, its failures, and same-file edit churn; `Stop` and `SubagentStop` count turn-end events, all async, so they add no latency. At `SessionEnd` it parses token usage from the session transcript, finalizes four per-session signals (tool-failure rate, edit churn, turn-end count, tokens-per-completed-task), and appends one record to a JSONL ledger. It then builds a trend card (a sparkline per metric), [which you see](#when-you-see-the-card) when your next session starts. The card flags meaningful shifts (>=25% relative change in the mean) that coincide with a model change. A shift needs at least 3 sessions on each side that measured that metric, and `n` is how many did across both. The warning names both models in full:
 
 ```
 │ ⚠ retry/failure rate +80% (5.0% → 9.0%) vs claude-opus-5-5   │
@@ -30,10 +30,26 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipt
 | `PostToolUseFailure` | async (zero added latency) | Counts the call as failed, and its edit churn |
 | `Stop` | async (zero added latency) | Counts turn-end events |
 | `SubagentStop` | async (zero added latency) | Counts subagent turn-end events |
-| `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger |
-| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. That text goes to the model, not to your screen: run `/nerf-receipts:receipts` to see the card |
+| `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger, saves the trend card for the next session |
+| `SessionStart` | sync | Shows the saved card on your screen, once |
 
 `/nerf-receipts:receipts` renders the model-quality trend card on demand (failure rate, edit churn, tokens/task by model version, each with a sparkline).
+
+### When you see the card
+
+Claude Code discards what a hook returns when a session ends, so the card is shown when the next one starts: right after `/clear`, or when you next start or resume a session in any folder. Its first line says where it comes from:
+
+```
+SessionStart:startup says: nerf-receipts: card from session 5f0c2c1e-8f0e-4c55-9d7a-3f6f3f0a7b11 in shop, ended 2026-12-31 11:50
+```
+
+- **From the sixth measured session on.** Until then there is no card.
+- **Once.** A card is removed when it is shown. `/nerf-receipts:receipts` shows the current numbers at any time.
+- **No tokens.** The card is a `systemMessage`: it is on your screen and is not sent to the model. Claude cannot see it, so run the slash command when you want to discuss it. Versions up to 1.0.5 did the opposite: they put the card into Claude's context at every session start and showed you nothing.
+- **Several sessions.** The card covers all recorded sessions, so when several ended since the last card, the newest card is printed and the earlier sessions are named above it.
+- **No card** for a session that measured nothing, and none for a session nobody is watching, such as `claude -p`, which does not display it. Such a session also leaves a waiting card for your next interactive one. What it measured is in the ledger.
+
+At most 20 cards wait; beyond that the oldest is dropped.
 
 ### What counts as a failed tool call
 
@@ -60,11 +76,11 @@ No environment variables. Tuning constants live at the top of `nerf-receipts.js`
 - `TREND_WINDOW` = 200: most recent sessions the trend card considers
 - `MAX_TRANSCRIPT_LINES` = 20000 and `MAX_TRANSCRIPT_BYTES` = 16 MiB: caps on transcript parsing
 
-State is stored as a JSONL ledger under `~/.claude/nerf-receipts/` (per-session in-flight logs under `~/.claude/nerf-receipts/sessions/`); event logs go to `~/.claude/hooks-logs/<date>.jsonl`.
+State is stored as a JSONL ledger under `~/.claude/nerf-receipts/` (per-session in-flight logs under `sessions/`, cards not shown yet under `waiting-cards/`); event logs go to `~/.claude/hooks-logs/<date>.jsonl`.
 
 ## Data & privacy
 
-Only counts, tool call ids and edited file paths are recorded: tool inputs, commands, and transcript text are never persisted, so secrets in commands cannot land in the ledger. The script makes no network calls (it requires only `fs`, `path`, and `os`); everything stays on your local machine.
+Only counts, tool call ids, edited file paths and, for a waiting card, the session id, folder name and end time are recorded: tool inputs, commands, and transcript text are never persisted, so secrets in commands cannot land in the ledger. The script makes no network calls (it requires only `fs`, `path`, and `os`); everything stays on your local machine.
 
 ## Uninstall
 

@@ -62,6 +62,9 @@ function runHook(payload, home, extraEnv = {}) {
   });
 }
 
+const nextStart = async (cwd, home, env) =>
+  (await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'next', cwd }, home, env)).output;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Unit: estimation math
 // ─────────────────────────────────────────────────────────────────────────────
@@ -866,7 +869,7 @@ describe('Integration: hook flow', () => {
     assert.strictEqual(countLedger(home, repoCwd), before);
   });
 
-  it('SessionEnd → renders leaderboard card into systemMessage', async () => {
+  it('SessionEnd saves the leaderboard card and the next SessionStart shows it', async () => {
     // seed a couple more reads first
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Read',
@@ -880,11 +883,11 @@ describe('Integration: hook flow', () => {
       session_id: 's1',
     }, home);
     assert.strictEqual(code, 0);
-    assert.ok(output.systemMessage, 'expected a systemMessage card');
-    assert.ok(output.systemMessage.includes('Context Hogs'));
-    assert.ok(output.systemMessage.includes('package-lock.json'));
-    // SessionEnd has no decision control: systemMessage must be the only field
-    assert.strictEqual(output.hookSpecificOutput, undefined);
+    assert.deepStrictEqual(output, {}, 'Claude Code discards what a hook returns at SessionEnd');
+    const next = await nextStart(repoCwd, home);
+    assert.deepStrictEqual(Object.keys(next), ['systemMessage'], 'shown to the person and to nobody else');
+    assert.ok(next.systemMessage.includes('Context Hogs'));
+    assert.ok(next.systemMessage.includes('package-lock.json'));
     // suggested CLAUDE.md block should be written for the repo
     const key = repoKey(repoCwd);
     const suggFile = path.join(home, '.claude', 'context-hogs', key, 'suggested-claude-md.txt');
@@ -1011,7 +1014,8 @@ describe('Integration: hook flow', () => {
     const line = JSON.stringify({ path: 'shot.png', tool: 'Read', bytes: 654725, tokens: 163682 }) + '\n';
     fs.writeFileSync(path.join(dir, 'ledger.jsonl'), line);
     fs.writeFileSync(path.join(dir, 'suggested-claude-md.txt'), 'Read(shot.png)\n');
-    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: oCwd }, home);
+    await runHook({ hook_event_name: 'SessionEnd', cwd: oCwd }, home);
+    const output = await nextStart(oCwd, home);
     assert.ok(output.systemMessage.includes('image cost unknown in 1 read'));
     assert.ok(!fs.existsSync(path.join(dir, 'suggested-claude-md.txt')));
     assert.strictEqual(fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8'), line, 'the ledger itself is left as it was');
@@ -1031,7 +1035,8 @@ describe('Integration: hook flow', () => {
       tool_input: { file_path: path.join(repoB, 'only-in-b.ts') },
       tool_response: 'b'.repeat(1000), cwd: repoB,
     }, home);
-    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: repoA }, home);
+    await runHook({ hook_event_name: 'SessionEnd', cwd: repoA }, home);
+    const output = await nextStart(repoA, home);
     assert.ok(output.systemMessage.includes('only-in-a.ts'));
     assert.ok(!output.systemMessage.includes('only-in-b.ts'), 'repo B path leaked into repo A leaderboard');
     try { fs.rmSync(repoA, { recursive: true, force: true }); } catch {}
@@ -1050,8 +1055,8 @@ describe('Integration: hook flow', () => {
     }
     const ledger = path.join(home, '.claude', 'context-hogs', repoKey(capCwd), 'ledger.jsonl');
     assert.strictEqual(fs.readFileSync(ledger, 'utf8').trim().split('\n').length, 8);
-    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: capCwd }, home, env);
-    assert.ok(output.systemMessage, 'card should still render');
+    await runHook({ hook_event_name: 'SessionEnd', cwd: capCwd }, home, env);
+    assert.ok((await nextStart(capCwd, home)).systemMessage, 'card should still render');
     const after = fs.readFileSync(ledger, 'utf8').trim().split('\n');
     assert.strictEqual(after.length, 5, 'ledger should be compacted to the cap');
     // most recent rows are the ones kept
@@ -1094,7 +1099,7 @@ describe('Integration: hook flow', () => {
   });
 
   it('unknown event → {} no-op', async () => {
-    const { output } = await runHook({ hook_event_name: 'SessionStart', cwd: repoCwd }, home);
+    const { output } = await runHook({ hook_event_name: 'Notification', cwd: repoCwd }, home);
     assert.deepStrictEqual(output, {});
   });
 

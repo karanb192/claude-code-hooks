@@ -9,7 +9,7 @@
  *   - same-file edit churn      (edit -> fail -> re-edit loops on one file)
  *   - stop-event count          (Stop/SubagentStop fires: turn-end frequency)
  *   - tokens-per-completed-task (transcript token usage / prompts answered)
- * On SessionStart it renders a recent-sessions sparkline trend card and flags
+ * At SessionEnd it renders a recent-sessions sparkline trend card and flags
  * meaningful shifts (>=25% relative change in the mean, heuristic: not a
  * significance test) that coincide with a model change
  * ("retry/failure rate +82% (5.0% → 9.1%) vs claude-x-1 since claude-x-2,
@@ -19,8 +19,10 @@
  * Registers on 6 events (branch on hook_event_name):
  *   - PostToolUse / PostToolUseFailure : count every tool call, failure + churn
  *   - Stop / SubagentStop              : count turn-end events
- *   - SessionEnd                       : finalize + append the record to the ledger
- *   - SessionStart                     : render the trend card via additionalContext
+ *   - SessionEnd                       : finalize + append the record to the ledger,
+ *                                        save the trend card for the next session
+ *   - SessionStart                     : show the saved card, once, via systemMessage
+ *                                        (the person sees it, the model does not)
  *
  * MODEL/VERSION SOURCING (verified against the hooks docs): hook input carries
  * a `model` field ONLY on SessionStart, and even there it is optional. So the
@@ -715,6 +717,96 @@ function readLedger() {
   }
 }
 
+// >>> waiting-cards
+// Claude Code discards what a hook returns at SessionEnd. So the card is saved
+// there, and the next SessionStart returns it as `systemMessage`, which is shown
+// to the person and is not sent to the model. This block is the same in every
+// plugin that carries it (tests/waiting-cards.test.js); each plugin installs alone.
+
+const MAX_WAITING = 20; // a setup without the SessionStart entry must not pile up files
+
+/**
+ * Whether a person is looking at this session. `claude -p` does not display a
+ * systemMessage, so it must not use up a card. Neither variable is documented:
+ * both were read from a running 2.1.358, and the second is for a version that
+ * does not set the first. Without both the answer is yes.
+ */
+function isAttended(env = process.env) {
+  if (env.CLAUDE_CODE_SESSION_ATTENDED) return env.CLAUDE_CODE_SESSION_ATTENDED !== '0';
+  return !/^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+}
+
+const waitingFiles = (dir) => {
+  try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return []; }
+};
+
+/**
+ * Save the card of the session that is ending. Each card is a file of its own, so
+ * sessions that end together cannot overwrite each other. `totals` names what the
+ * card adds up: of the waiting cards with the same totals only the newest is
+ * printed. Leave it out for a card that covers one session only.
+ */
+function saveCard(dir, card, data, totals = null) {
+  if (!isAttended()) return false;
+  const endedAt = new Date().toISOString();
+  const file = path.join(dir, `${endedAt.replace(/[:.]/g, '-')}-${process.pid}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({
+    session_id: data.session_id || null,
+    folder: path.basename(process.env.CLAUDE_PROJECT_DIR || data.cwd || ''), // where it started, not where a `cd` led
+    ended_at: endedAt, totals, card,
+  }));
+  fs.renameSync(`${file}.tmp`, `${file}.json`); // a reader never sees half a card
+  for (const old of waitingFiles(dir).slice(0, -MAX_WAITING)) fs.rmSync(path.join(dir, old), { force: true });
+  return true;
+}
+
+/** Take the waiting cards, oldest first. A rename has one winner, so no card is shown twice. */
+function takeCards(dir, data) {
+  // compact and fork do not start a new session in front of the person
+  if (!isAttended() || !['startup', 'resume', 'clear'].includes(data.source)) return [];
+  const cards = [];
+  for (const name of waitingFiles(dir)) {
+    const taken = path.join(dir, `${name}.${process.pid}`);
+    try { fs.renameSync(path.join(dir, name), taken); } catch { continue; } // another session has it
+    try {
+      const c = JSON.parse(fs.readFileSync(taken, 'utf8'));
+      if (c && typeof c.card === 'string') cards.push(c);
+    } catch {}
+    try { fs.rmSync(taken, { force: true }); } catch {}
+  }
+  return cards;
+}
+
+/** The text to show for the taken cards: each says which session it is from and when that ended. */
+function cardsMessage(plugin, cards) {
+  const time = (iso) => {
+    const d = new Date(iso);
+    return isNaN(d) ? 'at an unknown time' : new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16).replace('T', ' ');
+  };
+  const from = (c) => `session ${c.session_id || '(no id)'}${c.folder ? ` in ${c.folder}` : ''}, ended ${time(c.ended_at)}`
+    .replace(/\s+/g, ' ');
+  const groups = new Map();
+  for (const c of cards) {
+    const key = c.totals || c; // without totals a card stands alone
+    groups.set(key, [...(groups.get(key) || []), c]);
+  }
+  return [...groups.values()].map((group) => {
+    const newest = group[group.length - 1];
+    const earlier = group.slice(0, -1);
+    const named = earlier.slice(-5).map((c) => `  ${from(c)}`);
+    if (earlier.length > named.length) named.unshift(`  ${earlier.length - named.length} older`);
+    return [
+      `${plugin}: card from ${from(newest)}`,
+      ...(named.length ? ['Earlier cards of the same totals, not repeated:', ...named] : []),
+      newest.card,
+    ].join('\n');
+  }).join('\n\n').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ''); // names must not carry terminal codes
+}
+// <<< waiting-cards
+
+const WAITING_DIR = path.join(DATA_DIR, 'waiting-cards');
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Event handlers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -758,16 +850,10 @@ function handleSessionEnd(data) {
     tokens_per_task: record.tokens_per_task,
   });
 
-  // Surface the shareable trend card to the user at session end. At SessionEnd
-  // additionalContext is NOT honored by Claude Code (it only surfaces for
-  // SessionStart/UserPromptSubmit) and there is no decision control, so
-  // `systemMessage` is the only output field that renders here. Only emit it
-  // once there are enough sessions to tell an honest story (renderTrendCard
-  // returns null below MIN_SESSIONS_FOR_TREND).
+  // renderTrendCard returns null until there are enough sessions to tell an honest story.
   const card = renderTrendCard(readLedger());
-  if (card) {
+  if (card && saveCard(WAITING_DIR, card, data, 'all sessions')) {
     log({ level: 'TREND_CARD', sessions: 'session-end' });
-    return JSON.stringify({ systemMessage: card });
   }
   return '{}';
 }
@@ -779,16 +865,10 @@ function handleSessionStart(data) {
   if (typeof data.model === 'string' && data.model) {
     appendStateEvent(data.session_id, { t: 'meta', model: data.model });
   }
-  const records = readLedger();
-  const card = renderTrendCard(records);
-  if (!card) return '{}';
-  log({ level: 'TREND_CARD', sessions: records.length });
-  return JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: 'SessionStart',
-      additionalContext: card,
-    },
-  });
+  const cards = takeCards(WAITING_DIR, data);
+  if (!cards.length) return '{}';
+  log({ level: 'CARD_SHOWN', session_id: data.session_id, from: cards.map((c) => c.session_id) });
+  return JSON.stringify({ systemMessage: cardsMessage('nerf-receipts', cards) });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -796,8 +876,8 @@ function handleSessionStart(data) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Print the same trend card the SessionEnd hook renders, straight to stdout, so
- * you never have to wait for a session to end. Reads the personal ledger
+ * Print the same trend card the hooks show at the next session start, straight to
+ * stdout, so you never have to wait for it. Reads the personal ledger
  * (~/.claude/nerf-receipts/sessions.jsonl). Degrades to a friendly message when
  * the ledger is empty or hasn't yet reached MIN_SESSIONS_FOR_TREND. Never throws
  * and never prints a hook JSON envelope: this is human-facing plain text.

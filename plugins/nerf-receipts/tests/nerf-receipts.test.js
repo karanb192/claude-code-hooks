@@ -1155,7 +1155,7 @@ describe('Integration: event routing', () => {
       last = await runHook({ hook_event_name: 'SessionEnd', session_id: `old-${i}` }, home);
     }
     assert.deepStrictEqual(last.output, {});
-    const start = await runHook({ hook_event_name: 'SessionStart', session_id: 'next' }, home);
+    const start = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'next' }, home);
     assert.deepStrictEqual(start.output, {});
     const { stdout } = await runRender(home);
     assert.match(stdout, /Measured sessions so far: 0\./);
@@ -1257,7 +1257,7 @@ describe('Integration: event routing', () => {
     assert.strictEqual(rec.model, 'claude-from-start');
   });
 
-  it('SessionStart returns {} with too few sessions, then a card once enough exist', async () => {
+  it('SessionStart gives the model nothing, and shows nothing when no card is waiting', async () => {
     const home = makeTempHome();
     // Seed a ledger directly with enough sessions across two models.
     const ledgerFile = ledgerPath(home);
@@ -1268,17 +1268,14 @@ describe('Integration: event routing', () => {
     ].map((r) => JSON.stringify(r));
     fs.writeFileSync(ledgerFile, rows.join('\n') + '\n');
 
-    const { code, output } = await runHook({ hook_event_name: 'SessionStart', session_id: 'ss1' }, home);
+    const { code, output } = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ss1' }, home);
     assert.strictEqual(code, 0);
-    assert.strictEqual(output.hookSpecificOutput?.hookEventName, 'SessionStart');
-    const ctx = output.hookSpecificOutput?.additionalContext;
-    assert.ok(typeof ctx === 'string' && ctx.includes('NERF RECEIPTS'));
-    assert.ok(ctx.includes('⚠'));
+    assert.deepStrictEqual(output, {});
   });
 
   it('SessionStart returns {} when the ledger is empty', async () => {
     const home = makeTempHome();
-    const { output } = await runHook({ hook_event_name: 'SessionStart', session_id: 'ss-empty' }, home);
+    const { output } = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ss-empty' }, home);
     assert.deepStrictEqual(output, {});
   });
 });
@@ -1318,11 +1315,11 @@ describe('Integration: defensive handling', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Integration: SessionEnd renders the trend card via systemMessage
+// Integration: SessionEnd saves the trend card, the next SessionStart shows it
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('Integration: SessionEnd systemMessage', () => {
-  it('emits the trend card via systemMessage once enough sessions exist', async () => {
+describe('Integration: the trend card reaches the screen', () => {
+  it('shows the trend card at the next start once enough sessions exist', async () => {
     const home = makeTempHome();
     // Seed the ledger just below the trend threshold with a shift-worthy history,
     // then let a real SessionEnd append the crossing session and render the card.
@@ -1338,8 +1335,10 @@ describe('Integration: SessionEnd systemMessage', () => {
     await runHook({ hook_event_name: 'PostToolUse', session_id: sid, tool_name: 'Bash', tool_input: { command: 'x' }, tool_response: { exit_code: 0 } }, home);
     const { code, output } = await runHook({ hook_event_name: 'SessionEnd', session_id: sid }, home);
     assert.strictEqual(code, 0);
-    assert.ok(typeof output.systemMessage === 'string', 'expected a systemMessage card');
-    assert.ok(output.systemMessage.includes('NERF RECEIPTS'));
+    assert.deepStrictEqual(output, {}, 'Claude Code discards what a hook returns at SessionEnd');
+    const next = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'after' }, home);
+    assert.deepStrictEqual(Object.keys(next.output), ['systemMessage'], 'shown to the person and to nobody else');
+    assert.ok(next.output.systemMessage.includes('NERF RECEIPTS'));
     // and the crossing session really landed in the ledger
     assert.strictEqual(readLedgerFile(home).length, MIN_SESSIONS_FOR_TREND);
   });
