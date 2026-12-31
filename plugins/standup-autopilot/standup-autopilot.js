@@ -287,6 +287,16 @@ function exitedZero(block, details) {
   return block.is_error === false && !NOT_EXIT_ZERO.some((field) => details && details[field]);
 }
 
+// Claude Code records what a gh command did, wherever in the command line it stood.
+// The field is not documented, so any shape but the one seen counts as no record.
+function recordedCreates(details) {
+  const pr = details && details.gitOperation && details.gitOperation.pr;
+  if (!pr || pr.action !== 'created') return [];
+  const numbers = typeof pr.url === 'string' ? [...pr.url.matchAll(PR_URL_RE)].map((m) => m[1]) : [];
+  if (Number.isInteger(pr.number)) numbers.push(pr.number);
+  return numbers.map((n) => '#' + n);
+}
+
 // Pull tool_use / tool_result pairs out of the transcript for signal extraction.
 function extractToolEvents(messages) {
   const events = [];
@@ -307,6 +317,7 @@ function extractToolEvents(messages) {
         events.push({
           kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t,
           cwd: msg.cwd, succeeded: exitedZero(block, msg.toolUseResult),
+          createdPrs: recordedCreates(msg.toolUseResult),
         });
       }
     }
@@ -410,12 +421,14 @@ function isPrCreate(use) {
   return /^mcp__[\w-]*github[\w-]*__create_pull_request$/i.test(use.name || '');
 }
 
-// Numbers named in the output of the calls that created a pull request.
+// Numbers that a call's own record says it created, or that a create call printed.
 function createdPrs(toolEvents) {
   const creates = new Set(toolEvents.filter((e) => e.kind === 'use' && e.id && isPrCreate(e)).map((e) => e.id));
   const numbers = new Set();
   for (const ev of toolEvents) {
-    if (ev.kind !== 'result' || !creates.has(ev.id)) continue;
+    if (ev.kind !== 'result') continue;
+    for (const n of ev.createdPrs) numbers.add(n);
+    if (!creates.has(ev.id)) continue;
     for (const re of [PR_URL_RE, PR_HASH_RE]) {
       for (const m of ev.text.matchAll(re)) numbers.add('#' + m[1]);
     }

@@ -744,6 +744,53 @@ describe('Unit: PRs are listed only when a call created them', () => {
     }
   });
 
+  describe('the record Claude Code keeps of a created PR', () => {
+    const CHAINED = 'cd app && gh pr create --fill';
+    const recorded = (gitOperation, { command = CHAINED, text = url(31) } = {}) =>
+      prs(call('x', command, text, { details: { stdout: text, gitOperation } }));
+
+    it('keeps the PR of a create anywhere in the command line, and only that one', () => {
+      const both = { text: `${url(31)}\n${url(32)}` };
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31, url: url(31) } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31 } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', url: url(31) } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ push: { branch: 'x' }, pr: { action: 'created', number: 31 } }, both), ['#31']);
+    });
+
+    it('adds no PR that appears nowhere else in the session', () => {
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 99, url: url(99) } }), []);
+    });
+
+    it('drops the PR when the record is absent', () => {
+      assert.deepStrictEqual(prs(call('x', CHAINED, url(31))), []);
+      assert.deepStrictEqual(recorded(undefined), []);
+      assert.deepStrictEqual(recorded({ push: { branch: 'x' } }), []);
+    });
+
+    it('drops the PR when the action is not exactly "created"', () => {
+      for (const action of ['edited', 'merged', 'closed', 'commented', 'ready', 'Created', 'created ', '', null, true, ['created'], undefined]) {
+        assert.deepStrictEqual(recorded({ pr: { action, number: 31, url: url(31) } }), [], String(action));
+      }
+    });
+
+    it('reads a malformed record as no record', () => {
+      const broken = [null, 1, 'created', true, [], {}, { pr: null }, { pr: 'created' }, { pr: 31 }, { pr: [] }, { pr: {} },
+        { pr: { action: 'created' } },
+        ...['31', 31.5, null, {}, [31], true].map((number) => ({ pr: { action: 'created', number } })),
+        ...[31, null, {}, [url(31)], '', 'pull/31', 'https://example.com/pull/31'].map((u) => ({ pr: { action: 'created', url: u } }))];
+      for (const gitOperation of broken) assert.deepStrictEqual(recorded(gitOperation), [], JSON.stringify(gitOperation));
+      for (const details of [null, 1, 'gitOperation', [], { gitOperation: 0 }]) {
+        assert.deepStrictEqual(prs(call('x', CHAINED, url(31), { details })), [], JSON.stringify(details));
+      }
+    });
+
+    it('still lists a plain gh pr create without a usable record', () => {
+      for (const gitOperation of [undefined, null, { pr: 'x' }, { pr: { action: 'edited', number: 31 } }]) {
+        assert.deepStrictEqual(recorded(gitOperation, { command: 'gh pr create --fill' }), ['#31'], JSON.stringify(gitOperation));
+      }
+    });
+  });
+
   it('takes no command apart', () => {
     for (const command of ['git push && gh pr create --fill', 'cd app; gh pr create', 'echo gh pr create', 'gh pr create-later', '# gh pr create\ngh pr list']) {
       assert.deepStrictEqual(prs(call('x', command, url(31))), [], command);

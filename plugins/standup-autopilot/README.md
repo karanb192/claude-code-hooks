@@ -39,7 +39,7 @@ Git branches are not compared: the same command that passes after a branch switc
 
 ### Which PRs are listed
 
-A PR is listed when its number is in the output of a command that starts with `gh pr create` or `gh pr new`, or of a GitHub MCP server's `create_pull_request` tool. PRs that were only listed, viewed or mentioned are left out. So is a PR created further along a command line, as in `cd app && gh pr create` or `git push && gh pr create`.
+A PR is listed when its number is in the output of a command that starts with `gh pr create` or `gh pr new`, or of a GitHub MCP server's `create_pull_request` tool. For a PR created further along a command line, as in `cd app && gh pr create`, the list relies on the record of a created pull request that Claude Code writes to the session, when there is one. PRs that were only listed, viewed or mentioned are left out.
 
 ## Configuration
 
