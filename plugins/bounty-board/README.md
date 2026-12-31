@@ -27,22 +27,18 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 ## What pays differently
 
-XP is for fixes made by the session's own edits and commands. A command that only switches, stashes or moves takes markers out of files without fixing them, so what it took away itself pays nothing:
+XP is for fixes made by the session's own edits and commands. Two kinds of command take markers out of files without fixing them. What the hook can show they took away pays nothing:
 
-| The whole command is | Unpaid are the markers in |
+| The whole command is | How the hook knows |
 | --- | --- |
-| `git switch ...`, `git checkout <branch>` | any file |
-| `git checkout ... <paths>` | those paths |
-| `git stash`, `git stash push ...`, `git stash save ...` | any file, or the paths it names |
-| `mv ...`, `git mv ...` | the files and folders that were moved, not the target |
+| `git switch <branch>` or `git checkout <branch>`, also with `-q` | Git's own record says HEAD just moved to that branch from another one. Unpaid are the lines that differ between the two commits |
+| `mv ...` or `git mv ...`, with no options but `-f -i -k -n -v` | The file is gone, and the marker is in the file it was moved to |
 
 Those bounties leave the board without XP, and a later command does not collect them. A marker that is back in a tracked file is a new bounty at the next session start, which includes a resume and a compact. Until then a fix of it pays nothing either.
 
-This is also so when you switch to a branch where an earlier commit really fixed the marker: the switch pays nothing.
+This is also so when you switch to a branch where an earlier commit really fixed the marker: the switch pays nothing. A file that was deleted without a commit, before the hook saw it, counts as taken by the switch too.
 
-It applies to one plain command: literal words, with or without quotes around a word, and options that leave no doubt about the paths. Anything else pays for every marker that went away, for example `git switch main && npm test`, `mv -t lib a.js`, a command with a variable, a wildcard or a redirect, or one that starts with `sudo` or `env`.
-
-A rescan after a command stops after 0.7 seconds, and a marker it did not reach stays open, so a later command can still pay for it.
+Everything else pays for every marker that went away. That includes `git stash`, because git keeps no record that tells a stash that was just made from an older one, `git checkout` with paths, any other option, a longer line such as `git switch main && npm test`, a command in another repository, and a marker in a line of 160 characters or more. The hook gives git one second for this check; past that, the marker is paid.
 
 ## Configuration
 

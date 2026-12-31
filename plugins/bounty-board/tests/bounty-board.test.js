@@ -32,7 +32,6 @@ const {
   renderSideQuests,
   renderPayout,
   reconcileFile,
-  takenAwayBy,
   handleSessionStart,
   handlePostToolUse,
   scanRepo,
@@ -725,143 +724,7 @@ describe('Integration: payout gaming', () => {
   });
 });
 
-// ── A command that only switches, stashes or moves ───────────────────────────
-
-describe('Unit: takenAwayBy()', () => {
-  // Two folders and three files that are gone, seen from a folder with one file, there.js.
-  let cwd;
-  before(() => {
-    cwd = mkTmp('cch-bounty-taken-');
-    fs.writeFileSync(path.join(cwd, 'there.js'), '');
-  });
-  after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const FILES = ['a.js', 'b file.js', 'lib/x.js', 'library.js', 'there.js'];
-  const taken = (command, gone = true) => {
-    const takes = takenAwayBy({ tool_name: 'Bash', tool_input: { command } }, cwd);
-    return FILES.filter((f) => takes(path.join(cwd, f), gone));
-  };
-
-  for (const command of [
-    'git switch main',
-    'git switch -c next origin/main',
-    'git switch -',
-    'git checkout main',
-    'git checkout -',
-    'git checkout main --',
-    'git checkout -q -b next',
-    'git checkout -qb next main',
-    'git checkout --detach',
-    'git stash',
-    'git stash -u',
-    'git stash push',
-    'git stash push -qm "work in progress"',
-    "git stash save 'work in progress'",
-    'git stash save a.js',
-    '  git \t switch   main ',
-  ]) it(`everything: ${JSON.stringify(command)}`, () => assert.deepStrictEqual(taken(command), FILES));
-
-  for (const [command, files] of [
-    ['mv a.js c.js', ['a.js']],
-    ['mv c.js a.js', []],
-    ['mv -f a.js "b file.js" lib', ['a.js', 'b file.js']],
-    ["mv './a.js' ../elsewhere.js", ['a.js']],
-    ['mv lib moved', ['lib/x.js']],
-    ['git mv lib/ moved', ['lib/x.js']],
-    ['git mv -f a.js there.js', ['a.js']],
-    ['git checkout -- a.js', ['a.js']],
-    ['git checkout main -- "b file.js" lib', ['b file.js', 'lib/x.js']],
-    ['git checkout stash@{0} -- a.js', ['a.js']],
-    ["git checkout 'stash@{0}' a.js", ['a.js']],
-    ['git checkout there.js', ['there.js']],
-    ['git checkout .', FILES],
-    ['git stash -- a.js', ['a.js']],
-    ['git stash push -m a.js lib', ['lib/x.js']],
-  ]) it(`${JSON.stringify(files)}: ${JSON.stringify(command)}`, () => assert.deepStrictEqual(taken(command), files));
-
-  it('a move takes nothing out of a file that is still there', () => {
-    assert.deepStrictEqual(taken('mv a.js c.js', false), []);
-    assert.deepStrictEqual(taken('git checkout -- a.js', false), ['a.js']);
-  });
-
-  for (const command of [
-    'git stash pop',
-    'git stash apply',
-    'git stash drop',
-    'git stash list',
-    'git stash show',
-    'git stash branch next',
-    'git stash pushed',
-    'git status',
-    'git merge main',
-    'git switch main && npm test',
-    'git switch main; true',
-    'git switch main || true',
-    'git switch main | cat',
-    'git switch main &',
-    'git switch main\ntrue',
-    'git switch main\n',
-    'git switch main # back',
-    'git switch main > log.txt',
-    'git switch main 2>&1',
-    'git switch $BRANCH',
-    'git switch "$BRANCH"',
-    'git switch $(cat branch)',
-    'git switch `cat branch`',
-    'git switch "`cat branch`"',
-    'mv <(true) a.js',
-    'mv *.js lib',
-    'mv a?.js lib',
-    'mv [ab].js lib',
-    'mv {a,b}.js lib',
-    'mv ~/a.js lib',
-    'mv a\\ b.js lib',
-    'mv "a\\"b.js" lib',
-    'mv "a"b.js lib',
-    'mv "a.js lib',
-    '(git switch main)',
-    '{ git switch main; }',
-    '! git switch main',
-    'GIT_PAGER=cat git switch main',
-    'sudo mv a.js b.js',
-    'env git switch main',
-    'command git switch main',
-    'time git switch main',
-    'cd sub && git switch main',
-    '/usr/bin/git switch main',
-    '/bin/mv a.js b.js',
-    '"git" switch main',
-    'git "switch" main',
-    'git -C sub switch main',
-    'git -c core.pager=cat switch main',
-    'git switcher main',
-    'mvn test',
-    'rm old.js',
-    '',
-    'mv a.js',
-    'mv -t lib a.js',
-    'mv --target-directory=lib a.js',
-    'mv a.js -t lib',
-    'mv -S .bak a.js c.js',
-    'mv "-t" lib a.js',
-    'mv -- a.js c.js',
-    'mv "" a.js c.js',
-    'git checkout -p',
-    'git checkout --pathspec-from-file=list',
-    "git checkout -- '*.js'",
-    "git checkout -- ':/a.js'",
-    'git stash -p',
-    'git stash push --pathspec-from-file list',
-    "git stash -- 'a?js'",
-  ]) it(`nothing: ${JSON.stringify(command)}`, () => assert.deepStrictEqual(taken(command), []));
-
-  it('only for the Bash tool, and only for text', () => {
-    for (const data of [
-      { tool_name: 'Edit', tool_input: { command: 'git switch main' } },
-      { tool_name: 'Bash' },
-      { tool_name: 'Bash', tool_input: { command: ['git switch main'] } },
-    ]) assert.strictEqual(takenAwayBy(data, cwd)(path.join(cwd, 'a.js'), true), false);
-  });
-});
+// ── A command that only switches the branch or moves ──────────────────────────
 
 /**
  * A repository and a session in it. main has a clean old.js; feature adds a FIXME
@@ -932,28 +795,44 @@ const session = (name, steps, prepare) =>
 const uncommitted = (s) => fs.appendFileSync(path.join(s.repo, 'old.js'), '// BUG uncommitted\n');
 const ALL = ['FIXME old.js', 'HACK new.js', 'TODO old.js'];
 
-describe('Integration: a command that only switches, stashes or moves pays nothing', { concurrency: 4 }, () => {
+describe('Integration: a plain switch or move pays nothing', { concurrency: 4 }, () => {
   for (const [command, left, prepare] of [
     ['git switch main', []],
-    ['git switch -q -c next main', []],
+    ['git switch -q main', []],
     ['git checkout main', []],
-    ['git checkout -q main -- old.js', ['HACK new.js']],
-    ['git checkout -- old.js', ALL, uncommitted],
-    ['git stash', ALL, uncommitted],
-    ['git stash -q -- old.js', ALL, uncommitted],
-    ['git stash push -m "work in progress"', ALL, uncommitted],
-    ["git stash save 'work in progress'", ALL, uncommitted],
+    ['  git \t checkout -q   main ', []],
+    ['git switch topic/a.b-1', [], (s) => s.sh('git branch topic/a.b-1 main')],
     ['mv new.js renamed.js', ['FIXME old.js', 'TODO old.js']],
-    ['mv "new.js" \'a name.js\'', ['FIXME old.js', 'TODO old.js']],
+    ['mv -f "new.js" \'a name.js\'', ['FIXME old.js', 'TODO old.js']],
+    ['mv old.js new.js sub', []],
     ['git mv new.js renamed.js', ['FIXME old.js', 'TODO old.js']],
   ]) {
-    session(command, async (s) => {
+    session(JSON.stringify(command), async (s) => {
       assert.strictEqual(await s.bash(command), 0);
       assert.deepStrictEqual(s.open(), left, 'what went away is off the board');
       assert.strictEqual(await s.bash('true'), 0, 'and the next command does not collect it');
       assert.deepStrictEqual(s.ledger().cleared, []);
     }, prepare);
   }
+  session('a folder, moved from a folder below the root', async (s) => {
+    s.cwd = path.join(s.repo, 'sub');
+    assert.strictEqual(await s.bash('mv deep ../moved'), 0);
+    assert.deepStrictEqual(s.open(), ALL);
+  }, (s) => s.add('sub/deep/x.js', '// BUG deep\n'));
+  session('the same, into a folder that is there', async (s) => {
+    assert.strictEqual(await s.bash('mv sub/deep other'), 0);
+    assert.deepStrictEqual(s.open(), ALL);
+  }, (s) => {
+    s.write('other/y.js', 'let y;\n');
+    s.add('sub/deep/x.js', '// BUG deep\n');
+  });
+  session('a switch, for a board of a folder below the root', async (s) => {
+    s.cwd = path.join(s.repo, 'sub');
+    await s.start();
+    assert.deepStrictEqual(s.open(), ['BUG x y.js']);
+    assert.strictEqual(await s.bash('git switch main'), 0);
+    assert.deepStrictEqual(s.open(), []);
+  }, (s) => s.add('sub/x y.js', '// BUG deep\n'));
 });
 
 // Without new.js no file goes away, and the hook's time limit for its search of a file that is gone plays no part.
@@ -967,12 +846,30 @@ describe('Integration: any other command pays for what went away', { concurrency
     ['git switch -q main\ntrue', 600, oldOnly],
     ['b=main; git switch -q $b', 600, oldOnly],
     ['git switch -q "$(echo main)"', 600, oldOnly],
+    ['git switch "main"', 600, oldOnly],
     ['git switch main 2>/dev/null', 600, oldOnly],
     ['env git switch -q main', 600, oldOnly],
     ['command git switch -q main', 600, oldOnly],
     ['GIT_PAGER=cat git switch -q main', 600, oldOnly],
     ['git -C . switch -q main', 600, oldOnly],
-    ['git stash -q && true', 500, uncommitted],
+    ['git switch --quiet main', 600, oldOnly],
+    ['git switch -f main', 600, oldOnly],
+    ['git switch -q -c next main', 600, oldOnly],
+    ['git checkout -q --detach main', 600, oldOnly],
+    ['git checkout -q main~0', 600, oldOnly],
+    ['git checkout -q clean', 600, (s) => {
+      oldOnly(s);
+      s.sh('git tag clean main');
+    }],
+    ['git checkout -q main -- old.js', 600],
+    ['git checkout -q main old.js', 600],
+    ['git checkout -- old.js', 500, uncommitted],
+    ['git checkout old.js', 500, uncommitted],
+    ['git checkout .', 500, uncommitted],
+    ['git stash', 500, uncommitted],
+    ['git stash -q -- old.js', 500, uncommitted],
+    ['git stash push -m "work in progress"', 500, uncommitted],
+    ["git stash save 'work in progress'", 500, uncommitted],
     ['git stash pop -q', 500, (s) => {
       s.sh("sed -i.t '/FIXME/d' old.js && rm old.js.t && git stash -q");
     }],
@@ -984,16 +881,26 @@ describe('Integration: any other command pays for what went away', { concurrency
     session(JSON.stringify(command), async (s) => assert.strictEqual(await s.bash(command), xp), prepare);
   }
   session('an edit', async (s) => assert.strictEqual(await s.edit('old.js', '// FIXME fragile\n', ''), 500));
+  session('the switch of a repository that keeps no record of HEAD', async (s) => {
+    s.sh('git config core.logAllRefUpdates false && rm .git/logs/HEAD');
+    assert.strictEqual(await s.bash('git switch -q main'), 600);
+  }, oldOnly);
+  session('a marker in a line that the board has cut off', async (s) => {
+    assert.strictEqual(await s.bash('git switch -q main'), 100);
+  }, (s) => {
+    oldOnly(s);
+    s.add('old.js', `// TODO ${'x'.repeat(170)}\nlet a = 1;\n`);
+  });
 });
 
-describe('Integration: only what the command itself took away is unpaid', { concurrency: 4 }, () => {
+describe('Integration: a fix pays, whatever the command after it', { concurrency: 4 }, () => {
   const FIXED = '// TODO tidy\nlet a = 1;\n';
-  session('the same fix, written directly', async (s) => {
+  session('written directly', async (s) => {
     s.write('old.js', FIXED);
     assert.strictEqual(await s.bash('true'), 500);
   });
   for (const command of ['mv old.tmp old.js', 'mv -f old.tmp old.js', 'git mv -f old.tmp old.js']) {
-    session(`the same fix, written to another file: ${command}`, async (s) => {
+    session(`written to another file: ${command}`, async (s) => {
       s.write('old.tmp', FIXED);
       s.sh('git add old.tmp');
       assert.strictEqual(await s.bash(command), 500);
@@ -1004,52 +911,126 @@ describe('Integration: only what the command itself took away is unpaid', { conc
     assert.strictEqual(await s.bash('mv new.js old.js'), 600);
     assert.deepStrictEqual(s.open(), []);
   });
-  session('a folder, moved from a folder below the root', async (s) => {
-    s.write('old.js', FIXED);
-    s.cwd = path.join(s.repo, 'sub');
-    assert.strictEqual(await s.bash('mv deep ../moved'), 500);
-    assert.deepStrictEqual(s.open(), ['HACK new.js', 'TODO old.js']);
-  }, (s) => s.add('sub/deep/x.js', '// BUG deep\n'));
-  for (const command of ['git checkout -- more.js', 'git checkout more.js', 'git checkout HEAD -- more.js', 'git stash -q -- more.js', 'git stash push -q more.js']) {
-    session(`a fix in another file: ${command}`, async (s) => {
-      s.write('old.js', FIXED);
-      assert.strictEqual(await s.bash(command), 500);
-      assert.deepStrictEqual(s.open(), ['HACK new.js', 'TODO old.js']);
-    }, (s) => {
-      s.add('more.js', 'let m;\n');
-      s.write('more.js', '// BUG more\nlet m;\n');
-    });
-  }
 });
 
-describe('Integration: the time limit of a rescan', () => {
-  it('is the same for every command, and what was not reached stays open', () => {
-    const repo = mkTmp('cch-bounty-limit-');
-    const home = path.join(process.env.HOME, '.claude', 'bounty-board');
-    try {
-      for (const command of ['git switch main', 'git stash', 'make']) {
-        const file = (i) => path.join(repo, `f${i}.js`);
-        const id = `limit-${command.replace(/ /g, '-')}`;
-        fs.rmSync(path.join(repo, '.git'), { recursive: true, force: true });
-        initGitRepo(repo);
-        for (let i = 0; i < 20; i++) fs.writeFileSync(file(i), `// TODO item ${i}\n`);
-        commitAll(repo, 'init');
-        handleSessionStart({ session_id: id, cwd: repo });
-        for (let i = 0; i < 20; i++) fs.writeFileSync(file(i), 'let x;\n');
-        // 100 ms pass between two looks at the clock: the limit of 700 ms is over after 7 files.
-        let looks = 0;
-        const event = (c) => handlePostToolUse({ session_id: id, cwd: repo, tool_name: 'Bash', tool_input: { command: c } }, () => 100 * looks++);
-        const ledger = () => JSON.parse(fs.readFileSync(path.join(home, `${id}.json`), 'utf-8'));
-        event(command);
-        assert.strictEqual(ledger().open.length, 13, command);
-        assert.strictEqual(ledger().earnedXp, command === 'make' ? 700 : 0, command);
-        event('true');
-        assert.strictEqual(ledger().open.length, 6, 'the next event goes on from there');
-        assert.strictEqual(ledger().earnedXp, command === 'make' ? 1400 : 700, command);
-      }
-    } finally {
-      fs.rmSync(repo, { recursive: true, force: true });
+describe('Integration: a fix that the rescan before did not reach', () => {
+  const setup = () => {
+    const root = fs.realpathSync(mkTmp('cch-bounty-limit-'));
+    const s = { root, repo: path.join(root, 'repo'), other: path.join(root, 'other'), id: path.basename(root) };
+    s.sh = (command, cwd = s.repo) => {
+      try {
+        execFileSync('sh', ['-c', command], { cwd, stdio: 'ignore' });
+      } catch {} // some of the commands are meant to fail
+    };
+    // `step` milliseconds pass between two looks at the clock.
+    s.event = (command, { step = 0, cwd = s.repo } = {}) => {
+      let looks = 0;
+      handlePostToolUse({ session_id: s.id, cwd, tool_name: 'Bash', tool_input: { command } }, () => step * looks++);
+      return s.ledger().earnedXp;
+    };
+    s.ledger = () => JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.claude', 'bounty-board', `${s.id}.json`), 'utf-8'));
+    for (const dir of [s.repo, s.other]) {
+      fs.mkdirSync(dir);
+      initGitRepo(dir);
+      s.sh('git config maintenance.auto false && git checkout -q -b main', dir);
+      for (const f of ['a.js', 'z.py']) fs.writeFileSync(path.join(dir, f), 'x = 1\n');
+      commitAll(dir, 'base');
+      s.sh('git branch clean && git checkout -q -b feature', dir);
+      fs.writeFileSync(path.join(dir, 'a.js'), '// TODO tidy\nx = 1\n');
+      fs.writeFileSync(path.join(dir, 'z.py'), '# FIXME fragile\nx = 1\n');
+      commitAll(dir, 'debt');
     }
+    handleSessionStart({ session_id: s.id, cwd: s.repo });
+    return s;
+  };
+  const test = (name, steps) =>
+    it(name, () => {
+      const s = setup();
+      try {
+        steps(s);
+      } finally {
+        fs.rmSync(s.root, { recursive: true, force: true });
+      }
+    });
+  /** A script fixes z.py, and the time is up before its event gets there. */
+  const fix = (s, more = '') => {
+    fs.writeFileSync(path.join(s.repo, 'z.py'), 'x = 1\n');
+    if (more) s.sh(more);
+    assert.strictEqual(s.event('python fix.py', { step: 1000 }), 0);
+    assert.strictEqual(s.ledger().open.length, 2);
+  };
+
+  for (const [command, more] of [
+    ['true'],
+    ["git checkout '*.js'"],
+    ["git checkout ':(glob)*.js'"],
+    ['git checkout'],
+    ['git checkout -q'],
+    ['git checkout feature'],
+    ['git switch feature'],
+    ['git checkout nosuch'],
+    ['git checkout main'], // refused: z.py is changed and not committed
+    ['git checkout -- a.js'],
+    ['git stash -- a.js'],
+    ['git stash', 'git commit -qam fix'],
+    ['git switch -c next'],
+    ['git switch clean -q'],
+    ['mv a.js a.js'],
+  ]) {
+    test(`is paid: ${command}${more ? `, after ${more}` : ''}`, (s) => {
+      fix(s, more);
+      s.sh(command);
+      assert.strictEqual(s.event(command), 500);
+    });
+  }
+  for (const command of ['git switch main', 'git checkout -q main', 'git stash', 'mv a.js b.js']) {
+    test(`is paid, when the command ran in another repository: ${command}`, (s) => {
+      fix(s);
+      fs.appendFileSync(path.join(s.other, 'a.js'), 'y = 1\n');
+      if (!command.startsWith('git stash')) s.sh('git commit -qam more', s.other);
+      s.sh(command, s.other);
+      assert.strictEqual(s.event(command, { cwd: s.other }), 500);
+    });
+  }
+  test('and so is every marker, when the board has just been on the way to a branch of the same name', (s) => {
+    s.sh('git switch main');
+    assert.strictEqual(s.event('git switch main', { step: 1000 }), 0);
+    s.sh('git switch main', s.other);
+    assert.strictEqual(s.event('git switch main', { cwd: s.other }), 600);
+  });
+  test('is paid when the branch is left, and the marker that the switch took away is not', (s) => {
+    fix(s, 'git commit -qam fix');
+    s.sh('git switch main');
+    assert.strictEqual(s.event('git switch main'), 500);
+    assert.deepStrictEqual(s.ledger().open, []);
+    assert.deepStrictEqual(s.ledger().cleared.map((b) => b.file), ['z.py']);
+  });
+  test('is paid when its file is moved', (s) => {
+    fix(s);
+    s.sh('mv z.py y.py');
+    assert.strictEqual(s.event('mv z.py y.py'), 500);
+  });
+  test('is paid once, when the same line was there twice and the switch took the other', (s) => {
+    fs.writeFileSync(path.join(s.repo, 'z.py'), '# FIXME fragile\nx = 1\n# FIXME fragile\n');
+    s.sh('git commit -qam twice');
+    handleSessionStart({ session_id: s.id, cwd: s.repo });
+    fs.writeFileSync(path.join(s.repo, 'z.py'), 'x = 1\n# FIXME fragile\n');
+    s.sh('git commit -qam fix');
+    assert.strictEqual(s.event('python fix.py', { step: 1000 }), 0);
+    s.sh('git switch main');
+    assert.strictEqual(s.event('git switch main'), 500);
+    assert.deepStrictEqual(s.ledger().open, []);
+  });
+  test('is paid when a move left it where it is, and its target has the same line', (s) => {
+    fix(s);
+    fs.writeFileSync(path.join(s.repo, 'y.py'), '# FIXME fragile\n');
+    s.sh('mv -n z.py y.py');
+    assert.strictEqual(s.event('mv -n z.py y.py'), 500);
+  });
+  test('and every command has the same time for its rescan', (s) => {
+    s.sh('git switch main');
+    assert.strictEqual(s.event('git switch main', { step: 600 }), 0);
+    assert.strictEqual(s.ledger().open.length, 1, 'one file was reached, the other stays open');
   });
 });
 
@@ -1064,14 +1045,6 @@ describe('Integration: a marker that comes back', { concurrency: 4 }, () => {
     await s.start();
     assert.deepStrictEqual(s.open(), ['HACK new.js', 'TODO old.js'], 'one that was paid is not listed again');
   });
-  session('stashed and popped: the same', async (s) => {
-    assert.strictEqual(await s.bash('git stash'), 0);
-    assert.strictEqual(await s.bash('git stash pop'), 0);
-    assert.deepStrictEqual(s.open(), ALL);
-    await s.start();
-    assert.deepStrictEqual(s.open(), ['BUG old.js', ...ALL]);
-    assert.strictEqual(await s.edit('old.js', '// BUG uncommitted\n', ''), 500);
-  }, uncommitted);
   session('moved: a bounty of its new file, once git tracks that', async (s) => {
     assert.strictEqual(await s.bash('mv new.js renamed.js'), 0);
     await s.start();
@@ -1080,12 +1053,6 @@ describe('Integration: a marker that comes back', { concurrency: 4 }, () => {
     await s.start();
     assert.deepStrictEqual(s.open(), ['FIXME old.js', 'HACK renamed.js', 'TODO old.js']);
     assert.strictEqual(await s.edit('renamed.js', '// HACK shim', 'let shim;'), 350);
-  });
-  session('added in the session and discarded: it was never on the board', async (s) => {
-    s.write('old.js', '// FIXME fragile\n// TODO tidy\n// BUG added\nlet a = 1;\n');
-    assert.strictEqual(await s.bash('true'), 0);
-    assert.strictEqual(await s.bash('git checkout -- old.js'), 0);
-    assert.deepStrictEqual(s.open(), ALL);
   });
   session('fixed on another branch by an earlier commit: switching there pays nothing', async (s) => {
     assert.strictEqual(await s.bash('git switch fixed'), 0);

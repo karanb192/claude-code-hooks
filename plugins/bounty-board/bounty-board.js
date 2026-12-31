@@ -12,8 +12,8 @@
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files. What a plain branch switch,
- *     stash or move takes away itself pays nothing (see takenAwayBy).
+ *     marker text is gone from ALL tracked files. What a plain branch switch or
+ *     move is shown to have taken away pays nothing (see takenAway).
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -74,6 +74,7 @@ const MAX_BOUNTIES_PER_FILE = 50; // pathological files can't flood the board
 const MAX_TOTAL_BOUNTIES = 1000; // hard cap on ledger size
 const RECONCILE_TIME_BUDGET_MS = 700; // PostToolUse re-read budget (Bash rescans)
 const MAX_DELETED_FILE_GREPS = 8; // repo-wide verifications per PostToolUse event
+const PROOF_TIME_BUDGET_MS = 1000; // git's time to show what a switch or move took away
 const TOP_QUESTS = 3; // side quests injected via additionalContext
 const BOARD_RENDER_LIMIT = 12; // rows shown in the rendered board card
 
@@ -577,68 +578,99 @@ function textExistsInRepo(cwd, text) {
   }
 }
 
-// One literal word: bare, or with quotes around all of it. `stash@{0}` is the one use of braces.
-const WORD = String.raw`(?:(?![~#])(?:[^\s'"\\$\x60;&|<>()*?[\]{}]|@\{[\w-]+\})+|'[^'\r\n]*'|"[^"\\$\x60\r\n]*")`;
-const PLAIN = new RegExp(String.raw`^[ \t]*(?:git|mv)(?:[ \t]+${WORD})*[ \t]*$`);
-// Options that stand alone, so that every other word is a name.
-const FLAGS = {
-  mv: /^-[fiknv]+$/,
-  checkout: /^(?:-[qfm]+|--(?:quiet|force|merge))$/,
-  stash: /^(?:-[quak]+|--(?:quiet|include-untracked|all|keep-index))$/,
-};
+const SWITCH = /^[ \t]*git[ \t]+(?:switch|checkout)[ \t]+(?:-q[ \t]+)?([\w./@+][\w./@+-]*)[ \t]*$/;
+// A move of literal words: each one bare, or with quotes around all of it.
+const WORD = String.raw`(?:(?![~#])[^\s'"\\$\x60;&|<>()*?[\]{}]+|'[^'\r\n]*'|"[^"\\$\x60\r\n]*")`;
+const MOVE = new RegExp(String.raw`^[ \t]*(?:git[ \t]+)?mv((?:[ \t]+${WORD})+)[ \t]*$`);
 
-/**
- * What a plain `git switch`, `git checkout`, `git stash` (push or save), `mv` or
- * `git mv` takes out of files itself, without anyone fixing it: a test for
- * (absolute path, is the file gone). A move takes its sources, a checkout or stash
- * with paths takes those, and the others take the whole tree. A command that is not
- * plain, or not read exactly, takes nothing: its event is paid as any other.
- */
-function takenAwayBy(data, cwd) {
-  const nothing = () => false;
-  const everything = () => true;
-  const command = data.tool_name === 'Bash' && data.tool_input && data.tool_input.command;
-  if (typeof command !== 'string' || !PLAIN.test(command)) return nothing;
-  const words = command.match(/'[^']*'|"[^"]*"|[^\s'"]+/g);
-  const verb = words.shift() === 'git' ? words.shift() : 'mv';
-  if (verb === 'switch') return everything;
-  if (!Object.hasOwn(FLAGS, verb)) return nothing;
-  const saves = verb === 'stash' && words[0] === 'save';
-  if (verb === 'stash' && words.length && !words[0].startsWith('-') && !['push', 'save'].includes(words.shift())) return nothing;
-
-  const args = words.map((w) => w.replace(/^(['"])(.*)\1$/, '$2'));
-  const end = args.indexOf('--');
-  const after = end === -1 ? null : args.splice(end).slice(1);
-  let paths = [];
-  while (args.length) {
-    const arg = args.shift();
-    if (!arg.startsWith('-') || arg === '-') paths.push(arg);
-    else if (verb === 'checkout' && /^(?:-[qfm]*[bBdt]|--(?:detach|track|orphan))$/.test(arg)) return everything;
-    else if (verb === 'stash' && /^(?:-[quak]*m|--message)$/.test(arg)) args.shift();
-    else if (!FLAGS[verb].test(arg)) return nothing;
-  }
-  if (verb === 'mv') {
-    if (after || paths.length < 2) return nothing;
-    paths.pop();
-  } else {
-    if (verb === 'stash') paths = saves ? [] : paths.concat(after || []);
-    else if (after) paths = after;
-    // One word is a branch, unless there is a file or folder of that name.
-    else if (paths.length === 1 && !fs.existsSync(path.resolve(cwd, paths[0]))) paths = [];
-    if (!paths.length) return everything;
-    if (paths.some((p) => /^:|[*?[\\]/.test(p))) return nothing; // a pattern to git
-  }
-  if (paths.includes('')) return nothing;
-  const taken = paths.map((p) => path.resolve(cwd, p));
-  return (abs, gone) => (gone || verb !== 'mv') && taken.some((p) => abs === p || abs.startsWith(p + path.sep));
+/** Runs git to read something; '' when it fails. All its calls together have `limit` milliseconds. */
+function gitReader(limit) {
+  const end = Date.now() + limit;
+  return (cwd, args) => {
+    try {
+      return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: Math.max(1, end - Date.now()), maxBuffer: 8 * 1024 * 1024 });
+    } catch {
+      return '';
+    }
+  };
 }
 
-/** A folder without symbolic links in its path, or as it is when that cannot be told. */
-function realFolder(dir) {
+const markerKey = (file, line) => `${file}\0${line.trim()}`;
+
+/** How many of each line the switch to `branch` took out of `files`, by git's own record of the last move of HEAD. */
+function takenBySwitch(git, cwd, branch, files) {
+  const taken = new Map();
+  const [last, before] = git(cwd, ['log', '-g', '-2', '--no-show-signature', '--format=%H %gs', 'HEAD', '--']).split('\n');
+  const [, to, left, name] = /^(\w+) checkout: moving from (\S+) to (\S+)$/.exec(last) || [];
+  if (!before || name !== branch || left === branch) return taken;
+  const diff = git(cwd, ['-c', 'core.quotePath=false', 'diff', '-U0', '--inter-hunk-context=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames',
+    '--relative', '--src-prefix=', '--dst-prefix=', before.split(' ')[0], to, '--', ...files.map((f) => `:(literal)${f}`)]);
+  let file;
+  let lines = 0; // still to come in this hunk
+  for (const line of diff.split('\n')) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (lines > 0 && /^[-+]/.test(line)) {
+      lines--;
+      const key = markerKey(file, line.slice(1));
+      taken.set(key, (taken.get(key) || 0) + (line[0] === '-' ? 1 : -1));
+    } else if (hunk) lines = Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1);
+    else if (line.startsWith('--- ')) file = line.slice(4).replace(/\t$/, '');
+  }
+  return taken;
+}
+
+/** How many of each line went with the files that a move took, counted where they are now. */
+function takenByMove(cwd, from, words, files) {
+  const taken = new Map();
+  const args = words.match(/'[^']*'|"[^"]*"|[^\s'"]+/g).map((w) => w.replace(/^(['"])(.*)\1$/, '$2'));
+  while (args.length && /^-[fiknv]+$/.test(args[0])) args.shift();
+  if (args.length < 2 || args.some((a) => !a || a.startsWith('-'))) return taken;
+  const paths = args.map((a) => path.resolve(from, a));
+  const target = paths.pop();
+  for (const file of files) {
+    const abs = path.resolve(cwd, file);
+    const source = paths.find((p) => abs === p || abs.startsWith(p + path.sep));
+    if (!source || fs.existsSync(abs)) continue;
+    const rest = path.relative(source, abs);
+    const now = [path.join(target, path.basename(source), rest), path.join(target, rest)].filter((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (now.length !== 1 || fs.statSync(now[0]).size > MAX_FILE_BYTES) continue;
+    for (const line of fs.readFileSync(now[0], 'utf-8').split('\n')) {
+      const key = markerKey(file, line);
+      taken.set(key, (taken.get(key) || 0) + 1);
+    }
+  }
+  return taken;
+}
+
+/**
+ * Those of the `cleared` bounties whose marker the command took away without anyone
+ * fixing it. Only for a whole command that is a plain `git switch <branch>`,
+ * `git checkout <branch>`, `mv` or `git mv` in the checkout of the board, and only
+ * where git's record or the moved file shows it. In any doubt it is none of them.
+ */
+function takenAway(data, cwd, cleared) {
+  const command = data.tool_name === 'Bash' && data.tool_input && data.tool_input.command;
+  if (!cleared.length || typeof command !== 'string') return [];
+  const [, branch] = SWITCH.exec(command) || [];
+  const [, words] = MOVE.exec(command) || [];
+  if (!branch && !words) return [];
   try {
-    return fs.realpathSync(dir);
+    const git = gitReader(PROOF_TIME_BUDGET_MS);
+    const root = fs.realpathSync(cwd);
+    const from = fs.realpathSync(data.cwd || cwd);
+    const [top, head] = git(from, ['rev-parse', '--show-toplevel', '--symbolic-full-name', 'HEAD']).split('\n');
+    if (!head || (from !== root && git(root, ['rev-parse', '--show-toplevel']).split('\n')[0] !== top)) return [];
+    if (branch && head !== `refs/heads/${branch}`) return [];
+    const files = [...new Set(cleared.map((b) => b.file))];
+    const taken = branch ? takenBySwitch(git, cwd, branch, files) : takenByMove(root, from, words, files);
+    return cleared.filter((b) => {
+      const key = markerKey(b.file, b.text);
+      const left = b.text.length < 160 ? taken.get(key) || 0 : 0; // the board cuts a line there
+      taken.set(key, left - 1);
+      return left > 0;
+    });
   } catch {
-    return dir;
+    return [];
   }
 }
 
@@ -661,11 +693,8 @@ function handlePostToolUse(data, now = Date.now) {
   }
   if (relFiles.length === 0) return {};
 
-  // Bounties whose marker the command itself took away leave the board unpaid.
-  const takenAway = takenAwayBy(data, realFolder(data.cwd || cwd));
-  const root = realFolder(cwd);
   let open = state.open;
-  const clearedNow = [];
+  let clearedNow = [];
   const deadline = now() + RECONCILE_TIME_BUDGET_MS;
   let grepsLeft = MAX_DELETED_FILE_GREPS;
   for (const rel of relFiles) {
@@ -685,7 +714,6 @@ function handlePostToolUse(data, now = Date.now) {
       continue; // can't read → don't pay out (avoid false positives)
     }
 
-    const unpaid = takenAway(path.resolve(root, rel), missing);
     if (missing) {
       // File deleted (or renamed). Deleting dead debt is a legit clear, but a
       // rename just moves it: verify each marker is gone from the whole repo
@@ -693,7 +721,7 @@ function handlePostToolUse(data, now = Date.now) {
       const inFile = open.filter((b) => b.file === rel);
       open = open.filter((b) => b.file !== rel);
       for (const b of inFile) {
-        const gone = grepsLeft-- > 0 && !unpaid ? textExistsInRepo(cwd, b.text) === false : false;
+        const gone = grepsLeft-- > 0 ? textExistsInRepo(cwd, b.text) === false : false;
         if (gone) clearedNow.push(b);
       }
       continue;
@@ -705,8 +733,12 @@ function handlePostToolUse(data, now = Date.now) {
       continue;
     }
     open = survived;
-    if (!unpaid) for (const c of cleared) clearedNow.push(c);
+    for (const c of cleared) clearedNow.push(c);
   }
+
+  // What the command itself took away leaves the board unpaid.
+  const unpaid = new Set(takenAway(data, cwd, clearedNow));
+  clearedNow = clearedNow.filter((b) => !unpaid.has(b));
 
   if (clearedNow.length === 0) {
     // No payout, but persist board mutations (reworded transfers, unpaid
@@ -833,7 +865,6 @@ if (require.main === module) {
     renderSideQuests,
     renderPayout,
     reconcileFile,
-    takenAwayBy,
     scanRepo,
     handleSessionStart,
     handlePostToolUse,
