@@ -27,19 +27,22 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 ## What pays differently
 
-XP is for fixes made by the session's own edits and commands. A command that only switches, stashes or moves takes markers out of files without fixing them, so it pays nothing:
+XP is for fixes made by the session's own edits and commands. A command that only switches, stashes or moves takes markers out of files without fixing them, so what it took away itself pays nothing:
 
-| The whole command is | Not |
+| The whole command is | Unpaid are the markers in |
 | --- | --- |
-| `git switch ...` or `git checkout ...` | |
-| `git stash`, `git stash push ...` or `git stash save ...` | `git stash pop`, `apply`, `drop` and the rest |
-| `mv ...` or `git mv ...` | |
+| `git switch ...`, `git checkout <branch>` | any file |
+| `git checkout ... <paths>` | those paths |
+| `git stash`, `git stash push ...`, `git stash save ...` | any file, or the paths it names |
+| `mv ...`, `git mv ...` | the files and folders that were moved, not the target |
 
-The bounties whose markers went away in it leave the board without XP, and a later command does not collect them. A marker that is back in a tracked file is a new bounty at the next session start, which includes a resume and a compact. Until then a fix of it pays nothing either.
+Those bounties leave the board without XP, and a later command does not collect them. A marker that is back in a tracked file is a new bounty at the next session start, which includes a resume and a compact. Until then a fix of it pays nothing either.
 
 This is also so when you switch to a branch where an earlier commit really fixed the marker: the switch pays nothing.
 
-It applies to one plain command: literal words, with or without quotes around a word. Anything else pays for every marker that went away, for example `git switch main && npm test`, a command with a variable, a wildcard or a redirect, or one that starts with `sudo` or `env`.
+It applies to one plain command: literal words, with or without quotes around a word, and options that leave no doubt about the paths. Anything else pays for every marker that went away, for example `git switch main && npm test`, `mv -t lib a.js`, a command with a variable, a wildcard or a redirect, or one that starts with `sudo` or `env`.
+
+A rescan after a command stops after 0.7 seconds, and a marker it did not reach stays open, so a later command can still pay for it.
 
 ## Configuration
 

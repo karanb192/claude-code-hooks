@@ -12,8 +12,8 @@
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files. A command that is only a
- *     branch switch, a stash or a move pays nothing (see movesOnly).
+ *     marker text is gone from ALL tracked files. What a plain branch switch,
+ *     stash or move takes away itself pays nothing (see takenAwayBy).
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -579,21 +579,70 @@ function textExistsInRepo(cwd, text) {
 
 // One literal word: bare, or with quotes around all of it. `stash@{0}` is the one use of braces.
 const WORD = String.raw`(?:(?![~#])(?:[^\s'"\\$\x60;&|<>()*?[\]{}]|@\{[\w-]+\})+|'[^'\r\n]*'|"[^"\\$\x60\r\n]*")`;
-const MOVES_ONLY = new RegExp(
-  String.raw`^[ \t]*(?:mv|git[ \t]+(?:switch|checkout|mv|stash(?=[ \t]*$|[ \t]+(?:-|(?:push|save)(?:[ \t]|$)))))(?:[ \t]+${WORD})*[ \t]*$`
-);
+const PLAIN = new RegExp(String.raw`^[ \t]*(?:git|mv)(?:[ \t]+${WORD})*[ \t]*$`);
+// Options that stand alone, so that every other word is a name.
+const FLAGS = {
+  mv: /^-[fiknv]+$/,
+  checkout: /^(?:-[qfm]+|--(?:quiet|force|merge))$/,
+  stash: /^(?:-[quak]+|--(?:quiet|include-untracked|all|keep-index))$/,
+};
 
 /**
- * Is the whole command one plain `git switch`, `git checkout`, `git stash` (push or
- * save), `mv` or `git mv`? Such a command takes markers out of files without anyone
- * fixing them. In a longer line something else may have, so that is paid as usual.
+ * What a plain `git switch`, `git checkout`, `git stash` (push or save), `mv` or
+ * `git mv` takes out of files itself, without anyone fixing it: a test for
+ * (absolute path, is the file gone). A move takes its sources, a checkout or stash
+ * with paths takes those, and the others take the whole tree. A command that is not
+ * plain, or not read exactly, takes nothing: its event is paid as any other.
  */
-function movesOnly(data) {
+function takenAwayBy(data, cwd) {
+  const nothing = () => false;
+  const everything = () => true;
   const command = data.tool_name === 'Bash' && data.tool_input && data.tool_input.command;
-  return typeof command === 'string' && MOVES_ONLY.test(command);
+  if (typeof command !== 'string' || !PLAIN.test(command)) return nothing;
+  const words = command.match(/'[^']*'|"[^"]*"|[^\s'"]+/g);
+  const verb = words.shift() === 'git' ? words.shift() : 'mv';
+  if (verb === 'switch') return everything;
+  if (!Object.hasOwn(FLAGS, verb)) return nothing;
+  const saves = verb === 'stash' && words[0] === 'save';
+  if (verb === 'stash' && words.length && !words[0].startsWith('-') && !['push', 'save'].includes(words.shift())) return nothing;
+
+  const args = words.map((w) => w.replace(/^(['"])(.*)\1$/, '$2'));
+  const end = args.indexOf('--');
+  const after = end === -1 ? null : args.splice(end).slice(1);
+  let paths = [];
+  while (args.length) {
+    const arg = args.shift();
+    if (!arg.startsWith('-') || arg === '-') paths.push(arg);
+    else if (verb === 'checkout' && /^(?:-[qfm]*[bBdt]|--(?:detach|track|orphan))$/.test(arg)) return everything;
+    else if (verb === 'stash' && /^(?:-[quak]*m|--message)$/.test(arg)) args.shift();
+    else if (!FLAGS[verb].test(arg)) return nothing;
+  }
+  if (verb === 'mv') {
+    if (after || paths.length < 2) return nothing;
+    paths.pop();
+  } else {
+    if (verb === 'stash') paths = saves ? [] : paths.concat(after || []);
+    else if (after) paths = after;
+    // One word is a branch, unless there is a file or folder of that name.
+    else if (paths.length === 1 && !fs.existsSync(path.resolve(cwd, paths[0]))) paths = [];
+    if (!paths.length) return everything;
+    if (paths.some((p) => /^:|[*?[\\]/.test(p))) return nothing; // a pattern to git
+  }
+  if (paths.includes('')) return nothing;
+  const taken = paths.map((p) => path.resolve(cwd, p));
+  return (abs, gone) => (gone || verb !== 'mv') && taken.some((p) => abs === p || abs.startsWith(p + path.sep));
 }
 
-function handlePostToolUse(data) {
+/** A folder without symbolic links in its path, or as it is when that cannot be told. */
+function realFolder(dir) {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+function handlePostToolUse(data, now = Date.now) {
   const sessionId = data.session_id;
   const state = loadSession(sessionId);
   if (!state || !Array.isArray(state.open) || state.open.length === 0) return {};
@@ -612,15 +661,15 @@ function handlePostToolUse(data) {
   }
   if (relFiles.length === 0) return {};
 
-  // Bounties whose marker went away in such a command leave the board unpaid. All of
-  // them in this event, however long it takes: the next command would pay the rest.
-  const unpaid = movesOnly(data);
+  // Bounties whose marker the command itself took away leave the board unpaid.
+  const takenAway = takenAwayBy(data, realFolder(data.cwd || cwd));
+  const root = realFolder(cwd);
   let open = state.open;
   const clearedNow = [];
-  const deadline = Date.now() + RECONCILE_TIME_BUDGET_MS;
+  const deadline = now() + RECONCILE_TIME_BUDGET_MS;
   let grepsLeft = MAX_DELETED_FILE_GREPS;
   for (const rel of relFiles) {
-    if (!unpaid && Date.now() > deadline) break; // Bash rescans stay cheap on huge boards
+    if (now() > deadline) break; // Bash rescans stay cheap on huge boards
     const abs = path.isAbsolute(rel) ? rel : path.join(cwd, rel);
     let missing = false;
     let content = '';
@@ -636,6 +685,7 @@ function handlePostToolUse(data) {
       continue; // can't read → don't pay out (avoid false positives)
     }
 
+    const unpaid = takenAway(path.resolve(root, rel), missing);
     if (missing) {
       // File deleted (or renamed). Deleting dead debt is a legit clear, but a
       // rename just moves it: verify each marker is gone from the whole repo
@@ -643,7 +693,7 @@ function handlePostToolUse(data) {
       const inFile = open.filter((b) => b.file === rel);
       open = open.filter((b) => b.file !== rel);
       for (const b of inFile) {
-        const gone = !unpaid && grepsLeft-- > 0 ? textExistsInRepo(cwd, b.text) === false : false;
+        const gone = grepsLeft-- > 0 && !unpaid ? textExistsInRepo(cwd, b.text) === false : false;
         if (gone) clearedNow.push(b);
       }
       continue;
@@ -783,7 +833,7 @@ if (require.main === module) {
     renderSideQuests,
     renderPayout,
     reconcileFile,
-    movesOnly,
+    takenAwayBy,
     scanRepo,
     handleSessionStart,
     handlePostToolUse,
