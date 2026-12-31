@@ -1169,10 +1169,180 @@ function listReachesNoCat(cmd, safetyLevel, cwd) {
   return !stages.length;
 }
 
+// cat-env, cat-ssh-key and rm-env read a line as text, so a name in a later command, or a longer file
+// name that holds .key or .env, is taken for an operand of the cat or rm. Such a refusal is lifted only
+// for a plain line, in two cases: several commands that each pass on their own, or one command whose
+// operands are ordinary names. One word this cannot place, and the refusal stands.
+const NAME_RULES = new Set(['cat-env', 'cat-ssh-key', 'rm-env']);
+const MAX_PLAIN_LENGTH = 4096;
+const PLAIN_LINE = /^[\w ./:@+,~|&;>()[\]'"-]+$/;
+// bash and zsh read 10> differently, and a plain line needs no descriptor but 1 and 2.
+const OTHER_DESCRIPTOR = /(?:[03-9]|\d\d)>/;
+
+// A command's words, or null when the shell would expand one or a redirect is more than 2>&1 or one to
+// /dev/null.
+function plainWords(cmd, line) {
+  if (cmd.group || cmd.words[0].op) return null;
+  const words = [];
+  for (let i = 0; i < cmd.words.length; i++) {
+    const w = cmd.words[i];
+    if (w.op) {
+      const to = cmd.words[++i];
+      if (!to || !((w.op === '>' && to.value === '/dev/null') || (w.op === '>&' && /^[12]$/.test(to.value)))) return null;
+    } else if (w.dynamic || expandsToMany(w, line)) return null;
+    else words.push(w);
+  }
+  return words;
+}
+
+// The parts of a plain line between ; && and ||, each { text, stages } with the words of every command of
+// its pipeline, or null when the line is not plain.
+function plainParts(line) {
+  if (line.length > MAX_PLAIN_LENGTH || !PLAIN_LINE.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
+  const read = readShell(line);
+  if (!read.sure || read.frames.length !== 1) return null;
+  const parts = [];
+  let stages = [];
+  let start = 0;
+  let op = '';
+  for (const c of read.top.cmds) {
+    const words = plainWords(c, line);
+    if (!words) return null;
+    if (!stages.length) start = c.words[0].start;
+    stages.push(words);
+    op = c.op;
+    if (op === '|') continue;
+    if (!['&&', '||', ';', ''].includes(op)) return null;
+    parts.push({ text: line.slice(start, c.words[c.words.length - 1].end), stages });
+    stages = [];
+  }
+  return op === '' || op === ';' ? parts : null;
+}
+
+// The programs a line of several commands may hold. Each one acts only on the files it names and starts no
+// other program. A program that is not here could read or copy files the line does not name.
+// A second hard link may be another name of a secret file, and only a missing file has no names to count.
+function hasOneName(file, cwd) {
+  try {
+    const stat = fs.statSync(path.isAbsolute(file) ? file : cwd + '/' + file);
+    return !stat.isFile() || stat.nlink === 1;
+  } catch (e) { return e.code === 'ENOENT'; }
+}
+const opensPlainFile = (cwd) => (v) => LIST_PATH.test(v) && opensNoSecret(v, cwd) && hasOneName(v, cwd);
+const printsFiles = (option) => (args, cwd) => {
+  const files = args.filter(v => !option.test(v));
+  return files.length > 0 && files.every(opensPlainFile(cwd));
+};
+const withoutCount = (args) => (args[0] === '-n' && /^\d+$/.test(args[1] || '') ? args.slice(2) : args);
+const headOrTail = (args, cwd) => printsFiles(/^-n?\d+$/)(withoutCount(args), cwd);
+const REMOVED_PATH = /^\/?(?:\.\/)?(?!\.{1,2}(?:\/|$))[\w.@+][\w.@+-]*(?:\/(?!\.{1,2}(?:\/|$))[\w.@+-]+)*\/?$/;
+const JQ_PATH = /^\.(?:[A-Za-z_]\w*)?(?:\.[A-Za-z_]\w*|\[\d*\])*$/;
+const NODE_PRINTS_VARIABLE = /^(?:console\.log\(process\.env\.([A-Za-z_]\w*)\)|process\.env\.([A-Za-z_]\w*));?$/;
+const PART_PROGRAMS = {
+  cat: printsFiles(/^-[benstuv]+$/),
+  head: headOrTail,
+  tail: headOrTail,
+  wc: printsFiles(/^-[clmw]+$/),
+  ls: (args) => args.every(v => LIST_PROGRAMS.ls.test(v) || LIST_PATH.test(v)),
+  mkdir: (args) => args.every(v => v === '-p' || LIST_PATH.test(v)),
+  rm: (args) => args.every(v => LIST_PROGRAMS.rm.test(v) || (REMOVED_PATH.test(v) && !LIST_SECRET.test(v) && !LIST_SECRET_DIR.test(v))),
+  echo: () => true,
+  pwd: (args) => !args.length,
+  true: (args) => !args.length,
+  jq: (args, cwd) => {
+    const filter = args.findIndex(v => !/^-[CMSacejrs]+$/.test(v));
+    const files = args.slice(filter + 1);
+    return filter >= 0 && JQ_PATH.test(args[filter]) && files.length > 0 && files.every(opensPlainFile(cwd));
+  },
+  // Only the code that prints one variable, and not one that echo may not print either.
+  node: ([flag, code, ...more]) => {
+    const m = NODE_PRINTS_VARIABLE.exec(code || '');
+    return !!m && !more.length && /^(?:-e|-p|--eval|--print)$/.test(flag) && !judgeBashCommand(`echo $${m[1] || m[2]}`, 'strict').blocked;
+  },
+};
+
+// Only filters whose reading depends on nothing but the line, so grep is not one of them.
+const filtersPipe = (words) => !!bareWord(words[0]) && (LIST_FILTER.test(valuesOf(words).join(' ')) || (words.length === 1 && words[0].value === 'cat'));
+
+// The text check decides, at strict whatever the level is. The look at the disk for a file a command prints
+// can only keep the refusal, and no program above can create a file or a link for a later command.
+function partPasses({ text, stages: [first, ...rest] }, cwd) {
+  const name = bareWord(first[0]);
+  return Object.hasOwn(PART_PROGRAMS, name) && PART_PROGRAMS[name](valuesOf(first.slice(1)), cwd)
+    && rest.every(filtersPipe) && !judgeBashCommand(text, 'strict').blocked;
+}
+
+// Where a file really is, links followed, and its stat, when it is a regular file with no second hard link
+// and has this kind of name there too. Else null, also when the folder is not known.
+function onlyNameOf(file, cwd, kind) {
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(file)) return null;
+  const typed = file.startsWith('~/') ? (process.env.HOME || '') + file.slice(1)
+    : path.isAbsolute(file) ? file : path.isAbsolute(cwd || '') ? cwd + '/' + file : '';
+  if (!path.isAbsolute(typed)) return null;
+  try {
+    const real = toPosixPath(fs.realpathSync.native(typed));
+    const stat = fs.statSync(real);
+    return kind.test(base(real)) && stat.isFile() && stat.nlink === 1 ? { real, stat } : null;
+  } catch { return null; }
+}
+
+// The public half of a key pair, by the name ssh-keygen gives it. ssh refuses a private key that others
+// may read, so a file with an owner-only mode could be a private key under another name. Windows shows no
+// such mode.
+const PUBLIC_KEY = /^id_[A-Za-z0-9_-]+\.pub$/;
+function isPublicKey(file, cwd) {
+  if (process.platform === 'win32' || !PUBLIC_KEY.test(base(file))) return false;
+  const found = onlyNameOf(file, cwd, PUBLIC_KEY);
+  return !!found && (found.stat.mode & 0o077) !== 0 && !checkFilePath(path.dirname(found.real) + '/public', 'strict').blocked;
+}
+const KEY_SOURCE = /^[A-Za-z0-9][\w-]*\.key\.[cm]?[jt]sx?$/;
+const ENV_SOURCE = /^[A-Za-z0-9][\w-]*\.env\.[cm]?[jt]sx?$/;
+const OPERAND_PATH = /^(?:~\/|\.?\/)?(?:[\w.@+-]+\/)*[\w.-]+$/;
+
+// The operand under a name the rules have no quarrel with, or null when it is none of the three kinds.
+function ordinaryName(program, file, cwd) {
+  const dir = file.slice(0, file.lastIndexOf('/') + 1);
+  const name = base(file);
+  if (program === 'rm') return ENV_SOURCE.test(name) ? dir + name.replace('.env.', '-env.') : null;
+  if (isPublicKey(file, cwd)) return dir + 'public';
+  const found = KEY_SOURCE.test(name) ? onlyNameOf(file, cwd, KEY_SOURCE) : null;
+  return found && !LIST_SECRET_DIR.test(found.real) ? dir + name.replace('.key.', '-key.') : null;
+}
+
+function hasOrdinaryOperands(line, [first, ...rest], cwd) {
+  const program = bareWord(first[0]);
+  if (rest.length || (program !== 'cat' && program !== 'rm')) return false;
+  const option = program === 'cat' ? /^-[benstuv]+$/ : LIST_PROGRAMS.rm;
+  let text = '';
+  let at = 0;
+  for (const w of first.slice(1)) {
+    if (option.test(w.value)) continue;
+    // In quotes ~ is a folder of that name.
+    if (!OPERAND_PATH.test(w.value) || (w.value.startsWith('~') && w.spans.length)) return false;
+    const name = ordinaryName(program, w.value, cwd);
+    if (!name) return false;
+    text += line.slice(at, w.start) + name;
+    at = w.end;
+  }
+  return at > 0 && !judgeBashCommand(text + line.slice(at), 'strict').blocked;
+}
+
+function namesNoSecret(line, cwd) {
+  const parts = plainParts(line);
+  if (!parts || !parts.length) return false;
+  if (parts.length === 1) return hasOrdinaryOperands(line, parts[0].stages, cwd);
+  // Another rule that wants the line keeps it.
+  return !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !NAME_RULES.has(p.id))).blocked && parts.every(p => partPasses(p, cwd));
+}
+
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
-  return verdict.blocked && verdict.pattern.unseen && listReachesNoCat(cmd, safetyLevel, cwd) ? { blocked: false, pattern: null } : verdict;
+  if (!verdict.blocked) return verdict;
+  const { id, unseen } = verdict.pattern;
+  // read-secret-file is the id a public key gets when its name is not one cat-ssh-key spells out.
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : (NAME_RULES.has(id) || id === 'read-secret-file') && namesNoSecret(cmd, cwd);
+  return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
 function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
@@ -2082,7 +2252,9 @@ function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL, cwd = undefined)
     return matches[0] || { blocked: false, pattern: null };
   }
   if (['Read', 'Edit', 'Write'].includes(toolName)) {
-    return checkFilePath(toolInput?.file_path, safetyLevel);
+    const verdict = checkFilePath(toolInput?.file_path, safetyLevel);
+    const isPublic = toolName === 'Read' && verdict.pattern?.id === 'ssh-private-key' && isPublicKey(toolInput.file_path, cwd);
+    return isPublic ? { blocked: false, pattern: null } : verdict;
   }
   if (toolName === 'Bash') {
     return checkBashCommand(toolInput?.command, safetyLevel, cwd);
