@@ -2,7 +2,7 @@
 
 > A CLAUDE.md compliance scorecard that tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook.
 
-At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand. Rules in files that CLAUDE.md imports are [listed, not judged](#rules-in-imported-files).
+At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. When you start your next session you see the project's worst-first compliance scorecard (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules). You can also render it on demand. Rules in files that CLAUDE.md imports are [listed, not judged](#rules-in-imported-files).
 
 ## Install
 
@@ -19,11 +19,40 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| SessionStart | sync | Parse CLAUDE.md into numbered atomic rules; remember which project the session started in. |
+| SessionStart | sync | Parse CLAUDE.md into numbered atomic rules; remember which project the session started in. Show you that project's scorecard on your screen. |
 | PostToolUse (`Edit\|MultiEdit\|Write`) | async (zero added latency) | Score the change against each rule of the project that has the file; update per-rule relevant/followed/violated tallies in that project's ledger. |
-| SessionEnd | sync | Render the worst-first compliance scorecard and persist it. Claude Code discards a hook's output at SessionEnd, so it is not shown then: run `/dead-rules-audit:scorecard` to see it. |
+| SessionEnd | sync | Count the session and write the scorecard to the log. Claude Code discards a hook's output at SessionEnd, so it is not shown then. |
 
 `/dead-rules-audit:scorecard` renders the current project's worst-first compliance scorecard on demand, highlighting the worst offenders and any `promote→hook` rules.
+
+## When you see the card
+
+Each time a session starts, resumes or is cleared, you see what `/dead-rules-audit:scorecard` prints for the project of that folder:
+
+```
+SessionStart:startup says:
+┌─ CLAUDE.md Dead-Rules Audit ────────────────────────────────────────
+│ project: shop
+│ 1 rules tracked · 4 diffs observed · 4 sessions
+│ overall compliance on judgeable rules: 0% (heuristic est.)
+├────────────────────────────────────────────────────────────────────
+│ #   rule                               rel  viol  comp  flag
+├────────────────────────────────────────────────────────────────────
+│ 1   Never use eval in this project.    4    3     0%    ⚠ promote→hook
+├────────────────────────────────────────────────────────────────────
+│ Suggested promotions (Claude ignores these: make them deterministic):
+│   #1 "Never use eval in this project.": violated 3/3
+└────────────────────────────────────────────────────────────────────
+```
+
+- It comes once an edit or a finished session is recorded for the project. If nothing was recorded since you last saw it, you see the same card again.
+- Nothing is recorded, and no card comes by itself, in a folder that has no CLAUDE.md, or one without rules of its own, only imports. The slash command says so and lists the imported rules.
+- The card is on your screen and is not sent to the model, so it costs no tokens. Claude cannot see it: run the slash command when you want to discuss it.
+- `claude -p` does not display the card. It is not shown after a compaction or in a forked session.
+- Showing it writes nothing.
+- Claude Code shows only the beginning of a card of more than 10,000 characters, with the path of a file that has all of it. That takes dozens of rules flagged `promote→hook`.
+
+There is no setting that turns only the card off.
 
 ## Rules in imported files
 

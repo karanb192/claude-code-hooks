@@ -233,7 +233,7 @@
     {
       "name": "auto-stage",
       "source": "./plugins/auto-stage",
-      "description": "Stage files after Claude edits or writes them, or after successful native Codex patches. Stages whole files, including pre-existing edits; review the index before committing.",
+      "description": "Stage files after Claude edits or writes them, or after successful native Codex patches. A file that had unstaged changes before the edit is left alone, and the log says so.",
       "category": "git",
       "tags": [
         "git",
@@ -246,7 +246,7 @@
     {
       "name": "format-code",
       "source": "./plugins/format-code",
-      "description": "Format Claude edits and native Codex patches with ruff and prettier, without lint autofixes. Codex uses installed tools, skips project formatter settings and ignore files, and never downloads tools.",
+      "description": "Format Claude edits and native Codex patches with ruff and prettier, without lint autofixes. Codex uses installed tools, skips project formatter settings and ignore files, and never downloads tools. With auto-stage installed too, the formatted version is staged in Claude Code.",
       "category": "automation",
       "tags": [
         "formatting",
