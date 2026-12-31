@@ -1002,6 +1002,7 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
     };
     const session = {
       home,
+      folder,
       notes: () => (fs.existsSync(folder) ? fs.readdirSync(folder) : []),
       titles: () => requests.map(({ body }) => JSON.parse(body).blocks[0].text.text),
       requests,
@@ -1013,7 +1014,13 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
           fs.renameSync(path.join(folder, note), path.join(folder, note.replace(/\.\d+\./, `.${Date.now() - secondsAgo * 1000}.`)));
         }
       },
-      alert: (fields) => run({ ...WAITING, ...fields }),
+      alert: (fields, env) => run({ ...WAITING, ...fields }, env),
+      // Code that runs in the hook's process before the hook.
+      preload(code) {
+        const file = path.join(home, 'preload.js');
+        fs.writeFileSync(file, code);
+        return { NODE_OPTIONS: `--require ${JSON.stringify(file)}` };
+      },
     };
     try {
       await use(session);
@@ -1102,7 +1109,7 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
     assert.strictEqual(session.notes().length, 1);
   }));
 
-  for (const name of ['../../outside', 'two words', 'x'.repeat(200), undefined]) {
+  for (const name of ['../../outside', 'Bash.orig', 'two words', 'x'.repeat(200), undefined]) {
     it(`a tool name that cannot be noted gives the general title, not an older name: ${String(name).slice(0, 20)}`, () => withSession(async (session) => {
       await session.ask('Bash', 9);
       await session.ask(name, 6);
@@ -1110,6 +1117,121 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
       assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
     }));
   }
+
+  describe('when it is not certain which prompt waits, the title is the general one', () => {
+    const NAME = (secondsAgo, tool = 'Bash') => `0123456789abcdef.${Date.now() - secondsAgo * 1000}.4242.${tool}`;
+
+    // Copies as sync and backup programs make them.
+    for (const [what, rename, text] of [
+      ['a copy with more at the end, and text in it', (note) => `${note}.sync-conflict-20261231-170000`, 'other text'],
+      ['a copy with more at the end, empty', (note) => `${note}.orig`, ''],
+      ['a copy with a word in the middle', (note) => note.replace(/\.(\w+)$/, '-LAPTOP.$1'), ''],
+      ['a time that the hook does not write', (note) => note.replace(/\.\d+\./, (time) => `.0${time.slice(1)}`), ''],
+      ['the name of a note, but with text in it', (note) => note, 'other text'],
+    ]) {
+      it(`a file that the hook did not write is no note and stays: ${what}`, () => withSession(async (session) => {
+        await session.ask('Bash');
+        const [note] = session.notes();
+        const file = path.join(session.folder, rename(note));
+        fs.renameSync(path.join(session.folder, note), file);
+        fs.writeFileSync(file, text);
+        await session.alert();
+        assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+        assert.deepStrictEqual(session.notes(), [path.basename(file)]);
+        assert.strictEqual(fs.readFileSync(file, 'utf8'), text);
+      }));
+    }
+
+    it('a link or a folder with the name of a note is no note', () => withSession(async (session) => {
+      await session.ask('Bash');
+      const note = path.join(session.folder, session.notes()[0]);
+      const empty = path.join(session.home, 'empty');
+      fs.renameSync(note, empty);
+      fs.symlinkSync(empty, note);
+      await session.alert();
+      fs.unlinkSync(note);
+      fs.mkdirSync(note);
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown, TITLE.unknown]);
+    }));
+
+    it('the newest note is not what the hook wrote: an older one is not named instead', () => withSession(async (session) => {
+      await session.ask('Bash', 9);
+      await session.ask('Write', 6);
+      const newest = session.notes().find((name) => name.endsWith('.Write'));
+      fs.writeFileSync(path.join(session.folder, newest), 'other text');
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    }));
+
+    it('only out-of-date files that the hook wrote are removed', () => withSession(async (session) => {
+      fs.mkdirSync(session.folder, { recursive: true });
+      const put = (name, text = '') => { fs.writeFileSync(path.join(session.folder, name), text); return name; };
+      put(NAME(130));
+      put(`taken.${NAME(130)}`);
+      const link = NAME(131);
+      fs.symlinkSync(path.join(session.home, 'nowhere'), path.join(session.folder, link));
+      const folder = NAME(132);
+      fs.mkdirSync(path.join(session.folder, folder));
+      const others = [
+        link,
+        folder,
+        put('notes.txt'),
+        put(NAME(133), 'other text'),
+        put(`taken.${NAME(134)}`, 'other text'),
+        put(`${NAME(135)}.orig`),
+        put(`${NAME(136)}.sync-conflict-1`, 'other text'),
+      ];
+      await session.ask('Write');
+      assert.deepStrictEqual(session.notes().filter((name) => !name.endsWith('.Write')).sort(), others.sort());
+    }));
+
+    it('a note is never written into a file that is already there', () => withSession(async (session) => {
+      const victim = path.join(session.home, 'victim');
+      fs.writeFileSync(victim, 'other text');
+      const env = session.preload(`
+        const fs = require('fs');
+        const { writeFileSync } = fs;
+        fs.writeFileSync = (file, ...rest) => {
+          if (file.endsWith('.Bash')) fs.symlinkSync(${JSON.stringify(victim)}, file);
+          return writeFileSync(file, ...rest);
+        };`);
+      await session.ask('Bash', 6, { env });
+      assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'other text');
+    }));
+
+    for (const [what, session_id] of [['none', undefined], ['null', null], ['empty', ''], ['not a text', 7]]) {
+      it(`without a session id no note is written and none is taken: ${what}`, () => withSession(async (session) => {
+        await session.ask('Bash', 6, { session_id, cwd: '/tmp/another-project' });
+        assert.deepStrictEqual(session.notes(), []);
+        await session.ask('Write');
+        await session.alert({ session_id });
+        assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+        assert.strictEqual(session.notes().length, 1);
+      }));
+    }
+
+    it('the newest note cannot be taken: an older one is not named instead', () => withSession(async (session) => {
+      await session.ask('Bash', 9);
+      await session.ask('Write', 6);
+      await session.alert({}, session.preload(`
+        const fs = require('fs');
+        const { writeFileSync } = fs;
+        fs.writeFileSync = (file, ...rest) => {
+          if (/taken\\..*Write$/.test(file)) throw Object.assign(new Error('i/o error'), { code: 'EIO' });
+          return writeFileSync(file, ...rest);
+        };`));
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    }));
+
+    it('something else is in the way of the mark: an older note is not named instead', () => withSession(async (session) => {
+      await session.ask('Bash', 9);
+      await session.ask('Write', 6);
+      fs.mkdirSync(path.join(session.folder, `taken.${session.notes().find((name) => name.endsWith('.Write'))}`));
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    }));
+  });
 
   it('a question from Claude is announced as a choice', () => withSession(async (session) => {
     await session.ask('AskUserQuestion');

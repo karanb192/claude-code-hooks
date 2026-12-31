@@ -124,52 +124,83 @@ function redact(value) {
   return result + value.slice(done);
 }
 
+// The name of a note is all it says, so it is written in one step. Only the tool's name goes
+// in: its input can hold a secret. A tool's name has no dot, so a copy with an ending of its
+// own, as sync programs make them, does not fit.
+const TOOL_NAME = /^[A-Za-z0-9_-]{1,128}$/;
+const NOTE_NAME = /^(taken\.)?([0-9a-f]{16})\.(\d{13})\.[1-9]\d{0,9}\.([A-Za-z0-9_-]{1,128})$/;
+
+// Without a session id, a note of one project could name the tool in the alert of another.
 function noteOwner(sessionId) {
-  return crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 16);
+  if (typeof sessionId !== 'string' || !sessionId) return undefined;
+  return crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
 }
 
-function readNotes() {
+function createEmpty(file) {
+  fs.writeFileSync(path.join(NOTE_DIR, file), '', { flag: 'wx' });
+}
+
+// The name alone does not make a file a note: the hook writes nothing but empty files.
+function isEmptyFile(file) {
+  const stats = fs.lstatSync(path.join(NOTE_DIR, file));
+  return stats.isFile() && stats.size === 0;
+}
+
+function listNotes() {
   const notes = [];
   for (const file of fs.readdirSync(NOTE_DIR)) {
-    const [, mark, owner, askedAt, tool] = /^(taken\.)?([0-9a-f]{16})\.(\d+)\.\d+\.(.+)$/.exec(file) || [];
+    const [, mark, owner, askedAt, tool] = NOTE_NAME.exec(file) || [];
     if (owner) notes.push({ file, isMark: Boolean(mark), owner, age: Date.now() - askedAt, tool });
   }
   return notes;
 }
 
-// Two alerts can want the same note at the same moment. Only one of them can create the mark.
-// Removing the note would not decide it: on macOS both removals can succeed.
-function markAsTaken({ file }) {
-  try {
-    fs.writeFileSync(path.join(NOTE_DIR, `taken.${file}`), '', { flag: 'wx' });
-    return true;
-  } catch {
-    return false;
+function writeNote(data) {
+  const owner = noteOwner(data.session_id);
+  if (!owner) return;
+  // An unusable name still needs a note, or the alert would take an older one.
+  const tool = typeof data.tool_name === 'string' && TOOL_NAME.test(data.tool_name) ? data.tool_name : UNNAMED;
+  const askedAt = Math.round(Date.now() - process.uptime() * 1000);
+  fs.mkdirSync(NOTE_DIR, { recursive: true });
+  createEmpty(`${owner}.${askedAt}.${process.pid}.${tool}`);
+
+  for (const { file, age } of listNotes()) {
+    if (Math.abs(age) <= NOTE_MAX_AGE_MS) continue;
+    try {
+      if (isEmptyFile(file)) fs.unlinkSync(path.join(NOTE_DIR, file));
+    } catch {
+      // Another prompt removed it, or the next one tries again.
+    }
   }
 }
 
-// The name of the file is the whole note, so it can be written and taken in one step. Only
-// the tool's name goes in: its input can hold a secret.
-function writeNote(data) {
-  // An unusable name still needs a note, or the alert would take an older one.
-  const tool = typeof data.tool_name === 'string' && /^[\w.-]{1,128}$/.test(data.tool_name) ? data.tool_name : UNNAMED;
-  const askedAt = Math.round(Date.now() - process.uptime() * 1000);
-  fs.mkdirSync(NOTE_DIR, { recursive: true });
-  fs.writeFileSync(path.join(NOTE_DIR, `${noteOwner(data.session_id)}.${askedAt}.${process.pid}.${tool}`), '');
-  for (const { file, age } of readNotes()) {
-    if (Math.abs(age) > NOTE_MAX_AGE_MS) fs.rmSync(path.join(NOTE_DIR, file), { force: true });
+// Two alerts can want the same note at the same moment. Only one of them can create the mark.
+// Removing the note would not decide it: on macOS both removals can succeed.
+// Returns false only when another alert has the note, and throws on every other failure.
+function claim({ file }) {
+  const mark = `taken.${file}`;
+  if (!isEmptyFile(file)) throw new Error('not a note');
+  try {
+    createEmpty(mark);
+    return true;
+  } catch (e) {
+    if (e.code === 'EEXIST' && isEmptyFile(mark)) return false;
+    throw e;
   }
 }
 
 // Prompts are shown in the order they were asked, so while any of them waits, the newest one
 // does. Each note serves one alert: two prompts at once give two alerts with one tool each.
+// An older note counts only when another alert has the newer ones. After any other failure
+// it is not certain which prompt waits, and then the alert names no tool.
 function takeNote(sessionId) {
+  const owner = noteOwner(sessionId);
+  if (!owner) return undefined;
   try {
-    const owner = noteOwner(sessionId);
-    const notes = readNotes()
+    const taken = listNotes()
       .filter((note) => !note.isMark && note.owner === owner && note.age >= NOTE_MIN_AGE_MS && note.age <= NOTE_MAX_AGE_MS)
-      .sort((a, b) => a.age - b.age);
-    const taken = notes.find(markAsTaken);
+      .sort((a, b) => a.age - b.age)
+      .find(claim);
     return taken && taken.tool !== UNNAMED ? taken.tool : undefined;
   } catch {
     return undefined;
