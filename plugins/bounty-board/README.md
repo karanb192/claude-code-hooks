@@ -19,7 +19,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 | Event | Runs | What happens |
 | --- | --- | --- |
-| SessionStart | sync | Scans tracked files, prices each TODO/FIXME/HACK/skip/lint-suppression as an aging bounty, and gives Claude the board with the top 3 as side quests via `additionalContext`. Shows you the same board on your screen. Re-fires on resume/compact without resetting earnings. |
+| SessionStart | sync | Scans tracked files, prices each TODO/FIXME/HACK/skip/lint-suppression as an aging bounty, and gives Claude the board with the top 3 as side quests via `additionalContext`. Shows you the same board on your screen. Re-fires on resume/compact; earnings are kept until SessionEnd. |
 | PostToolUse (`Edit\|MultiEdit\|Write\|NotebookEdit\|Bash`) | sync | After a file is touched, re-checks that file's bounties and pays out any whose marker is gone from it. Then Claude is told of the payout through `additionalContext`, and you see the payout card. Sync because it returns both. |
 | SessionEnd | sync | Builds the payout card (XP earned this session, bounties cleared, the remaining board burn-down) and logs the totals to `~/.claude/hooks-logs/`. Claude Code discards a hook's output at SessionEnd, so this card is not shown: you see it at each payout instead. |
 
@@ -45,6 +45,7 @@ PostToolUse:Bash says:
 ```
 
 - The card lists the eight bounties paid last. The totals count all of them.
+- SessionEnd removes the session's ledger, so a session that you leave and resume counts from zero again.
 - A bounty that a subagent clears is paid, but Claude Code does not show that card in your conversation. The next payout card counts it.
 - `claude -p` does not display the cards.
 - Showing a card changes no XP, no price and nothing that is stored.
