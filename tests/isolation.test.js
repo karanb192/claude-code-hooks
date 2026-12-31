@@ -47,8 +47,9 @@ const TOOL_PATHS = [
 ];
 
 // A contributor's machine: a home folder with commit signing on and no usable
-// key, a repository selected for git, their own paths for each tool, and
-// settings for the hooks they use. written() lists what a run changed there.
+// key, a repository selected for git, their own paths for each tool, shell
+// start-up files that select that repository again, and settings for the hooks
+// they use. written() lists what a run changed there.
 let machines = 0;
 function machine(settings = {}) {
   const dir = path.join(temp, `machine-${machines++}`);
@@ -60,15 +61,20 @@ function machine(settings = {}) {
   // npm test passes the caller's .npmrc on, and npx takes these two from it.
   const npmrc = path.join(home, '.npmrc');
   fs.writeFileSync(npmrc, `cache=${dir}/npmrc-cache\nlogs-dir=${dir}/npmrc-logs\n`);
+  const startUp = path.join(dir, 'start-up');
+  fs.mkdirSync(startUp);
+  const startUpFile = path.join(startUp, '.zshenv');
+  fs.writeFileSync(startUpFile, `export GIT_DIR='${repo}/.git' GIT_WORK_TREE='${repo}'\n`);
   // The test runner marks its children with NODE_TEST_CONTEXT, and a nested run
   // that inherits it reports to the outer runner instead of exiting with a code.
   const { NODE_TEST_CONTEXT, ...inherited } = process.env;
   const env = {
     ...inherited, HOME: home, USERPROFILE: home, GIT_DIR: path.join(repo, '.git'), npm_config_userconfig: npmrc,
+    BASH_ENV: startUpFile, ENV: startUpFile, ZDOTDIR: startUp,
     ...Object.fromEntries(TOOL_PATHS.map((name) => [name, path.join(dir, name)])), ...settings,
   };
   const before = new Set(tree(dir));
-  return { dir, home, env, written: () => tree(dir).filter((line) => !before.has(line)) };
+  return { dir, home, repo, env, written: () => tree(dir).filter((line) => !before.has(line)) };
 }
 
 function isolated(env, expression) {
@@ -114,6 +120,21 @@ describe('tests/isolate.js', () => {
   });
 });
 
+describe('a shell started by a test', { skip: process.platform === 'win32' }, () => {
+  for (const shell of ['/bin/bash', '/bin/zsh', '/bin/sh'].filter((s) => fs.existsSync(s))) {
+    it(`${shell} does not run the start-up files of the caller`, () => {
+      const { repo, env, written } = machine();
+      // With the socket node gives a child as standard input, bash would not read BASH_ENV.
+      const stdio = ['ignore', 'pipe', 'pipe'];
+      const script = 'git rev-parse --absolute-git-dir; git init -q -b main work && cd work && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x';
+      if (shell !== '/bin/sh') assert.equal(spawnSync(shell, ['-c', 'echo "$GIT_WORK_TREE"'], { env: { ...env, GIT_WORK_TREE: '' }, stdio, encoding: 'utf8' }).stdout.trim(), repo);
+      const out = isolated(env, `const r = child_process.spawnSync('${shell}', ['-c', ${JSON.stringify(script)}], { cwd: os.homedir(), stdio: ${JSON.stringify(stdio)}, encoding: 'utf8' }); r.status + r.stdout`);
+      assert.equal(out, '0');
+      assert.deepEqual(written(), []);
+    });
+  }
+});
+
 describe('test files', () => {
   it('load tests/isolate.js before anything else of ours, if they start processes', () => {
     const late = [...list('tests', isTest), ...inPlugins('tests', isTest)].filter((file) => {
@@ -131,6 +152,7 @@ describe('test files', () => {
     ['plugins/auto-stage/tests/auto-stage.test.js', 'commit signing, and the repository and index of the caller'],
     ['plugins/protect-tests/tests/regression-skip-markers.test.js', 'the safety level read at load'],
     ['plugins/format-code/tests/format-code.test.js', 'the caches and logs of uv, ruff, npx and Prettier'],
+    ['plugins/git-safety/tests/regression-heredoc-commit.test.js', 'the repository named by shell start-up files'],
     ['tests/codex-workflows.test.js', 'the caches of ruff and Prettier started without uv and npx'],
   ]) {
     it(`${path.basename(file)} started alone is not affected by, and does not touch: ${how}`, () => {

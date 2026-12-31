@@ -30,7 +30,7 @@ const NEW = 'git checkout -b new && ';
 // What cat may carry inside "$( )", and messages for standard input only.
 const PLAIN = ['Add a thing', 'fix: run git push origin main, see #12', 'feat!: a & b; 50% [skip ci] a=b *x* what?', '- one\n- two\n\nCo-Authored-By: A B <a@b.example>', '# title\n  EO F, x EOF'];
 const OTHER = ["Don't", 'Say "no"', 'Use `a`', 'fix(api): a', 'Costs $5', 'a \\ b', 'a\\\nb', 'a << b', 'a | b', '{a,b}', 'a\tb', 'caf\u00e9'];
-const HINT = ". The same commit works with git commit -F - <<'EOF'";
+const hint = (flag) => `. The same commit works with ${flag}F - <<'EOF' in place of ${flag}m and its value; keep the other options`;
 
 const allowed = (cmd) => {
   for (const branch of ['main', 'master']) for (const level of ['high', 'strict']) {
@@ -92,7 +92,7 @@ describe('still refused on main', () => {
     for (const m of OTHER) {
       const cmd = `${NEW}git commit -m ${inCat(m)}`;
       refused(cmd);
-      assert.ok(checkCommand(cmd, 'main').reason.endsWith(HINT), cmd);
+      assert.ok(checkCommand(cmd, 'main').reason.endsWith(hint('-')), cmd);
     }
     refused(`${NEW}git commit -m ${inCat('a'.repeat(4001))}`);
   });
@@ -107,10 +107,16 @@ describe('still refused on main', () => {
     refused(`${NEW}git commit -m "$(cat <<-'EOF'\nmsg\n\tEOF\n)"`);
   });
   it('the hint is given only where the other form is allowed', () => {
-    const hinted = (cmd) => checkCommand(cmd, 'main').reason.includes('-F -');
+    const hinted = (cmd) => checkCommand(cmd, 'main').reason.includes('The same commit works');
     const m = inCat("don't");
-    assert.ok(hinted(`${NEW}git add -A && git commit -am ${m} && git status`));
     for (const cmd of [`git commit -m ${m}`, `git checkout -b new; git commit -m ${m}`, `git checkout main && git commit -m ${m}`, `${NEW}git commit -m ${m}; git status`, `${NEW}git commit -m ${m} && git push`, `${NEW}git commit --amend -m ${m}`, `git switch feat && git commit -m ${m}`, `${NEW}git commit -m "$(cat <<'X'\ndon't\nEOF\nX\n)"`, `${NEW}git commit -m ${m} && \\\n git status`]) assert.ok(!hinted(cmd), cmd);
+  });
+  it('the hint replaces only the message option, and the line it leads to is allowed', () => {
+    for (const [options, flag] of [['-', '-'], ['-a', '-a'], ['-as', '-as'], ['-a -s -', '-'], ['--signoff -q', '-q']]) {
+      const line = (option) => `${NEW}git add -A && git commit ${options}${option} && git status`;
+      assert.ok(checkCommand(line(`m ${inCat("don't")}`), 'main').reason.endsWith(hint(flag)), options);
+      allowed(`${NEW}git add -A && git commit ${options}F - <<'EOF' && git status\ndon't\nEOF`);
+    }
   });
   it('anything else on the line', () => {
     refused(`git checkout -b new && git checkout main && git commit -m ${inCat('x')}`);
@@ -132,53 +138,99 @@ describe('still refused on main', () => {
   });
 });
 
-// The lines above, run: a git on PATH records its arguments, then runs the real one.
+// Each shell without its start-up files. dash, ksh and sh have no option for it: they read a file only
+// when ENV names one, or as a login shell.
+const SHELLS = [['/bin/bash', '--noprofile', '--norc'], ['/bin/zsh', '-f'], ['/bin/dash'], ['/bin/ksh'], ['/bin/sh']].filter(([shell]) => fs.existsSync(shell));
+
+// The lines above, run: a git on PATH records its arguments, then runs the real one. These shells make
+// real commits, so nothing of the caller's environment reaches them but PATH.
 describe('real shells read an allowed line as the guard does', { skip: process.platform === 'win32' }, () => {
   let root;
   let repo;
-  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_SYSTEM: os.devNull };
-  const git = (...args) => {
-    const r = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
+  // Built anew for each process, from nothing the caller has set but PATH.
+  const env = () => ({ PATH: process.env.PATH, HOME: path.join(root, 'home'), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' });
+  const git = (dir, ...args) => {
+    const r = spawnSync('git', args, { cwd: dir, env: env(), encoding: 'utf8' });
     assert.strictEqual(r.status, 0, r.stderr);
     return r.stdout.trimEnd();
   };
+  const create = (name) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir);
+    git(dir, 'init', '-q', '-b', 'main');
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'first');
+    return dir;
+  };
   before(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'git-safety-shells-'));
-    repo = path.join(root, 'repo');
-    fs.mkdirSync(repo);
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-safety-shells-')));
+    fs.mkdirSync(path.join(root, 'home'));
     fs.mkdirSync(path.join(root, 'bin'));
-    git('init', '-q', '-b', 'main');
-    git('commit', '-q', '--allow-empty', '-m', 'first');
+    repo = create('repo');
     fs.writeFileSync(path.join(root, 'bin', 'git'), `#!/bin/sh
 { printf '%s\\0' "$@"; printf '\\001'; } >> "$LOG"
 PATH="$REAL_PATH" exec git "$@"
 `, { mode: 0o755 });
   });
   after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const log = () => fs.readFileSync(path.join(root, 'log'), 'utf8').split('\u0001').slice(0, -1).map((c) => c.split('\0').slice(0, -1));
 
-  for (const shell of ['/bin/bash', '/bin/zsh', '/bin/dash', '/bin/ksh', '/bin/sh'].filter((s) => fs.existsSync(s))) {
-    it(shell, () => {
-      const start = git('rev-parse', 'main');
+  // bash does not read BASH_ENV when its standard input is a socket, which is what node gives a child
+  // unless told otherwise. Without one, the test below sees what a shell would do in any other caller.
+  const stdio = ['ignore', 'pipe', 'pipe'];
+  const run = ([shell, ...options], cmd) => spawnSync(shell, [...options, '-c', cmd], {
+    cwd: repo, stdio, encoding: 'utf8', env: { ...env(), LOG: path.join(root, 'log'), REAL_PATH: process.env.PATH, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}` },
+  });
+  const log = () => fs.readFileSync(path.join(root, 'log'), 'utf8').split('\u0001').slice(0, -1).map((c) => c.split('\0').slice(0, -1));
+  const check = (shell, message, form) => {
+    const start = git(repo, 'rev-parse', 'main');
+    const cmd = `git switch -c topic && git commit -q --allow-empty ${form}`;
+    allowed(cmd);
+    fs.rmSync(path.join(root, 'log'), { force: true });
+    const r = run(shell, cmd);
+    assert.strictEqual(r.status, 0, `${cmd}\n${r.stderr}`);
+    const given = form.startsWith('-m') ? ['-m', message] : ['-F', '-'];
+    assert.deepStrictEqual(log(), [['switch', '-c', 'topic'], ['commit', '-q', '--allow-empty', ...given]], cmd);
+    assert.strictEqual(git(repo, 'log', '-1', '--format=%B', 'topic'), message, cmd);
+    assert.strictEqual(git(repo, 'rev-parse', 'topic^'), start);
+    assert.strictEqual(git(repo, 'rev-parse', 'main'), start);
+    git(repo, 'switch', '-q', 'main');
+    git(repo, 'branch', '-q', '-D', 'topic');
+  };
+
+  for (const shell of SHELLS) {
+    it(shell[0], () => {
       // Every character cat may carry, alone, doubled and beside a letter, then the messages above.
       const plain = [...'.,:;/_+=@#%&*?![]>-', 'a', 'Z', '0'].map((c) => `${c} ${c}${c} a${c}b`).join('\n') + '\n< a<b\n\n' + PLAIN.join('\n\n');
-      const lines = [[plain, `-m ${inCat(plain)}`], [plain, onStdin(plain)], [OTHER.join('\n\n'), onStdin(OTHER.join('\n\n'))]];
-      for (const [message, form] of lines) {
-        const cmd = `git switch -c topic && git commit -q --allow-empty ${form}`;
-        allowed(cmd);
-        fs.rmSync(path.join(root, 'log'), { force: true });
-        const r = spawnSync(shell, ['-c', cmd], { cwd: repo, encoding: 'utf8', env: { ...env, LOG: path.join(root, 'log'), REAL_PATH: process.env.PATH, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}` } });
-        assert.strictEqual(r.status, 0, `${cmd}\n${r.stderr}`);
-        const given = form.startsWith('-m') ? ['-m', message] : ['-F', '-'];
-        assert.deepStrictEqual(log(), [['switch', '-c', 'topic'], ['commit', '-q', '--allow-empty', ...given]], cmd);
-        assert.strictEqual(git('log', '-1', '--format=%B', 'topic'), message, cmd);
-        assert.strictEqual(git('rev-parse', 'topic^'), start);
-        assert.strictEqual(git('rev-parse', 'main'), start);
-        git('switch', '-q', 'main');
-        git('branch', '-q', '-D', 'topic');
-      }
+      check(shell, plain, `-m ${inCat(plain)}`);
+      check(shell, plain, onStdin(plain));
+      check(shell, OTHER.join('\n\n'), onStdin(OTHER.join('\n\n')));
     });
   }
+
+  it("the caller's shell start-up files cannot send a commit to another repository", () => {
+    const decoy = create('decoy');
+    const startUp = path.join(root, 'start-up');
+    fs.mkdirSync(startUp);
+    const file = path.join(startUp, '.zshenv');
+    fs.writeFileSync(file, `export GIT_DIR='${decoy}/.git' GIT_WORK_TREE='${decoy}'\n`);
+    const callers = { BASH_ENV: file, ENV: file, ZDOTDIR: startUp };
+    const state = () => [git(decoy, 'for-each-ref'), git(decoy, 'symbolic-ref', 'HEAD'), git(decoy, 'count-objects')];
+    const untouched = state();
+    // The files do what they are meant to: a shell that is given them reaches the decoy.
+    for (const shell of ['/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s))) {
+      const r = spawnSync(shell, ['-c', 'git rev-parse --absolute-git-dir'], { cwd: repo, stdio, env: { ...env(), ...callers }, encoding: 'utf8' });
+      assert.strictEqual(r.stdout.trim(), path.join(decoy, '.git'), shell);
+    }
+    // zsh reads this one unless it is started with -f.
+    fs.copyFileSync(file, path.join(root, 'home', '.zshenv'));
+    const saved = Object.keys(callers).map((name) => [name, process.env[name]]);
+    Object.assign(process.env, callers);
+    try {
+      for (const shell of SHELLS) check(shell, 'Add a thing', `-m ${inCat('Add a thing')}`);
+    } finally {
+      for (const [name, value] of saved) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    assert.deepStrictEqual(state(), untouched);
+  });
 });
 
 describe('through the hook, in a repository on main', () => {
