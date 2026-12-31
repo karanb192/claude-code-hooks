@@ -323,7 +323,17 @@ describe('Integration: subagent-spawn-cap through the pack', () => {
     assert.deepStrictEqual([line.guard, line.id, line.count, line.ask, line.step, line.deny, line.subagent_type], ['subagent-spawn-cap', 'spawn-cap', 1, 1, 4, 9, 'general-purpose']);
   });
 
-  it('a clamped SPAWN_CAP_DENY is logged through the pack too', async () => {
+  it('a SPAWN_CAP_DENY below the default ask threshold denies at its own number', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-pack-spawn-'));
+    const env = { HOME: home, SPAWN_CAP_DENY: '2' };
+    const first = await runHook(spawnCall('pack-s10'), env);
+    assert.deepStrictEqual(first.output, {});
+    const { output } = await runHook(spawnCall('pack-s10'), env);
+    assert.strictEqual(decisionOf(output), 'deny');
+    assert.match(reasonOf(output), /spawn #2 in this session hit the hard cap \(SPAWN_CAP_DENY=2\)/);
+  });
+
+  it('a SPAWN_CAP_ASK above the deny cap is logged through the pack too', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-pack-spawn-'));
     await runHook(spawnCall('pack-s9'), { HOME: home, SPAWN_CAP_ASK: '5', SPAWN_CAP_DENY: '2' });
     assert.strictEqual(logLines(home).filter((l) => l.level === 'WARN' && /clamped/.test(l.msg)).length, 1);

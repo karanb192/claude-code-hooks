@@ -56,7 +56,7 @@ Hook processes inherit the environment Claude Code was launched with: set these 
 |----------|---------|---------|
 | `SPAWN_CAP_ASK` | `20` | First spawn number that prompts. Positive integer. |
 | `SPAWN_CAP_ASK_STEP` | `10` | Prompt again every this many spawns after `SPAWN_CAP_ASK`; `1` prompts on every spawn. Positive integer. |
-| `SPAWN_CAP_DENY` | `60` | Spawn number denied outright. Clamped up to `SPAWN_CAP_ASK` if set lower; equal to it skips the ask stage. |
+| `SPAWN_CAP_DENY` | `60` | Spawn number denied outright. Set at or below `SPAWN_CAP_ASK` (its default of `20` included), it skips the ask stage: `SPAWN_CAP_DENY=10` alone denies spawn 10. Left unset or invalid, it rises to `SPAWN_CAP_ASK` when that is above `60`. |
 | `SPAWN_CAP_ALLOW` | unset | The literal string `true` lets spawns through past both thresholds while set; each is still recorded and logged `ALLOW_OVERRIDE`. |
 | `HOOK_FAIL_OPEN` | unset (deny) | The literal string `true` lets the call through when the guard's own check throws, instead of denying it. See [When the guard fails](#when-the-guard-fails). |
 
