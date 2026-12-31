@@ -83,11 +83,7 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
-<<<<<<< HEAD
-The `rm` rules read the line as text, so a path of another command can look like a target. That refusal is dropped only for a line that needs no reading. The command as received may hold only letters, digits, spaces, `_ . - / ~`, and the operators `;`, `&&`, `||`, `|` and `> /dev/null`. Every command on it must be one of these: `rm` and `cp` on plain paths below the current directory or below a directory in `/tmp`, `git add`, `git rm --cached`, commands that only read (`ls`, `cat`, `head`, `tail`, `wc`, `du`, `pwd`, `echo`, `grep`, `true`), and `cd` when only such commands follow it. `rm -rf dist && cd ..` and `rm -f a.txt && ls /` are allowed. Anything else keeps the refusal: a quote, a backslash, a line break, a variable, a glob, any other character or program, or a match of any other rule at any level. Running the `rm` and the other command as two separate calls avoids the refusal when each is allowed alone.
-=======
 The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.
->>>>>>> origin/main
 
 ### What it does not catch
 

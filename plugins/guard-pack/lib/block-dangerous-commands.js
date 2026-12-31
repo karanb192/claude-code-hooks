@@ -1528,66 +1528,6 @@ function reducedPaths(text) {
   return text.replace(PATH_TOKEN, (all, before, token) => before + reducePath(token));
 }
 
-<<<<<<< HEAD
-// The rm rules read a line as text, so the path they find can belong to another
-// command (rm -rf dist && cd ..), or the rm can be git rm --cached, which deletes
-// no file. The refusal is dropped only for a line that needs no reading: the
-// string as received holds no character outside PLAIN_LINE, so it splits at its
-// operators and spaces, and each command is one of the few below. Do not add a
-// quote, a backslash or a line break here: each needs a reader, and a reader that
-// differs from the shell once turns a refusal into an allow.
-const PLAIN_LINE = /^[A-Za-z0-9_.\/~ ;&|>-]+$/;
-const OPERATOR = /&&|\|\||[;|]/;
-// Output to /dev/null or to stdout, as whole words after the program.
-const TO_NULL = / (?:2?> ?\/dev\/null|2>&1)(?= |$)/g;
-const WORD = /^[A-Za-z0-9_.\/-]+$/;
-const HOME_WORD = /^~(?:\/[A-Za-z0-9_.\/-]*)?$/;
-// Below the cwd or below a directory in /tmp, with no .. and no hidden name.
-const PLAIN_PATH = /^(?:\/tmp\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*\/?$/;
-// Commands that write no file, run no program and set no name, whatever their options.
-const READS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'du', 'pwd', 'echo', 'grep', 'true']);
-const RM_OPTION = /^(?:-[rRfvdiI]+|--(?:recursive|force|verbose))$/;
-const CP_OPTION = /^-[rRafpv]+$/;
-const ADD_OPTION = /^(?:-[Auvn]+|--(?:all|update|verbose|dry-run))$/;
-const UNTRACK_OPTION = /^(?:-[rfqn]+|--(?:cached|force|quiet|dry-run|ignore-unmatch))$/;
-
-function needsNoReading(raw) {
-  if (!PLAIN_LINE.test(raw)) return false;
-  let moved = false;
-  let copies = false;
-  let git = false;
-  for (const part of raw.split(OPERATOR)) {
-    const [name, ...args] = part.trim().replace(TO_NULL, '').split(/ +/);
-    if (READS.has(name) || name === 'cd') {
-      if (!args.every((v) => (WORD.test(v) || HOME_WORD.test(v)) && !/\brm\b/.test(v))) return false;
-      moved = moved || name === 'cd';
-      continue;
-    }
-    // After a cd a relative path no longer names what it seems to.
-    if (moved) return false;
-    const all = (list, option, path) => list.every((v) => option.test(v) || path.test(v));
-    if (name === 'rm') {
-      if (!all(args, RM_OPTION, PLAIN_PATH)) return false;
-    } else if (name === 'cp') {
-      if (!all(args, CP_OPTION, PLAIN_PATH)) return false;
-      copies = true;
-    } else if (name === 'git' && args[0] === 'add') {
-      if (!args.slice(1).every((v) => v === '.' || ADD_OPTION.test(v) || PLAIN_PATH.test(v))) return false;
-      git = true;
-    } else if (name === 'git' && args[0] === 'rm') {
-      // Only the index changes, so an operand may be any path.
-      if (!args.includes('--cached') || !all(args.slice(1), UNTRACK_OPTION, /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/-]*$/)) return false;
-      git = true;
-    } else return false;
-  }
-  // git runs hooks, and a file copied by the same line could be one.
-  return !(copies && git);
-}
-
-const RM_RULES = new Set(PATTERNS.filter((p) => p.id.startsWith('rm-')));
-
-function ruleReader(cmd) {
-=======
 // The rm rules read the whole line, so the path they name may be an argument of
 // another command on it. The reason says so when the line has a separator. It
 // states the cause and gives no advice: what is safe to retry depends on the
@@ -1602,7 +1542,6 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   const typed = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
->>>>>>> origin/main
   const views = shellViews(cmd);
   const quoted = /["'\\]/.test(cmd);
   const blanked = quotedGlobsBlanked(cmd);
@@ -1614,7 +1553,8 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
     return out.length ? out : null;
   };
   let reduced;
-  return (p) => {
+  for (const p of PATTERNS) {
+    if (LEVELS[p.level] > threshold) continue;
     const full = quoted && p.quoted ? p.quoted : p.regex;
     const plain = p.plain && (quoted && p.plainQuoted ? p.plainQuoted : p.plain);
     const judge = (vs, gvs) => (plain && gvs ? hit(p, plain, vs) || hit(p, full, gvs) : hit(p, full, vs));
@@ -1623,33 +1563,7 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
       if (reduced === undefined) reduced = { views: reduce(views), globViews: reduce(globViews) };
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
-<<<<<<< HEAD
-    return found;
-  };
-}
-
-function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
-  const threshold = LEVELS[safetyLevel] || 2;
-  // The release below judges the string as received, never the joined copy.
-  const raw = cmd;
-  // bash removes a backslash-newline outright, joining the two lines.
-  cmd = cmd.replace(/\\\r?\n/g, '');
-  const matches = ruleReader(cmd);
-  // A line another rule matches, at any level, keeps the refusal of its rm rule.
-  let release;
-  const released = () => {
-    // An error keeps the refusal: thrown on, HOOK_FAIL_OPEN would make it an allow.
-    if (release === undefined) {
-      try { release = needsNoReading(raw) && !PATTERNS.some((q) => !RM_RULES.has(q) && matches(q)); } catch { release = false; }
-    }
-    return release;
-  };
-  for (const p of PATTERNS) {
-    if (LEVELS[p.level] > threshold || !matches(p) || (RM_RULES.has(p) && released())) continue;
-    return { blocked: true, pattern: p };
-=======
     if (found) return { blocked: true, pattern: withWholeLineNote(p, cmd) };
->>>>>>> origin/main
   }
   return { blocked: false, pattern: null };
 }
