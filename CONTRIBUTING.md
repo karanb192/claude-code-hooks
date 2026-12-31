@@ -110,9 +110,13 @@ Mark one of those `async` and its output is dropped: the feature silently no-ops
 guard that denies asynchronously denies nothing).
 
 `SessionEnd` is not on that list: Claude Code discards what a hook returns there,
-`systemMessage` included, so nothing a plugin builds at session end is displayed. Use the
-event to save state (`context-hogs` writes its suggestion file there, `dead-rules-audit` and
-`nerf-receipts` save their records) and show the card through the plugin's slash command.
+`systemMessage` included, so nothing a plugin builds at session end is displayed then. Use
+the event to save state. To show a card, copy the block between `// >>> waiting-cards` and
+`// <<< waiting-cards` from `context-hogs`: `saveCard` at `SessionEnd`, then `takeCards` and
+`cardsMessage` at a synchronous `SessionStart`, returned as `systemMessage`. The person sees
+that text and the model does not. Add the plugin to `PLUGINS` in
+[`tests/waiting-cards.test.js`](tests/waiting-cards.test.js), which also keeps the copies the
+same. Leave out `totals` when the card covers one session only, so every card is printed.
 
 ### The skill (card-rendering plugins only)
 
