@@ -7,9 +7,9 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, after } = require('node:test');
+const { describe, it, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -1155,7 +1155,7 @@ describe('Integration: event routing', () => {
       last = await runHook({ hook_event_name: 'SessionEnd', session_id: `old-${i}` }, home);
     }
     assert.deepStrictEqual(last.output, {});
-    const start = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'next' }, home);
+    const start = await runHook({ hook_event_name: 'SessionStart', session_id: 'next' }, home);
     assert.deepStrictEqual(start.output, {});
     const { stdout } = await runRender(home);
     assert.match(stdout, /Measured sessions so far: 0\./);
@@ -1257,7 +1257,7 @@ describe('Integration: event routing', () => {
     assert.strictEqual(rec.model, 'claude-from-start');
   });
 
-  it('SessionStart gives the model nothing, and shows nothing when no card is waiting', async () => {
+  it('SessionStart returns {} with too few sessions, then a card once enough exist', async () => {
     const home = makeTempHome();
     // Seed a ledger directly with enough sessions across two models.
     const ledgerFile = ledgerPath(home);
@@ -1268,14 +1268,17 @@ describe('Integration: event routing', () => {
     ].map((r) => JSON.stringify(r));
     fs.writeFileSync(ledgerFile, rows.join('\n') + '\n');
 
-    const { code, output } = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ss1' }, home);
+    const { code, output } = await runHook({ hook_event_name: 'SessionStart', session_id: 'ss1' }, home);
     assert.strictEqual(code, 0);
-    assert.deepStrictEqual(output, {});
+    assert.strictEqual(output.hookSpecificOutput?.hookEventName, 'SessionStart');
+    const ctx = output.hookSpecificOutput?.additionalContext;
+    assert.ok(typeof ctx === 'string' && ctx.includes('NERF RECEIPTS'));
+    assert.ok(ctx.includes('⚠'));
   });
 
   it('SessionStart returns {} when the ledger is empty', async () => {
     const home = makeTempHome();
-    const { output } = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ss-empty' }, home);
+    const { output } = await runHook({ hook_event_name: 'SessionStart', session_id: 'ss-empty' }, home);
     assert.deepStrictEqual(output, {});
   });
 });
@@ -1315,11 +1318,11 @@ describe('Integration: defensive handling', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Integration: SessionEnd saves the trend card, the next SessionStart shows it
+// Integration: SessionEnd renders the trend card via systemMessage
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('Integration: the trend card reaches the screen', () => {
-  it('shows the trend card at the next start once enough sessions exist', async () => {
+describe('Integration: SessionEnd systemMessage', () => {
+  it('emits the trend card via systemMessage once enough sessions exist', async () => {
     const home = makeTempHome();
     // Seed the ledger just below the trend threshold with a shift-worthy history,
     // then let a real SessionEnd append the crossing session and render the card.
@@ -1333,12 +1336,10 @@ describe('Integration: the trend card reaches the screen', () => {
 
     const sid = 'se-card';
     await runHook({ hook_event_name: 'PostToolUse', session_id: sid, tool_name: 'Bash', tool_input: { command: 'x' }, tool_response: { exit_code: 0 } }, home);
-    const { code, output } = await runHook({ hook_event_name: 'SessionEnd', session_id: sid, cwd: home }, home);
+    const { code, output } = await runHook({ hook_event_name: 'SessionEnd', session_id: sid }, home);
     assert.strictEqual(code, 0);
-    assert.deepStrictEqual(output, {}, 'Claude Code discards what a hook returns at SessionEnd');
-    const next = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'after', cwd: home }, home);
-    assert.deepStrictEqual(Object.keys(next.output), ['systemMessage'], 'shown to the person and to nobody else');
-    assert.ok(next.output.systemMessage.includes('NERF RECEIPTS'));
+    assert.ok(typeof output.systemMessage === 'string', 'expected a systemMessage card');
+    assert.ok(output.systemMessage.includes('NERF RECEIPTS'));
     // and the crossing session really landed in the ledger
     assert.strictEqual(readLedgerFile(home).length, MIN_SESSIONS_FOR_TREND);
   });
@@ -1426,5 +1427,141 @@ describe('Integration: --render CLI', () => {
     assert.match(stdout, /failure rate/);
     assert.match(stdout, /⚠/, 'the seeded model shift should surface');
     assert.doesNotMatch(stdout.trim(), /^\{/, 'render output is a human card, not JSON');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integration: the card is shown at the next session start
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Integration: the card at the next session start', () => {
+  const LEAD = 'nerf-receipts: updated with the sessions since the last card\n';
+  let dir; // the project folder; the home folder of each test is inside it
+  let home;
+  let ledger;
+  const env = (extra) => ({ PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ATTENDED: '1', ...extra });
+  const run = (payload, extra = {}, args = []) => {
+    const r = spawnSync(process.execPath, [SCRIPT_PATH, ...args], { cwd: dir, env: env(extra), input: JSON.stringify({ cwd: dir, ...payload }), encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const start = (extra, source = 'startup') => run({ hook_event_name: 'SessionStart', source, session_id: 'next' }, extra);
+  const shown = (out) => (out ? JSON.parse(out).systemMessage : undefined);
+  const render = () => run({}, {}, ['--render']);
+  const session = (id) => {
+    run({ hook_event_name: 'PostToolUse', session_id: id, tool_name: 'Read', tool_use_id: `t-${id}`, tool_input: { file_path: path.join(dir, `${id}.js`) }, tool_response: 'x'.repeat(4000) });
+    run({ hook_event_name: 'SessionEnd', session_id: id });
+  };
+  /** Every file, folder and link under the plugin's data folder, with what is in it. */
+  const tree = (at = path.join(home, '.claude', 'nerf-receipts')) => Object.fromEntries(fs.readdirSync(at, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(at, e.name);
+    if (e.isSymbolicLink()) return [[full, `link to ${fs.readlinkSync(full)}`]];
+    return e.isDirectory() ? [[full, 'folder'], ...Object.entries(tree(full))] : [[full, fs.readFileSync(full, 'utf8')]];
+  }));
+
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-next-start-')));
+    home = path.join(dir, 'home');
+    ledger = ledgerPath(home);
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+    const rows = Array.from({ length: MIN_SESSIONS_FOR_TREND }, (_, i) => sess(i < 3 ? 'claude-x-1' : 'claude-x-2', i < 3 ? 0.1 : 0.4, 1000));
+    fs.writeFileSync(ledger, rows.map((r) => JSON.stringify(r) + '\n').join(''));
+  });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('shows what the slash command prints, once', () => {
+    session('one');
+    const out = start();
+    assert.strictEqual(shown(out), LEAD + render().trimEnd());
+    const forModel = { hookEventName: 'SessionStart', additionalContext: render().trimEnd() };
+    assert.deepStrictEqual(JSON.parse(out).hookSpecificOutput, forModel, 'the model gets what it got before');
+    assert.deepStrictEqual(JSON.parse(start()), { hookSpecificOutput: forModel }, 'also when the person has seen the card');
+    assert.strictEqual(shown(start()), undefined, 'nothing was recorded since');
+    session('two');
+    assert.strictEqual(shown(start()), LEAD + render().trimEnd());
+  });
+
+  it('shows it after /clear and on resume, not after a compaction or in a fork', () => {
+    session('one');
+    const before = tree();
+    for (const source of ['compact', 'fork']) assert.strictEqual(shown(start({}, source)), undefined, source);
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start({}, 'clear')));
+    assert.strictEqual(shown(start({}, 'resume')), undefined, 'resumed, and nothing was recorded since');
+    session('two');
+    assert.ok(shown(start({}, 'resume')));
+  });
+
+  it('neither shows nor marks in a headless run', () => {
+    session('one');
+    const before = tree();
+    assert.strictEqual(shown(start({ CLAUDE_CODE_SESSION_ATTENDED: '0' })), undefined);
+    assert.strictEqual(shown(start({ CLAUDE_CODE_SESSION_ATTENDED: '', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), undefined);
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), 'an interactive session started inside a headless one');
+  });
+
+  it('adds one line to its own ledger and changes nothing else', () => {
+    session('one');
+    const data = path.dirname(ledger);
+    fs.writeFileSync(path.join(data, 'notes.json'), '{"mine":true}');
+    fs.writeFileSync(`${ledger}.tmp`, 'not finished');
+    fs.mkdirSync(path.join(data, 'folder'));
+    fs.symlinkSync(path.join(data, 'notes.json'), path.join(data, 'link'));
+    const before = tree();
+    assert.ok(shown(start()));
+    const after = tree();
+    const added = after[ledger].slice(before[ledger].length);
+    assert.ok(after[ledger].startsWith(before[ledger]));
+    assert.match(added, /^# card shown \S+\n$/);
+    assert.deepStrictEqual({ ...after, [ledger]: before[ledger] }, before);
+  });
+
+  it('leaves no mark when the answer cannot be written, so the card comes again', () => {
+    session('one');
+    const before = tree();
+    const fault = path.join(dir, 'fault.js');
+    fs.writeFileSync(fault, "process.stdout.write = (text, done) => { if (typeof done === 'function') done(new Error('EPIPE')); return false; };");
+    start({ NODE_OPTIONS: `--require ${fault}` });
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start()));
+  });
+
+  it('changes nothing when the mark cannot be added, so the card comes again', () => {
+    session('one');
+    const before = tree();
+    const fault = path.join(dir, 'fault.js');
+    fs.writeFileSync(fault, "const fs = require('fs'); fs.writeSync = () => { throw new Error('ENOSPC'); };");
+    assert.ok(shown(start({ NODE_OPTIONS: `--require ${fault}` })));
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start()));
+  });
+
+  it('does not write onto a last line that is not finished', () => {
+    session('one');
+    fs.writeFileSync(ledger, fs.readFileSync(ledger, 'utf8').trimEnd());
+    const before = tree();
+    assert.ok(shown(start()));
+    assert.deepStrictEqual(tree(), before);
+  });
+
+  it('the mark is not counted: the card and the end of a session are as without it', () => {
+    session('one');
+    const plain = fs.readFileSync(ledger, 'utf8');
+    const card = render();
+    assert.ok(shown(start()));
+    assert.notStrictEqual(fs.readFileSync(ledger, 'utf8'), plain, 'the premise');
+    assert.strictEqual(render(), card);
+    const end = () => run({ hook_event_name: 'SessionEnd', session_id: 'idle' });
+    const marked = end();
+    fs.writeFileSync(ledger, plain);
+    assert.strictEqual(end(), marked);
+  });
+
+  it('shows nothing and marks nothing below the number of sessions a card needs', () => {
+    fs.writeFileSync(ledger, JSON.stringify(sess('claude-x', 0.1, 1000)) + '\n');
+    const before = tree();
+    assert.strictEqual(start(), '{}\n');
+    assert.deepStrictEqual(tree(), before);
   });
 });

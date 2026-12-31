@@ -7,10 +7,9 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
-const { createHash } = require('node:crypto');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -62,9 +61,6 @@ function runHook(payload, home, extraEnv = {}) {
     child.stdin.end();
   });
 }
-
-const nextStart = async (cwd, home, env) =>
-  (await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'next', cwd }, home, env)).output;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Unit: estimation math
@@ -870,7 +866,7 @@ describe('Integration: hook flow', () => {
     assert.strictEqual(countLedger(home, repoCwd), before);
   });
 
-  it('SessionEnd saves the leaderboard card and the next SessionStart shows it', async () => {
+  it('SessionEnd → renders leaderboard card into systemMessage', async () => {
     // seed a couple more reads first
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Read',
@@ -884,11 +880,11 @@ describe('Integration: hook flow', () => {
       session_id: 's1',
     }, home);
     assert.strictEqual(code, 0);
-    assert.deepStrictEqual(output, {}, 'Claude Code discards what a hook returns at SessionEnd');
-    const next = await nextStart(repoCwd, home);
-    assert.deepStrictEqual(Object.keys(next), ['systemMessage'], 'shown to the person and to nobody else');
-    assert.ok(next.systemMessage.includes('Context Hogs'));
-    assert.ok(next.systemMessage.includes('package-lock.json'));
+    assert.ok(output.systemMessage, 'expected a systemMessage card');
+    assert.ok(output.systemMessage.includes('Context Hogs'));
+    assert.ok(output.systemMessage.includes('package-lock.json'));
+    // SessionEnd has no decision control: systemMessage must be the only field
+    assert.strictEqual(output.hookSpecificOutput, undefined);
     // suggested CLAUDE.md block should be written for the repo
     const key = repoKey(repoCwd);
     const suggFile = path.join(home, '.claude', 'context-hogs', key, 'suggested-claude-md.txt');
@@ -938,7 +934,7 @@ describe('Integration: hook flow', () => {
     await read('odd.png', { type: 'image', file: { base64: 'AAAA' } }, HIGH);
     const ledger = path.join(home, '.claude', 'context-hogs', repoKey(iCwd), 'ledger.jsonl');
     const rows = fs.readFileSync(ledger, 'utf8').trim().split('\n').map((l) => { const { ts, ...r } = JSON.parse(l); return r; });
-    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4', folder_id: createHash('sha256').update(fs.realpathSync(iCwd)).digest('hex') };
+    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4' };
     assert.deepStrictEqual(rows, [
       { ...row, path: 'shot.png', tokens: 625 },
       { ...row, path: 'big.png', tokens: 1568, upper_bound: true },
@@ -1009,14 +1005,14 @@ describe('Integration: hook flow', () => {
   });
 
   it('SessionEnd removes a saved suggestion that only rested on an old image row', async () => {
-    const oCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-old-image-repo-')));
+    const oCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-old-image-repo-'));
     const dir = path.join(home, '.claude', 'context-hogs', repoKey(oCwd));
     fs.mkdirSync(dir, { recursive: true });
     const line = JSON.stringify({ path: 'shot.png', tool: 'Read', bytes: 654725, tokens: 163682 }) + '\n';
     fs.writeFileSync(path.join(dir, 'ledger.jsonl'), line);
     fs.writeFileSync(path.join(dir, 'suggested-claude-md.txt'), 'Read(shot.png)\n');
-    await runHook({ hook_event_name: 'SessionEnd', cwd: oCwd }, home);
-    assert.ok((await runRender(home, oCwd)).stdout.includes('image cost unknown in 1 read'));
+    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: oCwd }, home);
+    assert.ok(output.systemMessage.includes('image cost unknown in 1 read'));
     assert.ok(!fs.existsSync(path.join(dir, 'suggested-claude-md.txt')));
     assert.strictEqual(fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8'), line, 'the ledger itself is left as it was');
     try { fs.rmSync(oCwd, { recursive: true, force: true }); } catch {}
@@ -1035,8 +1031,7 @@ describe('Integration: hook flow', () => {
       tool_input: { file_path: path.join(repoB, 'only-in-b.ts') },
       tool_response: 'b'.repeat(1000), cwd: repoB,
     }, home);
-    await runHook({ hook_event_name: 'SessionEnd', cwd: repoA }, home);
-    const output = await nextStart(repoA, home);
+    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: repoA }, home);
     assert.ok(output.systemMessage.includes('only-in-a.ts'));
     assert.ok(!output.systemMessage.includes('only-in-b.ts'), 'repo B path leaked into repo A leaderboard');
     try { fs.rmSync(repoA, { recursive: true, force: true }); } catch {}
@@ -1055,8 +1050,8 @@ describe('Integration: hook flow', () => {
     }
     const ledger = path.join(home, '.claude', 'context-hogs', repoKey(capCwd), 'ledger.jsonl');
     assert.strictEqual(fs.readFileSync(ledger, 'utf8').trim().split('\n').length, 8);
-    await runHook({ hook_event_name: 'SessionEnd', cwd: capCwd }, home, env);
-    assert.ok((await nextStart(capCwd, home)).systemMessage, 'card should still render');
+    const { output } = await runHook({ hook_event_name: 'SessionEnd', cwd: capCwd }, home, env);
+    assert.ok(output.systemMessage, 'card should still render');
     const after = fs.readFileSync(ledger, 'utf8').trim().split('\n');
     assert.strictEqual(after.length, 5, 'ledger should be compacted to the cap');
     // most recent rows are the ones kept
@@ -1099,7 +1094,7 @@ describe('Integration: hook flow', () => {
   });
 
   it('unknown event → {} no-op', async () => {
-    const { output } = await runHook({ hook_event_name: 'Notification', cwd: repoCwd }, home);
+    const { output } = await runHook({ hook_event_name: 'SessionStart', cwd: repoCwd }, home);
     assert.deepStrictEqual(output, {});
   });
 
@@ -1188,5 +1183,136 @@ describe('Integration: --render CLI', () => {
     const { code, stdout } = await runRender(home, repo);
     assert.strictEqual(code, 0);
     assert.doesNotMatch(stdout.trim(), /^\{/, 'render output is a human card, not JSON');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integration: the card is shown at the next session start
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Integration: the card at the next session start', () => {
+  const LEAD = 'context-hogs: updated with the activity since the last card\n';
+  let dir; // the project folder; the home folder of each test is inside it
+  let home;
+  let ledger;
+  const env = (extra) => ({ PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ATTENDED: '1', ...extra });
+  const run = (payload, extra = {}, args = []) => {
+    const r = spawnSync(process.execPath, [SCRIPT_PATH, ...args], { cwd: dir, env: env(extra), input: JSON.stringify({ cwd: dir, ...payload }), encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const start = (extra, source = 'startup') => run({ hook_event_name: 'SessionStart', source, session_id: 'next' }, extra);
+  const shown = (out) => (out ? JSON.parse(out).systemMessage : undefined);
+  const render = () => run({}, {}, ['--render']);
+  const session = (id) => {
+    run({ hook_event_name: 'PostToolUse', session_id: id, tool_name: 'Read', tool_use_id: `t-${id}`, tool_input: { file_path: path.join(dir, `${id}.js`) }, tool_response: 'x'.repeat(4000) });
+    run({ hook_event_name: 'SessionEnd', session_id: id });
+  };
+  /** Every file, folder and link under the plugin's data folder, with what is in it. */
+  const tree = (at = path.join(home, '.claude', 'context-hogs')) => Object.fromEntries(fs.readdirSync(at, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(at, e.name);
+    if (e.isSymbolicLink()) return [[full, `link to ${fs.readlinkSync(full)}`]];
+    return e.isDirectory() ? [[full, 'folder'], ...Object.entries(tree(full))] : [[full, fs.readFileSync(full, 'utf8')]];
+  }));
+
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-next-start-')));
+    home = path.join(dir, 'home');
+    ledger = path.join(home, '.claude', 'context-hogs', repoKey(dir), 'ledger.jsonl');
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+  });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('shows what the slash command prints, once', () => {
+    session('one');
+    const out = start();
+    assert.strictEqual(shown(out), LEAD + render().trimEnd());
+    assert.deepStrictEqual(Object.keys(JSON.parse(out)), ['systemMessage'], 'no field that reaches the model');
+    assert.strictEqual(shown(start()), undefined, 'nothing was recorded since');
+    session('two');
+    assert.strictEqual(shown(start()), LEAD + render().trimEnd());
+  });
+
+  it('shows it after /clear and on resume, not after a compaction or in a fork', () => {
+    session('one');
+    const before = tree();
+    for (const source of ['compact', 'fork']) assert.strictEqual(shown(start({}, source)), undefined, source);
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start({}, 'clear')));
+    assert.strictEqual(shown(start({}, 'resume')), undefined, 'resumed, and nothing was recorded since');
+    session('two');
+    assert.ok(shown(start({}, 'resume')));
+  });
+
+  it('neither shows nor marks in a headless run', () => {
+    session('one');
+    const before = tree();
+    assert.strictEqual(shown(start({ CLAUDE_CODE_SESSION_ATTENDED: '0' })), undefined);
+    assert.strictEqual(shown(start({ CLAUDE_CODE_SESSION_ATTENDED: '', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), undefined);
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), 'an interactive session started inside a headless one');
+  });
+
+  it('adds one line to its own ledger and changes nothing else', () => {
+    session('one');
+    const data = path.dirname(ledger);
+    fs.writeFileSync(path.join(data, 'notes.json'), '{"mine":true}');
+    fs.writeFileSync(`${ledger}.tmp`, 'not finished');
+    fs.mkdirSync(path.join(data, 'folder'));
+    fs.symlinkSync(path.join(data, 'notes.json'), path.join(data, 'link'));
+    const before = tree();
+    assert.ok(shown(start()));
+    const after = tree();
+    const added = after[ledger].slice(before[ledger].length);
+    assert.ok(after[ledger].startsWith(before[ledger]));
+    assert.match(added, /^\{"card_shown":"[^"\n]+"\}\n$/);
+    assert.deepStrictEqual({ ...after, [ledger]: before[ledger] }, before);
+  });
+
+  it('leaves no mark when the answer cannot be written, so the card comes again', () => {
+    session('one');
+    const before = tree();
+    const fault = path.join(dir, 'fault.js');
+    fs.writeFileSync(fault, "process.stdout.write = (text, done) => { if (typeof done === 'function') done(new Error('EPIPE')); return false; };");
+    start({ NODE_OPTIONS: `--require ${fault}` });
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start()));
+  });
+
+  it('changes nothing when the mark cannot be added, so the card comes again', () => {
+    session('one');
+    const before = tree();
+    const fault = path.join(dir, 'fault.js');
+    fs.writeFileSync(fault, "const fs = require('fs'); fs.writeSync = () => { throw new Error('ENOSPC'); };");
+    assert.ok(shown(start({ NODE_OPTIONS: `--require ${fault}` })));
+    assert.deepStrictEqual(tree(), before);
+    assert.ok(shown(start()));
+  });
+
+  it('does not write onto a last line that is not finished', () => {
+    session('one');
+    fs.writeFileSync(ledger, fs.readFileSync(ledger, 'utf8').trimEnd());
+    const before = tree();
+    assert.ok(shown(start()));
+    assert.deepStrictEqual(tree(), before);
+  });
+
+  it('the mark is not counted: the card and the end of a session are as without it', () => {
+    session('one');
+    const plain = fs.readFileSync(ledger, 'utf8');
+    const card = render();
+    assert.ok(shown(start()));
+    assert.notStrictEqual(fs.readFileSync(ledger, 'utf8'), plain, 'the premise');
+    assert.strictEqual(render(), card);
+    const end = () => run({ hook_event_name: 'SessionEnd', session_id: 'idle' });
+    const marked = end();
+    fs.writeFileSync(ledger, plain);
+    assert.strictEqual(end(), marked);
+  });
+
+  it('shows nothing when there is no ledger, and makes none', () => {
+    const before = tree();
+    assert.strictEqual(start(), '{}\n');
+    assert.deepStrictEqual(tree(), before);
   });
 });

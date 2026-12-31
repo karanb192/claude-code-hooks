@@ -110,24 +110,12 @@ Mark one of those `async` and its output is dropped: the feature silently no-ops
 guard that denies asynchronously denies nothing).
 
 `SessionEnd` is not on that list: Claude Code discards what a hook returns there,
-`systemMessage` included, so nothing a plugin builds at session end is displayed then. Use
-the event to save state. To show a card, copy the block between `// >>> waiting-cards` and
-`// <<< waiting-cards` from `context-hogs`. The person sees the text and the model does not.
-
-- At `SessionEnd`, call `saveCard` if the session did something since it started or last
-  ended. Save what identifies the session's own part, not totals: another session can add to
-  those before the card is shown.
-- At a synchronous `SessionStart`, call `takeCards`, build the text from the current state
-  under `cardsHeading`, and return it as `systemMessage` through `printAndSettle`, which
-  removes the cards only once the answer is written. Call `settle(false)` when there is no
-  text: the cards stay. Log a card as shown only after `settle(true)`.
-- When in doubt, show nothing and leave the files: a card can wait, a wrong one cannot be
-  taken back. `takeCards` works that way for a lock it does not get, a file it cannot prove
-  is its own and a project folder that is not the same one any more.
-- Keep the cards in a folder named after `sha256(projectOf(data))`. The block touches only
-  files it can prove it wrote for that plugin and project.
-- Add the plugin to `PLUGINS` in [`tests/waiting-cards.test.js`](tests/waiting-cards.test.js),
-  which runs every rule above and keeps the copies the same.
+`systemMessage` included, so nothing a plugin builds at session end is displayed. Use the
+event to save state (`context-hogs` writes its suggestion file there, `dead-rules-audit` and
+`nerf-receipts` save their records) and show the card through the plugin's slash command. To
+show it by itself as well, return it as `systemMessage` from a synchronous `SessionStart`: the
+person sees that text and the model does not. `context-hogs` and `nerf-receipts` do so when
+their ledger has rows since the card was last shown, and then append one line that says it was.
 
 ### The skill (card-rendering plugins only)
 

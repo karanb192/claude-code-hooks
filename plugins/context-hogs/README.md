@@ -2,7 +2,7 @@
 
 > Per-file context-cost leaderboard: attributes every tool result's tokens to the files it loaded, so you know which files cost you the most.
 
-A `PostToolUse` hook fires after every `Read`, `Grep`, `Glob`, and `Bash` call, measures the tool result, resolves the file path(s) that result belongs to, and appends a ledger row. Hooks don't receive real token counts, so text tokens are estimated from bytes (~4 bytes/token), [image tokens from width and height](#images), and dollars from a configurable input-token rate. At `SessionEnd`, or on demand via the skill, it aggregates the ledger into a leaderboard of your repo's most token-expensive files: read count, cumulative tokens, estimated cost, plus repeat-offender flags for lockfiles, generated code, and giant utils. [You see the card](#when-you-see-the-card) when your next session in the project starts.
+A `PostToolUse` hook fires after every `Read`, `Grep`, `Glob`, and `Bash` call, measures the tool result, resolves the file path(s) that result belongs to, and appends a ledger row. Hooks don't receive real token counts, so text tokens are estimated from bytes (~4 bytes/token), [image tokens from width and height](#images), and dollars from a configurable input-token rate. At `SessionEnd`, or on demand via the skill, it aggregates the ledger into your repo's most token-expensive files (read count, cumulative tokens, estimated cost, plus repeat-offender flags for lockfiles, generated code, and giant utils) and renders that leaderboard.
 
 ## Install
 
@@ -20,30 +20,28 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install context-hogs
 | Event | Runs | What happens |
 |-------|------|--------------|
 | PostToolUse (`Read\|Grep\|Glob\|Bash`) | async (zero added latency) | Measures the tool result (text in bytes, images by width and height), resolves the file path(s) it belongs to, appends a ledger row. |
-| SessionEnd | sync | Aggregates the ledger rows it has kept, leaves a waiting card for the next session if this one read something, and writes a suggested CLAUDE.md ignore block when files qualify. |
-| SessionStart (`startup\|resume\|clear`) | sync | Shows the leaderboard on your screen, once, for the sessions of this project that ended since the last card. |
+| SessionEnd | sync | Aggregates the ledger rows it has kept, builds the leaderboard card, and writes a suggested CLAUDE.md ignore block when files qualify. Claude Code discards a hook's output at SessionEnd, so the card is not shown then. |
+| SessionStart (`startup\|resume\|clear`) | sync | Shows the leaderboard on your screen when something was recorded since you last saw it there. |
 
 `/context-hogs:leaderboard` renders this repo's context-cost leaderboard on demand.
 
 ## When you see the card
 
-Claude Code discards what a hook returns when a session ends, so the card is shown when the next one starts: right after `/clear`, or when you next start or resume a session in the same project folder. It looks like this:
+When a session starts, resumes or is cleared, and something was recorded in this folder since the card was last shown, you see what `/context-hogs:leaderboard` prints:
 
 ```
-SessionStart:startup says: context-hogs: card from session 5f0c2c1e-8f0e-4c55-9d7a-3f6f3f0a7b11 in shop, ended 2026-12-31 11:50
-Totals as of now:
+SessionStart:startup says: context-hogs: updated with the activity since the last card
 🐷 Context Hogs: most expensive files · shop
    2 files · 3 reads · ~24.0K tokens · ~$0.07 est
 ```
 
-- **Current.** The totals are read from the ledger when the card is shown, so they include everything recorded by then. Reads recorded before 1.0.7 are left out, because those rows do not say which folder they are from; the card says so, and `/context-hogs:leaderboard` has them.
-- **Once.** A card is removed when it has been shown. If the answer cannot be written, it stays for the next start. If the hook was killed while showing it, the card waits at least ten minutes. When two sessions start at the same moment, at most one shows it. `/context-hogs:leaderboard` shows the current numbers at any time.
-- **No tokens.** The card is a `systemMessage`: it is on your screen and is not sent to the model. Claude cannot see it, so run the slash command when you want to discuss it.
-- **Several sessions.** When several sessions ended since the last card, you get one leaderboard, with the newest session on the first line and up to five earlier ones named below it.
-- **No card** for a session that read nothing since it started or last ended, so resuming a session and leaving it again does not repeat its card. And none for a session nobody is watching, such as `claude -p`, which does not display it. Such a session does not use up a waiting card either. What it read is in the totals.
-- **Folders.** A card is shown only in the project it is from: the folder the session started in. If another folder has taken its place since, or a folder that was read in, the card is not shown. If you never start a session there again, for example in a deleted worktree, it is not shown. Each folder Claude worked in has its own leaderboard. The card prints those of the project's folders the session read in, at most three, and names the rest. Folders outside the project are left out.
+- The totals are for everything recorded in the folder, not only for the last session.
+- The card is on your screen and is not sent to the model, so it costs no tokens. Claude cannot see it: run the slash command when you want to discuss it.
+- Each folder has its own ledger. What Claude read after it moved to another folder is on the card, and on the leaderboard, of that folder.
+- `claude -p` does not display the card, so it leaves it for your next interactive session.
+- Two sessions that start at the same moment can both show it.
 
-At most 20 cards wait per project; beyond that the oldest is dropped. Its reads stay in the totals.
+After the card is shown, one line that says so is added to the ledger. It is not counted.
 
 Installed by copying the script instead of as a plugin? Add the `SessionStart` entry from the top of `context-hogs.js` to your `settings.json`, or no card is shown.
 
@@ -72,11 +70,11 @@ All optional, set via environment variables:
 | `CONTEXT_HOGS_TOP_N` | `10` | Number of files shown on the leaderboard. |
 | `CONTEXT_HOGS_LEDGER_CAP` | `50000` | Max ledger rows kept; older rows are compacted at SessionEnd. |
 
-State is stored under `~/.claude/context-hogs/`: each folder's ledger in `<repo-key>/ledger.jsonl`; under `projects/<hash of the project folder>/`, cards not shown yet in `waiting-cards/` and the folders each running session has read in, in `active/`. Files of other origin in `waiting-cards/` are left alone.
+State is stored under `~/.claude/context-hogs/<repo-key>/ledger.jsonl`.
 
 ## Data & privacy
 
-Records file paths, read counts, and byte/token estimates per repo. Each row also holds the session id and a hash of the folder. A waiting card holds the session id, the project's folder name, the folders read in and the time the session ended. It makes no network calls (the script only uses `fs`, `path`, `os` and `crypto`, the last for hashes and random file names), so everything stays on your local machine.
+Records file paths, read counts, and byte/token estimates per repo. It makes no network calls (the script only uses `fs`, `path`, and `os`), so everything stays on your local machine.
 
 ## Uninstall
 

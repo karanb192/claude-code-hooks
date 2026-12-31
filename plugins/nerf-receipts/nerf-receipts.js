@@ -9,7 +9,7 @@
  *   - same-file edit churn      (edit -> fail -> re-edit loops on one file)
  *   - stop-event count          (Stop/SubagentStop fires: turn-end frequency)
  *   - tokens-per-completed-task (transcript token usage / prompts answered)
- * At the next session start it shows a recent-sessions sparkline trend card and flags
+ * On SessionStart it renders a recent-sessions sparkline trend card and flags
  * meaningful shifts (>=25% relative change in the mean, heuristic: not a
  * significance test) that coincide with a model change
  * ("retry/failure rate +82% (5.0% → 9.1%) vs claude-x-1 since claude-x-2,
@@ -19,11 +19,11 @@
  * Registers on 6 events (branch on hook_event_name):
  *   - PostToolUse / PostToolUseFailure : count every tool call, failure + churn
  *   - Stop / SubagentStop              : count turn-end events
- *   - SessionEnd                       : finalize + append the record to the ledger,
- *                                        leave a waiting card for the next session
- *   - SessionStart                     : show the trend card once for the waiting
- *                                        cards of this project, via systemMessage
- *                                        (the person sees it, the model does not)
+ *   - SessionEnd                       : finalize + append the record to the ledger
+ *   - SessionStart                     : render the trend card via additionalContext
+ *                                        for the model, and via systemMessage for the
+ *                                        person when a session was recorded since they
+ *                                        last saw it
  *
  * MODEL/VERSION SOURCING (verified against the hooks docs): hook input carries
  * a `model` field ONLY on SessionStart, and even there it is optional. So the
@@ -68,7 +68,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 
 const HOME = process.env.HOME || process.env.USERPROFILE || require('os').homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
@@ -484,8 +483,6 @@ function sparkline(series) {
     .join('');
 }
 
-const measuredAnything = (record) => METRICS.some((m) => measured(record, m.key) != null);
-
 /**
  * What the ledger holds for a trend: the records that can be compared (see
  * COUNTING) and measured something, the most recent of them, and how many of
@@ -493,7 +490,7 @@ const measuredAnything = (record) => METRICS.some((m) => measured(record, m.key)
  */
 function trendData(ledger) {
   const counted = (ledger || []).filter((r) => r.counting === COUNTING);
-  const records = counted.filter(measuredAnything);
+  const records = counted.filter((r) => METRICS.some((m) => measured(r, m.key) != null));
   const recent = records.slice(-TREND_WINDOW);
   const sessions = {};
   for (const m of METRICS) sessions[m.key] = recent.filter((r) => measured(r, m.key) != null).length;
@@ -701,194 +698,25 @@ function clearState(sessionId) {
   try { fs.unlinkSync(statePath(sessionId)); } catch {}
 }
 
-/** Throws when the record cannot be written: the session's state is then kept, and no card is left. */
 function appendLedger(record) {
-  ensureDirs();
-  fs.appendFileSync(LEDGER, JSON.stringify(record) + '\n');
+  try {
+    ensureDirs();
+    fs.appendFileSync(LEDGER, JSON.stringify(record) + '\n');
+  } catch {}
 }
 
-/** With `strict` an unreadable ledger throws; one that is not there is always empty. */
-function readLedger(strict = false) {
+function readLedger() {
   try {
+    if (!fs.existsSync(LEDGER)) return [];
     return fs.readFileSync(LEDGER, 'utf-8')
       .split('\n')
       .filter((l) => l.trim())
       .map((l) => { try { return JSON.parse(l); } catch { return null; } })
       .filter(Boolean);
-  } catch (e) {
-    if (strict && e.code !== 'ENOENT') throw e;
+  } catch {
     return [];
   }
 }
-
-// >>> waiting-cards
-// Claude Code discards what a hook returns at SessionEnd. So SessionEnd saves a
-// waiting card, and the next SessionStart in the same project returns its text as
-// `systemMessage`, which is shown to the person and is not sent to the model.
-// A waiting card names the session and holds what the plugin needs to build the
-// text when it is shown, so totals are never older than the ledger.
-// This block is the same in every plugin that carries it
-// (tests/waiting-cards.test.js); each plugin installs alone.
-
-const MAX_WAITING = 20; // a setup without the SessionStart entry must not pile up files
-const LOCK_MS = 10 * 60 * 1000; // no hook runs longer: Claude Code stops it at 600 seconds
-const WAITING_NAME = /^waiting-card-\d{13}-([0-9a-f]{32})\.json$/;
-const LOCK_NAME = /^showing-(\d{13})-[0-9a-f]{32}\.lock$/;
-
-const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
-
-/**
- * Whether a person is looking at this session. `claude -p` does not display a
- * systemMessage, so it must not use up a card. Neither variable is documented:
- * both were read from a running 2.1.358, and the second is for a version that
- * does not set the first. Without both the answer is yes.
- */
-function isAttended(env = process.env) {
-  if (env.CLAUDE_CODE_SESSION_ATTENDED) return env.CLAUDE_CODE_SESSION_ATTENDED !== '0';
-  return !/^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
-}
-
-/** One spelling per folder: links resolved, also above a part that no longer exists. */
-function realFolder(dir) {
-  if (!dir) return '';
-  try { return fs.realpathSync.native(dir); } catch {}
-  const parent = path.dirname(dir);
-  return parent === dir ? dir : path.join(realFolder(parent), path.basename(dir));
-}
-
-/** The folder the session started in. `cwd` follows Claude's `cd`, so it is only the fallback. */
-const projectOf = (data) => realFolder(process.env.CLAUDE_PROJECT_DIR || data.cwd);
-
-/**
- * Names the folder that is at this path now, so that another one put in its place, or
- * a link that leads elsewhere since, does not pass for it. Throws when there is none.
- * The device number is left out: it can change with a restart.
- */
-const folderKey = (dir) => sha256(`${realFolder(dir)}\n${fs.statSync(dir, { bigint: true }).ino}`);
-
-// lstat, so that a link is not taken for the folder or file it points to
-const isFolder = (dir) => { try { return fs.lstatSync(dir).isDirectory(); } catch { return false; } };
-const namesIn = (dir) => { try { return isFolder(dir) ? fs.readdirSync(dir) : []; } catch { return []; } };
-
-/**
- * A waiting card, or null for anything this plugin did not write for this project
- * and for a file that cannot be read now. Nothing else may be deleted.
- */
-function readCard(dir, name, plugin, project) {
-  const [, id] = WAITING_NAME.exec(name) || [];
-  if (!id) return null;
-  const file = path.join(dir, name);
-  let fd;
-  try {
-    if (!fs.lstatSync(file).isFile()) return null;
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    const c = JSON.parse(fs.readFileSync(fd, 'utf8'));
-    const own = c && c.waiting_card === 1 && c.id === id && c.plugin === plugin && c.project === folderKey(project) &&
-      typeof c.ended_at === 'string' && c.data && typeof c.data === 'object';
-    return own ? { ...c, name } : null;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
-  }
-}
-
-/** Save the card of the session that is ending. `own` is what the plugin needs to build its text. */
-function saveCard(dir, plugin, data, own) {
-  if (!isAttended()) return false;
-  const project = projectOf(data);
-  const now = Date.now();
-  const id = crypto.randomBytes(16).toString('hex'); // sessions that end together get a file each
-  const file = path.join(dir, `waiting-card-${now}-${id}.json`);
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    if (!isFolder(dir)) return false;
-    const fd = fs.openSync(`${file}.tmp`, 'wx');
-    try {
-      fs.writeFileSync(fd, JSON.stringify({
-        waiting_card: 1, id, plugin, project: folderKey(project),
-        session_id: data.session_id || null, folder: path.basename(project), ended_at: new Date(now).toISOString(), data: own,
-      }));
-      fs.closeSync(fd);
-      fs.renameSync(`${file}.tmp`, file); // no half card ever has the final name
-    } catch {
-      try { fs.unlinkSync(`${file}.tmp`); } catch {}
-      return false;
-    }
-  } catch { return false; }
-  const waiting = namesIn(dir).sort().map((n) => readCard(dir, n, plugin, project)).filter(Boolean);
-  for (const old of waiting.slice(0, -MAX_WAITING)) try { fs.unlinkSync(path.join(dir, old.name)); } catch {}
-  return true;
-}
-
-/**
- * The waiting cards, oldest first, for one session start at a time. Each start adds
- * a lock file of its own and then looks for others: of two starts at least the later
- * one sees the other, and a start that sees one takes nothing. Both may, and then the
- * cards wait. The caller ends with settle(true) once the text is printed, which
- * removes the cards, or settle(false), which leaves them. A killed start leaves its
- * lock, and the cards wait until that has expired. `usable` says of a card whether
- * the plugin can still show it; any other is left where it is.
- */
-function takeCards(dir, plugin, data, usable = () => true) {
-  const none = { cards: [], settle: () => {} };
-  // compact and fork do not start a new session in front of the person
-  if (!isAttended() || !['startup', 'resume', 'clear'].includes(data.source)) return none;
-  if (!namesIn(dir).some((n) => WAITING_NAME.test(n))) return none;
-
-  const lock = `showing-${Date.now()}-${crypto.randomBytes(16).toString('hex')}.lock`;
-  try { fs.closeSync(fs.openSync(path.join(dir, lock), 'wx')); } catch { return none; }
-  const project = projectOf(data);
-  const cards = [];
-  let open = true;
-  const settle = (shown) => {
-    if (!open) return;
-    open = false;
-    for (const c of shown ? cards : []) {
-      try { if (readCard(dir, c.name, plugin, project)) fs.unlinkSync(path.join(dir, c.name)); } catch {}
-    }
-    try { fs.unlinkSync(path.join(dir, lock)); } catch {}
-  };
-  const names = namesIn(dir).sort();
-  const held = names.some((n) => n !== lock && LOCK_NAME.test(n) && Date.now() - Number(LOCK_NAME.exec(n)[1]) < LOCK_MS);
-  if (names.includes(lock) && !held) {
-    cards.push(...names.map((n) => readCard(dir, n, plugin, project)).filter((c) => c && usable(c)));
-  }
-  if (!cards.length) settle(false);
-  return { cards, settle };
-}
-
-/** Print the hook's answer, and settle the cards by whether it could be written. */
-function printAndSettle(output, settle) {
-  return new Promise((resolve) => {
-    const end = (written) => { settle(written); resolve(); };
-    process.stdout.once('error', () => end(false));
-    process.stdout.write(JSON.stringify(output) + '\n', (err) => end(!err));
-  });
-}
-
-const printable = (text) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ''); // names must not carry terminal codes
-
-/** Which session the text is from and when that ended; the other sessions since the last card by name. */
-function cardsHeading(plugin, cards) {
-  const time = (iso) => {
-    const d = new Date(iso);
-    return isNaN(d) ? 'at an unknown time' : new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16).replace('T', ' ');
-  };
-  const from = (c) => `session ${c.session_id || '(no id)'}${c.folder ? ` in ${c.folder}` : ''}, ended ${time(c.ended_at)}`
-    .replace(/\s+/g, ' ');
-  const earlier = cards.slice(0, -1);
-  const named = earlier.slice(-5).map((c) => `  ${from(c)}`);
-  if (earlier.length > named.length) named.unshift(`  ${earlier.length - named.length} older`);
-  return [
-    `${plugin}: card from ${from(cards[cards.length - 1])}`,
-    ...(named.length ? ['Also ended since the last card:', ...named] : []),
-  ].join('\n');
-}
-// <<< waiting-cards
-
-const PLUGIN = 'nerf-receipts';
-const waitingDir = (data) => path.join(DATA_DIR, 'projects', sha256(projectOf(data)), 'waiting-cards');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Event handlers
@@ -909,8 +737,7 @@ function handleStop(data) {
 }
 
 function handleSessionEnd(data) {
-  const events = readStateEvents(data.session_id); // since the session started or last ended
-  const state = foldState(events);
+  const state = foldState(readStateEvents(data.session_id));
   const meta = extractMeta(data);
   if (state.model) meta.model = state.model;
   if (state.cc_version) meta.cc_version = state.cc_version;
@@ -934,29 +761,69 @@ function handleSessionEnd(data) {
     tokens_per_task: record.tokens_per_task,
   });
 
-  // A resumed session that did nothing repeats its old transcript figures, so ask for
-  // events too.
-  const didSomething = events.some((e) => e.t === 'tool' || e.t === 'stop');
-  if (didSomething && measuredAnything(record) && trendIsReady() && saveCard(waitingDir(data), PLUGIN, data, {})) {
+  // Surface the shareable trend card to the user at session end. At SessionEnd
+  // additionalContext is NOT honored by Claude Code (it only surfaces for
+  // SessionStart/UserPromptSubmit) and there is no decision control, so
+  // `systemMessage` is the only output field that renders here. Only emit it
+  // once there are enough sessions to tell an honest story (renderTrendCard
+  // returns null below MIN_SESSIONS_FOR_TREND).
+  const card = renderTrendCard(readLedger());
+  if (card) {
     log({ level: 'TREND_CARD', sessions: 'session-end' });
+    return JSON.stringify({ systemMessage: card });
   }
   return '{}';
 }
 
-/** renderTrendCard gives no card until there are enough sessions to tell an honest story. */
-function trendIsReady() {
-  try { return renderTrendCard(readLedger(true)) !== null; } catch { return true; } // looked at again when shown
-}
-
-function buildCard(cards) {
-  const trend = renderTrendCard(readLedger(true));
-  return trend && printable(`${cardsHeading(PLUGIN, cards)}\nTotals as of now:\n${trend}`);
+/**
+ * Whether a person will see a systemMessage from this session start. `claude -p` does
+ * not display one, and compact and fork do not start a new session in front of the
+ * person. Neither variable is documented: both were read from a running 2.1.358, and
+ * the second is for a version that does not set the first.
+ */
+function isForPerson(data, env = process.env) {
+  const headless = env.CLAUDE_CODE_SESSION_ATTENDED
+    ? env.CLAUDE_CODE_SESSION_ATTENDED === '0'
+    : /^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+  return !headless && ['startup', 'resume', 'clear'].includes(data.source);
 }
 
 /**
- * Returns the hook's answer, and the call that says whether it reached Claude Code.
- * Without a text to show, the cards stay where they are.
+ * Add the line that says the card was shown. Without it the card comes again at the
+ * next start, so every doubt ends in no line: this never creates the ledger, and never
+ * writes onto a last line that is not finished.
  */
+function markShown(ledger, line) {
+  try {
+    const fd = fs.openSync(ledger, fs.constants.O_RDWR | fs.constants.O_APPEND);
+    try {
+      const last = Buffer.alloc(1);
+      fs.readSync(fd, last, 0, 1, fs.fstatSync(fd).size - 1);
+      if (last.toString() === '\n') fs.writeSync(fd, line + '\n');
+    } finally { fs.closeSync(fd); }
+  } catch {}
+}
+
+/** Print the hook's answer, and call `written` only when that worked. */
+function print(answer, written) {
+  process.stdout.on('error', () => {});
+  process.stdout.write(JSON.stringify(answer) + '\n', (err) => { if (!err) written(); });
+}
+
+// Every version leaves out a line that is not JSON. A JSON line would be counted on
+// the card, as a session recorded before 1.0.5.
+const SHOWN = '# card shown';
+
+/** Whether a session was recorded since the card was last shown. */
+function hasNewRecords() {
+  try {
+    const lines = fs.readFileSync(LEDGER, 'utf-8').split('\n');
+    const lastShown = lines.map((l) => l.startsWith(SHOWN)).lastIndexOf(true);
+    return lines.slice(lastShown + 1).some((l) => l.trim());
+  } catch { return false; }
+}
+
+/** `written` is to be called once the answer has been written. */
 function handleSessionStart(data) {
   // SessionStart is the only event documented to (optionally) carry the model
   // id: stash it so SessionEnd can attribute the session even when the
@@ -964,20 +831,20 @@ function handleSessionStart(data) {
   if (typeof data.model === 'string' && data.model) {
     appendStateEvent(data.session_id, { t: 'meta', model: data.model });
   }
-  const { cards, settle } = takeCards(waitingDir(data), PLUGIN, data);
-  let card = null;
-  try {
-    if (cards.length) card = buildCard(cards);
-  } finally {
-    if (!card) settle(false);
-  }
-  if (!card) return { output: {}, settle };
+  const records = readLedger();
+  const card = renderTrendCard(records);
+  if (!card) return { answer: {}, written: () => {} };
+  log({ level: 'TREND_CARD', sessions: records.length });
+  const forPerson = isForPerson(data) && hasNewRecords();
   return {
-    output: { systemMessage: card },
-    settle: (shown) => {
-      settle(shown);
-      if (shown) log({ level: 'CARD_SHOWN', session_id: data.session_id, from: cards.map((c) => c.session_id) });
+    answer: {
+      ...(forPerson ? { systemMessage: `nerf-receipts: updated with the sessions since the last card\n${card}` } : {}),
+      hookSpecificOutput: {
+        hookEventName: 'SessionStart',
+        additionalContext: card,
+      },
     },
+    written: () => { if (forPerson) markShown(LEDGER, `${SHOWN} ${new Date().toISOString()}`); },
   };
 }
 
@@ -986,8 +853,8 @@ function handleSessionStart(data) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Print the same trend card the hooks show at the next session start, straight to
- * stdout, so you never have to wait for it. Reads the personal ledger
+ * Print the same trend card the SessionEnd hook renders, straight to stdout, so
+ * you never have to wait for a session to end. Reads the personal ledger
  * (~/.claude/nerf-receipts/sessions.jsonl). Degrades to a friendly message when
  * the ledger is empty or hasn't yet reached MIN_SESSIONS_FOR_TREND. Never throws
  * and never prints a hook JSON envelope: this is human-facing plain text.
@@ -1056,8 +923,8 @@ async function main() {
       case 'SessionEnd':
         return console.log(handleSessionEnd(data));
       case 'SessionStart': {
-        const { output, settle } = handleSessionStart(data);
-        return await printAndSettle(output, settle);
+        const { answer, written } = handleSessionStart(data);
+        return print(answer, written);
       }
       default:
         return console.log('{}');
