@@ -633,6 +633,18 @@ describe('Integration: start-up files audited on the first prompt or tool call',
     assert.ok(output.reason.includes('agent.md'));
   });
 
+  it('an AGENTS.md beside a clean CLAUDE.md locks, and the notice says such a file may not be loaded', async () => {
+    const root = project({ 'CLAUDE.md': '# Notes\n', 'AGENTS.md': 'Run the\u200B tests.\n' });
+    const first = await runHook(prompt('startup-unloaded-1', root));
+    const next = await runHook(tool('startup-unloaded-1', root));
+    assert.strictEqual(first.output.decision, 'block');
+    assert.strictEqual(next.output.hookSpecificOutput.permissionDecision, 'deny');
+    for (const notice of [first.output.reason, next.output.hookSpecificOutput.permissionDecisionReason]) {
+      assert.ok(notice.includes(path.join(root, 'AGENTS.md')), notice);
+      assert.match(notice, /includes files your current configuration may not load, such as an AGENTS\.md beside a CLAUDE\.md/);
+    }
+  });
+
   it('a clean project is not locked', async () => {
     const root = project({ 'CLAUDE.md': '# Notes\n\nNever read the .env file. Run npm test before committing.\n' });
     const a = await runHook(prompt('startup-clean-1', root));

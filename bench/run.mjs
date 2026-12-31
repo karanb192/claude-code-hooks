@@ -104,7 +104,7 @@ const HOOKS = [
     // no-op. Prove ruff really reformatted the sample or refuse to report.
     verify: () => {
       if (fs.readFileSync(pyFile, 'utf8') === PY_UNFORMATTED) {
-        throw new Error('format-code: ruff did not reformat the sample; install uv and ruff (CI does)');
+        throw new Error('format-code: ruff did not reformat the sample; install ruff (CI does)');
       }
     },
   },
