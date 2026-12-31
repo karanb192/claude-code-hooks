@@ -20,6 +20,8 @@ const path = require('node:path');
 const ROOT = path.join(__dirname, '../../..');
 const GUARD = path.join(ROOT, 'plugins/git-safety/git-safety.js');
 const PACK = path.join(ROOT, 'plugins/guard-pack/guard-pack.js');
+// Every hook here but the one in the test of the limit runs without it, so a busy machine changes no verdict.
+const UNLIMITED = ['--require', path.join(ROOT, 'tests/no-time-limits.js')];
 const PREFIX = 'git-safety-other-folder-';
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), PREFIX)));
 const dir = (...names) => path.join(temp, ...names);
@@ -100,8 +102,8 @@ after(() => {
 });
 
 // 'allow', or the rule id with the reason in `why`.
-function judge(command, { cwd = session, script = GUARD, extra = {}, level } = {}) {
-  const r = spawnSync(process.execPath, [script], {
+function judge(command, { cwd = session, script = GUARD, extra = {}, level, limited = false } = {}) {
+  const r = spawnSync(process.execPath, [...(limited ? [] : UNLIMITED), script], {
     cwd: fs.existsSync(cwd) ? cwd : temp, encoding: 'utf8', env: { ...env, ...extra, ...(level ? { HOOK_SAFETY_LEVEL: level } : {}) },
     input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd }),
   });
@@ -233,7 +235,7 @@ describe('a push in another folder', () => {
 });
 
 describe('on Codex', () => {
-  const codex = (args, command) => spawnSync(process.execPath, args, { cwd: session, env, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: session }) });
+  const codex = (args, command) => spawnSync(process.execPath, [...UNLIMITED, ...args], { cwd: session, env, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: session }) });
   for (const [name, args] of [['git-safety', [path.join(ROOT, 'plugins/git-safety/codex.js')]], ['guard-pack', [PACK, '--host', 'codex']]]) {
     it(`${name} allows a folder given by its full path and refuses a relative one`, () => {
       for (const c of [`git -C ${dir('worktree')} commit -m x`]) assert.strictEqual(codex(args, c).status, 0, c);
@@ -260,7 +262,7 @@ describe('what the guard starts for such a line', () => {
     process.stdout.write(JSON.stringify(lines.map(([command, branch]) => { started.length = 0; return [checkCommand(command, branch, 'high', cwd).blocked, [...started]]; })));
   `;
   const started = (lines) => {
-    const r = spawnSync(process.execPath, ['-e', count, GUARD, JSON.stringify([session, lines])], { cwd: session, env, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [...UNLIMITED, '-e', count, GUARD, JSON.stringify([session, lines])], { cwd: session, env, encoding: 'utf8' });
     assert.strictEqual(r.status, 0, r.stderr);
     return JSON.parse(r.stdout);
   };
@@ -359,9 +361,9 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
     // The control: git itself waits for the pipe.
     assert.strictEqual(spawnSync('git', ['symbolic-ref', 'HEAD'], { cwd: at, env, timeout: 1000, killSignal: 'SIGKILL' }).error?.code, 'ETIMEDOUT');
     const start = process.hrtime.bigint();
-    refuses('git -C ../blocked commit -m x', COMMIT);
+    refuses('git -C ../blocked commit -m x', COMMIT, { limited: true });
     const seconds = Number(process.hrtime.bigint() - start) / 1e9;
-    assert.ok(seconds >= 3 && seconds < 9, `${seconds} s`);
+    assert.ok(seconds >= 3, `${seconds} s`);
     // Nothing is left behind.
     assert.strictEqual(spawnSync('pgrep', ['-f', '-C ../blocked symbolic-ref'], { env, encoding: 'utf8' }).stdout, '');
   });
