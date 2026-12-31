@@ -714,17 +714,24 @@ function summarizeDay(rows) {
   }));
 }
 
+// Whether a session, or a repo's day, has something to report. This decides which day a
+// card asked for by hand shows and which repos Slack lists, so neither can miss the other.
+// A diffstat alone is no work: it is there whenever the tree was dirty.
+const hasWork = (s) => [s.task, s.prs, s.tests, s.blockers].some((v) => v && v.length);
+
 function dayHeading(date, now) {
   if (date === now) return 'Today:';
   return date === shiftDate(now, -1) ? 'Yesterday:' : `${date}:`;
 }
 
+const taskText = (task, width) =>
+  task.slice(0, width).replace(/\p{Cc}/gu, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+
 // Several sessions in one repo: a line for each task, oldest first, the newest kept.
 const MAX_TASK_LINES = 8;
 
 function taskLines(tasks, width) {
-  const lines = tasks.slice(-MAX_TASK_LINES).map((task) =>
-    task.slice(0, width).replace(/\p{Cc}/gu, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')));
+  const lines = tasks.slice(-MAX_TASK_LINES).map((task) => taskText(task, width));
   if (tasks.length > lines.length) lines.unshift(`…and ${tasks.length - lines.length} earlier`);
   return lines;
 }
@@ -743,7 +750,7 @@ function renderCard(rows, date = today(), now = today()) {
   for (const s of summary) {
     const several = s.tasks.length > 1;
     const bits = [];
-    if (s.task && !several) bits.push(s.task.slice(0, 80));
+    if (s.task && !several) bits.push(taskText(s.task, 80));
     if (s.prs.length) bits.push(`PR ${s.prs.join(', ')}`);
     if (s.tests) bits.push(s.tests);
     if (s.diffstat) bits.push(s.diffstat);
@@ -767,11 +774,11 @@ function renderSlack(rows, date = today(), now = today()) {
   const summary = summarizeDay(rows);
   const parts = [`*Standup: ${date}*`];
   const done = summary
-    .filter((s) => s.task)
+    .filter(hasWork)
     .map((s) => {
       const extra = [s.prs.length ? `PR ${s.prs.join(', ')}` : '', s.tests].filter(Boolean).join(', ');
       const several = s.tasks.length > 1;
-      const line = [`• [${s.repo}]`, several ? '' : s.task.slice(0, 100), extra && `(${extra})`].filter(Boolean).join(' ');
+      const line = [`• [${s.repo}]`, several ? '' : taskText(s.task, 100), extra && `(${extra})`].filter(Boolean).join(' ');
       return several ? [line, ...taskLines(s.tasks, 100).map((t) => `    - ${t}`)].join('\n') : line;
     });
   if (done.length) parts.push(`*${dayHeading(date, now)}*\n` + done.join('\n'));
@@ -783,14 +790,14 @@ function renderSlack(rows, date = today(), now = today()) {
 // The SessionStart re-injection: yesterday's open threads, as additionalContext.
 const MAX_INJECTED_BLOCKERS = 8;
 
-function renderResumeContext(rows) {
+function renderResumeContext(rows, date = today()) {
   const summary = summarizeDay(rows);
   const blockers = summary.flatMap((s) => s.blockers.map((b) => `[${s.repo}] ${b}`));
   if (!blockers.length) return '';
   const lines = ['Unresolved blockers / open threads from your last standup session(s):'];
   blockers.slice(0, MAX_INJECTED_BLOCKERS).forEach((b) => lines.push(`- ${b}`));
   if (blockers.length > MAX_INJECTED_BLOCKERS) {
-    lines.push(`- …and ${blockers.length - MAX_INJECTED_BLOCKERS} more (run \`node standup-autopilot.js --card\` for the full list)`);
+    lines.push(`- …and ${blockers.length - MAX_INJECTED_BLOCKERS} more (run \`node "${__filename}" --render ${date} --slack\` for the full list)`);
   }
   lines.push('If any of these are still relevant to the current work, consider resuming them.');
   return lines.join('\n');
@@ -814,7 +821,7 @@ function findLatestDay(now, lookback = 30) {
   for (let i = 0; i <= lookback; i++) {
     const date = shiftDate(now, -i);
     const rows = readLedger(date);
-    if (rows.some((r) => [r.task, r.prs, r.tests, r.blockers].some((v) => v && v.length))) return { date, rows };
+    if (rows.some(hasWork)) return { date, rows };
     if (rows.length && !blank) blank = { date, rows };
   }
   return blank || { date: now, rows: [] };
@@ -881,7 +888,7 @@ function handleSessionStart(data) {
   const showCard = usable && claimDailyCard(date);
   if (showCard) out.systemMessage = card;
 
-  const additionalContext = renderResumeContext(rows);
+  const additionalContext = renderResumeContext(rows, prevDate);
   if (additionalContext) {
     out.hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext };
   }
