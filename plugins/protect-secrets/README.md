@@ -38,6 +38,15 @@ It shares its command reader with [block-dangerous-commands](../block-dangerous-
 
 A word whose quotes hold a space keeps its quotes for the patterns, but the file check reads each operand as bash passes it, so `cat "my dir/.e"nv` is refused as a read of `.env`.
 
+## `xargs` and `find -exec`
+
+The guard does not see which files `git ls-files | xargs cat` or `find src -name '*.ts' -exec cat {} +` will print, and one may be a secret file, so both are refused at `high`, and the reason says so. The same rules refuse any line with `cat` after `xargs` or `find -exec` (or `less` after `find -exec`), unless the guard understands the whole line and no listed file can reach that `cat`:
+
+- `cat` is part of another word: `git ls-files | xargs grep -l category`.
+- `cat` is a later command that reads a file the line names: `git diff --name-only | xargs wc -l && cat README.md`.
+
+Understood means that the list comes from `ls`, `git ls-files`, `git diff --name-only` or `find`, and that `xargs` or `find -exec` runs `grep`, `wc`, `ls` or `rm` with plain options. A variable, a substitution, a redirect to a file, a subshell, another program or a name that may be a secret anywhere on the line keeps the refusal. `grep` must print only names or counts (`-l`, `-L`, `-c`, `-q`), or search for the word that holds `cat` or `less`.
+
 ## Search and Windows coverage
 
 `Grep` checks `path`, `glob`, and the legacy `include` field, plus each filter joined to the search directory. For example, `path: C:\Users\me\.aws` with `glob: credentials` is blocked. Every candidate is checked at the configured safety level; an allowed template or an inactive rule cannot hide another sensitive target. When several targets match, the most severe rule wins.

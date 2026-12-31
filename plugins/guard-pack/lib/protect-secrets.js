@@ -291,8 +291,8 @@ const BASH_PATTERNS = [
   // A relative environ read after cd or pushd into /proc is judged by procEnvironRead, which tracks the
   // directory per shell scope.
   { level: 'high', id: 'proc-environ',           regex: /\/proc\/+(?:[^/\s]+\/+)*environ\b/, also: procEnvironRead, reason: 'Reading process environment' },
-  { level: 'high', id: 'xargs-cat-env',          regex: /xargs.*cat|\.env.*xargs/i,                                         reason: 'Reading .env via xargs' },
-  { level: 'high', id: 'find-exec-cat-env',      regex: /find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)/i,                 reason: 'Finding and reading .env files' },
+  { level: 'high', id: 'xargs-cat-env',          regex: /xargs.*cat|\.env.*xargs/i,                                         reason: 'Reading .env via xargs', unseen: 'xargs with cat on the same line. The guard cannot see which files the list holds, and one may be a secret file, so name the files instead' },
+  { level: 'high', id: 'find-exec-cat-env',      regex: /find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)/i,                 reason: 'Finding and reading .env files', unseen: 'find -exec with cat or less on the same line. The guard cannot see which files find will match, and one may be a secret file, so name the files instead' },
 
   // STRICT
   // The recursive flag may come after the pattern or the path, or sit in a cluster (-rn, -iR).
@@ -1016,8 +1016,135 @@ function spacedMatch(p, cmd) {
   return shellViews(spaced).some(v => p.regex.test(maskTemplates(v.text)) || p.regex.test(maskTemplates(maskSeparatorsApart(v.text))));
 }
 
+// The xargs and find -exec rules refuse any line with cat after them, whatever the cat is. They are set
+// aside only for a line that is understood whole: every command is one of the few below with every word
+// typed out, xargs or find -exec runs a program that shows no text of the files it is given, and the only
+// cat reads files named on the line. One word this cannot place, and the rules judge the line as always.
+const LIST_LINE = /^(?:[\w ./*'"|&;<>{}+~-]|\\[;()])+$/;
+const LIST_NAME = '(?:\\.{1,2}|\\w[\\w.-]*(?:~\\d*)?|\\*{1,2}|\\*(?:\\.\\w+)+)';
+// No name that starts with a dot, and * only as a whole name or before an extension.
+const LIST_PATH = new RegExp('^/?' + LIST_NAME + '(?:/' + LIST_NAME + ')*/?$');
+const LIST_SECRET = /env|id_|\.(?:pem|key|p12|pfx|jks|keystore)|secret|credential|token|passw|vault/i;
+const LONE_CAT = /(?<!\w)(?:cat|less)(?!\w)/i;
+const LIST_GREP = /^-[lLcqinwHhsFEo]+$/;
+const LIST_PROGRAMS = { grep: LIST_GREP, egrep: LIST_GREP, fgrep: LIST_GREP, wc: /^-[lwcm]+$/, ls: /^-[A-Za-z0-9]+$/, rm: /^-[rRfiv]+$/ };
+const LIST_GIT = {
+  'ls-files': /^(?:-[zcmo]|--(?:cached|modified|others|exclude-standard))$/,
+  diff: /^(?:-z|--(?:name-only|cached|staged))$/,
+};
+const LIST_FILTER = /^(?:head|tail|sort|uniq|wc)(?: -(?:\d+|n \d+|[nrucl]+))*$/;
+// find's tests, with the form of the value each one takes.
+const FIND_NUMBER = /^[+-]?\d+[A-Za-z]?$/;
+const FIND_TESTS = {
+  '-name': LIST_PATH, '-iname': LIST_PATH, '-path': LIST_PATH, '-type': /^[fdl]$/, '-maxdepth': /^\d+$/, '-mindepth': /^\d+$/,
+  '-mtime': FIND_NUMBER, '-mmin': FIND_NUMBER, '-size': FIND_NUMBER,
+  '-not': null, '-o': null, '-print': null, '-print0': null, '(': null, ')': null,
+};
+
+const bareWord = (w) => (w && !w.spans.length ? w.value : '');
+
+// A command's words, or null when one is not plain text, may name a secret file or is a cat other than
+// the command itself, or when a redirect is more than 2>&1 or one to /dev/null.
+function listWords(cmd) {
+  const words = [];
+  for (let i = 0; i < cmd.words.length; i++) {
+    const w = cmd.words[i];
+    if (w.op) {
+      const to = cmd.words[++i];
+      if (!to || !((w.op === '>' && to.value === '/dev/null') || (w.op === '>&' && /^[12]$/.test(to.value)))) return null;
+      continue;
+    }
+    if (w.dynamic || LIST_SECRET.test(w.value) || checkFilePath(w.value, 'strict').blocked) return null;
+    if (LONE_CAT.test(w.value) && (words.length || w.value !== 'cat')) return null;
+    words.push(w);
+  }
+  return words.length ? words : null;
+}
+
+// The program xargs or find -exec runs prints names, counts or sizes, or lines that hold the very word
+// that looked like cat. hole: it ends with {}, where the file goes.
+function showsNoFileText(words, hole) {
+  const name = bareWord(words[0]);
+  if (!Object.hasOwn(LIST_PROGRAMS, name)) return false;
+  const ops = words.slice(1).map(w => w.value);
+  if (hole && ops.pop() !== '{}') return false;
+  const pattern = LIST_PROGRAMS[name] === LIST_GREP ? ops.pop() : null;
+  if (!ops.every(o => LIST_PROGRAMS[name].test(o))) return false;
+  if (pattern === null) return true;
+  if (!/^\w[\w -]*$/.test(pattern || '')) return false;
+  return ops.some(o => /[lLcq]/.test(o)) || (/cat|less/i.test(pattern) && !/auth/i.test(pattern));
+}
+
+function xargsShowsNoFileText(words) {
+  let hole = false;
+  let j = 1;
+  for (; words[j] && words[j].value.startsWith('-'); j++) {
+    const v = words[j].value;
+    const next = words[j + 1]?.value;
+    if (/^-(?:[0r]+|[nPL]\d+)$/.test(v)) continue;
+    if (v === '-I{}') hole = true;
+    else if (v === '-I' && next === '{}') { hole = true; j++; }
+    else if (/^-[nPL]$/.test(v) && /^\d+$/.test(next)) j++;
+    else return false;
+  }
+  return showsNoFileText(words.slice(j), hole);
+}
+
+// 'list' for a find that only prints names, 'text' for one whose -exec shows no file text, else null.
+function findOutput(words) {
+  // An unquoted * is the shell's to expand, and could turn into anything.
+  const fits = (w, form) => !!w && form.test(w.value) && (!w.value.includes('*') || w.spans.some(s => s.start === w.start + 1 && s.end === w.end - 1));
+  let j = 1;
+  while (fits(words[j], LIST_PATH)) j++;
+  for (; j < words.length; j++) {
+    const v = words[j].value;
+    if (v === '-exec') return /^[;+]$/.test(words[words.length - 1].value) && showsNoFileText(words.slice(j + 1, -1), true) ? 'text' : null;
+    if (!Object.hasOwn(FIND_TESTS, v)) return null;
+    if (FIND_TESTS[v] && !fits(words[++j], FIND_TESTS[v])) return null;
+  }
+  return 'list';
+}
+
+// What one command of the line hands to the next: a 'list' of names, other 'text', or null when the
+// command is not one of these. from is what it is handed itself, '' at the start of a pipeline.
+function listStage(words, from) {
+  const name = bareWord(words[0]);
+  const values = words.slice(1).map(w => w.value);
+  if (from) {
+    if (name === 'xargs') return from === 'list' && xargsShowsNoFileText(words) ? 'text' : null;
+    return (name && LIST_FILTER.test(words.map(w => w.value).join(' '))) || (/^[ef]?grep$/.test(name) && showsNoFileText(words, false)) ? 'text' : null;
+  }
+  if (name === 'find') return findOutput(words);
+  if (name === 'ls') return values.every(v => LIST_PROGRAMS.ls.test(v) || LIST_PATH.test(v)) ? 'list' : null;
+  if (name === 'git') {
+    const [sub, ...rest] = values;
+    const options = rest.slice(0, rest.concat('--').indexOf('--'));
+    if (!Object.hasOwn(LIST_GIT, sub || '') || (sub === 'diff' && !options.includes('--name-only'))) return null;
+    return rest.every(v => v === '--' || LIST_GIT[sub].test(v) || LIST_PATH.test(v)) ? 'list' : null;
+  }
+  const named = (v) => LIST_PATH.test(v) && !v.includes('*');
+  if (name === 'cd') return values.length === 1 && named(values[0]) ? 'text' : null;
+  if (name === 'cat') return values.some(named) && values.every(v => named(v) || /^-[benstuv]+$/.test(v)) ? 'text' : null;
+  return null;
+}
+
+function listReachesNoCat(cmd) {
+  if (!LIST_LINE.test(cmd)) return false;
+  const read = readShell(cmd);
+  if (!read.sure || read.frames.length !== 1) return false;
+  let from = '';
+  for (const c of read.top.cmds) {
+    const words = c.group ? null : listWords(c);
+    const out = words && listStage(words, from);
+    if (!out || !['|', '&&', '||', ';', ''].includes(c.op)) return false;
+    from = c.op === '|' ? out : '';
+  }
+  return !from;
+}
+
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   if (!cmd) return { blocked: false, pattern: null };
+  const typed = cmd;
   cmd = cmd.replace(/\\\r?\n\s*/g, ' ');
   const threshold = LEVELS[safetyLevel] || 2;
   const read = shellViews(cmd);
@@ -1027,10 +1154,16 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   // also: a check in code.
   const views = texts.flatMap(t => [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))]);
   const quoted = views.concat(read.map(v => maskTemplates(v.masked)));
-  let rule = BASH_PATTERNS.find(p => LEVELS[p.level] <= threshold
+  const firstRule = (rules) => rules.find(p => LEVELS[p.level] <= threshold
     && ((p.quoted ? quoted : views).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v)) || (p.also && texts.some(t => p.also(t))))
     && (!p.stdinGrep || stdinGrepMatch(p, texts))
     && (!p.spaced || spacedMatch(p, cmd)));
+  let rule = firstRule(BASH_PATTERNS);
+  if (rule && rule.unseen) {
+    // Set aside only when no other rule wants the line, so its level never drops to a weaker rule's.
+    if (listReachesNoCat(typed) && !firstRule(BASH_PATTERNS.filter(p => !p.unseen))) rule = undefined;
+    else if (!views.some(v => /\.env/i.test(v))) rule = { ...rule, reason: rule.unseen };
+  }
   // env-dump also reads each command in code, so a dump anywhere in the line counts.
   const dump = BASH_PATTERNS.find(p => p.id === 'env-dump');
   if (!rule && LEVELS[dump.level] <= threshold && texts.some(dumpsEnvironment)) rule = dump;
