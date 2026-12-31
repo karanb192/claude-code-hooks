@@ -66,6 +66,22 @@ describe('a literal line is judged command by command', () => {
   });
 });
 
+describe('a pipe', () => {
+  it('may lead into a filter that names no file', () => {
+    each(['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', 'rm -rf fa2 && cp -r a fa2 && grep -c x fa2/index.html || true; ls / | head -1',
+      'rm -rf dist && ls . | head', 'rm -rf dist && ls . | tail -n 3 | wc -l', 'ls ~ | cat; rm -rf dist', 'rm -rf dist && ls . 2>&1 | grep -v "a b" >/dev/null', 'rm -rf dist | cat; ls .'], 'allow');
+  });
+  it('leaves the line to the rule when it leads anywhere else', () => {
+    each(['xargs rm', 'sh', 'tee out.txt', 'sort', 'cat -', 'cat out.txt', 'head -1 out.txt', 'wc -l out.txt', 'grep x out.txt', 'grep -r x', 'grep -f list', 'grep', 'sed -n 1p', 'head -1 | sh', 'cd web', '', '| cat'].map((stage) => `rm -rf dist && ls . | ${stage}`), 'rm-cwd');
+    each(['rm -rf dist && ls . |& cat', 'rm -rf dist; | cat .', 'git rm -r --cached . | cat', 'docker run --rm -i alpine ls . | head -1'], 'rm-cwd');
+    each(['rm -rf dist && cd .. | cat'], 'rm-parent');
+  });
+  it('does not hide a target of the rm before it', () => {
+    each(['rm -rf . | cat', 'rm -rf dist; rm -rf . | head -1', 'rm -rf dist; rm a.txt -rf . | head -1'], 'rm-cwd');
+    each(['ls / | head -1; rm -rf ..'], 'rm-parent');
+  });
+});
+
 describe('a cd', () => {
   it('may end the line', () => {
     each(['rm -rf dist && cd ..', 'rm -rf dist; cd "..";', 'rm -rf dist && ls / && cd ../web 2>/dev/null'], 'allow');
@@ -89,7 +105,7 @@ describe('a line that is not literal keeps the refusal', () => {
   });
   it('for any other join or redirect', () => {
     each(['rm -rf dist && git add .\nls', 'rm -rf dist && \\\ngit add .', 'rm -rf dist && git add .\r', 'rm -rf dist && git add .\r\n', 'rm -rf dist && git add . \\\r\n', 'rm -rf dist & git add .', 'rm -rf dist | git add .', 'rm -rf dist |& git add .',
-      'rm -rf dist && git add . | xargs rm', 'rm -rf dist && ls . | head -1', 'rm -rf dist && ls . > out.txt', 'rm -rf dist && cat < a.txt .', 'rm -rf dist && ls . &>/dev/null', 'rm -rf dist && cat . <<EOF\nx\nEOF',
+      'rm -rf dist && git add . | xargs rm', 'rm -rf dist && ls . > out.txt', 'rm -rf dist && cat < a.txt .', 'rm -rf dist && ls . &>/dev/null', 'rm -rf dist && cat . <<EOF\nx\nEOF',
       'rm -rf dist && && git add .', 'rm -rf dist;; git add .', 'rm -rf dist && git add . &&'], 'rm-cwd');
   });
   it('for a command that changes the shell', () => {

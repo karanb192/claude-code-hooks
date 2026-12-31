@@ -118,7 +118,7 @@ describe('Integration: verdicts through the pack', () => {
     for (const [command, start] of [
       ['rm -f *.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
       ['rm -rf dist && cd .. && ls', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
-      ['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', '🚨 [rm-system] rm targeting system directory'],
+      ['rm -f out.png 2>/dev/null; cat /etc/hosts | sort', '🚨 [rm-system] rm targeting system directory'],
     ]) {
       const { output } = await runHook(payload('Bash', { command }));
       assert.strictEqual(decisionOf(output), 'deny');

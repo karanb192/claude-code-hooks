@@ -1540,20 +1540,30 @@ function withWholeLineNote(p, cmd) {
 // The rm rules read a line as text, so a path in one command is taken for the
 // target of an rm in another. A literal line is judged once more in parts: every
 // word typed out, no redirect but the quiet ones, nothing that changes the shell
-// for the next command, and only ; && || between commands.
+// for the next command, and only ; && || between commands. A command may be
+// piped into filters that name no file; it is judged with them, as one command.
 const MAX_LITERAL_LENGTH = 4096;
-const LITERAL_TOKEN = /[ \t]+|(2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t;&|]|$)|(&&|\|\||;)|(?:((?!\d+>)(?:~(?=[\/ \t;&|>]|$)|[\w.\/:@+,-])[\w.\/:@+,=-]*)|'([^'$`\\\x00-\x1f\x7f]*)'|"([^"$`\\!\x00-\x1f\x7f]*)")(?=[ \t;&|>]|$)/y;
+const LITERAL_TOKEN = /[ \t]+|(2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t;&|]|$)|(&&|\|\||[;|])|(?:((?!\d+>)(?:~(?=[\/ \t;&|>]|$)|[\w.\/:@+,-])[\w.\/:@+,=-]*)|'([^'$`\\\x00-\x1f\x7f]*)'|"([^"$`\\!\x00-\x1f\x7f]*)")(?=[ \t;&|>]|$)/y;
 const CHANGES_SHELL = new Set(('cd chdir pushd popd alias unalias export declare typeset integer float local readonly read readarray mapfile printf getopts let vared set unset setopt unsetopt shopt emulate autoload ' +
   'zmodload enable disable hash rehash unhash functions source . eval exec trap command builtin noglob nocorrect time coproc - umask ulimit limit unlimit bind bindkey fc history r print private strftime zparseopts zstyle wait ' +
   'if then elif else fi for foreach while until do done case esac select function repeat end').split(' '));
 
 // A cd that ends the line has no later command to move. A path run with no
 // arguments can be a folder, which a shell with autocd set enters.
-function sparesNextCommand(words, isLast) {
+function sparesNextCommand({ words, piped }, isLast) {
   const [program] = words;
-  if (isLast && program === 'cd') return words.length <= 2;
+  if (isLast && !piped && program === 'cd') return words.length <= 2;
   if (!program || program.includes('=') || CHANGES_SHELL.has(program)) return false;
   return isLast || words.length > 1 || !/^[.~]|\//.test(program);
+}
+
+function isFilter([program, ...args]) {
+  if (program === 'cat') return !args.length;
+  if (program === 'wc') return args.every((a) => /^-[clmw]+$/.test(a));
+  if (program === 'head' || program === 'tail') return /^(?:-\d+|-[cn] ?[+-]?\d+)?$/.test(args.join(' '));
+  if (program !== 'grep') return false;
+  const pattern = args.pop();
+  return pattern !== undefined && !pattern.startsWith('-') && args.every((a) => /^-[EFchinoqvwx]+$/.test(a));
 }
 
 // The commands of a literal line, each { text, words, at } with at the place of
@@ -1564,7 +1574,12 @@ function literalCommands(line) {
   let separator = '';
   const finish = (end) => {
     if (!command || !command.words.length) return false;
-    commands.push({ words: command.words, at: command.at, text: line.slice(command.start, end) });
+    if (separator === '|') {
+      if (!isFilter(command.words)) return false;
+      const piped = commands[commands.length - 1];
+      piped.text = line.slice(piped.start, end);
+      piped.piped = true;
+    } else commands.push({ ...command, text: line.slice(command.start, end) });
     command = null;
     return true;
   };
@@ -1586,7 +1601,7 @@ function literalCommands(line) {
     }
   }
   if (!(command ? finish(line.length) : separator === ';')) return null;
-  return commands.every(({ words }, i) => sparesNextCommand(words, i === commands.length - 1)) ? commands : null;
+  return commands.every((c, i) => sparesNextCommand(c, i === commands.length - 1)) ? commands : null;
 }
 
 // docker run --rm removes the container it started. The flag is cut only where
@@ -1610,7 +1625,7 @@ function unstagesOnly([program, sub, ...args]) {
 function withoutMention(line, commands) {
   const docker = DOCKER_RUN_RM.exec(line);
   if (docker) return docker[1] + docker[2];
-  if (!commands || commands.length !== 1 || !unstagesOnly(commands[0].words)) return null;
+  if (!commands || commands.length !== 1 || commands[0].piped || !unstagesOnly(commands[0].words)) return null;
   const [{ text, at }] = commands;
   return text.slice(0, at[1].from) + 'x' + text.slice(at[1].to);
 }

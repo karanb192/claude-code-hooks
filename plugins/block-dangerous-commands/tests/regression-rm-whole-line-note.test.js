@@ -50,7 +50,7 @@ describe('the hook output of an rm refusal', () => {
   const LINES = [
     ['rm -f *.txt && git add .', 'rm-cwd', ['rm -f *.txt', 'git add .']],
     ['rm -rf dist && cd .. && ls', 'rm-parent', ['rm -rf dist', 'cd .. && ls']],
-    ['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', 'rm-system', ['rm -f out.png 2>/dev/null', 'cat /etc/hosts | head -1']],
+    ['rm -f out.png 2>/dev/null; cat /etc/hosts | sort', 'rm-system', ['rm -f out.png 2>/dev/null', 'cat /etc/hosts | sort']],
   ];
   for (const [line, id, calls] of LINES) {
     it(`says the rule reads the whole line: ${line}`, () => {
