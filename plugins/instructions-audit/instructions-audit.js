@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
  * Instructions Audit - InstructionsLoaded Hook
- * Audits CLAUDE.md / .claude/rules/*.md content (files that load during the
- * session as they load; the files read at session start on the first prompt
- * or tool call, see "start-up instruction files" below) and halts the
- * session when a file carries hidden or hostile directives:
+ * Audits CLAUDE.md / AGENTS.md / .claude/rules/*.md content (files that load
+ * during the session as they load; start-up files on the first prompt or tool
+ * call, including ones the current configuration may not load, see "start-up
+ * instruction files" below) and halts the session when a file carries hidden
+ * or hostile directives:
  * invisible Unicode smuggling (the TrapDoor campaign signature), directives
  * that read or exfiltrate secret material, remote content piped to a shell,
  * decode-and-execute constructs, and directives that make the agent rewrite
@@ -383,7 +384,9 @@ function readFlag(sessionId) {
 // hooks are registered, so InstructionsLoaded never reaches this script for
 // them when it is installed as a plugin. The first UserPromptSubmit or
 // PreToolUse of each session therefore finds and audits those files itself,
-// then records that the session was audited. Every limit and every read error
+// then records that the session was audited. It does not work out which of them
+// Claude Code loaded: a setting or an import can make an AGENTS.md beside a
+// CLAUDE.md load, so both are audited. Every limit and every read error
 // on a file that exists throws, so the caller blocks the call (fail closed)
 // instead of recording a partial audit as clean.
 
@@ -612,9 +615,12 @@ async function main() {
       const recover = flag.unsaved
         ? 'The session lock could not be saved, so the next prompt or tool call audits the start-up files again.'
         : `If the findings are false positives, delete ${flag.path || flagPath(session_id)} to clear the lock.`;
+      // The flag does not record which arm wrote it, so the scope sentence has
+      // to be true for a file that loaded as well as for one that did not.
+      const scope = 'The start-up audit deliberately includes files your current configuration may not load, such as an AGENTS.md beside a CLAUDE.md.';
       const notice =
         `🚨 instructions-audit locked this session: ${flag.count} suspicious pattern(s) in ${flag.file}${others} ` +
-        `(first: [${flag.first}]). Fix or quarantine the file and start a fresh session. ${recover}`;
+        `(first: [${flag.first}]). ${scope} Fix or quarantine the file and start a fresh session. ${recover}`;
       if (hook_event_name === 'UserPromptSubmit') {
         return console.log(JSON.stringify({ decision: 'block', reason: notice }));
       }

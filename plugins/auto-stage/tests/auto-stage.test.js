@@ -8,14 +8,18 @@
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn, execSync } = require('node:child_process');
+const { spawn, spawnSync, execSync, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
-const { isInGitRepo, stageFile } = require('../auto-stage.js');
+const { gitEnv, isInGitRepo, isLockHeld, stageFile } = require('../auto-stage.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../auto-stage.js');
+
+// Run from a git hook, these point every git command below at the caller's
+// repository instead of the throwaway ones.
+for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
 
 // Hermetic HOME: the hook logs to ~/.claude/hooks-logs: keep test noise
 // out of the real home directory. realpathSync: /var vs /private/var on macOS.
@@ -59,12 +63,28 @@ let tempDir, testFile;
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('Unit: isInGitRepo()', () => {
-  it('returns true for file in git repo', () => {
-    assert.strictEqual(isInGitRepo(__filename), true);
+  // A repository and a plain folder made here, so the result does not depend on
+  // where the source or the temp folder lives. The ceiling stops git from
+  // finding a repository above the plain folder.
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-repo-')));
+  const inherited = process.env.GIT_CEILING_DIRECTORIES;
+  before(() => {
+    for (const dir of ['repo', 'plain']) fs.mkdirSync(path.join(parent, dir));
+    execSync('git init -q', { cwd: path.join(parent, 'repo'), stdio: 'pipe' });
+    process.env.GIT_CEILING_DIRECTORIES = parent;
+  });
+  after(() => {
+    if (inherited === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = inherited;
+    fs.rmSync(parent, { recursive: true, force: true });
   });
 
-  it('returns false for /tmp', () => {
-    assert.strictEqual(isInGitRepo('/tmp/somefile.txt'), false);
+  it('returns true for file in git repo', () => {
+    assert.strictEqual(isInGitRepo(path.join(parent, 'repo', 'file.txt')), true);
+  });
+
+  it('returns false for a file outside any git repo', () => {
+    assert.strictEqual(isInGitRepo(path.join(parent, 'plain', 'file.txt')), false);
   });
 
   it('returns false for nonexistent path', () => {
@@ -272,5 +292,343 @@ describe('Regression: glob characters in the written path (#218)', () => {
 
   it('still stages only a plain path', () => {
     assert.deepStrictEqual(stagedAfterWrite(['src/b.js'], 'src/a.js'), ['src/a.js']);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Regression Tests - another process holds the index lock (#216)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Regression: another process holds the index lock (#216)', () => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-lock-')));
+  after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+  // The real git behind a wrapper that records each `git add`. With RELEASE set
+  // it removes the test's lock after a failed one, as if the holder had finished,
+  // so no test depends on timing. DURING is a command to run just before that, as
+  // if it happened during the wait. LATER is run before each other git command
+  // that follows a `git add`. With TRANSLATED set the wrapper stands in for a git
+  // that prints its messages in the caller's language.
+  const bin = path.join(temp, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+PATH=$REAL_PATH
+case " $* " in *" add "*) echo "$*" | tr '\\n' ' ' >> "$CALLS"; echo >> "$CALLS";;
+  *) if [ -s "$CALLS" ] && [ -n "$LATER" ]; then eval "$LATER"; fi
+    exec git "$@";;
+esac
+if [ -n "$TRANSLATED" ] && [ -e "$LOCK" ] && [ "$LC_ALL$LC_MESSAGES" != C ]; then
+  echo "fatal: Konnte '$LOCK' nicht erstellen: Die Datei existiert bereits." >&2; rc=128
+else
+  git "$@"; rc=$?
+fi
+if [ $rc != 0 ] && [ -n "$RELEASE" ]; then (cd "$REPO" && eval "$DURING") >/dev/null 2>&1; rm -f "$LOCK"; fi
+exit $rc
+`, { mode: 0o755 });
+
+  // Starts a hook script with a clock kept in a file. Time passes only when the
+  // hook pauses or a test writes the file, so a slow machine cannot use up the
+  // 2 seconds. The clock is passed in: Node 18 does not let performance.now be replaced.
+  const driver = path.join(temp, 'driver.js');
+  fs.writeFileSync(driver, `
+    const fs = require('fs'), file = process.env.CLOCK;
+    const now = () => Number(fs.readFileSync(file, 'utf8'));
+    require(process.argv[2]).main({ now, pause: (ms) => fs.writeFileSync(file, String(now() + Math.ceil(ms))) });
+  `);
+
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
+
+  // As if the caller had these set. A fixture that lets them through fails below.
+  const controls = { RELEASE: '', TRANSLATED: '', DURING: '', LATER: '' };
+  for (const key of Object.keys(controls)) process.env[key] = '1';
+  after(() => { for (const key of Object.keys(controls)) delete process.env[key]; });
+
+  const fixture = (...files) => fixtureIn('repo', ...files);
+  function fixtureIn(name, ...files) {
+    const dir = fs.mkdtempSync(path.join(temp, 'case-'));
+    const repo = path.join(dir, name), home = path.join(dir, 'home'), calls = path.join(dir, 'calls'), clock = path.join(dir, 'clock');
+    fs.mkdirSync(repo);
+    fs.mkdirSync(home);
+    fs.writeFileSync(calls, '');
+    fs.writeFileSync(clock, '0');
+    git(repo, 'init', '-q');
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      fs.writeFileSync(path.join(repo, file), 'value\n');
+    }
+    const lock = path.join(repo, '.git', 'index.lock');
+    return {
+      repo, home, lock, files,
+      env: {
+        ...process.env, ...controls, REPO: repo, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
+        PATH: bin + path.delimiter + process.env.PATH, REAL_PATH: process.env.PATH, CALLS: calls, LOCK: lock, CLOCK: clock,
+      },
+      adds: () => fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length,
+      staged: () => git(repo, 'ls-files', '-z').split('\0').filter(Boolean).sort(),
+    };
+  }
+
+  const hosts = {
+    'Claude Code': {
+      script: 'auto-stage.js', stdout: '{}\n', logs: '.claude/hooks-logs',
+      event: (f) => ({ tool_name: 'Write', tool_input: { file_path: path.join(f.repo, f.files[0]) } }),
+    },
+    'Codex CLI': {
+      script: 'codex.js', stdout: '', logs: '.codex/hooks-logs',
+      event: (f) => ({
+        tool_name: 'apply_patch',
+        tool_input: { command: ['*** Begin Patch', ...f.files.flatMap((file) => [`*** Add File: ${file}`, '+value']), '*** End Patch'].join('\n') },
+      }),
+    },
+  };
+
+  // Runs the hook, checks that it never blocks the call, and returns its log.
+  function run(host, f, extra = {}, start = [driver]) {
+    const result = spawnSync(process.execPath, [...start, path.join(__dirname, '..', host.script)], {
+      cwd: f.repo, encoding: 'utf8', env: { ...f.env, ...extra },
+      input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 'test-session', cwd: f.repo, ...host.event(f) }),
+    });
+    assert.deepStrictEqual([result.status, result.stdout, result.stderr], [0, host.stdout, '']);
+    const dir = path.join(f.home, host.logs);
+    return fs.readdirSync(dir).flatMap((name) => fs.readFileSync(path.join(dir, name), 'utf8').trim().split('\n').map((line) => JSON.parse(line)));
+  }
+
+  for (const [name, host] of Object.entries(hosts)) {
+    it(`${name}: stages the file once the lock is released, and logs it once`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, f, { RELEASE: '1' });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['STAGED', 2]]);
+    });
+
+    it(`${name}: recognises the lock when git speaks another language`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      run(host, f, { RELEASE: '1', TRANSLATED: '1', LC_ALL: 'de_DE.UTF-8' });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+    });
+
+    it(`${name}: gives up on a lock that stays, leaves it in place and logs one error`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, 'held');
+      const logs = run(host, f);
+      assert.strictEqual(fs.readFileSync(f.lock, 'utf8'), 'held');
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', f.adds()]]);
+      assert.ok(f.adds() > 1);
+      assert.match(logs[0].error, /index\.lock': File exists/);
+    });
+
+    it(`${name}: gives up in the same way with the real clock`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, 'held');
+      const logs = run(host, f, {}, []);
+      assert.strictEqual(fs.readFileSync(f.lock, 'utf8'), 'held');
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', f.adds()]]);
+    });
+
+    it(`${name}: tries once when index.lock cannot be created for another reason`, () => {
+      const f = fixture('a.txt');
+      const logs = run(host, f, { GIT_INDEX_FILE: path.join(f.repo, 'missing', 'index') });
+      assert.match(logs[0].error, /index\.lock': No such file or directory/);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.strictEqual(f.adds(), 1);
+    });
+
+    it(`${name}: tries an ignored file once and leaves it unstaged`, () => {
+      const f = fixture('ignored.txt');
+      const logs = run(host, f);
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+    });
+  }
+
+  for (const [name, slow] of [
+    ['Claude Code', '--git-dir'], ['Codex CLI', '--show-toplevel'], ['Codex CLI', 'check-attr'], ['Codex CLI', '--get-regexp'],
+  ]) {
+    it(`${name}: does not try again when a slow check used up the wait (${slow})`, () => {
+      const f = fixture('a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(hosts[name], f, { RELEASE: '1', LATER: `case "$*" in *${slow}*) echo 9999 > "$CLOCK";; esac` });
+      assert.strictEqual(f.adds(), 1);
+      assert.deepStrictEqual(f.staged(), []);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.match(logs[0].error, /index\.lock': File exists/);
+    });
+  }
+
+  for (const [name, host] of Object.entries(hosts)) {
+    it(`${name}: recognises the lock when the repository folder has line breaks in its name`, () => {
+      const f = fixtureIn('line\nbreak\rhere', 'a.txt');
+      fs.writeFileSync(f.lock, '');
+      const logs = run(host, f, { RELEASE: '1' });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['STAGED', 2]]);
+    });
+
+    it(`${name}: recognises the lock when the session works through a link`, () => {
+      const f = fixture('a.txt');
+      const link = path.join(path.dirname(f.repo), 'link');
+      fs.symlinkSync(f.repo, link);
+      fs.writeFileSync(f.lock, '');
+      run(host, { ...f, repo: link }, { RELEASE: '1', PWD: link });
+      assert.deepStrictEqual(f.staged(), ['a.txt']);
+    });
+  }
+
+  it('Codex CLI: also switches off a filter driver configured during the wait', () => {
+    const f = fixture('a.txt');
+    fs.writeFileSync(f.lock, '');
+    run(hosts['Codex CLI'], f, { RELEASE: '1', DURING: 'git config filter.late.clean cat' });
+    assert.deepStrictEqual(f.staged(), ['a.txt']);
+    assert.match(fs.readFileSync(f.env.CALLS, 'utf8').trim().split('\n').at(-1), /-c filter\.late\.clean= /);
+  });
+
+  for (const [whose, lockPath] of [['another repository', () => '/elsewhere/.git/index.lock'], ['this repository', (f) => f.lock]]) {
+    it(`Claude Code: runs a failing clean filter once when it reports the lock of ${whose}`, () => {
+      const f = fixture('a.txt');
+      const text = path.join(f.home, 'text');
+      fs.writeFileSync(text, `fatal: Unable to create '${lockPath(f)}': File exists.\n\nAnother git process seems to be running\n`);
+      fs.writeFileSync(path.join(f.repo, '.gitattributes'), 'a.txt filter=probe\n');
+      git(f.repo, 'config', 'filter.probe.required', 'true');
+      git(f.repo, 'config', 'filter.probe.clean', `cat '${text}' >&2; exit 1`);
+      const logs = run(hosts['Claude Code'], f);
+      assert.match(logs[0].error, /clean filter 'probe' failed/);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.strictEqual(f.adds(), 1);
+    });
+  }
+
+  // No try does what a single attempt would not do at that moment. So whatever
+  // changes during the wait, the result is that of a hook started afterwards.
+  // STAGED is what version 1.1.2, which had one attempt, stages in that state. It
+  // differs once: in Claude Code it also stages what is inside a folder that took
+  // the file's place, and a folder is refused here.
+  const template = path.join(temp, 'template');
+  before(() => {
+    const write = (file, text) => {
+      fs.mkdirSync(path.dirname(path.join(template, file)), { recursive: true });
+      fs.writeFileSync(path.join(template, file), text);
+    };
+    for (const file of ['repo/sub/a.txt', 'repo/elsewhere/a.txt', 'repo/session/keep', 'other/a.txt']) write(file, 'base');
+    for (const repo of ['repo', 'other']) {
+      git(path.join(template, repo), 'init', '-q');
+      git(path.join(template, repo), 'add', '.');
+      git(path.join(template, repo), '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base');
+    }
+    write('repo/sub/a.txt', 'edited');
+    write('repo/sub/b.txt', 'new');
+    write('repo/elsewhere/a.txt', 'not by the agent');
+    write('other/a.txt', 'not by the agent');
+  });
+
+  function outcome(host, during, locked) {
+    const f = fixture();
+    const top = path.dirname(f.repo), session = path.join(f.repo, 'session');
+    fs.rmSync(f.repo, { recursive: true });
+    fs.cpSync(template, top, { recursive: true });
+    if (locked) fs.writeFileSync(f.lock, '');
+    else execFileSync('/bin/sh', ['-c', during], { cwd: f.repo, stdio: 'pipe' });
+    const logs = run(host, { ...f, repo: session, files: ['../sub/a.txt', '../sub/b.txt'] }, {
+      GIT_CEILING_DIRECTORIES: temp, ...(locked && { RELEASE: '1', DURING: during }),
+    });
+    const staged = ['repo', 'repo/sub', 'repo/session', 'other'].flatMap((name) => {
+      const repo = path.join(top, name);
+      if (fs.lstatSync(repo, { throwIfNoEntry: false })?.isDirectory() !== true || !fs.existsSync(path.join(repo, '.git'))) return [];
+      return git(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z').split('\0').filter(Boolean).map((file) => {
+        const inIndex = git(repo, 'ls-files', '-z').split('\0').includes(file);
+        return `${name}: ${file} ${inIndex ? git(repo, 'show', `:${file}`) : 'deleted'}`;
+      });
+    });
+    return { staged, levels: logs.map((l) => l.level) };
+  }
+
+  const states = [
+    ['nothing changed', ':',
+      { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': ['repo: sub/a.txt edited', 'repo: sub/b.txt new'] }],
+    ['the file was edited again', 'printf again > sub/a.txt',
+      { 'Claude Code': ['repo: sub/a.txt again'], 'Codex CLI': ['repo: sub/a.txt again', 'repo: sub/b.txt new'] }],
+    ['the file was deleted', 'rm sub/a.txt',
+      { 'Claude Code': ['repo: sub/a.txt deleted'], 'Codex CLI': ['repo: sub/a.txt deleted', 'repo: sub/b.txt new'] }],
+    ['the folder of the file was deleted', 'rm -r sub',
+      { 'Claude Code': [], 'Codex CLI': ['repo: sub/a.txt deleted'] }],
+    ['the file became a folder', 'rm sub/a.txt; mkdir sub/a.txt; printf x > sub/a.txt/unrelated.txt',
+      { 'Claude Code': [], 'Codex CLI': ['repo: sub/b.txt new'] }],
+    ['the file became a link', 'rm sub/a.txt; ln -s ../elsewhere/a.txt sub/a.txt',
+      { 'Claude Code': ['repo: sub/a.txt ../elsewhere/a.txt'], 'Codex CLI': ['repo: sub/a.txt ../elsewhere/a.txt', 'repo: sub/b.txt new'] }],
+    ['the files became ignored', "echo '*.txt' > .gitignore",
+      { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': ['repo: sub/a.txt edited'] }],
+    ['the files gained a filter', "echo '*.txt filter=up' > .gitattributes; git config filter.up.clean 'tr a-z A-Z'",
+      { 'Claude Code': ['repo: sub/a.txt EDITED'], 'Codex CLI': [] }],
+    ['the folder of the file became a repository', 'git init -q sub',
+      { 'Claude Code': ['repo/sub: a.txt edited'], 'Codex CLI': [] }],
+    ['the session folder became a repository', 'git init -q session',
+      { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': [] }],
+    ['the folder of the file became a link inside the repository', 'rm -r sub; ln -s elsewhere sub',
+      { 'Claude Code': [], 'Codex CLI': [] }],
+    ['the folder of the file became a link to another repository', 'rm -r sub; ln -s ../other sub',
+      { 'Claude Code': ['other: a.txt not by the agent'], 'Codex CLI': [] }],
+    ['the repository was created again', 'rm -rf .git; git init -q',
+      { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': ['repo: sub/a.txt edited', 'repo: sub/b.txt new'] }],
+    ['the repository was removed', 'rm -rf .git',
+      { 'Claude Code': [], 'Codex CLI': [] }],
+  ];
+  for (const [name, host] of Object.entries(hosts)) {
+    for (const [state, during, staged] of states) {
+      it(`${name}: a retry does what a new start would do when ${state}`, () => {
+        const started = outcome(host, during, false), retried = outcome(host, during, true);
+        assert.deepStrictEqual(started.staged, staged[name]);
+        assert.deepStrictEqual(retried, started);
+      });
+    }
+  }
+
+  it('Codex CLI: the files of one patch share one wait', () => {
+    const f = fixture('a.txt', 'b.txt', 'c.txt');
+    fs.writeFileSync(f.lock, '');
+    const logs = run(hosts['Codex CLI'], f);
+    assert.deepStrictEqual(logs.map((l) => [path.basename(l.file), l.level]), [['a.txt', 'ERROR'], ['b.txt', 'ERROR'], ['c.txt', 'ERROR']]);
+    assert.ok(logs[0].attempts > 1);
+    assert.deepStrictEqual(logs.slice(1).map((l) => l.attempts), [1, 1]);
+  });
+
+  it('stages every file when eight processes meet the lock together', async () => {
+    const files = Array.from({ length: 8 }, (_, i) => `f${i}.txt`);
+    const f = fixture(...files);
+    fs.writeFileSync(f.lock, '');
+    // No wait limit here, so a slow machine cannot fail the test.
+    const code = `const r = require(${JSON.stringify(SCRIPT_PATH)}).stageFile(process.argv[1], { waitMs: Infinity }); if (!r.success) throw new Error(r.error);`;
+    let running = files.length;
+    const exits = files.map((file) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', code, path.join(f.repo, file)], { env: f.env, stdio: 'ignore' });
+      child.on('error', reject);
+      child.on('close', (status) => { running--; resolve(status); });
+    }));
+    while (running && f.adds() < files.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    fs.rmSync(f.lock);
+    assert.deepStrictEqual(await Promise.all(exits), files.map(() => 0));
+    assert.deepStrictEqual(f.staged(), files);
+  });
+
+  it('takes only the last line of git itself for a held lock', () => {
+    const held = (stderr, status = 128) => isLockHeld({ status, stderr });
+    const lock = "fatal: Unable to create '/r/.git/index.lock': File exists.\n\nAnother git process seems to be running\n";
+    assert.strictEqual(held(lock), true);
+    assert.strictEqual(held('warning: something first\n' + lock), true);
+    assert.strictEqual(held(lock, 1), false);
+    assert.strictEqual(held(lock + "fatal: a.txt: clean filter 'p' failed\n"), false);
+    // A filter's output need not end with a line break.
+    assert.strictEqual(held(lock.trimEnd() + "fatal: a.txt: clean filter 'p' failed\n"), false);
+    assert.strictEqual(held("fatal: Unable to create '/r/.git/index.lock': Permission denied\n"), false);
+    assert.strictEqual(held(''), false);
+    assert.strictEqual(isLockHeld(new Error('no output')), false);
+  });
+
+  it('changes only the language of messages in the environment git gets', () => {
+    assert.deepStrictEqual(gitEnv({ LANG: 'de_DE.UTF-8', LC_CTYPE: 'en_US.UTF-8' }), { LANG: 'de_DE.UTF-8', LC_CTYPE: 'en_US.UTF-8', LC_MESSAGES: 'C' });
+    assert.deepStrictEqual(gitEnv({ LC_ALL: 'de_DE.UTF-8', LANG: 'C', LC_CTYPE: 'C' }), { LANG: 'de_DE.UTF-8', LC_MESSAGES: 'C' });
   });
 });

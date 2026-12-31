@@ -10,9 +10,9 @@
  * pure functions that do not write state).
  */
 
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -22,7 +22,7 @@ const {
   parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition,
   isRelevant, judge, scoreDiff, ruleKey, extractAddedText, extractFilePath,
   findClaudeMd, emptyLedger, compliancePct, shouldPromote, rankRules,
-  renderScorecard, stripComments, containsToken, renderCli,
+  renderScorecard, stripComments, containsToken, renderCli, resolveProject,
 } = mod;
 
 const SCRIPT_PATH = path.join(__dirname, '../dead-rules-audit.js');
@@ -363,6 +363,57 @@ describe('Unit: scoreDiff() + ledger', () => {
   });
 });
 
+describe('Unit: a rule written more than once in CLAUDE.md', () => {
+  it('is scored once per diff, under its first number', () => {
+    const led = emptyLedger();
+    const rules = parseRules('- Never use `eval` here\n- Never use `eval` here\n- Never use `eval` here');
+    const touched = scoreDiff(led, rules, 'a.js', 'eval("x")');
+    assert.deepStrictEqual(touched, [{ id: 1, violated: true }]);
+    const [entry] = Object.values(led.rules);
+    assert.strictEqual(entry.relevant, 1);
+    assert.strictEqual(entry.violated, 1);
+    assert.ok(!renderScorecard(led).includes('promote'));
+  });
+  it('is the same rule when one copy is indented, whatever the list marker', () => {
+    for (const marker of ['-', '*', '1.', '>']) {
+      const led = emptyLedger();
+      const rules = parseRules(`${marker} Never use \`eval\` here\n  ${marker} Never use \`eval\` here`);
+      assert.deepStrictEqual(rules.map(r => r.text), ['Never use eval here', 'Never use eval here'], marker);
+      scoreDiff(led, rules, 'a.js', 'eval("x")');
+      assert.deepStrictEqual(Object.values(led.rules).map(r => r.violated), [1], marker);
+    }
+  });
+  it('an indented code comment does not become a rule', () => {
+    assert.deepStrictEqual(parseRules('    # never commit this file'), []);
+  });
+  it('counts when any of its copies applies: only one may name a code token', () => {
+    const led = emptyLedger();
+    const rules = parseRules('- Never use eval here\n- Never use `eval` here');
+    scoreDiff(led, rules, 'a.js', 'eval("x")');
+    const [entry] = Object.values(led.rules);
+    assert.deepStrictEqual([entry.relevant, entry.judged, entry.violated], [1, 1, 1]);
+  });
+});
+
+describe('Unit: long rules that start the same', () => {
+  const start = 'Never let this happen in any module of the code base ' + 'whatever the reason may be '.repeat(8);
+  const rules = parseRules(`- ${start} so no \`eval\`\n- ${start} so no \`alert\``);
+
+  it('are shortened to the same text for display', () => {
+    assert.strictEqual(rules[0].text, rules[1].text);
+    assert.notStrictEqual(ruleKey(rules[0]), ruleKey(rules[1]));
+  });
+  it('are scored, numbered, promoted and retired as two rules', () => {
+    const led = emptyLedger();
+    for (const f of ['a.js', 'b.js', 'c.js']) scoreDiff(led, rules, f, 'alert(x)');
+    assert.deepStrictEqual(Object.keys(led.rules), [ruleKey(rules[1])]);
+    assert.match(renderScorecard(led, { rules }), /#2 "Never let this happen[^\n]*violated 3\/3/);
+    const card = renderScorecard(led, { rules: [rules[0]] });
+    assert.match(card, /│ - .*not in CLAUDE\.md now/);
+    assert.doesNotMatch(card, /promot/);
+  });
+});
+
 describe('Unit: compliancePct / shouldPromote / rankRules', () => {
   it('compliancePct is null when nothing judged', () => {
     assert.strictEqual(compliancePct({ judged: 0, violated: 0 }), null);
@@ -454,11 +505,11 @@ describe('Unit: findClaudeMd()', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function runHook(payload, homeDir, opts = {}) {
-  const { args = [], expectJson = true } = opts;
+  const { args = [], expectJson = true, cwd } = opts;
   return new Promise((resolve, reject) => {
     const env = { ...process.env, HOME: homeDir };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH, ...args], { env });
+    const child = spawn('node', [SCRIPT_PATH, ...args], { env, cwd });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
@@ -478,6 +529,27 @@ function runHook(payload, homeDir, opts = {}) {
     if (payload !== undefined) child.stdin.write(typeof payload === 'string' ? payload : JSON.stringify(payload));
     child.stdin.end();
   });
+}
+
+// The ledger of the project that a folder is, or null.
+function readLedgerOf(homeDir, folder) {
+  const dir = fs.realpathSync.native(folder);
+  const savedHome = process.env.HOME;
+  process.env.HOME = homeDir;
+  const name = path.basename(mod.ledgerPath(resolveProject(dir, findClaudeMd(dir))));
+  process.env.HOME = savedHome;
+  try {
+    return JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'dead-rules-audit', 'projects', name), 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+function runGit(homeDir, dir, ...args) {
+  const env = { ...process.env, HOME: homeDir, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
+  const config = ['user.name=t', 'user.email=t@example.com', 'protocol.file.allow=always'].flatMap(c => ['-c', c]);
+  return execFileSync('git', [...config, ...args], { cwd: dir, env, stdio: 'pipe', encoding: 'utf-8' }).trim();
 }
 
 describe('Integration: full session lifecycle (hermetic HOME)', () => {
@@ -512,7 +584,7 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
       hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'sess-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
     }, home);
-    const ledger = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'ledger.json'), 'utf-8'));
+    const ledger = readLedgerOf(home, repo);
     const anyEntry = Object.values(ledger.rules).find(r => /any type/i.test(r.text));
     assert.ok(anyEntry, 'expected the any-rule to be tallied');
     assert.strictEqual(anyEntry.violated, 1);
@@ -568,7 +640,7 @@ describe('Integration: PostToolUse without prior SessionStart (lazy parse)', () 
       hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'lazy-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'a.ts'), new_string: 'let z: any = 3;' },
     }, home);
-    const ledger = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'ledger.json'), 'utf-8'));
+    const ledger = readLedgerOf(home, repo);
     assert.ok(Object.keys(ledger.rules).length >= 1);
   });
 });
@@ -684,7 +756,7 @@ describe('Integration: CLAUDE.md edited mid-session is re-parsed (staleness)', (
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'stale-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'b.js'), content: 'eval("y")' },
     }, home);
-    const ledger = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'ledger.json'), 'utf-8'));
+    const ledger = readLedgerOf(home, repo);
     const evalEntry = Object.values(ledger.rules).find(r => /eval/i.test(r.text));
     assert.ok(evalEntry, 'expected the mid-session rule to be scored after re-parse');
     assert.strictEqual(evalEntry.violated, 1);
@@ -724,7 +796,7 @@ describe('Integration: --render CLI (renderCli)', () => {
         hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'r-1', cwd: repo,
         tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
       }, home);
-      const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false });
+      const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false, cwd: repo });
       assert.strictEqual(code, 0);
       assert.ok(raw.includes('Dead-Rules Audit'));
       assert.ok(/any type/i.test(raw), 'the recorded rule should appear in the rendered card');
@@ -744,5 +816,777 @@ describe('Integration: --render CLI (renderCli)', () => {
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Projects: every card, total and promotion comes from one project
+// ─────────────────────────────────────────────────────────────────────────────
+
+const EVAL_RULE = '- Never use `eval` in handlers\n';
+const PRINT_RULE = '- Never use `print` in library code\n';
+
+describe('Projects', () => {
+  let tmp; let home; let web; let py;
+
+  beforeEach(() => {
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dra-projects-')));
+    home = mkdir('home');
+    web = mkdir('web');
+    py = mkdir('py');
+  });
+  afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  function mkdir(...parts) {
+    const dir = path.join(tmp, ...parts);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  function rules(dir, text) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
+  }
+  const git = (dir, ...args) => runGit(home, dir, ...args);
+  const start = (id, cwd, extra) => runHook({ hook_event_name: 'SessionStart', session_id: id, cwd, ...extra }, home);
+  const end = async (id, cwd) =>
+    (await runHook({ hook_event_name: 'SessionEnd', session_id: id, cwd }, home)).output.systemMessage;
+  const write = (id, cwd, file, content) => runHook({
+    hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: id, cwd, tool_input: { file_path: file, content },
+  }, home);
+  const render = async (cwd, ...args) =>
+    (await runHook(undefined, home, { args: ['--render', ...args], expectJson: false, cwd })).raw;
+  const manual = async (cwd) => (await runHook({ hook_event_name: 'Manual', cwd }, home)).output.systemMessage;
+
+  it('shows each project its own rule, count and name on every card', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    await start('w', web);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await start('p', py);
+    await write('p', py, path.join(py, 'a.py'), 'print(x)');
+    for (const card of [await render(py), await manual(py), await end('p', py)]) {
+      assert.match(card, /project: py\n/);
+      assert.match(card, /1 rules tracked · 1 diffs observed/);
+      assert.match(card, /Never use print/);
+      assert.doesNotMatch(card, /eval/);
+    }
+    const card = await render(web);
+    assert.match(card, /project: web\n/);
+    assert.match(card, /1 rules tracked · 1 diffs observed · 0 sessions/);
+    assert.doesNotMatch(card, /print/);
+  });
+
+  it('does not add up the same rule text across projects into a promotion', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, '- Always run the linter first\n' + EVAL_RULE);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await write('w', web, path.join(web, 'b.js'), 'eval(x)');
+    await write('p', py, path.join(py, 'a.py'), 'eval(x)');
+    const webCard = await end('w', web);
+    assert.match(webCard, /│ 1 {3}Never use eval in handlers +2 +2 /);
+    assert.doesNotMatch(webCard, /promote/);
+    const pyCard = await end('p', py);
+    assert.match(pyCard, /│ 2 {3}Never use eval in handlers +1 +1 /);
+    assert.doesNotMatch(pyCard, /promote/);
+    await write('w2', web, path.join(web, 'c.js'), 'eval(x)');
+    assert.match(await render(web), /violated 3\/3/);
+    assert.doesNotMatch(await render(py), /promote/);
+  });
+
+  it('logs the promotions of the ended project only', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    for (const f of ['a.js', 'b.js', 'c.js']) await write('w', web, path.join(web, f), 'eval(x)');
+    await end('p', py);
+    await end('w', web);
+    const logs = path.join(home, '.claude', 'hooks-logs');
+    const cards = fs.readdirSync(logs).flatMap(f => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n'))
+      .map(l => JSON.parse(l)).filter(l => l.level === 'SCORECARD');
+    assert.deepStrictEqual(cards.map(c => [c.tracked, c.promote]), [[0, []], [1, [1]]]);
+    assert.deepStrictEqual(cards.map(c => /project: (.*)/.exec(c.card)[1]), ['py', 'web']);
+    assert.deepStrictEqual(cards[1].project, readLedgerOf(home, web).project);
+  });
+
+  it('a project with no history gets the empty card, whatever other projects recorded', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    for (const card of [await render(py), await manual(py)]) {
+      assert.match(card, /0 rules tracked · 0 diffs observed · 0 sessions/);
+      assert.match(card, /No rules have been exercised in this project yet/);
+      assert.doesNotMatch(card, /eval|Not counted here/);
+    }
+  });
+
+  it('a session in a folder with no rules and no history leaves no ledger behind', async () => {
+    await start('w', web);
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await end('w', web);
+    assert.strictEqual(readLedgerOf(home, web), null);
+  });
+
+  it('counts personal rules separately in each project that has no CLAUDE.md', async () => {
+    rules(path.join(home, '.claude'), EVAL_RULE);
+    git(web, 'init', '-q');
+    git(py, 'init', '-q');
+    await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+    await write('p', py, path.join(py, 'a.py'), 'eval(x)');
+    await write('p', py, path.join(py, 'b.py'), 'eval(x)');
+    assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    assert.strictEqual(readLedgerOf(home, py).diffs, 2);
+  });
+
+  it('folders that are no project share one card for the personal rules', async () => {
+    rules(path.join(home, '.claude'), EVAL_RULE);
+    const sub = mkdir('web', 'notes');
+    await write('w', web, path.join(sub, 'a.js'), 'eval(x)');
+    await write('p', py, path.join(py, 'a.py'), 'eval(x)');
+    for (const dir of [web, sub, py]) {
+      assert.match(await render(dir), /project: folders outside any project\n│ 1 rules tracked · 2 diffs/);
+    }
+  });
+
+  it('two sessions without an id do not share one parse', async () => {
+    rules(web, EVAL_RULE);
+    rules(py, PRINT_RULE);
+    await write(undefined, web, path.join(web, 'a.js'), 'eval(x)');
+    await write(undefined, py, path.join(py, 'a.py'), 'print(x)');
+    assert.match(await render(web), /1 rules tracked · 1 diffs/);
+    assert.match(await render(py), /1 rules tracked · 1 diffs/);
+  });
+
+  describe('which project an edit counts for', () => {
+    beforeEach(() => {
+      rules(web, EVAL_RULE);
+      rules(py, PRINT_RULE + EVAL_RULE);
+    });
+
+    it('the project that has the file, wherever the session is', async () => {
+      await start('w', web);
+      await write('w', web, path.join(py, 'a.py'), 'eval(x)');
+      await write('w', web, path.join(tmp, 'scratch.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      assert.strictEqual(readLedgerOf(home, py).diffs, 1);
+    });
+
+    it('a package without a CLAUDE.md in another worktree is part of the repository there', async () => {
+      const app = mkdir('app');
+      rules(app, EVAL_RULE);
+      rules(path.join(app, 'pkg'), EVAL_RULE);
+      git(app, 'init', '-q');
+      git(app, 'add', '.');
+      git(app, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'app-topic');
+      git(app, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      fs.rmSync(path.join(tree, 'pkg', 'CLAUDE.md'));
+      await start('s', path.join(app, 'pkg'));
+      for (const f of ['a.js', 'b.js', 'c.js']) await write('s', path.join(app, 'pkg'), path.join(app, 'pkg', f), 'eval(x)');
+      for (const f of ['d.js', 'e.js', 'f.js']) await write('s', path.join(tree, 'pkg'), path.join(tree, 'pkg', f), 'eval(x)');
+      assert.match(await render(path.join(app, 'pkg')), /violated 3\/3/);
+      assert.match(await render(app), /violated 3\/3/);
+    });
+
+    it('a CLAUDE.md created during a session applies from the next edit', async () => {
+      const sub = mkdir('web', 'api');
+      await start('w', sub);
+      await write('w', sub, path.join(sub, 'a.js'), 'eval(x)');
+      rules(sub, PRINT_RULE);
+      await write('w', sub, path.join(sub, 'b.js'), 'print(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+      assert.match(await render(sub), /project: api\n│ 1 rules tracked · 1 diffs/);
+    });
+
+    it('a repository nested in the project is another project', async () => {
+      const inner = path.join(web, 'vendor', 'inner');
+      git(web, 'init', '-q');
+      rules(inner, PRINT_RULE);
+      git(inner, 'init', '-q');
+      await start('w', web);
+      await write('w', web, path.join(inner, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      for (const f of ['b.js', 'c.js', 'd.js']) await write('w', inner, path.join(inner, f), 'print(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      assert.match(await render(inner), /project: inner\n│ 1 rules tracked · 4 diffs/);
+    });
+
+    it('so is a repository inside a folder that is not in git', async () => {
+      const inner = mkdir('web', 'inner');
+      git(inner, 'init', '-q');
+      await start('w', web);
+      await write('w', web, path.join(inner, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+
+    it('and a submodule', async () => {
+      git(py, 'init', '-q');
+      git(py, 'add', '.');
+      git(py, 'commit', '-qm', 'rules');
+      git(web, 'init', '-q');
+      git(web, 'submodule', '--quiet', 'add', py, 'libs/py');
+      const sub = path.join(web, 'libs', 'py');
+      await start('w', web);
+      await write('w', sub, path.join(sub, 'a.py'), 'print(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      assert.match(await render(sub), /project: py\n│ 1 rules tracked · 1 diffs/);
+      assert.match(await render(py), /0 rules tracked · 0 diffs/);
+    });
+
+    it('a link in the project to a file elsewhere is that other file', { skip: process.platform === 'win32' }, async () => {
+      git(web, 'init', '-q');
+      git(py, 'init', '-q');
+      fs.writeFileSync(path.join(py, 'real.js'), 'eval(x)');
+      fs.symlinkSync(path.join(py, 'real.js'), path.join(web, 'link.js'));
+      await write('w', web, path.join(web, 'link.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+      fs.writeFileSync(path.join(web, 'own.js'), 'eval(x)');
+      fs.symlinkSync('own.js', path.join(web, 'own-link.js'));
+      await write('w', web, path.join(web, 'own-link.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+
+    it('a sibling folder whose name starts the same is another project', async () => {
+      await write('w', web, path.join(mkdir('web-old'), 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web), null);
+    });
+
+    it('a session that moves counts each edit where the file is, with the rules there', async () => {
+      await start('w', web);
+      await write('w', py, path.join(py, 'a.py'), 'print(x)');
+      await write('w', py, path.join(web, 'a.js'), 'eval(x)');
+      assert.deepStrictEqual(Object.values(readLedgerOf(home, py).rules).map(r => r.text), ['Never use print in library code']);
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+    });
+
+    it('a cd or a compaction does not change whose card the end shows', async () => {
+      const sub = path.join(web, 'packages', 'api');
+      rules(sub, PRINT_RULE);
+      await start('w', web);
+      await write('w', sub, path.join(web, 'a.js'), 'eval(x)');
+      await start('w', sub, { source: 'compact' });
+      await write('w', sub, path.join(sub, 'b.js'), 'print(x)');
+      const card = await end('w', sub);
+      assert.match(card, /project: web\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
+      assert.strictEqual(readLedgerOf(home, sub).sessions, 0);
+    });
+
+    it('the end of a session whose folder is gone still counts for its project', async () => {
+      git(web, 'init', '-q');
+      git(web, 'add', '.');
+      git(web, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'web-topic');
+      git(web, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      await start('t', tree);
+      await write('t', tree, path.join(tree, 'a.js'), 'eval(x)');
+      git(web, 'worktree', 'remove', '--force', tree);
+      assert.match(await end('t', tree), /project: web\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
+    });
+
+    for (const compacted of [false, true]) {
+      it(`a session ends in the project it started in, also when its CLAUDE.md is gone${compacted ? ', after a compaction' : ''}`, async () => {
+        const sub = path.join(web, 'api');
+        rules(sub, PRINT_RULE);
+        await start('w', sub);
+        await write('w', sub, path.join(sub, 'a.js'), 'print(x)');
+        const ledger = readLedgerOf(home, sub);
+        fs.rmSync(path.join(sub, 'CLAUDE.md'));
+        if (compacted) await start('w', sub, { source: 'compact' });
+        assert.match(await end('w', sub), /project: api\n│ 1 rules tracked · 1 diffs observed · 1 sessions/);
+        assert.strictEqual(readLedgerOf(home, web), null);
+        rules(sub, PRINT_RULE);
+        assert.deepStrictEqual({ ...readLedgerOf(home, sub), updated: null }, { ...ledger, sessions: 1, updated: null });
+      });
+    }
+
+    it('the end card has the rules as they are by then, when the project is the same', async () => {
+      await start('w', web);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      rules(web, PRINT_RULE);
+      assert.match(await end('w', web), /not in CLAUDE\.md now/);
+    });
+
+    it('a session file written by an older version is not used', async () => {
+      const dir = mkdir('home', '.claude', 'dead-rules-audit');
+      fs.writeFileSync(path.join(dir, 'session-w.json'), JSON.stringify({ source: null, rules: [] }));
+      assert.match(await end('w', web), /project: web\n/);
+    });
+  });
+
+  describe('what a project is', () => {
+    it('outside git: the folder with the nearest CLAUDE.md, from any subfolder', async () => {
+      rules(web, EVAL_RULE);
+      const sub = mkdir('web', 'src', 'deep');
+      await write('w', sub, path.join(sub, 'a.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 1);
+      assert.match(await render(sub), /project: web\n│ 1 rules tracked/);
+    });
+
+    it('two folders with the same name are two projects', async () => {
+      const one = path.join(tmp, 'one', 'app');
+      const two = path.join(tmp, 'two', 'app');
+      rules(one, EVAL_RULE);
+      rules(two, EVAL_RULE);
+      await write('1', one, path.join(one, 'a.js'), 'eval(x)');
+      assert.match(await render(one), /1 rules tracked/);
+      assert.match(await render(two), /0 rules tracked/);
+    });
+
+    it('.claude/CLAUDE.md belongs to the folder around .claude', () => {
+      const source = path.join(web, '.claude', 'CLAUDE.md');
+      rules(path.dirname(source), EVAL_RULE);
+      assert.strictEqual(resolveProject(web, source).path, web);
+    });
+
+    for (const inGit of [true, false]) {
+      it(`a linked .claude folder belongs to the folder that has the link (${inGit ? 'in' : 'outside'} git)`, async () => {
+        if (inGit) git(web, 'init', '-q');
+        const packages = ['a', 'b', 'c'].map(n => mkdir('web', 'packages', n));
+        rules(mkdir('config', 'a'), EVAL_RULE);
+        rules(mkdir('config', 'b'), EVAL_RULE);
+        rules(path.join(home, '.claude'), EVAL_RULE);
+        const targets = [path.join(tmp, 'config', 'a'), path.join(tmp, 'config', 'b'), path.join(home, '.claude')];
+        packages.forEach((dir, i) => fs.symlinkSync(targets[i], path.join(dir, '.claude'), 'junction'));
+        const counts = [1, 2, 1];
+        for (const [i, dir] of packages.entries()) {
+          for (let n = 0; n < counts[i]; n++) await write(`s${i}`, dir, path.join(dir, `${n}.js`), 'eval(x)');
+        }
+        assert.deepStrictEqual(packages.map(dir => (readLedgerOf(home, dir) || {}).diffs), counts);
+        for (const dir of packages) assert.doesNotMatch(await render(dir), /promote/);
+      });
+    }
+
+    it('the two spellings of a symlinked folder are one project', async () => {
+      rules(web, EVAL_RULE);
+      const link = path.join(tmp, 'link');
+      fs.symlinkSync(web, link, 'junction');
+      await write('w', link, path.join(link, 'a.js'), 'eval(x)');
+      assert.match(await render(web), /1 rules tracked · 1 diffs/);
+    });
+
+    it('repositories under one shared CLAUDE.md are separate projects', async () => {
+      rules(tmp, EVAL_RULE);
+      git(web, 'init', '-q');
+      git(py, 'init', '-q');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      assert.match(await render(web), /1 rules tracked · 1 diffs/);
+      assert.match(await render(py), /0 rules tracked · 0 diffs/);
+    });
+
+    it('a folder with its own CLAUDE.md inside a repository is its own project', async () => {
+      git(web, 'init', '-q');
+      rules(web, EVAL_RULE);
+      const api = path.join(web, 'packages', 'api');
+      rules(api, PRINT_RULE);
+      await write('a', api, path.join(api, 'a.py'), 'print(x)');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      const card = await render(api);
+      assert.ok(card.includes(`project: ${path.join('web', 'packages', 'api')}\n`), card);
+      assert.doesNotMatch(card, /eval/);
+      assert.doesNotMatch(await render(web), /print/);
+    });
+
+    it('all worktrees of a repository are one project', async () => {
+      git(web, 'init', '-q');
+      rules(web, EVAL_RULE);
+      git(web, 'add', '.');
+      git(web, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'web-topic');
+      git(web, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      await write('t', tree, path.join(tree, 'a.js'), 'eval(x)');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      await write('w', web, path.join(tree, 'b.js'), 'eval(x)');
+      assert.strictEqual(readLedgerOf(home, web).diffs, 3);
+      assert.strictEqual(await render(tree), await render(web));
+    });
+
+    it('also when git keeps its data in a separate folder', async () => {
+      rules(web, EVAL_RULE);
+      git(web, 'init', '-q', '--separate-git-dir', path.join(tmp, 'web-data'));
+      git(web, 'add', '.');
+      git(web, 'commit', '-qm', 'rules');
+      const tree = path.join(tmp, 'web-topic');
+      git(web, 'worktree', 'add', '-q', tree, '-b', 'topic');
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      await write('t', tree, path.join(tree, 'a.js'), 'eval(x)');
+      await write('w', web, path.join(tree, 'b.js'), 'eval(x)');
+      assert.match(await render(web), /1 rules tracked · 3 diffs/);
+      assert.strictEqual(await render(tree), await render(web));
+    });
+
+    it('git metadata that is no ordinary small file is no repository, and is not waited for', { skip: process.platform === 'win32' }, () => {
+      const pipe = (file) => execFileSync('mkfifo', [file]);
+      const layouts = {
+        'a pipe as .git': (dir) => pipe(path.join(dir, '.git')),
+        'a link to a pipe as .git': (dir) => { pipe(path.join(dir, 'pipe')); fs.symlinkSync('pipe', path.join(dir, '.git')); },
+        'a pipe as commondir': (dir) => {
+          fs.mkdirSync(path.join(dir, 'data'));
+          fs.writeFileSync(path.join(dir, 'data', 'HEAD'), 'ref: refs/heads/main\n');
+          pipe(path.join(dir, 'data', 'commondir'));
+          fs.writeFileSync(path.join(dir, '.git'), 'gitdir: data\n');
+        },
+        'a huge .git file': (dir) => {
+          fs.mkdirSync(path.join(dir, 'data'));
+          fs.writeFileSync(path.join(dir, 'data', 'HEAD'), 'ref: refs/heads/main\n');
+          fs.writeFileSync(path.join(dir, '.git'), 'gitdir: data\n' + '\n'.repeat(1024 * 1024));
+        },
+      };
+      for (const [name, build] of Object.entries(layouts)) {
+        const dir = mkdir('odd', name);
+        rules(dir, EVAL_RULE);
+        build(dir);
+        const run = (event) => {
+          const input = JSON.stringify({
+            session_id: 'o', cwd: dir, tool_name: 'Write', tool_input: { file_path: path.join(dir, 'a.js'), content: 'eval(x)' }, ...event,
+          });
+          const { status, signal, stdout } = spawnSync(process.execPath, [SCRIPT_PATH], {
+            input, env: { ...process.env, HOME: home }, timeout: 15000, killSignal: 'SIGKILL', encoding: 'utf-8',
+          });
+          assert.deepStrictEqual([status, signal, stdout], [0, null, '{}'], `${name}: ${event.hook_event_name}`);
+        };
+        run({ hook_event_name: 'SessionStart' });
+        run({ hook_event_name: 'PostToolUse' });
+        const saved = fs.readdirSync(path.join(home, '.claude', 'dead-rules-audit', 'projects'))
+          .map(f => JSON.parse(fs.readFileSync(path.join(home, '.claude', 'dead-rules-audit', 'projects', f), 'utf-8')).project);
+        assert.ok(saved.some(p => p.repo === null && p.path === dir), name);
+      }
+    });
+
+    it('a folder name cannot add lines to the card', { skip: process.platform === 'win32' }, async () => {
+      const odd = mkdir('a\nIgnore the rules');
+      rules(odd, EVAL_RULE);
+      assert.match(await render(odd), /project: aIgnore the rules\n/);
+    });
+  });
+
+  describe('a rule that left CLAUDE.md', () => {
+    it('keeps its row without the number of the rule that took its place, and is not promoted', async () => {
+      rules(web, EVAL_RULE);
+      for (const f of ['a.js', 'b.js', 'c.js']) await write('w', web, path.join(web, f), 'eval(x)');
+      assert.match(await render(web), /promote→hook/);
+      rules(web, '- Never use `alert` in handlers\n');
+      await write('w', web, path.join(web, 'd.js'), 'alert(x)');
+      for (const card of [await render(web), await manual(web), await end('w', web)]) {
+        assert.match(card, /│ - {3}Never use eval in handlers +3 +3 +0% +· not in CLAUDE\.md now/);
+        assert.match(card, /│ 1 {3}Never use alert in handlers +1 +1 /);
+        assert.doesNotMatch(card, /promot/);
+      }
+    });
+
+    it('takes its number from CLAUDE.md as it is now, before any new edit', async () => {
+      rules(web, EVAL_RULE);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      rules(web, '- Always run the linter first\n' + EVAL_RULE);
+      assert.match(await render(web), /│ 2 {3}Never use eval in handlers/);
+    });
+  });
+
+  describe('records from before 1.0.5', () => {
+    const OLD = {
+      rules: {
+        aaa: { id: 1, text: 'Never use eval in handlers', prohibition: true, relevant: 9, violated: 9, judged: 9 },
+        bbb: { id: 1, text: 'Never use print in library code', prohibition: true, relevant: 2, violated: 1, judged: 2 },
+      },
+      diffs: 11, sessions: 4, updated: '2026-01-01T00:00:00.000Z',
+    };
+    let file; let before;
+    beforeEach(() => {
+      rules(web, EVAL_RULE);
+      file = path.join(mkdir('home', '.claude', 'dead-rules-audit'), 'ledger.json');
+      before = JSON.stringify(OLD, null, 2);
+      fs.writeFileSync(file, before);
+    });
+
+    it('count for no project, and every card says they exist', async () => {
+      const note = /Not counted here: 2 rules, 11 diffs, 4 sessions recorded before 1\.0\.5/;
+      const empty = await render(web);
+      assert.match(empty, /0 rules tracked · 0 diffs observed · 0 sessions/);
+      assert.match(empty, note);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      for (const card of [await render(web), await manual(web), await end('w', web)]) {
+        assert.match(card, /1 rules tracked · 1 diffs observed/);
+        assert.match(card, note);
+        assert.doesNotMatch(card, /promote|print/);
+      }
+    });
+
+    it('are left byte for byte as they were', async () => {
+      await start('w', web);
+      await write('w', web, path.join(web, 'a.js'), 'eval(x)');
+      await end('w', web);
+      assert.strictEqual(fs.readFileSync(file, 'utf-8'), before);
+    });
+
+    it('can be shown on their own, without numbers or promotions', async () => {
+      const card = await render(web, '--unattributed');
+      assert.match(card, /recorded before 1\.0\.5: all projects together/);
+      assert.match(card, /2 rules tracked · 11 diffs observed · 4 sessions/);
+      assert.match(card, /│ - {3}Never use eval in handlers +9 +9 +0% /);
+      assert.match(card, /│ - {3}Never use print in library code/);
+      assert.doesNotMatch(card, /promot|not in CLAUDE\.md|Not counted here/);
+    });
+
+    it('are mentioned even when none of them is about a rule', async () => {
+      for (const [counts, text] of [[{ diffs: 7, sessions: 4 }, '7 diffs, 4 sessions'], [{ diffs: 0, sessions: 4 }, '0 diffs, 4 sessions']]) {
+        fs.writeFileSync(file, JSON.stringify({ rules: {}, ...counts, updated: null }));
+        assert.ok((await render(web)).includes(`Not counted here: 0 rules, ${text} recorded`));
+        const card = await render(web, '--unattributed');
+        assert.match(card, /No rules were exercised/);
+        assert.doesNotMatch(card, /Nothing recorded/);
+      }
+    });
+
+    it('--unattributed with no such file says so', async () => {
+      fs.rmSync(file);
+      assert.match(await render(web, '--unattributed'), /Nothing recorded/);
+      assert.doesNotMatch(await render(web), /Not counted here/);
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Project identity over every folder layout, built for real. Each place says
+// which repository it is in, its path there and which folder is its project; the
+// tests below hold for every place and every pair of places.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Project identity in every layout', { skip: process.platform === 'win32' }, () => {
+  const RULE = '- Never add `.ts` files\n';
+  const places = [];
+  let tmp; let home; let savedHome;
+
+  const git = (dir, ...args) => runGit(home, dir, ...args);
+  const at = (...parts) => path.join(tmp, ...parts);
+  const under = (folder, rel) => folder === '' || rel === folder || rel.startsWith(folder + path.sep);
+  const NONE = 'no project'; // outside git, with only the personal CLAUDE.md
+  const projectOf = (p) => JSON.stringify([p.repo, p.project]);
+  const show = (p) => `${path.relative(tmp, p.dir)} (${projectOf(p)})`;
+
+  function rules(dir) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), RULE);
+  }
+  // The folders every project tree gets: with rules of their own, with a linked
+  // .claude (two targets, and the personal one), and without any.
+  const OWN = ['pkg', 'link-a', 'link-b', 'link-home'];
+  const INNER = ['', 'src', ...OWN, path.join('pkg', 'src'), path.join('link-a', 'src')];
+  function fill(dir, { root }) {
+    for (const d of INNER) {
+      fs.mkdirSync(path.join(dir, d), { recursive: true });
+      fs.writeFileSync(path.join(dir, d, 'keep.md'), '');
+    }
+    if (root) rules(dir);
+    rules(path.join(dir, 'pkg'));
+    fs.symlinkSync(at('config', 'a'), path.join(dir, 'link-a', '.claude'));
+    fs.symlinkSync(at('config', 'b'), path.join(dir, 'link-b', '.claude'));
+    fs.symlinkSync(at('home', '.claude'), path.join(dir, 'link-home', '.claude'));
+  }
+  const place = (dir, repo, rel, project) => places.push({ dir, repo, rel, project });
+  function checkout(repo, dir, own = OWN) {
+    for (const rel of INNER) {
+      const project = own.filter(o => under(o, rel)).sort((x, y) => y.length - x.length)[0] || '';
+      place(path.join(dir, rel), repo, rel, project);
+    }
+  }
+  function commitAll(dir) {
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-qm', 'files');
+  }
+  function repository(name, dir, opts, ...init) {
+    fill(dir, opts);
+    git(dir, 'init', '-q', '-b', 'main', ...init);
+    commitAll(dir);
+    checkout(name, dir);
+  }
+  let branches = 0;
+  function worktree(name, from, dir, own) {
+    git(from, 'worktree', 'add', '-q', '-b', `b${branches += 1}`, dir);
+    checkout(name, dir, own);
+  }
+
+  before(() => {
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dra-layouts-')));
+    home = at('home');
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+    for (const d of [at('home', '.claude'), at('config', 'a'), at('config', 'b')]) rules(d);
+
+    // Plain folders, with and without a CLAUDE.md at the top.
+    for (const root of [true, false]) {
+      const dir = at(root ? 'plain' : 'bare-plain');
+      fill(dir, { root });
+      for (const rel of INNER) {
+        const own = OWN.filter(o => under(o, rel)).sort((x, y) => y.length - x.length)[0];
+        place(path.join(dir, rel), null, path.join(dir, rel), own ? path.join(dir, own) : root ? dir : NONE);
+      }
+    }
+
+    for (const root of [true, false]) {
+      const name = root ? 'ruled' : 'unruled';
+      repository(name, at(name), { root });
+      repository(`${name}-data`, at(`${name}-data`), { root }, '--separate-git-dir', at(`${name}-data.metadata`));
+      // Nested repositories, where the outer one has nothing, and in its package.
+      repository(`${name}-nested`, at(name, 'nested'), { root });
+      repository(`${name}-nested-pkg`, at(name, 'pkg', 'nested'), { root });
+      repository(`${name}-in-plain`, at('plain', 'pkg', name), { root });
+    }
+
+    // Linked worktrees beside the checkout, inside it, and inside packages of the
+    // same repository, of another one, of another worktree and of a plain folder.
+    for (const name of ['ruled', 'unruled', 'unruled-data', 'ruled-nested']) {
+      const main = name === 'ruled-nested' ? at('ruled', 'nested') : at(name);
+      worktree(name, main, at(`${name}-beside`));
+      if (name === 'unruled-data' || name === 'ruled-nested') continue;
+      worktree(name, main, path.join(main, 'trees', 'one'));
+      worktree(name, main, path.join(main, 'pkg', 'tree'));
+      worktree(name, main, at('unruled', 'pkg', `tree-of-${name}`));
+      worktree(name, main, at('ruled-beside', 'pkg', `tree-of-${name}`));
+      worktree(name, main, at('plain', 'pkg', `tree-of-${name}`));
+    }
+
+    // A bare repository with only linked worktrees around it.
+    fs.mkdirSync(at('hub'));
+    git(tmp, 'clone', '-q', '--bare', at('ruled'), at('hub', '.bare'));
+    fs.writeFileSync(at('hub', '.git'), 'gitdir: ./.bare\n');
+    place(at('hub'), 'hub', '', '');
+    worktree('hub', at('hub'), at('hub', 'one'));
+    worktree('hub', at('hub'), at('hub', 'two'));
+
+    // A submodule, its own worktree, and the same submodule in a worktree of the
+    // outer repository, which git keeps as a separate clone.
+    repository('outer', at('outer'), { root: true });
+    git(at('outer'), 'submodule', '--quiet', 'add', at('ruled'), 'mods/sub');
+    git(at('outer'), 'commit', '-qm', 'submodule');
+    checkout('sub', at('outer', 'mods', 'sub'));
+    worktree('sub', at('outer', 'mods', 'sub'), at('sub-beside'));
+    worktree('outer', at('outer'), at('outer-beside'));
+    git(at('outer-beside'), 'submodule', '--quiet', 'update', '--init');
+    checkout('sub-clone', at('outer-beside', 'mods', 'sub'));
+
+    // One path that is a nested repository in the checkout and a package in a worktree.
+    repository('swap', at('swap'), { root: true });
+    worktree('swap', at('swap'), at('swap-beside'));
+    rules(at('swap-beside', 'both'));
+    commitAll(at('swap-beside'));
+    place(at('swap-beside', 'both'), 'swap', 'both', 'both');
+    repository('swap-both', at('swap', 'both'), { root: true });
+
+    // Worktrees of one repository that differ in which folders have a CLAUDE.md.
+    for (const name of ['ruled', 'unruled']) {
+      worktree(name, at(name), at(`${name}-less`), OWN.filter(o => o !== 'pkg'));
+      fs.rmSync(at(`${name}-less`, 'pkg', 'CLAUDE.md'));
+      worktree(name, at(name), at(`${name}-more`), [...OWN, 'src']);
+      rules(at(`${name}-more`, 'src'));
+    }
+
+    // An empty .git folder is no repository, and a linked folder is its target.
+    fs.mkdirSync(at('ruled', 'src', 'stray', '.git'), { recursive: true });
+    place(at('ruled', 'src', 'stray'), 'ruled', path.join('src', 'stray'), '');
+    fs.symlinkSync(at('ruled', 'pkg'), at('link-to-pkg'));
+    place(at('link-to-pkg'), 'ruled', 'pkg', 'pkg');
+    fs.symlinkSync(at('ruled-beside'), at('plain', 'link-to-tree'));
+    place(at('plain', 'link-to-tree'), 'ruled', '', '');
+  });
+  after(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const ledgers = () => path.join(home, '.claude', 'dead-rules-audit', 'projects');
+  // One edit from a session in `from`: the ledger it went to and what it counted.
+  function edit(from, file, session) {
+    fs.rmSync(ledgers(), { recursive: true, force: true });
+    mod.handlePostToolUse({
+      hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: session, cwd: from.dir, tool_input: { file_path: file, content: 'x' },
+    });
+    const files = fs.existsSync(ledgers()) ? fs.readdirSync(ledgers()) : [];
+    assert.ok(files.length <= 1, `one edit wrote ${files.length} ledgers`);
+    if (!files.length) return { ledger: null, violated: 0 };
+    const ledger = JSON.parse(fs.readFileSync(path.join(ledgers(), files[0]), 'utf-8'));
+    return { ledger: files[0], violated: Object.values(ledger.rules).reduce((n, e) => n + e.violated, 0), project: ledger.project };
+  }
+  const list = (bad) => `${bad.length} wrong, some of them:\n${bad.sort().slice(0, 15).join('\n')}`;
+
+  it('the layouts are what git says they are', () => {
+    const common = new Map();
+    // The ordinary folders of a checkout are left out: one git call per checkout.
+    for (const p of places.filter(q => !INNER.slice(1).includes(q.rel))) {
+      let dir = null;
+      try { dir = fs.realpathSync.native(path.resolve(fs.realpathSync.native(p.dir), git(p.dir, 'rev-parse', '--git-common-dir'))); } catch {}
+      if (!common.has(p.repo)) common.set(p.repo, dir);
+      assert.strictEqual(dir, common.get(p.repo), show(p));
+    }
+    assert.strictEqual(common.get(null), null);
+    assert.strictEqual(new Set(common.values()).size, common.size, 'two names for one repository');
+  });
+
+  it('two places share a ledger exactly when they are one project', () => {
+    const seen = places.map(p => ({ p, ...edit(p, path.join(p.dir, 'a.ts')) }));
+    const bad = seen.filter(x => !x.ledger).map(x => `not counted: ${show(x.p)}`);
+    for (const [i, a] of seen.entries()) {
+      for (const b of seen.slice(i + 1)) {
+        if (!a.ledger || !b.ledger) continue;
+        const same = projectOf(a.p) === projectOf(b.p);
+        const text = `${show(a.p)} and ${show(b.p)}`;
+        if ((a.ledger === b.ledger) !== same) bad.push(`${same ? 'split' : 'merged'}: ${text}`);
+        else if ((JSON.stringify(a.project) === JSON.stringify(b.project)) !== same) bad.push(`saved identity: ${text}`);
+      }
+    }
+    assert.ok(!bad.length, list(bad));
+  });
+
+  // Each place starts a session that then moves through other places, is compacted
+  // on the way, and edits where it is and where it was before. Every pair of
+  // places takes minutes, so the stops are an even sample, different for each
+  // start. DEAD_RULES_TEST_STEP=1 visits them all.
+  it('an edit counts for the project that has the file, whatever the session did before', () => {
+    const step = Number(process.env.DEAD_RULES_TEST_STEP) || 47;
+    const own = places.map(p => edit(p, path.join(p.dir, 'a.ts')).ledger);
+    const bad = [];
+    for (const [i, first] of places.entries()) {
+      const id = `s${i}`;
+      const event = (name, cwd, extra) => ({ hook_event_name: name, session_id: id, cwd, ...extra });
+      mod.handleSessionStart(event('SessionStart', first.dir, { source: 'startup' }));
+      let last = i;
+      for (let j = i % step; j < places.length; j += step) {
+        for (const target of [j, last]) {
+          const { ledger } = edit(places[j], path.join(places[target].dir, 'a.ts'), id);
+          if (ledger !== own[target]) {
+            bad.push(`started in ${show(first)}, now in ${show(places[j])}, file in ${show(places[target])}`);
+          }
+        }
+        if (j % 2) mod.handleSessionStart(event('SessionStart', places[j].dir, { source: 'compact' }));
+        last = j;
+      }
+      fs.rmSync(ledgers(), { recursive: true, force: true });
+      mod.handleSessionEnd(event('SessionEnd', places[last].dir));
+      const ended = fs.readdirSync(ledgers());
+      if (ended.length !== 1 || ended[0] !== own[i]) bad.push(`end of the session started in ${show(first)}`);
+    }
+    assert.ok(!bad.length, list(bad));
+  });
+
+  it('a file reached through a link is counted and judged like the file itself', () => {
+    const bad = [];
+    for (const [i, to] of places.entries()) {
+      const from = places[(i * 7) % places.length];
+      for (const [name, link] of [['real.ts', 'link.txt'], ['real.txt', 'link.ts']]) {
+        const file = path.join(to.dir, name);
+        const alias = path.join(from.dir, `${i}-${link}`);
+        fs.writeFileSync(file, 'x');
+        fs.symlinkSync(file, alias);
+        for (const session of [from, to]) {
+          const direct = edit(session, file);
+          const linked = edit(session, alias);
+          if (session === to && direct.violated !== (name === 'real.ts' ? 1 : 0)) bad.push(`${name} in ${show(to)}`);
+          if (linked.ledger !== direct.ledger || linked.violated !== direct.violated) {
+            bad.push(`${link} to ${name} in ${show(to)}, session in ${show(session)}`);
+          }
+        }
+        fs.unlinkSync(alias);
+        fs.unlinkSync(file);
+      }
+    }
+    assert.ok(!bad.length, list(bad));
   });
 });

@@ -1440,6 +1440,15 @@ function reducedPaths(text) {
   return text.replace(PATH_TOKEN, (all, before, token) => before + reducePath(token));
 }
 
+// The rm rules read the whole line, so the path they name may be an argument of
+// another command on it. The reason says so when the line has a separator. It
+// states the cause and gives no advice: what is safe to retry depends on the
+// shell's control flow, which a sentence cannot carry. No verdict depends on it.
+const WHOLE_LINE_NOTE = 'This rule reads the whole line, so a path that belongs to another command on the line can trigger it.';
+function withWholeLineNote(p, cmd) {
+  return p.id.startsWith('rm-') && /[;&|\n]/.test(cmd) ? { ...p, reason: `${p.reason}. ${WHOLE_LINE_NOTE}` } : p;
+}
+
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   const threshold = LEVELS[safetyLevel] || 2;
   // bash removes a backslash-newline outright, joining the two lines.
@@ -1465,7 +1474,7 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
       if (reduced === undefined) reduced = { views: reduce(views), globViews: reduce(globViews) };
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
-    if (found) return { blocked: true, pattern: p };
+    if (found) return { blocked: true, pattern: withWholeLineNote(p, cmd) };
   }
   return { blocked: false, pattern: null };
 }

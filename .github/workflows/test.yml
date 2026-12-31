@@ -6,6 +6,23 @@ on:
   pull_request:
 
 jobs:
+  plugin-versions:
+    # A push to main has no pull request base to compare with.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    name: Plugin versions
+    steps:
+      # The default checkout is the pull request merged into its base, forks
+      # included, so with one more level of history HEAD^1 is the base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check that changed plugins have a higher version
+        run: node tests/version-bumps.js HEAD^1
+
   test:
     runs-on: ubuntu-latest
     strategy:
