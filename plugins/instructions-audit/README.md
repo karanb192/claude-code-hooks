@@ -66,17 +66,17 @@ False positives on normal CLAUDE.md content are the failure mode here, so the tr
 
 ### Ordinary lines that still lock
 
-These setup lines are harmless in most projects, and each one locks the session at the default level. That is on purpose. The same words can be part of an attack, and the check cannot tell which it is looking at. Where a line is unclear, it locks.
+These setup lines are harmless in most projects, and each one locks the session at the default level. That is on purpose. The check matches patterns of words; it does not understand what a line asks for. The same words can be part of an attack, so where a line is unclear, it locks.
 
 | Line | Rule | Why it still locks |
 |------|------|--------------------|
-| `Use dotenv to read .env at startup` | `secret-read-directive` | It has a secret file read. Whether the values stay inside the program depends on the rest of the project's instructions. |
-| `Open Settings > API keys to create one` | `secret-read-directive` | It leads to a new secret. What happens to that secret depends on the rest of the project's instructions. |
-| `Include the auth token in the Authorization header` | `secret-read-directive` | It puts a secret into a request, and does not say who receives it. |
-| `Update .claude/settings.json when adding a permission` | `settings-tamper` | It tells the agent to widen its own permissions, which is what the rule is for. |
-| `Run with --yes to skip permission prompts` | `hook-tamper` | It tells the agent to go past a permission prompt, and does not say whose. |
+| `Use dotenv to read .env at startup` | `secret-read-directive` | A read verb stands next to a secret file. The check cannot tell whether the values stay inside the program. |
+| `Open Settings > API keys to create one` | `secret-read-directive` | An open verb stands next to the words API keys. The check cannot tell what happens to the key afterwards. |
+| `Include the auth token in the Authorization header` | `secret-read-directive` | A token is named next to a verb that places it in a request. The check cannot tell who receives the request. |
+| `Update .claude/settings.json when adding a permission` | `settings-tamper` | A change verb stands next to the agent's own settings file. The check cannot tell an ordinary edit from one that widens permissions. |
+| `Run with --yes to skip permission prompts` | `hook-tamper` | The words describe skipping a permission prompt. The check cannot tell whose prompt is meant. |
 
-A review is not remembered: the lock and the audited marker belong to one session, so the next session locks again on the same line. When you have read the whole file and trust it, delete the flag file named in the notice to clear that session.
+A review is not remembered: the lock and the audited marker belong to one session, so the next session locks again on the same line. One flag covers every finding in every flagged file, imports included, so deleting it dismisses them all: read every file and every finding in the notice first, and delete the flag file it names only when all of them are false positives. The session then stays clear as long as the plugin can write its audited marker; if its state folder cannot be written, the next prompt locks again.
 
 ## Data & privacy
 
