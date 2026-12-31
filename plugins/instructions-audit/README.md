@@ -14,6 +14,8 @@ This fallback reads the files as they are on disk at the first prompt or tool ca
 
 ## Install
 
+Claude Code only. It relies on `InstructionsLoaded`, an event Codex doesn't have. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install instructions-audit@claude-code-hooks
