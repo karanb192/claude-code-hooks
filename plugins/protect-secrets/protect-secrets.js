@@ -1047,20 +1047,30 @@ const SECRET_DIR_PART = /(?:^|[\/=])\.(?:ssh|aws|kube|gnupg|azure|docker|config\
 const SOURCE_EXT = new Set(['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rb', 'go', 'rs', 'rust', 'java', 'kt', 'kts',
   'kotlin', 'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'php', 'vue', 'svelte', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'md', 'mdx',
   'markdown', 'sql', 'lua', 'dart', 'ex', 'exs', 'scala', 'ruby', 'python']);
-// A file filter that leaves names out, or keeps source files only (*.ts, *.{ts,tsx}).
-function plainFilter(v) {
-  if (v.startsWith('!')) return true;
+// A file filter that keeps source files only (*.ts, *.{ts,tsx}), or for rg one that leaves names
+// out (!dist/**). grep reads a leading ! as part of the name.
+function plainFilter(v, negatable) {
+  if (v.startsWith('!')) return negatable;
   const m = /^\*\.(?:(\w+)|\{(\w+(?:,\w+)*)\})$/.exec(v);
   return !!m && (m[1] || m[2]).split(',').every(ext => SOURCE_EXT.has(ext.toLowerCase()));
 }
-// head, tail and wc with options that only cut or count the lines they are piped.
-const CUTS = { head: /^(?:-[nc]|-?\d+|-[nc]\d+)$/, tail: /^(?:-[nc]|-?\d+|-[nc]\d+)$/, wc: /^-[lwcm]+$/ };
+// head, tail and wc with options that only cut or count the lines they are piped: -5, -n5, -n 5,
+// -c 5, wc -l. Any other word would be a file to read.
 function onlyCuts(c) {
   const args = argv(c);
   const w = args[0];
-  return args.length === c.words.length && !!w && !w.spans.length && !w.dynamic && Object.hasOwn(CUTS, w.value)
-    && args.slice(1).every(x => !x.spans.length && !x.dynamic && CUTS[w.value].test(x.value));
+  if (args.length !== c.words.length || !w || args.some(x => x.spans.length || x.dynamic)) return false;
+  if (w.value === 'wc') return args.slice(1).every(x => /^-[lwcm]+$/.test(x.value));
+  if (w.value !== 'head' && w.value !== 'tail') return false;
+  for (let i = 1; i < args.length; i++) {
+    if (/^-(?:\d+|[nc]\d+)$/.test(args[i].value)) continue;
+    if (!/^-[nc]$/.test(args[i].value) || !/^\d+$/.test(args[++i]?.value || '')) return false;
+  }
+  return true;
 }
+// A redirect that writes no file: to /dev/null, or of one output stream into the other.
+const quietRedirect = (x) => !x.spans.length && !x.dynamic
+  && (x.target === '>&' ? /^[12]$/.test(x.value) : /^(?:>|>>|&>)$/.test(x.target) && x.value === '/dev/null');
 // ls with options and plain paths: it prints names, which a search may filter.
 function onlyLists(c, src) {
   const args = argv(c);
@@ -1074,10 +1084,10 @@ function onlyLists(c, src) {
 function plainWord(word, src) {
   if (word.dynamic || SECRET_DIR_PART.test(word.value)) return false;
   if (word.spans.some(s => s.kind === 'ansi' || (s.kind === 'dq' && src[s.start - 2] === '$'))) return false;
-  if (/^--(?:include|exclude|exclude-dir)=/.test(word.lead) && /^[\w.*{},=\/-]+$/.test(word.value)) return true;
+  // A * ? [ or { outside quotes is expanded by the shell, into other words than the ones typed:
+  // --exclude={a,b} becomes two words, and * can become a file named like an option.
   for (let p = word.start; p < word.end; p++) {
-    if (!/[*?[{]/.test(src[p]) || word.spans.some(s => p >= s.start && p < s.end)) continue;
-    if (src[p] !== '*' || !/(?:^|\/)[\w*-]*$/.test(src.slice(word.start, p))) return false;
+    if (/[*?[{]/.test(src[p]) && !word.spans.some(s => p >= s.start && p < s.end)) return false;
   }
   return true;
 }
@@ -1107,7 +1117,7 @@ function patternWords(tool, ops, src) {
     }
     const word = glued ? ops[j] : ops[++j];
     if (!word) return null;
-    if (NAME_FILTER.test(name) && !plainFilter(word.value.slice(glued))) return null;
+    if (NAME_FILTER.test(name) && !plainFilter(word.value.slice(glued), name !== '--include')) return null;
     if ((name === 't' || name === '--type') && !SOURCE_EXT.has(word.value.slice(glued))) return null;
     if (name !== 'e' && name !== '--regexp') continue;
     if (operands.length) return null;
@@ -1149,7 +1159,7 @@ function onlySearchedFor(cmd, safetyLevel) {
       if (c.words.some(x => !x.op && (x.target || !prints) && (/\.env\b/i.test(x.value) || checkFilePath(x.value.replace(/^[^=]*=/, ''), 'strict').blocked))) return false;
       continue;
     }
-    if (c.words.some(x => x.target && !(WRITE_REDIRECT.has(x.target) && SAFE_TARGET.test(x.value)))) return false;
+    if (c.words.some(x => x.target && !quietRedirect(x))) return false;
     const found = patternWords(SEARCH_TOOLS[w.value], args.slice(k + 1), cmd);
     // A pattern that is a path to .env (grep "/tmp/.env") is a file name with the pattern left out.
     if (!found || found.some(f => /\/\.env\b/i.test(f.word.value))) return false;
