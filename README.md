@@ -210,7 +210,7 @@ The agent needs Node 18 or later on its `PATH`: every plugin's hook is a Node sc
 
 > ⚡ The pure recorder events in these plugins run **async**: they record in the background and add **~zero latency** to a tool call. Guard hooks stay synchronous on purpose: a deny has to land before the tool runs. Plugins with a card render it on demand via their own command (e.g. `/context-hogs:leaderboard`). Some plugins also build a card at SessionEnd, but Claude Code discards what a hook returns there, so that card is never displayed.
 
-Prefer the classic route? Every plugin's script except those of guard-pack and dead-rules-audit is self-contained: copy `plugins/<name>/<name>.js` and register it in `settings.json` yourself. Those two also need their `lib/` directory next to the script, and cache-tax shows dollar figures only with its `prices.json` beside it; see [Quick Start](#-quick-start).
+Prefer the classic route? Every plugin's script except those of guard-pack and dead-rules-audit is self-contained: copy `plugins/<name>/<name>.js` and register it in `settings.json` yourself. Those two also need their `lib/` directory next to the script, and cache-tax by default reads its prices from the `prices.json` beside it (`CACHE_TAX_PRICES_FILE` or `CACHE_TAX_PRICES` can supply them instead); see [Quick Start](#-quick-start).
 
 ### Migrating from hook-scripts/
 

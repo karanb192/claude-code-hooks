@@ -144,7 +144,7 @@ Hooks receive no token counts, so nothing here comes from the hook input except 
 
 ## Related tools
 
-[claude-hud](https://github.com/jarrodwatts/claude-hud) and [ccstatusline](https://github.com/sirmalloc/ccstatusline) can show in the status line when the cache expires, without a price for the re-write. [cc-cache-alert](https://github.com/candiesdoodle/cc-cache-alert) pings your phone before the cache lapses so you can send a keepalive. [ccusage](https://github.com/ccusage/ccusage) prices the 1-hour tier correctly, after the fact, in reports. cache-tax is the one that puts a dollar figure on the keystroke and can refuse it.
+[claude-hud](https://github.com/jarrodwatts/claude-hud) and ccstatusline can show in the status line when the cache expires, without a price for the re-write. [cc-cache-alert](https://github.com/candiesdoodle/cc-cache-alert) pings your phone before the cache lapses so you can send a keepalive. [ccusage](https://github.com/ccusage/ccusage) prices the 1-hour tier correctly, after the fact, in reports. cache-tax is the one that puts a dollar figure on the keystroke and can refuse it.
 
 ## Data & privacy
 
