@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI](https://github.com/karanb192/claude-code-hooks/actions/workflows/test.yml/badge.svg)](https://github.com/karanb192/claude-code-hooks/actions/workflows/test.yml)
 
-**🌐 [Live site & catalog](https://karanb192.github.io/claude-code-hooks/)**
+**🌐 [Live site & catalog](https://hooks.karanbansal.in/)**
 
 Before an agent runs a shell command or edits a file, these hooks check the action against rules outside the model. The [guard pack](plugins/guard-pack) blocks matched secret reads, dangerous commands, test disabling and destructive Git operations. A blocked call returns a reason to the agent. The [coverage limits](plugins/guard-pack#codex-cli) matter: hooks only see the events their host sends, and pattern checks are not a sandbox. The [rewrite record](tests/shell-rewrites.test.js) lists the command spellings the shell guards must refuse, the mentions they must allow, and the ones they still miss. The catalog also includes Claude Code automation, notifications and observability, with an [OWASP mapping](docs/owasp-llm-top-10-2026.md).
 
@@ -45,7 +45,7 @@ Open `/hooks` in Codex and approve the pack. Approve it again after updates; Cod
   </tr>
 </table>
 
-A growing collection of tested, documented hooks. Every one installs as a one-command Claude Code plugin: run `/plugin marketplace add karanb192/claude-code-hooks`, then `/plugin install <name>@claude-code-hooks`; see [Install as a plugin](#-install-as-a-plugin) for the 22-plugin catalog. Prefer to own the file? Every plugin's script except guard-pack's also works standalone: copy `plugins/<name>/<name>.js` and wire it into `settings.json` yourself ([Quick Start](#-quick-start)).
+A growing collection of tested, documented hooks. Every one installs as a one-command Claude Code plugin: run `/plugin marketplace add karanb192/claude-code-hooks`, then `/plugin install <name>@claude-code-hooks`; see [Install as a plugin](#-install-as-a-plugin) for the 22-plugin catalog. Prefer to own the file? Every plugin's script except those of guard-pack and dead-rules-audit also works standalone: copy `plugins/<name>/<name>.js` and wire it into `settings.json` yourself ([Quick Start](#-quick-start)).
 
 ---
 
@@ -95,6 +95,7 @@ Runs when the user submits a prompt, before Claude processes it. Can inject cont
 | Hook | Events | Description |
 |------|---------|-------------|
 | [dead-end-registry](plugins/dead-end-registry) | `UserPromptSubmit` + `PreToolUse` (`Edit\|Write`) + `Stop` + `SubagentStop` + `PreCompact` | Remembers approaches you tried and reverted (reason + estimated token cost) and warns before you retry them: a prompt-submit card plus an ask-before-edit guard |
+| [cache-tax](plugins/cache-tax) | `UserPromptSubmit` + `SessionStart` (`resume\|fork`) | Shows what your next message costs when the prompt cache has lapsed, before you pay it, and prices a cold `--resume`. `CACHE_TAX_BLOCK=1` refuses the message once instead of warning |
 
 ### Pre-Tool-Use
 
@@ -109,6 +110,7 @@ Runs **before** Claude executes a tool. Can block or modify the operation.
 | [case-insensitive-guard](plugins/case-insensitive-guard)      | `Bash`                    | Stops `rm -rf content` destroying `Content` on case-insensitive filesystems (APFS/exFAT/NTFS): resolves real targets through `cd` chains and quotes |
 | [config-guard](plugins/config-guard)                          | `Bash\|Edit\|MultiEdit\|Write` | Who guards the guards: blocks the agent from tampering with its own guardrail config (settings.json, `.claude/hooks/`, hooks.json, installed plugins under `~/.claude/plugins/`, `.mcp.json`, `~/.claude.json`, plugin manifests). Reads always pass. See [Config-Change](#config-change) for why and for its out-of-band sibling. |
 | [subagent-spawn-cap](plugins/subagent-spawn-cap)              | `Agent\|Task`            | Per-session subagent spawn budget: asks at spawn 20 and every 10 after, denies at 60, nested fan-outs included. The total cap Claude Code 2.1.224 removed, back under your control. |
+| [guard-pack](plugins/guard-pack)                              | `Bash\|Read\|Edit\|MultiEdit\|Write\|Agent\|Task\|Grep` | The seven guards above in one Node process. Install the pack or the individual guards, not both |
 
 ### Post-Tool-Use
 
@@ -119,7 +121,7 @@ Runs **after** Claude executes a tool. Can react to results.
 | [auto-stage](plugins/auto-stage)                         | `Edit\|Write` | Runs `git add` on each file Claude edits or writes                            |
 | [format-code](plugins/format-code)                       | `Write\|Edit` | Auto-formats Python (ruff) and JS/TS/HTML/JSON/MD/YAML (prettier) after edits |
 | [context-hogs](plugins/context-hogs)                     | `Read\|Grep\|Glob\|Bash` (async) + `SessionEnd` | Per-file context-cost leaderboard: attributes each tool result's tokens to the files it loaded, so you see which files cost you the most |
-| [pr-provenance-stamp](plugins/pr-provenance-stamp)       | `Edit\|MultiEdit\|Write\|Bash` (async) + `PreToolUse` on `Bash` | Stamps a provenance receipt (prompts, est. spend, tests run, agent-authored lines) into your PR body when Claude runs `gh pr create` |
+| [pr-provenance-stamp](plugins/pr-provenance-stamp)       | `Edit\|MultiEdit\|Write\|Bash` (async) + `PostToolUseFailure` on `Bash` (async) + `PreToolUse` on `Bash` | Stamps a provenance receipt (prompts, est. spend, tests run, agent-authored lines) into your PR body when Claude runs `gh pr create` |
 | [dead-rules-audit](plugins/dead-rules-audit)             | `Edit\|MultiEdit\|Write` (async) + `SessionStart` + `SessionEnd` | CLAUDE.md compliance scorecard: tallies which rules Claude follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook |
 
 ### Notification
@@ -184,7 +186,7 @@ The agent needs Node 18 or later on its `PATH`: every plugin's hook is a Node sc
 | Plugin                               | What it does                                                                                                                              | Command / config                            |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
 | [context-hogs](plugins/context-hogs) | Per-file context-cost leaderboard: attributes each tool result's tokens to the files it loaded, so you see which files cost you the most | `/context-hogs:leaderboard` renders the board on demand |
-| [cache-tax](plugins/cache-tax) | The comeback price of a cold prompt cache, before you pay it: warns (or refuses once) when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate, prices a stale `--resume`, and doubles as a status line segment with minutes left and the cold cost. A Mod form with keep-warm lives in [claude-code-mods](https://github.com/karanb192/claude-code-mods/tree/main/plugins/cache-tax) | `/cache-tax:status` renders the card; `CACHE_TAX_BLOCK=1` refuses instead of warning; `cache-tax.js --statusline` for the segment |
+| [cache-tax](plugins/cache-tax) | The comeback price of a cold prompt cache, before you pay it: warns (or refuses once) when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate, prices a stale `--resume`, and doubles as a status line segment with minutes left and the cold cost. A Mod form with keep-warm lives in [its own repository](https://github.com/karanb192/cache-tax) | `/cache-tax:status` renders the card; `CACHE_TAX_BLOCK=1` refuses instead of warning; `cache-tax.js --statusline` for the segment |
 | [nerf-receipts](plugins/nerf-receipts) | Personal flight recorder: records your own failure rate, edit churn & tokens/task by model version, and flags real shifts when a model changes | `/nerf-receipts:receipts` renders the trend card on demand |
 | [dead-rules-audit](plugins/dead-rules-audit) | CLAUDE.md compliance scorecard: tallies which rules Claude follows vs ignores as you edit (SessionStart + PostToolUse + SessionEnd), and flags chronically-ignored rules to promote into a deterministic hook | `/dead-rules-audit:scorecard` renders the scorecard on demand |
 | [pr-provenance-stamp](plugins/pr-provenance-stamp) | Stamps a provenance receipt (prompts, est. spend, tests run, agent-authored lines) into your PR body when Claude runs `gh pr create` | `/pr-provenance-stamp:provenance` renders the receipt on demand |
@@ -208,7 +210,7 @@ The agent needs Node 18 or later on its `PATH`: every plugin's hook is a Node sc
 
 > ⚡ The pure recorder events in these plugins run **async**: they record in the background and add **~zero latency** to a tool call. Guard hooks stay synchronous on purpose: a deny has to land before the tool runs. Plugins with a card render it on demand via their own command (e.g. `/context-hogs:leaderboard`). Some plugins also build a card at SessionEnd, but Claude Code discards what a hook returns there, so that card is never displayed.
 
-Prefer the classic route? Every plugin's script except guard-pack's is self-contained: copy `plugins/<name>/<name>.js` and register it in `settings.json` yourself. guard-pack also needs its `lib/` directory next to the script; see [Quick Start](#-quick-start).
+Prefer the classic route? Every plugin's script except those of guard-pack and dead-rules-audit is self-contained: copy `plugins/<name>/<name>.js` and register it in `settings.json` yourself. Those two also need their `lib/` directory next to the script, and cache-tax by default reads its prices from the `prices.json` beside it (`CACHE_TAX_PRICES_FILE` or `CACHE_TAX_PRICES` can supply them instead); see [Quick Start](#-quick-start).
 
 ### Migrating from hook-scripts/
 
@@ -234,8 +236,8 @@ Then open `/hooks` in Codex and approve the plugin's hooks. Codex skips any hook
 
 | On Codex | Plugins | Why |
 | --- | --- | --- |
-| Native support | [guard-pack](plugins/guard-pack#codex-cli) 1.7.1 and all seven current standalone guards | Shell and native patch checks; asks become blocks. The pack also includes Codex config protection and a deny-only, per-thread spawn budget. Install the pack or individual guards, not both |
-| Native workflow support | [auto-stage](plugins/auto-stage#codex-cli), [format-code](plugins/format-code#codex-cli), [session-logger](plugins/session-logger#codex-cli) 1.1.0 | Stage or format successful native patches; record lifecycle, patch paths and shell commands. Formatting skips project settings and ignore files; unconfigured files use installed Ruff/Prettier 3 defaults without lint autofixes. Shell-edited paths are not tracked, and formatting/staging order is not guaranteed |
+| Native support | [guard-pack](plugins/guard-pack#codex-cli) from 1.4.0 and all seven current standalone guards | Shell and native patch checks; asks become blocks. The pack also includes Codex config protection and a deny-only, per-thread spawn budget. Install the pack or individual guards, not both |
+| Native workflow support | [auto-stage](plugins/auto-stage#codex-cli), [format-code](plugins/format-code#codex-cli) and [session-logger](plugins/session-logger#codex-cli), each from 1.1.0 | Stage or format successful native patches; record lifecycle, patch paths and shell commands. Formatting skips project settings and ignore files; unconfigured files use installed Ruff/Prettier 3 defaults without lint autofixes. Shell-edited paths are not tracked, and formatting/staging order is not guaranteed |
 | Older versions | guard-pack 1.3.x | Shell and native patches, without the Codex spawn cap or full config-path coverage. Older standalone guards have no native patch adapter and do not safely support ask mode |
 | Claude Code only for now | Every other plugin | They rely on Claude Code transcripts, its edit events, or events Codex doesn't have (`Notification`, `ConfigChange`, `InstructionsLoaded`, the status line) |
 
@@ -263,7 +265,7 @@ The agent needs Node 18 or later on its `PATH`.
 
 ### The classic way (copy the script)
 
-Every plugin's script except guard-pack's works standalone, so you can skip the marketplace and own the file:
+Every plugin's script except those of guard-pack and dead-rules-audit works standalone, so you can skip the marketplace and own the file:
 
 **1. Clone this repo and copy the hook script:**
 
@@ -281,7 +283,7 @@ mkdir -p ~/.claude/hooks/guard-pack
 cp -R plugins/guard-pack/guard-pack.js plugins/guard-pack/lib ~/.claude/hooks/guard-pack/
 ```
 
-Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its hooks.json](plugins/guard-pack/hooks/hooks.json).
+Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its hooks.json](plugins/guard-pack/hooks/hooks.json). dead-rules-audit loads two files from its own `lib/`, so copy it the same way, into a directory of its own.
 
 **2. Add to `.claude/settings.json`:**
 
@@ -411,7 +413,7 @@ node --test plugins/block-dangerous-commands/tests/block-dangerous-commands.test
 
 ## ⚡ Performance
 
-A synchronous hook adds its full runtime to every matching tool call. Measured with a fresh Node process per call and a realistic event on stdin, every guard hook here holds a 34-38 ms median on an Apple M3 Pro (Node v26). The two PostToolUse hooks that spawn real subprocesses cost more: auto-stage 68 ms with two git calls, format-code 114 ms, measured when it still ran ruff twice per edit through uv (now once, directly). The harness and committed numbers for all seven hooks live in [`bench/`](bench/); reproduce with `node bench/run.mjs`.
+A synchronous hook adds its full runtime to every matching tool call. Measured with a fresh Node process per call and a realistic event on stdin, every guard hook in the committed results holds a 33-38 ms median on an Apple M3 Pro (Node v26). The two PostToolUse hooks that spawn real subprocesses cost more: auto-stage 62 ms with two git calls, format-code 113 ms, measured when it still ran ruff twice per edit through uv (now once, directly). The harness and committed numbers for ten hooks live in [`bench/`](bench/); reproduce with `node bench/run.mjs`.
 
 ---
 

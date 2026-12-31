@@ -56,12 +56,14 @@ Safety levels are cumulative:
 | `high` | + non-recursive deletes that really remove something: `rm` of a case-variant FILE, `rm -d`/`rmdir` of a case-variant dir, `mv` overwriting a case-variant FILE |
 | `strict` | + `mkdir`/`touch` onto an existing case-variant (usually a no-op, but often a sign the agent has the wrong name in mind) |
 
-Set them inline in your hook command, or export them in your shell profile:
+Set them in the `env` block of `settings.json`, or export them in your shell profile. Do not add them to the installed plugin's hook command: a plugin update replaces that file. Both places set the variables for every guard that reads them, not only this one, so the example below also makes the other guards strict and turns their strict refusals into prompts.
 
 ```json
 {
-  "type": "command",
-  "command": "HOOK_SAFETY_LEVEL=strict HOOK_ASK_STRICT=true node \"${CLAUDE_PLUGIN_ROOT}/case-insensitive-guard.js\""
+  "env": {
+    "HOOK_SAFETY_LEVEL": "strict",
+    "HOOK_ASK_STRICT": "true"
+  }
 }
 ```
 
