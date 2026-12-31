@@ -10,6 +10,7 @@
  * known shape, then asserts the JSON counts. Later tests feed single-transcript
  * fixtures for each parser branch and each CLI error path.
  */
+require('./isolate.js');
 const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');

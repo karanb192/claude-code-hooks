@@ -9,6 +9,7 @@
  * and uses a fresh temp git repo. No ambient env, no real home-dir pollution.
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn, execFileSync } = require('node:child_process');
