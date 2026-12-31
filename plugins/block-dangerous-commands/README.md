@@ -67,6 +67,13 @@ Before matching, the guard reads the command the way bash splits it, so the spel
 - A command substitution, the program given to `sh -c` or `eval`, and a heredoc fed to a shell are read as commands too.
 - Flags count in any spelling git and sudo accept: inside a short-flag cluster (`git push -uf origin main`), as a long form or abbreviation (`git clean --force`, `git reset --har`), and with other options in between (`git clean -d -f`, `sudo -n rm`).
 
+Two harmless forms are allowed only on a line the guard understands to its end. Every word is typed out with letters, digits and `. / : @ = ~ , + -`, and the commands are joined by `;`, `&`, `&&`, `||` or a line break. `ls`, `pwd` and `echo` may stand beside them, and a command may end in `2>&1`, `>&2` or a redirect to `/dev/null`:
+
+- A `777` that is a file name or a port and not a mode: `chmod 600 notes-777.txt`, `chmod +x run.sh && ./run.sh --port 777`. Each `chmod` must give others no write access. At most one other program may run, spelled as `./` and the exact bare file name that an earlier `chmod` without options was given. With a `cd` on the line or any other spelling of the path, the guard cannot know which file runs, so `chmod +x bin/run && bin/run --port 777` is refused. So are `chmod 666 notes-777.txt` and `chmod +x run.sh && mkdir -m 777 out`.
+- A dry run of `git clean` however its flags are grouped: `git clean -nfd`, `git clean -fdn`, `git clean -f -n`. `--no-dry-run`, `-i`, `--`, or an `-e` inside a group of flags (`-fden`, where `n` is the pattern) leaves the line to the rule. `cd` may stand beside a dry run.
+
+With a quote, a variable, a glob, a pipe or a redirect to a file on the line, the rule reads the line as before.
+
 Text that only mentions a command, on a line where no command can run it, is not matched:
 
 - The body of a quoted heredoc fed to a reader that never runs it (`cat`, `tee`, `head`, `git commit -F -` and similar). `cat > notes.md <<'EOF'` with a body that mentions `git push --force` is allowed.
