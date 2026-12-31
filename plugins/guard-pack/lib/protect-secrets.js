@@ -1127,7 +1127,10 @@ function patternWords(tool, ops, src) {
   if (!found.length) return null;
   const last = found[found.length - 1].word;
   // A glob anywhere among the words can add an option (a file named -eKEY) or name a secret file (id_*).
-  return ops.some(w => !/^--(?:include|exclude|exclude-dir)=/.test(w.lead) && activeGlob(w, src)) ? null : found;
+  if (ops.some(w => !/^--(?:include|exclude|exclude-dir)=/.test(w.lead) && activeGlob(w, src))) return null;
+  // The words the tool opens: every operand, or every one after the pattern.
+  found.files = given.length ? operands : operands.slice(1);
+  return found;
 }
 function onlySearchedFor(cmd, safetyLevel) {
   // A joined line or a carriage return is not read here as every shell reads it. The length bound
@@ -1163,6 +1166,9 @@ function onlySearchedFor(cmd, safetyLevel) {
     const found = patternWords(SEARCH_TOOLS[w.value], args.slice(k + 1), cmd);
     // A pattern that is a path to .env (grep "/tmp/.env") is a file name with the pattern left out.
     if (!found || found.some(f => /\/\.env\b/i.test(f.word.value))) return false;
+    // Each file the search names is judged here, as a file: the later check of the whole line reads
+    // an attached option value (-tvue) differently and could take the file for a pattern.
+    if (found.files.some(f => /\.env\b/i.test(f.value) || checkFilePath(f.value, 'strict').blocked)) return false;
     if (/^\|&?$/.test(c.op)) piped = true;
     patterns.push(...found);
     names.push(w);
