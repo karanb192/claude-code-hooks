@@ -259,6 +259,13 @@ describe('Integration: case-insensitive-guard through the pack', () => {
       assert.deepStrictEqual(output, {});
     }
   });
+
+  it('passes a case-only rename through a temporary name', async () => {
+    fs.writeFileSync(path.join(probeDir, 'README.md'), 'x');
+    const at = async (command) => decisionOf((await runHook(payload('Bash', { command }, { cwd: probeDir }))).output);
+    assert.strictEqual(await at('mv README.md tmp.md && mv tmp.md readme.md'), undefined);
+    assert.strictEqual(await at('mv README.md tmp.md; mv tmp.md readme.md'), folds ? 'deny' : undefined);
+  });
 });
 
 describe('Integration: subagent-spawn-cap through the pack', () => {

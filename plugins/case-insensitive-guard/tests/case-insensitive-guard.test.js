@@ -49,6 +49,7 @@ function makeFsx(dirs, dirPaths, { caseInsensitive = true } = {}) {
     listDir: (d) => dirs[dirKey[fold(d)]] ?? null,
     pathExists: (p) => allPaths.has(fold(p)),
     isDirectory: (p) => dirSet.has(fold(p)),
+    nameIsFree: (p) => !allPaths.has(fold(p)),
   };
 }
 
@@ -222,6 +223,85 @@ describe('Unit: analyzeCommand(): allows (true negatives)', () => {
     for (const cmd of ['ls -la', 'git status', 'npm test', 'echo Content', 'cat notes.txt', 'grep -r Content .']) {
       assert.strictEqual(at(cmd), null, cmd);
     }
+  });
+});
+
+// The folder holds README.md, notes.md, other.md, taken.md, 'My File.md' and
+// docs/README.md. Both groups below use these lines.
+const TWO_STEP_ALLOWED = [
+  'mv README.md tmp.md && mv tmp.md readme.md',
+  'mv README.md tmp.md&&mv tmp.md readme.md\n',
+  '  mv\tREADME.md  tmp.md  &&  mv tmp.md  Readme.md ',
+  'mv ./README.md ./tmp.md && mv ./tmp.md ./readme.md',
+  'mv docs/README.md docs/tmp.md && mv docs/tmp.md docs/readme.md',
+  'mv "My File.md" \'my file tmp.md\' && mv "my file tmp.md" "my file.md"',
+];
+const TWO_STEP_REFUSED = {
+  'the old name is still there when the last command runs': [
+    'mv other.md readme.md',
+    'mv notes.md tmp.md && mv tmp.md readme.md',
+    'cp README.md tmp.md && mv tmp.md readme.md',
+    'rm readme.md',
+    'mv docs/README.md docs/tmp.md && mv docs/tmp.md readme.md',
+    'mv README.md tmp.md && mv other.md readme.md',
+  ],
+  'the temporary name is taken': [
+    'mv README.md taken.md && mv taken.md readme.md',
+    'mv README.md TAKEN.md && mv TAKEN.md readme.md',
+    'mv README.md docs && mv docs/README.md readme.md',
+  ],
+  'the second mv does not depend on the first': [
+    'mv README.md tmp.md ; mv tmp.md readme.md',
+    'mv README.md tmp.md || mv tmp.md readme.md',
+    'mv README.md tmp.md | mv tmp.md readme.md',
+    'mv README.md tmp.md & mv tmp.md readme.md',
+    'mv README.md tmp.md\nmv tmp.md readme.md',
+  ],
+  'options, several sources, or a folder as the target': [
+    'mv -n README.md tmp.md && mv tmp.md readme.md',
+    'mv -i README.md tmp.md && mv -i tmp.md readme.md',
+    'mv -f README.md tmp.md && mv -f tmp.md readme.md',
+    'mv -- README.md tmp.md && mv -- tmp.md readme.md',
+    'mv -t docs README.md && mv docs/README.md readme.md',
+    'mv README.md notes.md docs && mv docs/README.md readme.md',
+    'mv README.md tmp.md/ && mv tmp.md readme.md',
+  ],
+  'different folders, or a path with ..': [
+    'mv README.md docs/tmp.md && mv docs/tmp.md readme.md',
+    'mv docs/../README.md docs/../tmp.md && mv docs/../tmp.md docs/../readme.md',
+  ],
+  'a line that is more than the two calls': [
+    'mv README.md tmp.md && mv tmp.md readme.md && ls',
+    'cp notes.md README.md; mv README.md tmp.md && mv tmp.md readme.md',
+    'mv README.md tmp.md && cp notes.md README.md && mv tmp.md readme.md',
+    'mv README.md tmp.md && mv tmp.md readme.md; rm readme.md',
+    '(mv README.md tmp.md && mv tmp.md readme.md)',
+    'sudo mv README.md tmp.md && sudo mv tmp.md readme.md',
+    'mv README.md tmp.md 2>/dev/null && mv tmp.md readme.md',
+    'mv README.md $T && mv $T readme.md',
+    'mv README.md "$T" && mv "$T" readme.md',
+    'mv README.md tmp.{md,txt} && mv tmp.md readme.md',
+    'mv README.md tmp.md && mv tmp.m? readme.md',
+  ],
+};
+
+describe('Unit: a case-only rename through a temporary name', () => {
+  const fsx = makeFsx(
+    { '/repo': ['README.md', 'notes.md', 'other.md', 'taken.md', 'My File.md', 'docs'], '/repo/docs': ['README.md'] },
+    ['/repo', '/repo/docs'],
+  );
+  it('passes at every level when it is the whole line', () => {
+    for (const cmd of [...TWO_STEP_ALLOWED, 'mv /repo/README.md /repo/tmp.md && mv /repo/tmp.md /repo/readme.md']) {
+      for (const level of Object.keys(LEVELS)) assert.deepStrictEqual(checkCommand(cmd, '/repo', level, fsx), { blocked: false }, `${level}: ${cmd}`);
+    }
+  });
+  for (const [group, commands] of Object.entries(TWO_STEP_REFUSED)) {
+    it(`refused: ${group}`, () => {
+      for (const cmd of commands) assert.strictEqual(checkCommand(cmd, '/repo', 'high', fsx).blocked, true, JSON.stringify(cmd));
+    });
+  }
+  it('refused: a miscased parent folder is not what the first mv moves', () => {
+    assert.strictEqual(checkCommand('mv Docs/README.md Docs/tmp.md && mv Docs/tmp.md Docs/readme.md', '/repo', 'high', fsx).hit?.typed, 'Docs');
   });
 });
 
@@ -619,4 +699,43 @@ describe('Integration: recorded inputs on a real case-insensitive folder', { ski
       assert.ok(fs.existsSync(path.join(dir, 'Content', 'sub', 'f.txt')), 'the hook must never touch the folder');
     });
   }
+});
+
+describe('Integration: a two-step case rename on a real case-insensitive folder', { skip: !TMP_IS_CASE_INSENSITIVE && 'tmpdir is case-sensitive' }, () => {
+  const { spawnSync } = require('node:child_process');
+  const NAMES = ['README.md', 'notes.md', 'other.md', 'taken.md', 'My File.md', 'docs/README.md'];
+  const withFiles = async (fn) => {
+    const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cig-two-step-')));
+    try {
+      fs.mkdirSync(path.join(d, 'docs'));
+      for (const n of NAMES) fs.writeFileSync(path.join(d, n), `content of ${n}`);
+      return await fn(d);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  };
+  const contents = (d) => fs.readdirSync(d, { recursive: true }).map(n => path.join(d, n))
+    .filter(p => fs.statSync(p).isFile()).map(p => fs.readFileSync(p, 'utf8')).sort();
+  const decide = async (cmd, d, env) => (await runHook(bash(cmd, d), env)).output.hookSpecificOutput?.permissionDecision;
+
+  it('passes, and running the line keeps the content of every file', async () => {
+    for (const cmd of TWO_STEP_ALLOWED) await withFiles(async (d) => {
+      const before = contents(d);
+      assert.strictEqual(await decide(cmd, d), undefined, cmd);
+      const run = spawnSync('sh', ['-c', cmd], { cwd: d, encoding: 'utf8' });
+      assert.strictEqual(run.status, 0, run.stderr);
+      assert.deepStrictEqual(contents(d), before, cmd);
+    });
+  });
+  it('refused in every other form', async () => {
+    for (const cmd of Object.values(TWO_STEP_REFUSED).flat()) await withFiles(async (d) => {
+      assert.strictEqual(await decide(cmd, d), 'deny', JSON.stringify(cmd));
+    });
+  });
+  it('a link: moved like a file, and refused when a dangling one holds the temporary name', () => withFiles(async (d) => {
+    const cmd = 'mv README.md tmp.md && mv tmp.md readme.md';
+    fs.renameSync(path.join(d, 'README.md'), path.join(d, 'real.txt'));
+    fs.symlinkSync('real.txt', path.join(d, 'README.md'));
+    assert.strictEqual(await decide(cmd, d), undefined);
+    fs.symlinkSync('nowhere', path.join(d, 'tmp.md'));
+    assert.strictEqual(await decide(cmd, d), 'deny');
+  }));
 });
