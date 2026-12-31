@@ -26,9 +26,9 @@
  *
  * Dates are LOCAL calendar days (your standup is in your timezone, not UTC).
  * A session spanning midnight leaves a snapshot in both days' ledgers: the
- * later day has the final state. "Yesterday" means the most recent prior day
- * that has a ledger (looking back up to 7 days), so Monday pulls Friday and
- * days off are skipped naturally.
+ * later day has the final state. A session start looks at the most recent prior
+ * day that has a ledger (looking back up to 7 days), so Monday pulls Friday and
+ * days off are skipped naturally. A card asked for by hand starts at today.
  *
  * Secret hygiene: task summaries, test commands, and blocker snippets are
  * derived from transcript text; common credential shapes (ghp_/sk-/xox
@@ -706,6 +706,7 @@ function summarizeDay(rows) {
   return [...byRepo.values()].map((g) => ({
     repo: g.repo,
     task: g.tasks[g.tasks.length - 1] || '',
+    tasks: g.tasks,
     prs: [...g.prs],
     blockers: [...g.blockers],
     tests: testSummary(g.tests),
@@ -713,7 +714,29 @@ function summarizeDay(rows) {
   }));
 }
 
-function renderCard(rows, date = today()) {
+// Whether a session, or a repo's day, has something to report. This decides which day a
+// card asked for by hand shows and which repos Slack lists, so neither can miss the other.
+// A diffstat alone is no work: it is there whenever the tree was dirty.
+const hasWork = (s) => [s.task, s.prs, s.tests, s.blockers].some((v) => v && v.length);
+
+function dayHeading(date, now) {
+  if (date === now) return 'Today:';
+  return date === shiftDate(now, -1) ? 'Yesterday:' : `${date}:`;
+}
+
+const taskText = (task, width) =>
+  task.slice(0, width).replace(/\p{Cc}/gu, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+
+// Several sessions in one repo: a line for each task, oldest first, the newest kept.
+const MAX_TASK_LINES = 8;
+
+function taskLines(tasks, width) {
+  const lines = tasks.slice(-MAX_TASK_LINES).map((task) => taskText(task, width));
+  if (tasks.length > lines.length) lines.unshift(`…and ${tasks.length - lines.length} earlier`);
+  return lines;
+}
+
+function renderCard(rows, date = today(), now = today()) {
   const lines = [];
   lines.push('┌─────────────────────────────────────────────────────────┐');
   lines.push(`│  📋 STANDUP · ${date}${' '.repeat(Math.max(0, 42 - date.length))}│`);
@@ -723,14 +746,16 @@ function renderCard(rows, date = today()) {
     return lines.join('\n');
   }
   const summary = summarizeDay(rows);
-  lines.push('Yesterday:');
+  lines.push(dayHeading(date, now));
   for (const s of summary) {
+    const several = s.tasks.length > 1;
     const bits = [];
-    if (s.task) bits.push(s.task.slice(0, 80));
+    if (s.task && !several) bits.push(taskText(s.task, 80));
     if (s.prs.length) bits.push(`PR ${s.prs.join(', ')}`);
     if (s.tests) bits.push(s.tests);
     if (s.diffstat) bits.push(s.diffstat);
     lines.push(`  • [${s.repo}] ${bits.join(': ')}`);
+    if (several) lines.push(...taskLines(s.tasks, 80).map((t) => `      - ${t}`));
   }
   const allBlockers = summary.flatMap((s) => s.blockers.map((b) => ({ repo: s.repo, b })));
   if (allBlockers.length) {
@@ -745,16 +770,18 @@ function renderCard(rows, date = today()) {
 }
 
 // Slack-friendly plain text (for the optional CLI post / clipboard).
-function renderSlack(rows, date = today()) {
+function renderSlack(rows, date = today(), now = today()) {
   const summary = summarizeDay(rows);
   const parts = [`*Standup: ${date}*`];
   const done = summary
-    .filter((s) => s.task)
+    .filter(hasWork)
     .map((s) => {
       const extra = [s.prs.length ? `PR ${s.prs.join(', ')}` : '', s.tests].filter(Boolean).join(', ');
-      return `• [${s.repo}] ${s.task.slice(0, 100)}${extra ? ` (${extra})` : ''}`;
+      const several = s.tasks.length > 1;
+      const line = [`• [${s.repo}]`, several ? '' : taskText(s.task, 100), extra && `(${extra})`].filter(Boolean).join(' ');
+      return several ? [line, ...taskLines(s.tasks, 100).map((t) => `    - ${t}`)].join('\n') : line;
     });
-  if (done.length) parts.push('*Yesterday:*\n' + done.join('\n'));
+  if (done.length) parts.push(`*${dayHeading(date, now)}*\n` + done.join('\n'));
   const blockers = summary.flatMap((s) => s.blockers.map((b) => `• [${s.repo}] ${b}`));
   parts.push(blockers.length ? '*Blocked:*\n' + blockers.join('\n') : '*Blocked:* none');
   return parts.join('\n');
@@ -763,14 +790,14 @@ function renderSlack(rows, date = today()) {
 // The SessionStart re-injection: yesterday's open threads, as additionalContext.
 const MAX_INJECTED_BLOCKERS = 8;
 
-function renderResumeContext(rows) {
+function renderResumeContext(rows, date = today()) {
   const summary = summarizeDay(rows);
   const blockers = summary.flatMap((s) => s.blockers.map((b) => `[${s.repo}] ${b}`));
   if (!blockers.length) return '';
   const lines = ['Unresolved blockers / open threads from your last standup session(s):'];
   blockers.slice(0, MAX_INJECTED_BLOCKERS).forEach((b) => lines.push(`- ${b}`));
   if (blockers.length > MAX_INJECTED_BLOCKERS) {
-    lines.push(`- …and ${blockers.length - MAX_INJECTED_BLOCKERS} more (run \`node standup-autopilot.js --card\` for the full list)`);
+    lines.push(`- …and ${blockers.length - MAX_INJECTED_BLOCKERS} more (run \`node "${__filename}" --render ${date} --slack\` for the full list)`);
   }
   lines.push('If any of these are still relevant to the current work, consider resuming them.');
   return lines.join('\n');
@@ -784,6 +811,20 @@ function findPreviousLedgerDate(fromDate = today(), lookback = 7) {
     if (fs.existsSync(ledgerPath(ds))) return ds;
   }
   return null;
+}
+
+// The day a card asked for by hand shows: the most recent one with work in it, today
+// included. A session closed without a prompt is recorded too, and must not hide the
+// day before it, so a day of only those is used when there is nothing else.
+function findLatestDay(now, lookback = 30) {
+  let blank = null;
+  for (let i = 0; i <= lookback; i++) {
+    const date = shiftDate(now, -i);
+    const rows = readLedger(date);
+    if (rows.some(hasWork)) return { date, rows };
+    if (rows.length && !blank) blank = { date, rows };
+  }
+  return blank || { date: now, rows: [] };
 }
 
 // True for one caller per day. Today's ledger cannot answer this: it stays empty
@@ -841,13 +882,13 @@ function handleSessionStart(data) {
   // systemMessage is the only output the user sees here: Claude Code hides the
   // stderr of a hook that exits 0. The leading newline keeps the box off the
   // "SessionStart:startup says:" line.
-  const card = '\n' + renderCard(rows, prevDate);
+  const card = '\n' + renderCard(rows, prevDate, date);
   // A ledger that could not be read, or holds nothing to show, must not use up the day.
   const usable = rows.some((r) => r.repo || r.cwd || r.task || (r.blockers || []).length);
   const showCard = usable && claimDailyCard(date);
   if (showCard) out.systemMessage = card;
 
-  const additionalContext = renderResumeContext(rows);
+  const additionalContext = renderResumeContext(rows, prevDate);
   if (additionalContext) {
     out.hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext };
   }
@@ -863,7 +904,7 @@ function handleSessionStart(data) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CLI: render a card for any day (default = most recent prior ledger).
+// CLI: render a card for any day (default = the most recent with sessions).
 // ─────────────────────────────────────────────────────────────────────────────
 
 function runCli(argv) {
@@ -872,11 +913,11 @@ function runCli(argv) {
   let idx = argv.indexOf('--card');
   if (idx === -1) idx = argv.indexOf('--render');
   const slack = argv.includes('--slack');
-  let date = argv[idx + 1];
+  const now = today(); // read once: this run may cross midnight
+  const asked = argv[idx + 1];
   // Strict YYYY-MM-DD only: the date lands in a filesystem path.
-  if (!date || !DATE_RE.test(date)) date = findPreviousLedgerDate(today(), 30) || today();
-  const rows = readLedger(date);
-  process.stdout.write((slack ? renderSlack(rows, date) : renderCard(rows, date)) + '\n');
+  const { date, rows } = asked && DATE_RE.test(asked) ? { date: asked, rows: readLedger(asked) } : findLatestDay(now);
+  process.stdout.write((slack ? renderSlack : renderCard)(rows, date, now) + '\n');
 }
 
 // On-demand standup card for the plugin skill (`node standup-autopilot.js --card`).
@@ -946,6 +987,7 @@ if (require.main === module) {
     renderSlack,
     renderResumeContext,
     findPreviousLedgerDate,
+    findLatestDay,
     claimDailyCard,
     handleStopOrEnd,
     handleSessionStart,

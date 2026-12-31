@@ -23,9 +23,9 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install standup-auto
 | `Stop` | async (zero added latency) | Snapshots the session's outcome (task, branch + diffstat, tests + exit codes, PRs, blockers) to the day's ledger. |
 | `SessionEnd` | sync | Runs the same idempotent upsert as `Stop`, capturing the session's final state. |
 
-The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card; `/standup-autopilot:standup` shows it again at any time. A ledger that cannot be read does not use up the day.
+The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger, even when sessions were only opened and closed that day. Every new session counts, so a `claude -p` run in the early morning uses up that day's card. To see the card of any day again, run the script by hand with its date: `node standup-autopilot.js --render 2026-12-24`. The card lists up to eight blockers; add `--slack` for a plain text version that lists all of them. A ledger that cannot be read does not use up the day.
 
-`/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
+`/standup-autopilot:standup` renders the standup card for the most recent day with recorded sessions, today included: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update. A repo with several sessions that day gets a line for each session's task under it, for the latest eight, and a count of the earlier ones. The heading is "Today", "Yesterday" or the date. Unlike the card at a session start, the command passes over days on which sessions were only opened and closed when an earlier day has work. It moves on to today once a session with work of today has been recorded, and the session you run it in counts as one.
 
 ### Which PRs are listed
 
