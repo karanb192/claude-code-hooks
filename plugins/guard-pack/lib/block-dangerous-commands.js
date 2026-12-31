@@ -1606,8 +1606,16 @@ function literalCommands(line) {
 
 // docker run --rm removes the container it started. The flag is cut only where
 // nothing before it but docker run and options that take no value can make it
-// anything else. What follows is one command, whose words may hold $NAME.
-const DOCKER_RUN_RM = /^([ \t]*docker[ \t]+run(?:[ \t]+(?:-[dit]+|--(?:detach|init|interactive|tty)))*[ \t]+)--rm((?:[ \t]+(?:(?:2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t]|$)|(?!\d+>)(?:[\w.\/:@+,=~-]|\$(?=[A-Za-z_])|\$\{[A-Za-z_]\w*\}|'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\$(?=[A-Za-z_])|\$\{[A-Za-z_]\w*\})*")+(?=[ \t]|$)))+[ \t]*)$/;
+// anything else. What follows is one command of literal words. A "$NAME" may
+// stand only in the value of -v, -w or -e, before anything that could be the
+// image, and inside double quotes, so it cannot become a second word.
+const DOCKER_CHAR = "[\\w.\\/:@+,=~-]|'[^'`$\\x00-\\x1f\\x7f]*'";
+const DOCKER_WORD = '(?!\\d+>)(?:' + DOCKER_CHAR + '|"[^"$`\\\\!\\x00-\\x1f\\x7f]*")+';
+const DOCKER_VAR_WORD = '(?:' + DOCKER_CHAR + '|"(?:[^"$`\\\\!\\x00-\\x1f\\x7f]|\\$(?=[A-Za-z_])|\\$\\{[A-Za-z_]\\w*\\})*")+';
+const DOCKER_SWITCH = '-[dit]+|--(?:detach|init|interactive|tty)';
+const DOCKER_RUN_RM = new RegExp('^([ \\t]*docker[ \\t]+run(?:[ \\t]+(?:' + DOCKER_SWITCH + '))*[ \\t]+)--rm(' +
+  '(?:[ \\t]+(?:' + DOCKER_SWITCH + '|(?:-[vwe][ \\t]+|--(?:volume|workdir|env)(?:=|[ \\t]+))' + DOCKER_VAR_WORD + '|--(?!(?:volume|workdir|env)=)[\\w-]+=' + DOCKER_WORD + ')(?=[ \\t]|$))*' +
+  '(?:[ \\t]+(?:2>&1|[12]?>[ \\t]*\\/dev\\/null|' + DOCKER_WORD + ')(?=[ \\t]|$))+[ \\t]*)$');
 
 // git rm --cached takes paths out of the index and leaves the files.
 function unstagesOnly([program, sub, ...args]) {

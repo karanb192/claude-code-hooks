@@ -138,13 +138,19 @@ describe('a line that is not literal keeps the refusal', () => {
 
 describe('docker run --rm', () => {
   it('is judged without the flag', () => {
-    each(['docker run --rm -v "$PWD":/src node:22 npx eslint .', 'docker run --rm -v $PWD:/src -w /src node:22 npx eslint . 2>&1', 'docker run -it --rm -v "${PWD}:/src" node:22 npx eslint .',
+    each(['docker run --rm -v "$PWD":/src node:22 npx eslint .', 'docker run --rm -v "$PWD:/src" -w /src node:22 npx eslint . 2>&1', 'docker run -it --rm -v "${PWD}:/src" node:22 npx eslint .',
       "docker run --rm -v ~/data:/data node:22 sh -c 'npm ci && npx eslint .'", 'docker run --init -d --rm -e "A=b c" node:22 npx eslint .'], 'allow');
     each(['docker run --rm -e A=1 caddy:2 caddy validate --config /etc/caddy/Caddyfile', 'docker run --rm -v data:/etc alpine ls /etc > /dev/null'], 'allow');
   });
   it('is refused when the rest of the command is', () => {
     each(['docker run --rm alpine rm -rf .', "docker run --rm -v /:/host alpine sh -c 'rm -rf .'", 'docker run --rm alpine rm a.txt -rf .', 'docker run --rm --rm alpine ls .', 'docker run --rm -it alpine git rm -r .'], 'rm-cwd');
     each(['docker run --rm -v /:/host alpine rm -rf /etc'], 'rm-system');
+  });
+  it('takes a variable only in the quoted value of -v, -w or -e', () => {
+    each(['docker run --rm -it --name=web -e "CI=$CI" --env "A=${A}" -w "$PWD" --workdir="$PWD" --volume "$PWD":/src --volume="$PWD":/b node:22 npx eslint .'], 'allow');
+    each(['docker run --rm -i alpine $X /h .', 'docker run --rm -i alpine "$X" /h .', 'docker run --rm -i "$IMAGE" ls .', 'docker run --rm -i alpine ls "$X" .', 'docker run --rm -i alpine tool -v "$X" .', 'docker run --rm -i -- alpine -v "$X" .',
+      'docker run --rm -v $X:/src alpine ls .', 'docker run --rm -e $X alpine ls .', 'docker run --rm -v"$X" alpine ls .', 'docker run --rm --name "$X" alpine ls .', 'docker run --rm --entrypoint="$X" alpine .', 'docker run --rm -i "$X" -v a:/a alpine ls .',
+      "docker run --rm -e \"X=$Y\" alpine sh -c '$X /h' ."], 'rm-cwd');
   });
   it('is refused where the word may not be the flag or is not the whole line', () => {
     each(['docker run alpine tool --rm -a .', 'docker run "--rm" -a .', "docker run alpine sh -c 'tool --rm -a .'", 'docker run -v --rm -a .', 'docker run -v data:/data --rm -i alpine ls .', 'docker run $X --rm -i alpine ls .',
