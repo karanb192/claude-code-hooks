@@ -1,25 +1,29 @@
 # Hook latency results
 
-- Machine: Apple M3 Pro (darwin arm64)
-- Node: v26.5.0
-- Date: 2026-08-18
-- Samples: 1 warm-up (discarded) + N=20 per hook, fresh process per invocation
+- Machine: Apple M5 Pro (darwin arm64)
+- Node: v26.13.0
+- Date: 2026-12-31
+- Samples: 1 warm-up (discarded) + N=50 per hook, fresh process per invocation; Node alone is timed once beside every sample
 
-| Hook | Median (ms) | Min | Max | Mean |
-|------|------------:|----:|----:|-----:|
-| block-dangerous-commands.js | 33.0 | 31.6 | 36.8 | 33.7 |
-| case-insensitive-guard.js | 33.2 | 32.5 | 34.6 | 33.3 |
-| git-safety.js | 33.6 | 31.6 | 35.6 | 33.5 |
-| protect-secrets.js | 32.9 | 31.1 | 35.0 | 33.0 |
-| protect-tests.js | 32.8 | 30.5 | 34.1 | 32.8 |
-| config-guard.js | 33.1 | 31.7 | 36.5 | 33.4 |
-| instructions-audit.js | 34.1 | 31.9 | 41.3 | 35.0 |
-| guard-pack.js | 38.0 | 35.7 | 69.1 | 39.9 |
-| auto-stage.js | 61.8 | 59.5 | 69.8 | 62.8 |
-| format-code.js | 112.5 | 108.5 | 116.5 | 112.7 |
+| Hook | Median (ms) | Above Node alone | Min | Max | Mean |
+|------|------------:|-----------------:|----:|----:|-----:|
+| Node alone (an empty script) | 58.5 | | 52.7 | 66.5 | 58.2 |
+| block-dangerous-commands.js | 69.8 | 11.4 | 64.5 | 73.7 | 69.7 |
+| case-insensitive-guard.js | 62.9 | 4.4 | 57.1 | 67.4 | 62.9 |
+| git-safety.js | 67.2 | 8.5 | 61.3 | 69.6 | 66.5 |
+| protect-secrets.js | 63.9 | 5.5 | 59.4 | 66.6 | 63.6 |
+| protect-tests.js | 63.4 | 4.2 | 61.7 | 66.4 | 63.4 |
+| config-guard.js | 62.6 | 5.3 | 59.0 | 66.9 | 62.6 |
+| instructions-audit.js | 62.6 | 3.9 | 57.0 | 66.0 | 62.3 |
+| guard-pack.js | 101.6 | 42.5 | 97.9 | 104.3 | 101.6 |
+| subagent-spawn-cap.js | 60.5 | 3.5 | 57.0 | 67.8 | 60.7 |
+| auto-stage.js | 117.3 | 58.7 | 108.8 | 122.1 | 116.6 |
+| format-code.js | 89.7 | 30.7 | 86.1 | 95.2 | 89.7 |
 
-Single-machine spot measurement. Numbers are dominated by Node interpreter
-startup, not hook logic; treat them as an upper bound on per-call overhead,
-not a cross-machine latency ladder.
+Single-machine spot measurement. The first row is Node starting and ending with
+no hook in it, which differs a lot between machines and Node builds. "Above Node
+alone" is a hook's median less the median of the Node-alone samples timed beside
+it: the hook's own share. Treat the medians as an upper bound on per-call
+overhead on this machine, not a cross-machine latency ladder.
 
-Reproduce: `node bench/run.mjs --n=20 --write`
+Reproduce: `node bench/run.mjs --n=50 --write`
