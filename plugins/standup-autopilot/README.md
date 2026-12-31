@@ -27,6 +27,12 @@ The card appears once per local calendar day, the first time a session starts th
 
 `/standup-autopilot:standup` renders the standup card for the most recent day with recorded sessions, today included: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update. A repo with several sessions that day gets a line for each session's task under it, for the latest eight, and a count of the earlier ones. The heading is "Today", "Yesterday" or the date. Unlike the card at a session start, the command passes over days on which sessions were only opened and closed when an earlier day has work. It moves on to today once a session with work of today has been recorded, and the session you run it in counts as one.
 
+### What counts as one repo
+
+A session counts for the git repo it ended in, whichever subfolder or linked worktree that was. A submodule is a repo of its own. A session that ended in a folder outside git counts for the folder it started in. If your home folder is itself kept in git, the folders in it do not count for it. Two repos with the same folder name get a line each, with the folders above them in the name: `work/api` and `oss/api`. The repo is found by reading git's files.
+
+Versions before 1.0.7 recorded the last folder of a session as its repo. When such a day is shown, the repo is worked out again from the recorded path. If that path is gone, or was never in a repo, the recorded name stays.
+
 ### Which PRs are listed
 
 A PR is listed when the session created it. The list relies on the record of a created pull request that Claude Code writes to the session, when there is one. Without that record, a PR is listed only when a single plain `gh pr create` or `gh pr new` command succeeded and printed its address, or when a GitHub MCP server's `create_pull_request` tool returned it. PRs that were only listed, viewed or mentioned are left out.
