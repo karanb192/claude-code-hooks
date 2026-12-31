@@ -114,7 +114,8 @@ guard that denies asynchronously denies nothing).
 event to save state (`context-hogs` writes its suggestion file there, `dead-rules-audit` and
 `nerf-receipts` save their records) and show the card through the plugin's slash command. To
 show it by itself as well, return it as `systemMessage` from a synchronous `SessionStart`: the
-person sees that text and the model does not. `context-hogs` and `nerf-receipts` do so.
+person sees that text and the model does not. `context-hogs`, `nerf-receipts` and
+`dead-rules-audit` do so.
 
 ### The skill (card-rendering plugins only)
 
