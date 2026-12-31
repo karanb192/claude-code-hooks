@@ -286,6 +286,36 @@ describe('on Codex', () => {
   }
 });
 
+describe('a folder that is not in plain ASCII', () => {
+  const HOSTS = [['git-safety', [GUARD]], ['guard-pack', [PACK]], ['git-safety on Codex', [path.join(ROOT, 'plugins/git-safety/codex.js')]], ['guard-pack on Codex', [PACK, '--host', 'codex']]];
+  // Every one of these is a repository on feat, so only its name can keep the refusal.
+  const NAMES = ['café', 'поток', '枝', 'w\u00a0t', 'w\u200bt', 'w\ufffdt', 'w🌱t', 'w\tt', 'w\u0001t', 'w\u007ft'];
+  const make = (at, branch) => { git(temp, 'init', '-q', '-b', branch, at); git(at, 'commit', '-q', '--allow-empty', '-m', 'init'); };
+  before(() => {
+    for (const name of NAMES) make(dir('names', name), 'feat');
+    make(dir('séance'), 'main');
+    make(dir('séance', 'child'), 'feat');
+  });
+  const verdict = (args, command, cwd = session) => {
+    const r = spawnSync(process.execPath, [...UNLIMITED, ...args], { cwd: session, env, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd }) });
+    const id = /\[([\w-]+)\]/.exec(r.stdout + r.stderr);
+    return id ? id[1] : r.status === 0 ? 'allow' : r.stderr;
+  };
+
+  for (const [name, args] of HOSTS) {
+    it(`keeps the refusal (${name})`, () => {
+      for (const f of NAMES) for (const q of ["'", '"']) assert.strictEqual(verdict(args, `git -C ${q}${dir('names', f)}${q} commit --allow-empty -m x`), COMMIT, JSON.stringify(f));
+      // Only the folder is held to this: a message can have any character.
+      assert.strictEqual(verdict(args, `git -C '${dir('worktree')}' commit --allow-empty -m 'café'`), 'allow');
+    });
+    it(`a session folder that is not: a relative folder keeps the refusal, a full path is judged (${name})`, () => {
+      for (const f of ["'child'", '"./child"', "'../worktree'"]) assert.strictEqual(verdict(args, `git -C ${f} commit --allow-empty -m x`, dir('séance')), COMMIT, f);
+      assert.strictEqual(verdict(args, `git -C '${dir('worktree')}' commit --allow-empty -m x`, dir('séance')), 'allow');
+      assert.strictEqual(verdict(args, `git -C '${dir('other-main')}' commit --allow-empty -m x`, dir('séance')), COMMIT);
+    });
+  }
+});
+
 // There is no Windows here. The guard is loaded with Node's Windows path rules, and stand-ins for the file
 // system and for git answer for the repositories below. This checks how the guard reads a path, not Windows.
 describe('with the path rules of Windows', () => {

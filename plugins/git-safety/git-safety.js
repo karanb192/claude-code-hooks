@@ -1189,12 +1189,17 @@ function branchInFolder(folder, cwd) {
 // says which folder a line reaches. codex.js runs this guard alone, --host codex runs it in guard-pack.
 const ON_CODEX = path.basename(process.argv[1] || '') === 'codex.js' || /(?:^| )--host[ =]codex(?: |$)/.test(process.argv.slice(2).join(' '));
 
+// git has to be asked about the folder exactly as typed, and the guard vouches for that only when the
+// name is in printable ASCII.
+const isAscii = (name) => /^[\x20-\x7e]+$/.test(name);
+
 // The verdict for such a line, or null when it is not one or its branch is in doubt.
 const GIT_ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND'];
 function verdictInFolder(typed, safetyLevel, cwd) {
   if (!cwd || !isFullPath(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
   const line = commitInFolder(typed);
   if (!line || (onWindows() && !WINDOWS_FOLDER.test(line.folder)) || (ON_CODEX && !isFullPath(line.folder))) return null;
+  if (!isAscii(line.folder) || (!isFullPath(line.folder) && !isAscii(cwd))) return null;
   const branch = branchInFolder(line.folder, cwd);
   if (!branch) return null;
   const outer = plain;
