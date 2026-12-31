@@ -61,21 +61,14 @@ const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*
 
 // What is allowed on a protected branch besides main's own list: a call that only ends a merge
 // or a rebase, and the commands merge-base, merge-tree and commit-graph, which move no branch.
-// Both hold only for a git call the reader finds on a plain line. A plain line is written with
-// letters, digits, blanks and . / : = @ ^ ~ , + - ; & | ( ) only, plus $( ) around a command, so
-// every word is what was typed and ends exactly where it looks like it ends. A quote, a
-// backslash, a redirect, a brace, a glob or a comment can join or split words (merge-base<(:)
-// is one word to the shell), and a variable can hold another command name (git $op), so any
-// other line is judged as before. Three quiet redirects are taken out first.
-const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t\n;&|)])/g;
-const PLAIN_LINE = /^(?:[\w \t\n.\/:=@^~,+;&|()-]|\$\()*$/;
-// Not plain either: (( as in arithmetic, whose inside is not read as commands, and a ( glued to
-// the word before it, which can be a function, a qualifier or part of the word.
-const GLUED = /\(\(|[^\s$(;&|]\(/;
-const isPlain = (typed) => {
-  const line = String(typed).replace(QUIET, '$1');
-  return PLAIN_LINE.test(line) && !GLUED.test(line);
-};
+// Each is allowed only when it is the whole line: one git call, written with letters, digits,
+// spaces and . / : = @ ^ ~ , + - only. With a quote, a variable, a substitution, a pipe, a list
+// operator or a second command on the line, what the call's output or the rest of the line does
+// is not known (git merge-base a b | tee .git/refs/heads/main), so that line is judged as
+// before. Three quiet redirects are taken out first.
+const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t])/g;
+const PLAIN_LINE = /^[\w \t.\/:=@^~,+-]*$/;
+const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
 // Set by checkCommand for the line it is judging.
 let plain = false;
 // Other commands whose names start like a rule's command.
@@ -543,38 +536,21 @@ function lineIsPlain(read) {
 }
 
 // The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
-// commit-graph hold only on a line where every command is known: a command that runs nothing it is
-// handed (INERT, DATA_READERS), or a git call typed out in full up to its subcommand, with no
-// global option but -C, -P or --no-pager, whose subcommand is in GIT_INERT, one of those above, or
-// another command with a rule of its own here. Anything else (a variable, xargs, sh, make, an alias,
-// a substitution used as a command or before the subcommand) could run a merge or a commit that the
-// line does not show.
-const GIT_JUDGED = /^(?:merge|rebase|merge-base|merge-tree|commit-graph|reset|cherry-pick|revert|am)$/;
-function everyCommandKnown(read) {
-  if (!read.sure) return false;
-  for (const f of read.frames) {
-    if (f.kind === 'proc') return false;
-    for (const cmd of f.cmds) {
-      const words = argv(cmd);
-      const k = commandIndex(words);
-      const w = words[k];
-      if (words.slice(0, k).some(x => x.dynamic || /^[A-Za-z_]\w*\+?=/.test(x.lead || ''))) return false;
-      if (!w) continue;
-      if (w.dynamic || w.spans.length) return false;
-      if (INERT.has(w.value) || DATA_READERS.has(w.value)) continue;
-      if (w.value !== 'git') return false;
-      let j = k + 1;
-      while (j < words.length && words[j].value.startsWith('-')) {
-        if (words[j].dynamic || !GIT_INERT_GLOBALS.has(words[j].value)) return false;
-        if (words[j].value === '-C' && (!words[j + 1] || words[j + 1].dynamic)) return false;
-        j += words[j].value === '-C' ? 2 : 1;
-      }
-      const sub = words[j];
-      if (!sub || sub.dynamic || sub.spans.length || !(GIT_INERT.test(sub.value) || GIT_JUDGED.test(sub.value))) return false;
-      if (words.slice(j + 1).some(x => GIT_RUNS.test(x.value))) return false;
-    }
+// commit-graph hold only when the line is that one call: git as the first word, no global option
+// but -C, -P or --no-pager, and one of these subcommands, all typed out.
+const GIT_ALONE = /^(?:merge|rebase|merge-base|merge-tree|commit-graph)$/;
+function oneGitCall(read) {
+  if (!read.sure || read.frames.length !== 1 || read.frames[0].cmds.length !== 1) return false;
+  const cmd = read.frames[0].cmds[0];
+  const words = argv(cmd);
+  if (cmd.group || words.length !== cmd.words.length || words.some(x => x.dynamic || x.spans.length)) return false;
+  if (!words[0] || words[0].value !== 'git') return false;
+  let j = 1;
+  while (j < words.length && words[j].value.startsWith('-')) {
+    if (!GIT_INERT_GLOBALS.has(words[j].value)) return false;
+    j += words[j].value === '-C' ? 2 : 1;
   }
-  return true;
+  return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
 }
 
 // The command with text that only mentions commands taken out: the body of a
@@ -1090,7 +1066,8 @@ function plusIsPushOption(cmd) {
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
-  plain = isPlain(cmd) && everyCommandKnown(readShell(cmd));
+  const typed = String(cmd).replace(QUIET, '$1');
+  plain = isPlain(cmd) && oneGitCall(readShell(typed));
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
