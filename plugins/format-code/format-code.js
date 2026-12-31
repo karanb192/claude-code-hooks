@@ -160,20 +160,20 @@ function hasFilter(git, file) {
 const STAGE = 'stage';
 
 // auto-stage reacts to the same edit. When it ran first, the index holds exactly
-// what the edit left on disk, and did not hold it before the edit. Only then the
+// what the edit wrote, and did not hold it before the edit. Only then the
 // formatted file takes its place. Any other version in the index is somebody's
 // work and stays. Every check has to pass before the one line that says STAGE.
-// `git` runs in the file's folder.
 //
-// `edited` and `after` are the bytes on disk before and after the formatter.
-// `beforeEdit` is the text from before the edit: null when there was no file,
-// undefined when that is not known. The hosts report text with LF.
+// What the file held before the edit and what the edit wrote come from the event
+// (`edit`, see textsOf). What is on disk is compared with that and never taken for
+// it: something else can have changed the file since. `edited` and `after` are the
+// bytes on disk before and after the formatter.
 //
 // The index is read only when no git command is writing it. `git add` takes
 // index.lock before it reads the file, so one that read the unformatted file
 // still has the lock or has written the index, and one that starts later reads
 // the formatted file. The lock is never taken or removed here.
-function decideRestage(git, file, edited, after, beforeEdit) {
+function decideRestage(git, file, edited, after, { before, wrote }) {
   let index;
   try {
     index = path.resolve(path.dirname(file), git(['rev-parse', '--git-path', 'index']).replace(/\n$/, ''));
@@ -195,14 +195,13 @@ function decideRestage(git, file, edited, after, beforeEdit) {
   if (hasParentEntry(git, file)) return 'the index has a file where this file has a folder';
   const inIndexAs = (content) => git(['hash-object', `--path=${entry[3]}`, '--stdin'], content).trim() === entry[2];
   if (!inIndexAs(edited)) return null;
-  if (beforeEdit === undefined) return 'it is not known what the file held before this edit';
-  if (beforeEdit !== null) {
-    const text = edited.toString('utf8');
-    const crlf = text.includes('\r\n');
-    if (!Buffer.from(text).equals(edited) || (crlf && /(^|[^\r])\n/.test(text))) return 'the file mixes line endings, or is not UTF-8 text';
-    const held = crlf ? beforeEdit.replace(/\r?\n/g, '\r\n') : beforeEdit;
-    if (held === text || inIndexAs(held)) return 'the index had this version before the edit';
-  }
+  if (before === undefined || wrote === undefined) return 'the event does not say what the file held before and after the edit';
+  // The event has text with LF. That is enough for a file with CRLF only when Git
+  // stores it with LF, which the comparison with the index then shows.
+  const text = edited.toString('utf8');
+  if (!Buffer.from(text).equals(edited) || ![text, text.replaceAll('\r\n', '\n')].includes(wrote)) return 'the file is not exactly what the event says the edit wrote';
+  if (!inIndexAs(wrote)) return 'the index is not exactly what the event says the edit wrote';
+  if (before !== null && (before === wrote.replaceAll('\r\n', '\n') || inIndexAs(before))) return 'the index had this version before the edit';
   const fileMode = git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim();
   // Last, right before `git add`: still the entry all of this was decided on, and
   // still the file that was formatted, not a folder that `git add` would walk into.
@@ -213,13 +212,14 @@ function decideRestage(git, file, edited, after, beforeEdit) {
   return STAGE;
 }
 
-// Returns what to log, or undefined. `git` is for the Codex adapter.
-function restage(file, edited, after, beforeEdit, git = (args, input) => execFileSync('git', ['--literal-pathspecs', ...args], {
-  cwd: path.dirname(file), input, encoding: 'utf8', stdio: 'pipe', maxBuffer: Infinity,
-})) {
+// Returns what to log, or undefined.
+function restage(file, edited, after, edit) {
+  const git = (args, input) => execFileSync('git', ['--literal-pathspecs', ...args], {
+    cwd: path.dirname(file), input, encoding: 'utf8', stdio: 'pipe', maxBuffer: Infinity,
+  });
   let decision;
   try {
-    decision = decideRestage(git, file, edited, after, beforeEdit);
+    decision = decideRestage(git, file, edited, after, edit);
   } catch (e) {
     decision = `a check failed${typeof e.status === 'number' ? ` with exit code ${e.status}` : codeOf(e)}`;
   }
@@ -232,13 +232,23 @@ function restage(file, edited, after, beforeEdit, git = (args, input) => execFil
   }
 }
 
-// The text a file held before an edit, as Claude Code reports it.
-function textBefore({ tool_response }) {
-  if (tool_response?.type === 'create') return null;
-  return typeof tool_response?.originalFile === 'string' ? tool_response.originalFile : undefined;
+// The text before an edit (null when there was no file) and the text it wrote, as
+// Claude Code reports them. Undefined is what the event does not say.
+function textsOf({ tool_name, tool_response }) {
+  const { type, content, originalFile, oldString, newString, replaceAll } = tool_response ?? {};
+  const isText = (value) => typeof value === 'string';
+  const before = type === 'create' ? null : isText(originalFile) ? originalFile : undefined;
+  if (tool_name === 'Write') return { before, wrote: isText(content) ? content : undefined };
+  if (![originalFile, oldString, newString].every(isText)) return { before };
+  if (oldString === '') return { before, wrote: originalFile === '' ? newString : undefined };
+  // Text that is replaced by nothing takes the line break after it along.
+  const old = newString === '' && !oldString.endsWith('\n') && originalFile.includes(`${oldString}\n`) ? `${oldString}\n` : oldString;
+  const parts = originalFile.split(old);
+  if (parts.length < 2 || (parts.length > 2 && replaceAll !== true)) return { before };
+  return { before, wrote: parts.join(newString) };
 }
 
-function formatFile(filePath, cwd, sessionId, beforeEdit) {
+function formatFile(filePath, cwd, sessionId, edit = {}) {
   const given = path.isAbsolute(filePath) ? filePath : `${cwd}${path.sep}${filePath}`;
   const { file: absPath, reason } = locate(given);
   if (reason) {
@@ -270,7 +280,7 @@ function formatFile(filePath, cwd, sessionId, beforeEdit) {
       }
       const after = fs.readFileSync(absPath);
       changed = !before.equals(after);
-      if (changed && mayStage()) staging = restage(absPath, before, after, beforeEdit);
+      if (changed && mayStage()) staging = restage(absPath, before, after, edit);
     } catch (e) {
       const error = `the file could not be formatted${codeOf(e)}`;
       log({ level: 'ERROR', formatter: formatterName, file: absPath, error, session_id: sessionId });
@@ -302,12 +312,12 @@ async function main() {
     return console.log('{}');
   }
 
-  formatFile(tool_input.file_path, cwd || process.cwd(), session_id, textBefore(data));
+  formatFile(tool_input.file_path, cwd || process.cwd(), session_id, textsOf(data));
   console.log('{}');
 }
 
 if (require.main === module) {
   main();
 } else {
-  module.exports = { getFormatter, codeOf, failure, formatFile, hasFilter, log, mayStage, restage, FORMATTERS };
+  module.exports = { getFormatter, codeOf, failure, formatFile, log, FORMATTERS };
 }

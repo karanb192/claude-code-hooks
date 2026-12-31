@@ -100,19 +100,22 @@ async function fire(r, codexHost, event, order) {
 const ALONE = ['auto-stage'];
 
 // The tools of Claude Code, with the event fields of version 2.1.358: the file
-// before the edit is reported with LF, whatever its line endings.
+// before the edit is reported with LF, whatever its line endings. `then` changes
+// something between the edit and the hooks.
 const claude = {
-  async edit(r, file, from, to, { order = ALONE, response = {} } = {}) {
+  async edit(r, file, from, to, { order = ALONE, response = {}, then } = {}) {
     const was = r.read(file);
     r.write(file, was.replace(from, to));
+    then?.();
     await fire(r, false, {
       tool_name: 'Edit', tool_input: { file_path: r.full(file), old_string: from, new_string: to },
       tool_response: { filePath: r.full(file), oldString: from, newString: to, originalFile: was.replaceAll('\r\n', '\n'), ...response },
     }, order);
   },
-  async create(r, file, content, { order = ALONE, response } = {}) {
-    const was = r.read(file);
+  async create(r, file, content, { order = ALONE, response, then } = {}) {
+    const was = r.read(file)?.replaceAll('\r\n', '\n') ?? null;
     r.write(file, content);
+    then?.();
     await fire(r, false, {
       tool_name: 'Write', tool_input: { file_path: r.full(file), content },
       tool_response: response ?? { type: was === null ? 'create' : 'update', filePath: r.full(file), content, originalFile: was },
@@ -120,8 +123,9 @@ const claude = {
   },
 };
 
-async function patch(r, lines, change, { order = ALONE } = {}) {
+async function patch(r, lines, change, { order = ALONE, then } = {}) {
   change();
+  then?.();
   await fire(r, true, { tool_name: 'apply_patch', tool_input: { command: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') } }, order);
 }
 const codex = {
@@ -129,11 +133,7 @@ const codex = {
     const text = r.read(file);
     r.write(file, text.replace(from, text.includes('\r\n') ? to.replaceAll('\n', '\r\n') : to));
   }, options),
-  async create(r, file, content, options) {
-    // The hook tells a file that was there from a new one by its age.
-    if (fs.existsSync(r.full(file))) await new Promise((resolve) => setTimeout(resolve, 1100));
-    await patch(r, [`*** Add File: ${file}`, ...content.trimEnd().split('\n').map((l) => `+${l}`)], () => r.write(file, content), options);
-  },
+  create: (r, file, content, options) => patch(r, [`*** Add File: ${file}`, ...content.trimEnd().split('\n').map((l) => `+${l}`)], () => r.write(file, content), options),
   remove: (r, file) => patch(r, [`*** Delete File: ${file}`], () => fs.rmSync(r.full(file))),
   move: (r, from, to, options) => patch(r, [`*** Update File: ${from}`, `*** Move to: ${to}`, '@@', '-9', '+agent'], () => {
     const text = r.read(from).replace('9', 'agent');
@@ -355,19 +355,21 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
 
   describe(`${host}: together with format-code (#212)`, () => {
     const first = { 'auto-stage first': ['auto-stage', 'format-code'], 'format-code first': ['format-code', 'auto-stage'] };
+    // In Codex, format-code never touches the index: the event does not prove enough.
+    const inClaude = host === 'Claude Code' ? it : () => {};
+    const stagers = host === 'Claude Code' ? BOTH : ALONE;
 
     for (const [name, order] of Object.entries({ ...first, 'both at once': 'together' })) {
-      it(`stages the formatted version of a new file: ${name}`, async () => {
+      inClaude(`stages the formatted version of a new file: ${name}`, async () => {
         const r = repository();
         await tool.create(r, 'x.js', 'const  a =   1;\n', { order });
         assert.deepEqual([r.staged('x.js'), r.read('x.js')], ['const a = 1;\n', 'const a = 1;\n']);
       });
     }
 
-    it('stages the formatted version of an edit, and of an edit of the same line after it', async () => {
+    inClaude('stages the formatted version of an edit, and of an edit of the same line after it', async () => {
       const r = repository({ 'x.js': 'let q = 1;\n' });
-      const orders = host === 'Codex CLI' ? [first['auto-stage first']] : [...Object.values(first), 'together'];
-      for (const [i, order] of orders.entries()) {
+      for (const [i, order] of [...Object.values(first), 'together'].entries()) {
         await tool.edit(r, 'x.js', `let q = ${i + 1};`, `let   q = ${i + 2};`, { order });
         assert.deepEqual([r.staged('x.js'), r.read('x.js')], [`let q = ${i + 2};\n`, `let q = ${i + 2};\n`]);
       }
@@ -387,7 +389,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
     // A git add that has read the unformatted file and not yet written the index:
     // index.lock is there and holds the new index. The stand-in for git reports when
     // format-code comes to the index, and only then the lock becomes the index.
-    it('waits for a git add that read the file before it was formatted', async () => {
+    inClaude('waits for a git add that read the file before it was formatted', async () => {
       const r = repository({ 'x.js': 'let q = 1;\n' });
       const index = r.full('.git/index'), lock = `${index}.lock`, arrived = path.join(r.dir, 'arrived');
       r.write('x.js', 'let   q = 2;\n');
@@ -400,15 +402,15 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         fs.renameSync(lock, index);
       }, 5);
       standInGit(r, `"$real" "$@"; status=$?; case " $* " in *" --git-path "*|*" ls-files "*) : > '${arrived}';; esac; exit $status`);
-      const event = host === 'Codex CLI'
-        ? { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Update File: x.js\n@@\n-let q = 1;\n+let   q = 2;\n*** End Patch' } }
-        : { tool_name: 'Edit', tool_input: { file_path: r.full('x.js') }, tool_response: { originalFile: 'let q = 1;\n' } };
-      await fire(r, host === 'Codex CLI', event, ['format-code']);
+      await fire(r, false, {
+        tool_name: 'Edit', tool_input: { file_path: r.full('x.js') },
+        tool_response: { originalFile: 'let q = 1;\n', oldString: 'let q = 1;', newString: 'let   q = 2;' },
+      }, ['format-code']);
       clearInterval(publish);
       assert.deepEqual([r.staged('x.js'), r.read('x.js')], ['let q = 2;\n', 'let q = 2;\n']);
     });
 
-    it('leaves the index alone when it stays locked, and says so', async () => {
+    inClaude('leaves the index alone when it stays locked, and says so', async () => {
       const r = repository({ 'x.js': 'let   q = 1;\n' });
       const index = r.index();
       r.write('x.js', 'let z;\n');
@@ -419,7 +421,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       assert.deepEqual(r.log('format-code').map((l) => [l.level, l.reason]), [['FORMATTED', undefined], ['SKIP', 'the formatted version is not staged: the index stayed locked']]);
     });
 
-    it('does not stage a formatted file whose folder is a file in the index', async () => {
+    inClaude('does not stage a formatted file whose folder is a file in the index', async () => {
       const r = repository({ 'a/b.js': 'let z;\n' });
       r.write('a/b.js', 'let   b;\n');
       r.git('add', 'a/b.js');
@@ -434,7 +436,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
     });
 
     it('stages nothing when any of its checks fails', async () => {
-      for (const plugin of ['auto-stage', 'format-code']) {
+      for (const plugin of stagers) {
         const start = () => {
           const r = repository({ 'a/x.js': 'let q = 1;\n' });
           if (plugin === 'format-code') {
@@ -463,7 +465,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
     it('stages nothing when the file has become a folder or has changed by the time of git add', async () => {
       const swap = (r) => `rm -f '${r.full('top/x.js')}'; mkdir '${r.full('top/x.js')}'; echo mine > '${r.full('top/x.js/mine')}'`;
       const save = (r) => `echo mine >> '${r.full('top/x.js')}'`;
-      for (const [plugin, change, when] of [['auto-stage', swap, 'hash-object'], ['format-code', swap, 'ls-files --stage -z --full-name'], ['format-code', save, 'ls-files --stage -z --full-name']]) {
+      for (const [plugin, change, when] of [['auto-stage', swap, 'hash-object'], ['format-code', swap, 'ls-files --stage -z --full-name'], ['format-code', save, 'ls-files --stage -z --full-name']].filter(([name]) => stagers.includes(name))) {
         const r = repository({ 'top/x.js': 'let   q = 2;\n', 'top/y': '' });
         // A folder has the executable bit too, so the mode alone would not tell.
         r.git('update-index', '--chmod=+x', 'top/x.js');
@@ -481,7 +483,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
     });
 
     // The selection changes after format-code has read the index, as late as it can.
-    it('leaves a staged version alone that changed after it was looked at', async () => {
+    inClaude('leaves a staged version alone that changed after it was looked at', async () => {
       const r = repository({ 'x.js': 'let z;\n' });
       standInGit(r, selectAfter(r, 'core.fileMode', 'let   MINE;\n'));
       await stagedEdit(r, tool, 'x.js', 'let   q = 1;\n');
@@ -490,8 +492,8 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
     });
 
     // The one case in which format-code stages without auto-stage: it cannot tell
-    // this from a version that auto-stage has staged. Both READMEs describe it.
-    it('stages the formatted version when an edit brings back the staged text, and only then', async () => {
+    // this from a version that auto-stage has staged. Its README describes it.
+    inClaude('stages the formatted version when an edit brings back the staged text, and only then', async () => {
       for (const order of [['format-code'], ...Object.values(first)]) {
         const r = repository({ 'x.js': 'let z;\n//\n' });
         r.write('x.js', 'let   x = 1;\n//\n');
@@ -509,7 +511,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       }
     });
 
-    it('does the same when the staged file was gone and the edit creates it again', async () => {
+    inClaude('does the same when the staged file was gone and the edit creates it again', async () => {
       const r = repository();
       r.write('x.js', 'let   x = 1;\n');
       r.git('add', 'x.js');
@@ -544,7 +546,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       for (const attribute of ['-filter', '!filter']) {
         const r = repository({ '.gitattributes': `* filter=hide\n*.js ${attribute}\n.gitattributes !filter\n`, 'x.js': 'let z;\n' }, { 'filter.hide.clean': 'cat' });
         await tool.edit(r, 'x.js', 'let z;', 'let   a;', { order: first['auto-stage first'] });
-        assert.equal(r.staged('x.js'), 'let a;\n', attribute);
+        assert.equal(r.staged('x.js'), host === 'Claude Code' ? 'let a;\n' : 'let   a;\n', attribute);
       }
     });
 
@@ -674,7 +676,7 @@ describe('Codex CLI: deletions, renames and patches', () => {
   });
 
   it('gives up on a patch that takes too many comparisons to undo, also in a rename', async () => {
-    const { UNDO_BUDGET, undoHunks } = require('../lib/undo-patch.js');
+    const { UNDO_BUDGET, undoHunks } = require('../codex.js');
     // Every line of the file starts a block that matches until its last line.
     const same = 'the same line\n', block = [...Array(40000).fill('the same line'), 'end'];
     const text = `${same.repeat(80000)}end\n`;
@@ -714,7 +716,7 @@ describe('Codex CLI: deletions, renames and patches', () => {
     const r = repository({ 'long.txt': long });
     await codex.edit(r, 'long.txt', '199998', 'agent');
     assert.equal(r.git('diff', '--cached', '--numstat'), '1\t1\tlong.txt\n');
-    const { undoHunks } = require('../lib/undo-patch.js');
+    const { undoHunks } = require('../codex.js');
     assert.equal(undoHunks('new\n', [{ old: long.trimEnd().split('\n'), now: ['new'] }]), long);
   });
 
@@ -735,7 +737,7 @@ describe('Codex CLI: deletions, renames and patches', () => {
   });
 
   it('undoes a patch of several hunks with context, and one that adds at the end', () => {
-    const { undoHunks, updateHunks } = require('../lib/undo-patch.js');
+    const { undoHunks, updateHunks } = require('../codex.js');
     const undo = (text, ...lines) => undoHunks(text, updateHunks(['*** Begin Patch', '*** Update File: f', ...lines, '*** End Patch'].join('\n'))[0]);
     assert.equal(undo('A\nb\nc\nD\nE\n', '@@', '-a', '+A', '@@ b', ' c', '-d', '+D', '+E'), 'a\nb\nc\nd\n');
     assert.equal(undo('a\nb\n', '@@', '+b'), 'a\n');
@@ -802,6 +804,19 @@ const ALONE_CASES = {
   'an edit next to a staged selection': { set: (r) => { r.write('x.js', 'let   mine;\n'); r.git('add', 'x.js'); r.write('x.js', STAGED); }, edit: (r, tool, options) => tool.edit(r, 'x.js', 'q = 1', 'q  =  2', options) },
   'an editor saves the file while the formatter changes nothing': { from: 'let q = 1;\n', env: { SAVED: 'let mine = 1;\n' }, edit: (r, tool, options) => tool.create(r, 'x.js', 'let q = 1;\n', options) },
   'an editor saves an edited file while the formatter changes nothing': { from: 'let z;\n', env: { SAVED: 'let mine = 1;\n' }, edit: (r, tool, options) => tool.edit(r, 'x.js', 'let z;', 'let q;', options) },
+  'the staged text is put back between an edit and the hook': {
+    from: 'let z;\n', set: (r) => { r.write('x.js', STAGED); r.git('add', 'x.js'); r.write('x.js', 'let q = 2;\n'); },
+    edit: (r, tool, options) => tool.edit(r, 'x.js', 'q = 2', 'q = 3', { ...options, then: () => r.write('x.js', STAGED) }),
+  },
+  'the staged text is put back between a write and the hook': {
+    from: 'let z;\n', set: (r) => { r.write('x.js', STAGED); r.git('add', 'x.js'); r.write('x.js', 'let q = 2;\n'); },
+    edit: (r, tool, options) => tool.create(r, 'x.js', 'let q = 3;\n', { ...options, then: () => r.write('x.js', STAGED) }),
+  },
+  'the staged text is put back, and the edit wrote a part of it': {
+    from: 'let z;\n', set: (r) => { r.write('x.js', `${STAGED}let r = 1;\n`); r.git('add', 'x.js'); r.write('x.js', 'let q = 2;\nlet r = 5;\n'); },
+    edit: (r, tool, options) => tool.edit(r, 'x.js', 'let r = 5;', 'let r = 1;', { ...options, then: () => r.write('x.js', `${STAGED}let r = 1;\n`) }),
+  },
+  'a clean file with CRLF that is written again with the same text': { from: 'let   q = 1;\r\n', edit: (r, tool, options) => tool.create(r, 'x.js', 'let   q = 1;\r\n', options) },
   'the staged selection changes while the hook runs': { selects: 'let   MINE;\n', edit: same },
   'a filter hides a value': {
     config: { 'filter.hide.clean': "sed 's/token  =  .*/token  =  HIDDEN/'" }, attributes: '*.js filter=hide\n', from: `token  =  "${MARKER}"\n`,
@@ -821,9 +836,10 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         const calls = standInGit(r, c.selects ? selectAfter(r, 'ls-files --stage', c.selects) : '');
         r.env = { ...r.env, ...c.env };
         await c.edit(r, tool, { order: ['format-code'] });
-        if (c.selects) assert.equal(r.staged('x.js'), c.selects);
+        if (c.selects && !codexHost) assert.equal(r.staged('x.js'), c.selects);
         else assert.ok(fs.readFileSync(index).equals(bytes));
-        assert.ok(!calls().some((call) => /(^| )add( |$)/.test(call)), calls().join('\n'));
+        if (codexHost) assert.equal(fs.existsSync(path.join(r.dir, 'calls')), false);
+        else assert.ok(!calls().some((call) => /(^| )add( |$)/.test(call)), calls().join('\n'));
         assert.equal(levels(r, 'format-code')[0], 'FORMATTED');
       });
     }
@@ -871,7 +887,7 @@ if (process.argv[1] === ${JSON.stringify(script)}) {
       r.env = { ...r.env, NODE_OPTIONS: `--require ${trace}`, CLAUDE_PROJECT_DIR: r.repo };
       r.script = script;
       await stagedEdit(r, tool, 'x.js', STAGED);
-      assert.equal(r.staged('x.js'), 'let q = 1;\n');
+      assert.equal(r.staged('x.js'), codexHost ? STAGED : 'let q = 1;\n');
       const files = fs.readFileSync(opened, 'utf8').trim().split('\n');
       assert.ok(files.includes(r.full('x.js')));
       const own = [r.repo, path.dirname(script), path.join(home, 'hooks-logs')];
@@ -880,46 +896,66 @@ if (process.argv[1] === ${JSON.stringify(script)}) {
   });
 }
 
-describe('Codex CLI: what format-code knows about a file before the patch', () => {
-  it('restages an added and a moved file only when nothing was there', async () => {
-    const r = repository({ 'old.js': `let   a;\n${N}` });
-    await codex.create(r, 'new.js', STAGED, { order: BOTH });
-    await codex.move(r, 'old.js', 'to.js', { order: BOTH });
-    assert.deepEqual([r.staged('new.js'), r.staged('to.js')], ['let q = 1;\n', `let a;\n${N.replace('9', 'agent')}`]);
-    r.write('mine.js', 'let mine;\n');
-    await codex.create(r, 'mine.js', STAGED, { order: BOTH });
-    assert.equal(r.staged('mine.js'), STAGED);
-    assert.match(r.log('format-code').at(-1).reason, /not known what the file held/);
-  });
+describe('Claude Code: what an edit wrote, for format-code', () => {
+  // Events as version 2.1.358 sends them, with the text it left on disk.
+  const edit = (originalFile, oldString, newString, more) => ({ tool_name: 'Edit', tool_response: { originalFile, oldString, newString, replaceAll: false, ...more } });
+  const write = (originalFile, content, type = 'update') => ({ tool_name: 'Write', tool_response: { type, content, originalFile } });
+  const start = async ({ before, disk, event, config }) => {
+    const r = repository(before === null ? {} : { 'x.js': before }, config);
+    r.write('x.js', disk);
+    await fire(r, false, { ...event, tool_input: { file_path: r.full('x.js') } }, BOTH);
+    return r;
+  };
 
-  // Codex finds the old lines also when these differ, so each patch changes nothing.
-  for (const [name, old, now] of [
-    ['spaces around a line', '-  let   q = 1;  ', '+let   q = 1;'],
-    ['a typographic character', '-let   s = \u201ca\u201d;', '+let   s = "a";'],
-    ['a blank line that is not there', '-let   q = 1;\n-', '+let   q = 1;'],
-  ]) {
-    it(`leaves the index alone when old and new lines differ only in ${name}`, async () => {
-      const r = repository({ 'x.js': `${now.slice(1)}\n// end\n` });
-      const index = r.index();
-      await patch(r, ['*** Update File: x.js', '@@', ...old.split('\n'), now], () => {}, { order: ['format-code'] });
-      assert.notEqual(r.read('x.js'), r.staged('x.js'));
-      assert.equal(r.index(), index);
-      assert.match(r.log('format-code').at(-1).reason, /not known what the file held/);
+  for (const [name, c] of Object.entries({
+    'text that is replaced everywhere': { before: 'a a\na\n', disk: 'b  c b  c\nb  c\n', event: edit('a a\na\n', 'a', 'b  c', { replaceAll: true }) },
+    'text with characters that replace() reads': { before: 'let a;\n', disk: 'let  $& $1 $$;\n', event: edit('let a;\n', 'let a;', 'let  $& $1 $$;') },
+    'a line that is removed, with its line break': { before: 'let  a;\nlet b;\nlet c;\n', disk: 'let  a;\nlet c;\n', event: edit('let  a;\nlet b;\nlet c;\n', 'let b;', '') },
+    'an empty file that is filled': { before: '', disk: 'let  a;\n', event: edit('', '', 'let  a;\n') },
+    'a file that is written over': { before: 'let a;\n', disk: 'let  b;\n', event: write('let a;\n', 'let  b;\n') },
+    'a new file': { before: null, disk: 'let  b;\n', event: write(null, 'let  b;\n', 'create') },
+    'a file with CRLF that Git stores with LF': { before: 'let a;\r\nlet b;\r\n', disk: 'let  z;\r\nlet b;\r\n', event: edit('let a;\nlet b;\n', 'let a;', 'let  z;'), config: { 'core.autocrlf': 'true' } },
+  })) {
+    it(`is known for ${name}`, async () => {
+      const r = await start(c);
+      assert.equal(r.staged('x.js'), r.read('x.js').replaceAll('\r\n', '\n'));
+      assert.deepEqual(levels(r, 'format-code'), ['FORMATTED', 'STAGED']);
     });
   }
 
-  it('leaves the index alone when the patch cannot be undone or names the file twice', async () => {
-    for (const lines of [['*** Update File: x.js', '@@', '-let z;', '+let   q;'], ['*** Update File: x.js', '@@', '-// a', '+// b', '*** Update File: x.js', '@@', '-let z;', '+let   q = 1;']]) {
-      const text = 'let   q;\nlet   q;\n// b\nlet   q = 1;\n';
-      const r = repository({ 'x.js': text });
-      await patch(r, lines, () => {}, { order: ['format-code'] });
-      assert.equal(r.staged('x.js'), text);
-      assert.match(r.log('format-code').at(-1).reason, /not known what the file held/);
-    }
-  });
+  for (const [name, reason, c] of [
+    ['the event has no text', /does not say/, { before: 'let a;\n', disk: 'let  b;\n', event: edit('let a;\n', undefined, undefined) }],
+    ['the text to replace is there twice', /does not say/, { before: 'a a\n', disk: 'b  c a\n', event: edit('a a\n', 'a', 'b  c') }],
+    ['the tool wrote other quotes than the event says', /file is not exactly/, { before: 'let a = \u201cq\u201d;\n', disk: 'let  a = \u201cz\u201d;\n', event: edit('let a = \u201cq\u201d;\n', 'let a = \u201cq\u201d;', 'let  a = "z";') }],
+    ['Git stores CRLF, which the event leaves out', /index is not exactly/, { before: 'let a;\r\n', disk: 'let  b;\r\n', event: edit('let a;\n', 'let a;', 'let  b;') }],
+  ]) {
+    it(`leaves the unformatted version staged when ${name}`, async () => {
+      const r = await start(c);
+      assert.equal(r.staged('x.js'), c.disk);
+      assert.match(r.log('format-code').at(-1).reason, reason);
+    });
+  }
 });
 
-it('both plugins undo a patch with the same code', () => {
-  const [a, b] = BOTH.map((name) => fs.readFileSync(path.join(plugins, name, 'lib/undo-patch.js'), 'utf8'));
-  assert.equal(a, b);
+// What a user with both plugins sees in Codex. Both READMEs describe it.
+describe('Codex CLI: both plugins', () => {
+  it('stage a new file and an update as Codex wrote them when auto-stage is first, and the next edit after git add', async () => {
+    const r = repository({ 'old.js': 'let a;\n' });
+    await codex.create(r, 'x.js', STAGED, { order: BOTH });
+    await codex.edit(r, 'old.js', 'let a;', 'let   b;', { order: BOTH });
+    assert.equal(r.git('status', '--short'), 'MM old.js\nAM x.js\n');
+    assert.deepEqual([r.staged('x.js'), r.read('x.js')], [STAGED, 'let q = 1;\n']);
+    await codex.edit(r, 'x.js', 'let q = 1;', 'let q = 2;', { order: BOTH });
+    assert.equal(r.staged('x.js'), STAGED);
+    assert.equal(r.log().at(-1).reason, 'the file had unstaged changes before this edit');
+    r.git('add', 'x.js');
+    await codex.edit(r, 'x.js', 'let q = 2;', 'let q = 3;', { order: BOTH });
+    assert.equal(r.staged('x.js'), 'let q = 3;\n');
+  });
+
+  it('stage a new file as formatted when format-code is first', async () => {
+    const r = repository();
+    await codex.create(r, 'x.js', STAGED, { order: ['format-code', 'auto-stage'] });
+    assert.equal(r.staged('x.js'), 'let q = 1;\n');
+  });
 });
