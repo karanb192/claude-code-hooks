@@ -8,8 +8,8 @@
 require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { spawnSync } = require('node:child_process');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
@@ -50,30 +50,14 @@ const FRAMES = [
 // The patterns that read a move started again at every space or newline of a
 // run, so a long run took longer than the hook timeout to answer.
 describe('Regression: long runs of spaces and newlines', () => {
-  // In a child, over stdin: a slow pattern is killed instead of hanging the
-  // suite, and the inputs are larger than one argument may be.
-  it('gives the right verdict around a 50,000-character run, each in under 500 ms', () => {
-    const cases = Object.entries(RUNS).flatMap(([name, piece]) =>
-      FRAMES.map(([frame, verdict], index) => ({ id: `${name}, form ${index}`, command: frame(runOf(piece, 50000)), verdict: verdictFor(verdict, name) })));
-    const script = `
-      const { checkTool } = require(${JSON.stringify(SCRIPT)});
-      const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-      checkTool('Bash', { command: 'echo warm' });
-      for (const level of ['high', 'strict']) for (const { id, command, verdict } of cases) {
-        process.stdout.write(id + ' at ' + level + '\\n');
-        const start = process.hrtime.bigint();
-        const result = checkTool('Bash', { command }, level);
-        const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        const got = result.blocked ? result.id : 'allow';
-        if (!(ms < 500)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
-        if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
-      }
-      process.stdout.write('OK\\n');
-    `;
-    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
-    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
-    if (child.error) assert.fail(`${child.error.code} on: ${last}`);
-    assert.strictEqual(child.status, 0, last + child.stderr);
+  it('gives the right verdict around a 50,000-character run, in time that grows in step with it', () => {
+    const cases = ['high', 'strict'].flatMap(level => Object.entries(RUNS).flatMap(([name, piece]) => FRAMES.map(([frame, verdict], index) =>
+      ({ id: `${name}, form ${index} at ${level}`, given: level, size: 50000, input: size => frame(runOf(piece, size)), verdict: verdictFor(verdict, name) }))));
+    const judge = (guard, command, level) => {
+      const result = guard.checkTool('Bash', { command }, level);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts around short runs', () => {

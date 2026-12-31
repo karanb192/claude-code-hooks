@@ -15,9 +15,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { assertInStep } = require('./growth.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const GUARDS = ['block-dangerous-commands', 'case-insensitive-guard', 'config-guard', 'git-safety', 'protect-secrets', 'protect-tests', 'subagent-spawn-cap'];
+// Decides only when a hook counts as hung. None comes near it, however busy the machine is.
+const HUNG_AFTER_MS = 60000;
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'fail-closed-'));
 const home = path.join(temp, 'home');
 const noNode = path.join(temp, 'no-node-bin');
@@ -54,7 +57,7 @@ function payload(name, host) {
 
 function run(args, input, extra = {}, nodeArgs = []) {
   return spawnSync(process.execPath, [...nodeArgs, ...args], {
-    env: environment(extra), cwd: home, encoding: 'utf8', timeout: 10000,
+    env: environment(extra), cwd: home, encoding: 'utf8', timeout: HUNG_AFTER_MS,
     input: typeof input === 'string' ? input : JSON.stringify(input),
   });
 }
@@ -153,7 +156,7 @@ describe('a guard that cannot start blocks the call', () => {
       const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'hooks', 'codex-hooks.json'), 'utf8'));
       const [hook] = manifest.hooks.PreToolUse[0].hooks;
       const shell = (PATH, input) => spawnSync('/bin/sh', ['-c', hook.command], {
-        env: { ...environment(), PATH, PLUGIN_ROOT: dir }, cwd: home, encoding: 'utf8', timeout: 10000,
+        env: { ...environment(), PATH, PLUGIN_ROOT: dir }, cwd: home, encoding: 'utf8', timeout: HUNG_AFTER_MS,
         input: JSON.stringify(input),
       });
       const missing = shell(noNode, payload(name, 'codex'));
@@ -178,57 +181,49 @@ describe('a slow input cannot run a guard past its timeout', () => {
   const flags = (n) => '-a '.repeat(n);
   const reported = `rm ${flags(27)}x && cat .env`;
 
+  // CPU time, not the clock: a hook that waits for a busy core uses none.
+  const cpuFile = path.join(temp, 'cpu.json');
+  const recordCpu = path.join(temp, 'record-cpu.js');
+  fs.writeFileSync(recordCpu, `process.on('exit', () => require('fs').writeFileSync(${JSON.stringify(cpuFile)}, JSON.stringify(process.cpuUsage())));`);
+  const answersInTime = (args, command, denies, id) => {
+    fs.rmSync(cpuFile, { force: true });
+    denies(run(abs(args), { tool_name: 'Bash', cwd: home, tool_input: { command } }, {}, ['-r', recordCpu]), id);
+    const { user, system } = JSON.parse(fs.readFileSync(cpuFile, 'utf8'));
+    const ms = (user + system) / 1000;
+    assert.ok(ms < 3000, `took ${ms.toFixed(0)} ms of CPU`);
+  };
+
   it('guard-pack answers the reported command with the cat-env deny, well inside 10 s', () => {
-    const start = Date.now();
-    claudeDeny(run(abs(claudeScript('guard-pack')), { tool_name: 'Bash', cwd: home, tool_input: { command: reported } }), 'cat-env');
-    assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+    answersInTime(claudeScript('guard-pack'), reported, claudeDeny, 'cat-env');
   });
 
   it('guard-pack on Codex blocks the same command quickly', () => {
-    const start = Date.now();
-    codexBlock(run(abs(codexScript('guard-pack')), { tool_name: 'Bash', cwd: home, tool_input: { command: reported } }), 'cat-env');
-    assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+    answersInTime(codexScript('guard-pack'), reported, codexBlock, 'cat-env');
   });
 
   // This exact line once ran block-dangerous-commands past any hook timeout.
   const resetAfterFlags = `rm ${'-f '.repeat(40)}build/out.o && git reset --hard`;
   for (const name of ['block-dangerous-commands', 'guard-pack']) {
     it(`${name} denies git reset --hard after 40 repeated rm flags, well inside 10 s`, () => {
-      const start = Date.now();
-      claudeDeny(run(abs(claudeScript(name)), { tool_name: 'Bash', cwd: home, tool_input: { command: resetAfterFlags } }), 'git-reset-hard');
-      assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+      answersInTime(claudeScript(name), resetAfterFlags, claudeDeny, 'git-reset-hard');
     });
   }
 
-  // In a child with a deadline: on the exponential regex this never returns.
-  it('block-dangerous-commands still catches rm after a long flag run, in linear time', () => {
+  it('block-dangerous-commands still catches rm after a long run, in time that grows in step with it', () => {
     const cases = [
-      [`rm ${flags(60)}-rf ~`, 'rm-home'],
-      [`rm ${flags(60)}-rf /`, 'rm-root'],
-      [`rm ${flags(60)}-rf build /`, 'rm-root'],
-      [`rm -rf ${flags(60)}$HOME`, 'rm-home-var'],
-      [`rm -rf ${'a '.repeat(60)}~`, 'rm-home'],
-      [`rm ${flags(60)}..`, 'rm-parent'],
-      [`rm ${flags(60)}x`, null],
-      [`rm${' '.repeat(5000)}x`, null],
-      [`rm -${' '.repeat(5000)}x`, null],
+      ['flags before ~', 64, (size) => `rm ${flags(size)}-rf ~`, 'rm-home'],
+      ['flags before /', 64, (size) => `rm ${flags(size)}-rf /`, 'rm-root'],
+      ['flags before a name and /', 64, (size) => `rm ${flags(size)}-rf build /`, 'rm-root'],
+      ['flags before $HOME', 64, (size) => `rm -rf ${flags(size)}$HOME`, 'rm-home-var'],
+      ['names before ~', 64, (size) => `rm -rf ${'a '.repeat(size)}~`, 'rm-home'],
+      ['flags before ..', 64, (size) => `rm ${flags(size)}..`, 'rm-parent'],
+      ['flags before a name', 64, (size) => `rm ${flags(size)}x`, null],
+      ['spaces after rm', 5008, (size) => `rm${' '.repeat(size)}x`, null],
+      ['spaces after a dash', 5008, (size) => `rm -${' '.repeat(size)}x`, null],
     ];
-    const script = `
-      const { checkCommand } = require(${JSON.stringify(path.join(ROOT, 'plugins/block-dangerous-commands/block-dangerous-commands.js'))});
-      const out = [];
-      for (const [cmd] of ${JSON.stringify(cases)}) {
-        const start = process.hrtime.bigint();
-        const r = checkCommand(cmd, 'strict');
-        out.push({ id: r.blocked ? r.pattern.id : null, ms: Number(process.hrtime.bigint() - start) / 1e6 });
-      }
-      process.stdout.write(JSON.stringify(out));
-    `;
-    const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 5000 });
-    assert.equal(child.error, undefined, 'checkCommand did not finish within 5 s');
-    const out = JSON.parse(child.stdout);
-    cases.forEach(([cmd, id], i) => {
-      assert.equal(out[i].id, id, cmd.slice(0, 60));
-      assert.ok(out[i].ms < 200, `${cmd.slice(0, 40)}: ${out[i].ms} ms`);
-    });
+    assertInStep(path.join(ROOT, 'plugins/block-dangerous-commands/block-dangerous-commands.js'), (guard, command) => {
+      const result = guard.checkCommand(command, 'strict');
+      return result.blocked ? result.pattern.id : null;
+    }, cases.map(([id, size, input, verdict]) => ({ id, size, input, verdict })));
   });
 });

@@ -6,13 +6,12 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { assertInStep } = require('../../../tests/growth.js');
 
-// A HOOK_SAFETY_LEVEL leaking in from the runner's shell would change the default level.
-delete process.env.HOOK_SAFETY_LEVEL;
-
-const { PATTERNS, checkCommand } = require('../block-dangerous-commands.js');
+const { checkCommand } = require('../block-dangerous-commands.js');
 
 function shouldBlock(cmd, expectedId, safetyLevel = undefined) {
   const result = checkCommand(cmd, safetyLevel);
@@ -50,13 +49,12 @@ describe('docker volume deletion in other forms', () => {
     for (const c of ['docker compose --project-name p down -v', 'docker compose -p p down --volumes', 'docker compose --dry-run down -v'])
       shouldBlock(c, 'docker-vol-rm');
   });
-  it('a long run of global options stays fast', () => {
-    const { regex } = PATTERNS.find((p) => p.id === 'docker-vol-rm');
-    for (const input of ['docker ' + '-H '.repeat(20000) + 'x', 'docker ' + '-c -c '.repeat(10000), 'docker compose ' + 'down '.repeat(20000) + 'x']) {
-      const start = Date.now();
-      regex.test(input);
-      assert.ok(Date.now() - start < 200, `took ${Date.now() - start} ms on ${input.slice(0, 20)}`);
-    }
+  it('reads a long run of global options in time that grows in step with it', () => {
+    assertInStep(require.resolve('../block-dangerous-commands.js'), (guard, input) => guard.PATTERNS.find((p) => p.id === 'docker-vol-rm').regex.test(input), [
+      { id: 'hosts', size: 20000, input: (size) => 'docker ' + '-H '.repeat(size) + 'x' },
+      { id: 'contexts', size: 10000, input: (size) => 'docker ' + '-c -c '.repeat(size) },
+      { id: 'services named down', size: 20000, input: (size) => 'docker compose ' + 'down '.repeat(size) + 'x' },
+    ]);
   });
 });
 
