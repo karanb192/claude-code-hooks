@@ -8,7 +8,7 @@
  *
  *   Stop / SessionEnd -> snapshot the latest outcome of the session (task
  *                   summary, git branch + diffstat, tests run + exit codes,
- *                   PRs, blockers) to ~/.claude/standup/<date>.jsonl. Both
+ *                   PRs created, blockers) to ~/.claude/standup/<date>.jsonl. Both
  *                   events run the SAME idempotent upsert keyed by session_id,
  *                   so Stop keeps the digest fresh mid-session and SessionEnd
  *                   captures the final state: whichever fires last wins.
@@ -279,6 +279,14 @@ function redactSecrets(text) {
   return out;
 }
 
+// Claude Code also records is_error: false for a run that is still going in the
+// background and for some non-zero exits, and says so in one of these fields.
+const NOT_EXIT_ZERO = ['interrupted', 'backgroundTaskId', 'timedOutAfterMs', 'returnCodeInterpretation', 'exitMeaning', 'hiddenRunFailure'];
+
+function exitedZero(block, details) {
+  return block.is_error === false && !NOT_EXIT_ZERO.some((field) => details && details[field]);
+}
+
 // Pull tool_use / tool_result pairs out of the transcript for signal extraction.
 function extractToolEvents(messages) {
   const events = [];
@@ -289,14 +297,17 @@ function extractToolEvents(messages) {
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
       if (block.type === 'tool_use') {
-        events.push({ kind: 'use', id: block.id || null, name: block.name, input: block.input || {} });
+        events.push({ kind: 'use', id: block.id || null, name: block.name, input: block.input || {}, cwd: msg.cwd });
       } else if (block.type === 'tool_result') {
         const t = typeof block.content === 'string'
           ? block.content
           : Array.isArray(block.content)
             ? block.content.map((c) => (c && c.text) || '').join(' ')
             : '';
-        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t });
+        events.push({
+          kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t,
+          cwd: msg.cwd, succeeded: exitedZero(block, msg.toolUseResult),
+        });
       }
     }
   }
@@ -343,6 +354,84 @@ function parseTestCounts(text) {
   return null;
 }
 
+// "2 errors", "1 failing", "Errors: 2", "# fail 1", "not ok 3".
+const FAILURE_COUNT_RE = /[1-9][\d,]{0,12}\s{1,9}(?:\w{1,30}\s{1,9})?(?:fail(?:ing|ed|ures?)|errors?)\b|\b(?:fail(?:ing|ed|ures?)?|errors?)\b\s{0,9}[:=]?\s{0,9}0{0,9}[1-9]|^[ \t]{0,40}not ok\b/im;
+
+function isCleanRun(result) {
+  const counts = parseTestCounts(result.text);
+  return result.succeeded && !!counts && counts.passed > 0 && counts.failed === 0 &&
+    ![STRONG_ERROR_RE, ERROR_RE, FAILURE_COUNT_RE].some((re) => re.test(result.text));
+}
+
+// The same reading that makes buildDigest report "tests failing".
+function isFailedRun(result) {
+  const counts = parseTestCounts(result.text);
+  return result.is_error || (!!counts && counts.failed > 0);
+}
+
+const commandOf = (use) => (use.input && (use.input.command || use.input.cmd)) || '';
+
+/**
+ * Ids of the failed test calls that the same command, byte for byte, later passed
+ * in the same recorded folder. Used only to remove what buildDigest reports, so
+ * anything the transcript leaves open keeps the failure.
+ */
+function fixedTestCalls(toolEvents) {
+  const calls = new Map();
+  toolEvents.forEach((ev, at) => {
+    if (!ev.id) return;
+    if (!calls.has(ev.id)) calls.set(ev.id, {});
+    const call = calls.get(ev.id);
+    const first = call[ev.kind];
+    if (!first) {
+      call[ev.kind] = { ...ev, at };
+      return;
+    }
+    // Claude Code writes most calls more than once, some copies without a folder.
+    // A copy is the same run, never a later one; copies that disagree prove nothing.
+    const same = ev.kind === 'use'
+      ? ev.name === first.name && commandOf(ev) === commandOf(first)
+      : ev.text === first.text && ev.is_error === first.is_error;
+    if (!same || (ev.cwd && ev.cwd !== first.cwd)) call.unclear = true;
+    if (!ev.succeeded) first.succeeded = false;
+  });
+
+  // The folder is recorded with the call and again with its result. When the two
+  // differ, the run changed folder or ran beside something that did.
+  const testRuns = [...calls.values()].filter(({ use, result, unclear }) =>
+    use && result && !unclear && use.at < result.at && use.cwd && use.cwd === result.cwd &&
+    typeof commandOf(use) === 'string' && TEST_CMD_RE.test(commandOf(use)));
+  const failed = testRuns.filter(({ result }) => isFailedRun(result));
+  const clean = failed.length ? testRuns.filter(({ result }) => isCleanRun(result)) : [];
+
+  return new Set(failed.filter((run) => clean.some((later) =>
+    later.use.at > run.result.at &&
+    later.use.name === run.use.name &&
+    later.use.cwd === run.use.cwd &&
+    commandOf(later.use) === commandOf(run.use)
+  )).map((run) => run.use.id));
+}
+
+function isPrCreate(use) {
+  if (use.name === 'Bash') return /^\s*gh pr (?:create|new)(?![\w-])/.test(commandOf(use));
+  return /^mcp__[\w-]*github[\w-]*__create_pull_request$/i.test(use.name || '');
+}
+
+// Numbers named in the output of the calls that created a pull request.
+function createdPrs(toolEvents) {
+  const creates = new Set(toolEvents.filter((e) => e.kind === 'use' && e.id && isPrCreate(e)).map((e) => e.id));
+  const numbers = new Set();
+  for (const ev of toolEvents) {
+    if (ev.kind !== 'result' || !creates.has(ev.id)) continue;
+    for (const re of [PR_URL_RE, PR_HASH_RE]) {
+      for (const m of ev.text.matchAll(re)) numbers.add('#' + m[1]);
+    }
+  }
+  return numbers;
+}
+
+const testBlocker = (t) => `tests failing: ${t.command}${t.failed ? ` (${t.failed} failed)` : ''}`;
+
 /**
  * Given transcript messages + the hook input, build the per-session digest.
  * Pure: no I/O. This is the heart of the hook.
@@ -373,6 +462,7 @@ function buildDigest(messages, ctx = {}) {
   // by tool_use_id when present (parallel tool calls interleave results),
   // falling back to the next result in sequence.
   const tests = [];
+  const testCalls = []; // the call id of each entry in tests
   for (let i = 0; i < toolEvents.length; i++) {
     const ev = toolEvents[i];
     if (ev.kind !== 'use') continue;
@@ -407,9 +497,10 @@ function buildDigest(messages, ctx = {}) {
       passed: counts ? counts.passed : null,
       failed: counts ? counts.failed : null,
     });
+    testCalls.push(ev.id);
   }
 
-  // PRs: scan all text for PR urls / #numbers.
+  // PRs: scan all text for PR urls / #numbers, then keep the ones created here.
   const prSet = new Set();
   const allText = messages.map(messageText).join('\n') + '\n' +
     toolEvents.filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
@@ -418,7 +509,8 @@ function buildDigest(messages, ctx = {}) {
   while ((m = PR_URL_RE.exec(allText))) prSet.add('#' + m[1]);
   PR_HASH_RE.lastIndex = 0;
   while ((m = PR_HASH_RE.exec(allText))) prSet.add('#' + m[1]);
-  const prs = [...prSet];
+  const created = createdPrs(toolEvents);
+  const prs = [...prSet].filter((n) => created.has(n));
 
   // Blockers: unresolved errors: tool_results flagged is_error, or result
   // text with a STRONG error signature (error:/traceback/ENOENT/…) that was
@@ -441,16 +533,21 @@ function buildDigest(messages, ctx = {}) {
     }
     if (resolvedLater) continue;
     const snippet = redactSecrets((ev.text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
-    if (snippet) blockers.push(snippet);
+    if (snippet) blockers.push({ text: snippet, call: ev.id });
   }
   // Any failing tests are blockers too.
-  for (const t of tests) {
-    if ((t.failed && t.failed > 0) || t.exitError) {
-      blockers.push(`tests failing: ${t.command}${t.failed ? ` (${t.failed} failed)` : ''}`);
-    }
-  }
-  // Dedup + cap.
-  const blockerSet = [...new Set(blockers)].slice(0, 5);
+  tests.forEach((t, i) => {
+    if ((t.failed && t.failed > 0) || t.exitError) blockers.push({ text: testBlocker(t), call: testCalls[i] });
+  });
+  // Dedup + cap, and only then drop what was fixed: a blocker the cap hid stays
+  // hidden, and a text that an open failure shares stays shown.
+  const found = [...new Set(blockers.map((b) => b.text))].slice(0, 5);
+  const fixed = fixedTestCalls(toolEvents);
+  const open = new Set(blockers.filter((b) => !fixed.has(b.call)).map((b) => b.text));
+  const blockerSet = found.filter((text) => open.has(text));
+  // A failed run leaves the test totals together with its blocker, never without it.
+  const dropped = new Set(found.filter((text) => !open.has(text)));
+  const openTests = tests.filter((t, i) => !(fixed.has(testCalls[i]) && dropped.has(testBlocker(t))));
 
   return {
     session_id: ctx.session_id || '',
@@ -459,7 +556,7 @@ function buildDigest(messages, ctx = {}) {
     branch: ctx.branch || '',
     diffstat: ctx.diffstat || '',
     task: taskSummary,
-    tests,
+    tests: openTests,
     prs,
     blockers: blockerSet,
     reason: ctx.reason || '',

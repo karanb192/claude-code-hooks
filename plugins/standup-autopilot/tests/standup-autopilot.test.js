@@ -50,6 +50,19 @@ function toolResult(text, isError = false) {
   return { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', is_error: isError, content: text }] } };
 }
 
+// One tool call as Claude Code records it: ids, the folder on both rows, an exit status.
+function call(id, command, text, { error = false, cwd = '/work/api', cwdAfter = cwd, name = 'Bash', input = { command }, details } = {}) {
+  return [
+    { type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } },
+    {
+      type: 'user',
+      cwd: cwdAfter,
+      toolUseResult: details,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error: error }] },
+    },
+  ];
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Unit: text / role extraction
 // ─────────────────────────────────────────────────────────────────────────────
@@ -458,13 +471,9 @@ describe('Unit: buildDigest', () => {
     assert.ok(d.blockers.some((b) => /tests failing/.test(b)), `blockers: ${JSON.stringify(d.blockers)}`);
   });
 
-  it('extracts PR numbers from urls and #refs', () => {
-    const msgs = [
-      assistantText('Opened https://github.com/acme/app/pull/412 and referenced PR #77.'),
-    ];
-    const d = buildDigest(msgs, { session_id: 's5' });
-    assert.ok(d.prs.includes('#412'));
-    assert.ok(d.prs.includes('#77'));
+  it('extracts the PR number a create printed', () => {
+    const d = buildDigest(call('c1', 'gh pr create --fill', 'https://github.com/acme/app/pull/412'), { session_id: 's5' });
+    assert.deepStrictEqual(d.prs, ['#412']);
   });
 
   it('captures an unresolved error as a blocker', () => {
@@ -570,6 +579,176 @@ describe('Unit: buildDigest', () => {
     const d = buildDigest([], { session_id: 's14', branch: 'feat/x', diffstat: '2 files changed' });
     assert.strictEqual(d.branch, 'feat/x');
     assert.strictEqual(d.diffstat, '2 files changed');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit: a failed test that the same command later passed
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Unit: a fixed test is no blocker', () => {
+  const FAIL = 'Exit code 1\n\n  9 passing (12ms)\n  1 failing';
+  const PASS = '  10 passing (12ms)';
+  const fail = (id = 'f', command = 'npm test', opts = {}) => call(id, command, FAIL, { error: true, ...opts });
+  const pass = (id = 'p', command = 'npm test', opts = {}) => call(id, command, PASS, opts);
+  const digest = (...rows) => buildDigest(rows.flat(), { session_id: 'fx', cwd: '/work/api' });
+  const summary = (d) => testSummary(d.tests);
+  const BLOCKER = 'tests failing: npm test (1 failed)';
+
+  it('drops the blocker, and the card shows the later run alone', () => {
+    const d = digest(fail(), call('e', 'sed -i s/a/b/ a.js', ''), pass());
+    assert.deepStrictEqual(d.blockers, []);
+    assert.strictEqual(summary(d), 'tests 10/10');
+    assert.deepStrictEqual(d.tests, digest(pass()).tests);
+    assert.strictEqual(renderResumeContext([d]), '');
+    assert.ok(renderCard([d]).includes('Blocked on: nothing'), renderCard([d]));
+  });
+
+  it('drops every earlier failure of that command, whatever its count', () => {
+    const d = digest(fail('f1'), call('f2', 'npm test', '7 passing\n3 failing', { error: true }), pass());
+    assert.deepStrictEqual(d.blockers, []);
+    assert.strictEqual(summary(d), 'tests 10/10');
+  });
+
+  it('reads go test verdicts as main does', () => {
+    const d = digest(
+      call('f', 'go test ./...', '--- FAIL: TestThing (0.00s)\nFAIL\texample.com/pkg\t0.01s', { error: true }),
+      call('p', 'go test ./...', 'ok  \texample.com/pkg\t0.008s')
+    );
+    assert.deepStrictEqual(d.blockers, []);
+    assert.strictEqual(summary(d), 'tests 1/1');
+  });
+
+  it('keeps another command that still fails, and its count', () => {
+    const d = digest(fail(), fail('o', 'pytest'), pass());
+    assert.deepStrictEqual(d.blockers, ['tests failing: pytest (1 failed)']);
+    assert.strictEqual(summary(d), 'tests 19/20 (failing)');
+  });
+
+  it('keeps a failure that comes after the pass, with the totals as they were', () => {
+    const d = digest(pass(), fail());
+    assert.ok(d.blockers.includes(BLOCKER), JSON.stringify(d.blockers));
+    const again = digest(fail('f1'), pass(), fail('f2'));
+    assert.ok(again.blockers.includes(BLOCKER), JSON.stringify(again.blockers));
+    assert.strictEqual(summary(again), 'tests 28/30 (failing)');
+  });
+
+  it('keeps an unrelated failure that has the same text', () => {
+    // The failing call is copied after the pass, so only its id says it is an old one.
+    const f = fail();
+    const copy = { type: 'api-request-blob', message: f[1].message };
+    assert.deepStrictEqual(digest(f, pass(), copy).blockers, []);
+    const deploy = call('d', 'node deploy.js', FAIL, { error: true });
+    assert.deepStrictEqual(digest(f, pass(), copy, deploy).blockers, [FAIL.replace(/\s+/g, ' ')]);
+  });
+
+  it('does not uncover a blocker that the cap of five hid', () => {
+    const names = ['npm test', 'jest a', 'jest b', 'jest c', 'jest d', 'jest e'];
+    const d = digest(...names.map((n) => fail(n, n)), pass());
+    assert.deepStrictEqual(d.blockers, names.slice(1, 5).map((n) => `tests failing: ${n} (1 failed)`));
+  });
+
+  it('works on a session Claude Code recorded with repeated rows', () => {
+    const rows = mod.readTranscript(path.join(__dirname, 'fixtures', 'fixed-test-repeated-rows.jsonl'));
+    assert.ok(rows.some((r) => r.type === 'api-request-blob'));
+    const d = buildDigest(rows, { session_id: 'rec', cwd: '/work/api' });
+    assert.deepStrictEqual(d.blockers, []);
+    assert.strictEqual(summary(d), 'tests 10/10');
+  });
+
+  // Each keeps the blocker and the totals exactly as they are without this rule.
+  const kept = {
+    'the command differs by one space': [fail(), pass('p', 'npm test ')],
+    'the command differs by a comment': [fail(), pass('p', 'npm test # again')],
+    'the command differs by a redirect': [fail(), pass('p', 'npm test 2>&1')],
+    'another file, with # after an escaped space': [
+      fail('f', 'node --test tests/issue\\ #123.test.js'), pass('p', 'node --test tests/issue\\ #124.test.js')],
+    'it passed in another folder': [fail(), pass('p', 'npm test', { cwd: '/work/lib' })],
+    'the passing run changed folder': [fail(), pass('p', 'npm test', { cwdAfter: '/work/lib' })],
+    'the failing run changed folder': [fail('f', 'npm test', { cwdAfter: '/work/lib' }), pass()],
+    'no folder is recorded': [fail('f', 'npm test', { cwd: null }), pass('p', 'npm test', { cwd: null })],
+    'another tool took the same command': [fail(), pass('p', 'npm test', { name: 'mcp__preview__run' })],
+    'exit zero with an error count': [fail(), call('p', 'npm test', '9 passed, 1 error')],
+    'exit zero with an errors count': [fail(), call('p', 'npm test', '9 passed, 2 errors')],
+    'exit zero with a count after the word': [fail(), call('p', 'npm test', '9 passed\nErrors: 2')],
+    'exit zero, first suite clean, second failing': [
+      fail(), call('p', 'npm test', '10 passing\n0 failing\n\n5 passing\n1 failing')],
+    'exit zero with a TAP failure': [fail(), call('p', 'npm test', 'ok 1 - a\nnot ok 2 - b\n# pass 1\n# fail 1')],
+    'a non-zero exit with only passes': [fail(), call('p', 'npm test', PASS, { error: true })],
+    'an error in the output': [fail(), call('p', 'npm test', PASS + '\nTypeError: x is not a function')],
+    'no counts in the output': [fail(), call('p', 'npm test', 'done')],
+    'no test ran': [fail(), call('p', 'npm test', '0 passing (1ms)')],
+    'no exit status': [fail(), pass('p', 'npm test', { error: null })],
+    'a failure the pipe hid': [fail(), pass('p', 'npm test', { details: { hiddenRunFailure: 'tests' } })],
+    'the run moved to the background': [fail(), pass('p', 'npm test', { details: { backgroundTaskId: 'b1' } })],
+    'the run was interrupted': [fail(), pass('p', 'npm test', { details: { interrupted: true } })],
+    'the pass started before the failure was in': (() => {
+      const [fUse, fResult] = fail();
+      const [pUse, pResult] = pass();
+      return [[fUse, pUse, fResult, pResult]];
+    })(),
+    'the later pass is a copy of an earlier one': (() => {
+      const p = pass();
+      return [p, fail(), p];
+    })(),
+    'copies of the passing run disagree': [fail(), pass(), pass('p', 'npm test', { error: true })],
+  };
+  for (const [name, rows] of Object.entries(kept)) {
+    it(`keeps the blocker: ${name}`, () => {
+      const d = digest(...rows);
+      assert.ok(d.blockers.includes('tests failing: ' + rows.flat()
+        .map((r) => r.message.content[0]).find((b) => b.id === 'f').input.command + ' (1 failed)'), JSON.stringify(d.blockers));
+      assert.strictEqual(d.tests.length, rows.flat().filter((r) => r.type === 'assistant').length);
+    });
+  }
+
+  it('makes no blocker of a stored log that was only read', () => {
+    const d = digest(call('c', 'cat fixtures/jest.log', 'TAP version 13\nnot ok 1 - auth\n1 failed'), pass());
+    assert.ok(!d.blockers.some((b) => /auth/.test(b)), JSON.stringify(d.blockers));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit: only pull requests this session created
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Unit: PRs are listed only when a call created them', () => {
+  const url = (n) => `https://github.com/acme/app/pull/${n}`;
+  const prs = (...rows) => buildDigest(rows.flat(), { session_id: 'pr' }).prs;
+
+  it('leaves out PRs that were listed, viewed or mentioned', () => {
+    assert.deepStrictEqual(prs(
+      call('l', 'gh pr list', `${url(1)}\n${url(2)}`),
+      call('i', 'gh issue view 5', 'Follow-up to PR #977'),
+      call('v', 'gh pr view 3', url(3)),
+      userMsg(`look at ${url(4)}`),
+      assistantText('Two pull requests are waiting for review, see PR #6.')
+    ), []);
+  });
+
+  it('keeps what a create printed, in the order they are found', () => {
+    assert.deepStrictEqual(prs(
+      call('l', 'gh pr list', url(1)),
+      call('a', 'gh pr create --title "x" --body "after PR #8"', url(12)),
+      call('b', '\n  gh pr new --fill', url(13)),
+      assistantText('Opened both.')
+    ), ['#12', '#13']);
+  });
+
+  it('keeps what a GitHub MCP create tool returned', () => {
+    for (const name of ['mcp__github__create_pull_request', 'mcp__plugin_github_github__create_pull_request', 'mcp__my-github__create_pull_request']) {
+      assert.deepStrictEqual(prs(call('m', '', `{"url":"${url(21)}"}`, { name, input: { title: 'x' } })), ['#21'], name);
+    }
+    for (const name of ['mcp__github__list_pull_requests', 'mcp__github__pull_request_read', 'mcp__preview__create_pull_request']) {
+      assert.deepStrictEqual(prs(call('m', '', url(21), { name, input: {} })), [], name);
+    }
+  });
+
+  it('takes no command apart', () => {
+    for (const command of ['git push && gh pr create --fill', 'cd app; gh pr create', 'echo gh pr create', 'gh pr create-later', '# gh pr create\ngh pr list']) {
+      assert.deepStrictEqual(prs(call('x', command, url(31))), [], command);
+    }
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { name: 'mcp__preview__run' })), []);
   });
 });
 
@@ -796,6 +975,7 @@ describe('Integration: spawn with temp HOME', () => {
       userMsg('refactor the login flow'),
       toolUse('Bash', { command: 'npm test' }),
       toolResult('14 passing\n0 failing'),
+      ...call('c1', 'gh pr create --fill', 'https://github.com/acme/app/pull/412'),
       assistantText('Login flow refactored, opened https://github.com/acme/app/pull/412'),
     ].map((m) => JSON.stringify(m));
     fs.writeFileSync(tp, lines.join('\n') + '\n');
@@ -821,6 +1001,46 @@ describe('Integration: spawn with temp HOME', () => {
     assert.ok(row.prs.includes('#412'));
     assert.strictEqual(row.tests[0].passed, 14);
   });
+
+  // The two examples of issue 190, from the transcript to the next day's session.
+  const issue190 = {
+    'a test that failed and was fixed': {
+      rows: [
+        ...call('t1', 'npm test', 'Exit code 1\n\n  9 passing (12ms)\n  1 failing', { error: true }),
+        ...call('t2', "echo '// fixed' > a.js", ''),
+        ...call('t3', 'npm test', '  10 passing (12ms)'),
+        assistantText('Fixed the bug, all 10 tests pass now.'),
+      ],
+      line: '  • [api] Fixed the bug, all 10 tests pass now.: tests 10/10',
+    },
+    'PRs that were only read': {
+      rows: [
+        ...call('g1', 'gh pr list', 'https://github.com/acme/api/pull/1\nhttps://github.com/acme/api/pull/2'),
+        ...call('g2', 'gh issue view 5', 'See PR #977'),
+        assistantText('Two pull requests are waiting for review.'),
+      ],
+      line: '  • [api] Two pull requests are waiting for review.',
+    },
+  };
+  for (const [name, { rows, line }] of Object.entries(issue190)) {
+    it(`card and next-day context: ${name}`, async () => {
+      const home = fs.mkdtempSync(path.join(tmpHome, 'issue-'));
+      const tp = path.join(home, 'transcript.jsonl');
+      fs.writeFileSync(tp, rows.map((m) => JSON.stringify(m)).join('\n') + '\n');
+      await runHook({ hook_event_name: 'SessionEnd', session_id: 'i190', cwd: '/work/api', transcript_path: tp }, [], home);
+
+      // Files the row under the day before, as if the session had been yesterday.
+      const dir = path.join(home, '.claude', 'standup');
+      const [file] = fs.readdirSync(dir);
+      fs.renameSync(path.join(dir, file), path.join(dir, `${mod.shiftDate(mod.today(), -1)}.jsonl`));
+      const { stdout } = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'next' }, [], home);
+      const out = JSON.parse(stdout);
+      const card = out.systemMessage.split('\n');
+      assert.ok(card.includes(line), out.systemMessage);
+      assert.ok(card.includes('Blocked on: nothing 🎉'), out.systemMessage);
+      assert.strictEqual(out.hookSpecificOutput, undefined);
+    });
+  }
 
   it('SessionStart injects yesterday blockers via additionalContext', async () => {
     // Seed a prior-day ledger with a blocker.
@@ -1206,6 +1426,7 @@ describe('Integration: --card render CLI', () => {
       const tp = path.join(home, 'transcript.jsonl');
       fs.writeFileSync(tp, [
         userMsg('refactor the billing service'),
+        ...call('c1', 'gh pr create --fill', 'https://github.com/acme/app/pull/900'),
         assistantText('Refactored billing and opened https://github.com/acme/app/pull/900'),
       ].map((m) => JSON.stringify(m)).join('\n') + '\n');
 

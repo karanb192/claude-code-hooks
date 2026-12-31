@@ -2,7 +2,7 @@
 
 > Writes your daily standup from what your agents actually did across your repos: tasks, tests, PRs, and blockers pulled from session transcripts, not commits or tickets.
 
-On every `Stop` and `SessionEnd`, it parses the session transcript and snapshots the outcome (task summary, git branch and diffstat, test commands with exit codes, opened PRs, and unresolved blockers) to a per-day JSONL ledger. Both events run the same idempotent upsert keyed by `session_id`, so whichever fires last wins. On `SessionStart` (startup), it re-injects the previous ledger day's open blockers into the agent via `additionalContext` and, on the first session of the day, shows you a standup-ready card in the terminal. Credential-shaped strings (`ghp_`/`sk-`/`xox` tokens, AWS keys, JWTs, `Authorization` headers, `--password`-style flags, `key=value` secrets) are redacted before anything is written to disk, and again when a ledger is shown.
+On every `Stop` and `SessionEnd`, it parses the session transcript and snapshots the outcome (task summary, git branch and diffstat, test commands with exit codes, PRs it created, and unresolved blockers) to a per-day JSONL ledger. Both events run the same idempotent upsert keyed by `session_id`, so whichever fires last wins. On `SessionStart` (startup), it re-injects the previous ledger day's open blockers into the agent via `additionalContext` and, on the first session of the day, shows you a standup-ready card in the terminal. Credential-shaped strings (`ghp_`/`sk-`/`xox` tokens, AWS keys, JWTs, `Authorization` headers, `--password`-style flags, `key=value` secrets) are redacted before anything is written to disk, and again when a ledger is shown.
 
 ## Install
 
@@ -26,6 +26,20 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install standup-auto
 The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card; `/standup-autopilot:standup` shows it again at any time. A ledger that cannot be read does not use up the day.
 
 `/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
+
+### When a failed test stops being a blocker
+
+A failed test run is dropped, from the blockers and from the test totals, once the same command passes later in the same session. The card then reads as if only the passing run had happened. All of this must hold, and in any other case the blocker stays:
+
+- The command is the same, character for character, and Claude Code recorded the same folder for both runs, before and after each one.
+- The later run finished with exit status zero, and its output has a pass count the plugin can read.
+- That output has no failure count and no word such as `error` or `failed`, not even in a test name or in `0 failed` (which `cargo test` always prints).
+
+Git branches are not compared: the same command that passes after a branch switch counts as fixed.
+
+### Which PRs are listed
+
+A PR is listed when its number is in the output of a command that starts with `gh pr create` or `gh pr new`, or of a GitHub MCP server's `create_pull_request` tool. PRs that were only listed, viewed or mentioned are left out. So is a PR created further along a command line, as in `cd app && gh pr create` or `git push && gh pr create`.
 
 ## Configuration
 
