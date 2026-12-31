@@ -10,6 +10,7 @@ require('../../../tests/isolate.js');
 const { after, describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn, execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const dns = require('node:dns');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -1006,6 +1007,10 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
       notes: () => (fs.existsSync(folder) ? fs.readdirSync(folder) : []),
       titles: () => requests.map(({ body }) => JSON.parse(body).blocks[0].text.text),
       requests,
+      logText() {
+        const logs = path.join(home, '.claude', 'hooks-logs');
+        return fs.existsSync(logs) ? fs.readdirSync(logs).map((f) => fs.readFileSync(path.join(logs, f), 'utf8')).join('') : '';
+      },
       // A request for permission, as if it had been made so many seconds ago.
       async ask(tool, secondsAgo = 6, { env, ...fields } = {}) {
         const before = session.notes();
@@ -1064,8 +1069,7 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
     assert.match(note, /^[0-9a-f]{16}\.\d+\.\d+\.Bash$/);
     assert.strictEqual(fs.readFileSync(path.join(session.home, '.claude', 'notify-permission', note), 'utf8'), '');
     await session.alert();
-    const logs = path.join(session.home, '.claude', 'hooks-logs');
-    const logText = fs.readdirSync(logs).map((f) => fs.readFileSync(path.join(logs, f), 'utf8')).join('');
+    const logText = session.logText();
     assert.match(logText, /"level":"SENT","type":"permission_prompt","tool":"Bash"/);
     for (const text of [logText, session.requests[0].body]) assert.ok(!/made-up-input-secret|deploy/.test(text), text);
   }));
@@ -1102,12 +1106,14 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
     assert.deepStrictEqual(session.notes().map((name) => name.split('.').pop()), ['Write']);
   }));
 
-  it('the prompt of another session is not named', () => withSession(async (session) => {
-    await session.ask('Bash', 6, { session_id: 'another-session' });
-    await session.alert();
-    assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
-    assert.strictEqual(session.notes().length, 1);
-  }));
+  for (const [other, session_id] of [['another-session', WAITING.session_id], ['session-\ud800', 'session-\udbff']]) {
+    it(`the prompt of another session is not named: ${JSON.stringify(other)}`, () => withSession(async (session) => {
+      await session.ask('Bash', 6, { session_id: other });
+      await session.alert({ session_id });
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+      assert.strictEqual(session.notes().length, 1);
+    }));
+  }
 
   for (const name of ['../../outside', 'Bash.orig', 'two words', 'x'.repeat(200), undefined]) {
     it(`a tool name that cannot be noted gives the general title, not an older name: ${String(name).slice(0, 20)}`, () => withSession(async (session) => {
@@ -1155,6 +1161,24 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
       assert.deepStrictEqual(session.titles(), [TITLE.unknown, TITLE.unknown]);
     }));
 
+    it('a file with a second name (hard link) is no note', () => withSession(async (session) => {
+      await session.ask('Bash');
+      fs.linkSync(path.join(session.folder, session.notes()[0]), path.join(session.home, 'second-name'));
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+      assert.strictEqual(session.notes().length, 1);
+    }));
+
+    it('a mark with a second name (hard link) is no mark: an older note is not named instead', () => withSession(async (session) => {
+      await session.ask('Bash', 9);
+      await session.ask('Write', 6);
+      const other = path.join(session.home, 'empty');
+      fs.writeFileSync(other, '');
+      fs.linkSync(other, path.join(session.folder, `taken.${session.notes().find((name) => name.endsWith('.Write'))}`));
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    }));
+
     it('the newest note is not what the hook wrote: an older one is not named instead', () => withSession(async (session) => {
       await session.ask('Bash', 9);
       await session.ask('Write', 6);
@@ -1173,9 +1197,16 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
       fs.symlinkSync(path.join(session.home, 'nowhere'), path.join(session.folder, link));
       const folder = NAME(132);
       fs.mkdirSync(path.join(session.folder, folder));
+      const linked = [NAME(137), `taken.${NAME(138)}`];
+      for (const [i, name] of linked.entries()) {
+        fs.writeFileSync(path.join(session.home, `linked-${i}`), '');
+        fs.linkSync(path.join(session.home, `linked-${i}`), path.join(session.folder, name));
+      }
       const others = [
         link,
         folder,
+        ...linked,
+        put('0123456789abcdef.0000000000000.4242.Bash'),
         put('notes.txt'),
         put(NAME(133), 'other text'),
         put(`taken.${NAME(134)}`, 'other text'),
@@ -1253,10 +1284,48 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
     assert.deepStrictEqual(session.titles(), ['🔐 Claude needs permission ([webhook])']);
   }));
 
-  it('no note is taken when no webhook is set', () => withSession(async (session) => {
-    await session.ask('Bash', 6, { env: { CCH_SLA_WEBHOOK: '' } });
-    assert.deepStrictEqual(session.notes(), []);
-  }));
+  for (const [what, address] of [['no webhook is set', ''], ['the webhook address cannot be used', `ftp://hooks.example/${SECRET}`]]) {
+    it(`no note is written while ${what}`, () => withSession(async (session) => {
+      await session.ask('Bash', 6, { env: { CCH_SLA_WEBHOOK: address } });
+      assert.deepStrictEqual(session.notes(), []);
+    }));
+
+    it(`a note is left for a later alert while ${what}`, () => withSession(async (session) => {
+      await session.ask('Bash');
+      const before = session.notes();
+      await session.alert({}, { CCH_SLA_WEBHOOK: address });
+      assert.deepStrictEqual(session.notes(), before);
+      assert.ok(!session.logText().includes('Bash'), session.logText());
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.Bash]);
+    }));
+  }
+
+  for (const [what, fields] of [
+    ['the name of the tool', { tool: `mcp__${SECRET.split('/')[2]}` }],
+    ['a piece of it in the name of the tool, in capitals', { tool: `mcp__${SECRET.slice(-20).toUpperCase()}__x` }],
+    ['the session id', { tool: 'Write', session_id: `http://127.0.0.1/${SECRET}` }],
+  ]) {
+    it(`nothing of the webhook address gets into the name of a note or the log: ${what}`, () => withSession(async (session) => {
+      const { tool, ...rest } = fields;
+      const { session_id = WAITING.session_id } = rest;
+      await session.ask('Bash', 9);
+      await session.ask(tool, 6, rest);
+      const digest = crypto.createHash('sha256').update(`http://127.0.0.1/${SECRET}`, 'utf16le').digest('hex').slice(0, 16);
+      const check = () => {
+        for (const text of [...session.notes(), session.logText()]) {
+          for (const marker of [...ADDRESS_MARKERS, SECRET.slice(-20), digest]) assert.ok(!text.toLowerCase().includes(marker.toLowerCase()), `${marker} appears in ${text}`);
+        }
+      };
+      check();
+      await session.alert({ session_id });
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+      check();
+      // Without the address, the hook could not recognise a piece of it any more.
+      if (session_id === WAITING.session_id) await session.alert({}, { CCH_SLA_WEBHOOK: '' });
+      check();
+    }));
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

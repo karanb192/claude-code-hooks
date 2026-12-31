@@ -128,22 +128,28 @@ function redact(value) {
 // in: its input can hold a secret. A tool's name has no dot, so a copy with an ending of its
 // own, as sync programs make them, does not fit.
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,128}$/;
-const NOTE_NAME = /^(taken\.)?([0-9a-f]{16})\.(\d{13})\.[1-9]\d{0,9}\.([A-Za-z0-9_-]{1,128})$/;
+const NOTE_NAME = /^(taken\.)?([0-9a-f]{16})\.([1-9]\d{12})\.[1-9]\d{0,9}\.([A-Za-z0-9_-]{1,128})$/;
+
+// A note outlives the setting of the webhook. Without that, the hook cannot recognise a piece
+// of the address in a note any more, so none may get in, not even as a hash.
+const quotesWebhook = (text) => redact(text) !== text;
 
 // Without a session id, a note of one project could name the tool in the alert of another.
 function noteOwner(sessionId) {
-  if (typeof sessionId !== 'string' || !sessionId) return undefined;
-  return crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+  if (typeof sessionId !== 'string' || !sessionId || quotesWebhook(sessionId)) return undefined;
+  // As UTF-8, ids that differ only in half a character would be the same.
+  return crypto.createHash('sha256').update(sessionId, 'utf16le').digest('hex').slice(0, 16);
 }
 
 function createEmpty(file) {
   fs.writeFileSync(path.join(NOTE_DIR, file), '', { flag: 'wx' });
 }
 
-// The name alone does not make a file a note: the hook writes nothing but empty files.
-function isEmptyFile(file) {
+// The name alone does not make a file a note: the hook writes nothing but empty files, each
+// with one name. A file with a second name (hard link) belongs to something else.
+function isOwnFile(file) {
   const stats = fs.lstatSync(path.join(NOTE_DIR, file));
-  return stats.isFile() && stats.size === 0;
+  return stats.isFile() && stats.size === 0 && stats.nlink === 1;
 }
 
 function listNotes() {
@@ -159,7 +165,8 @@ function writeNote(data) {
   const owner = noteOwner(data.session_id);
   if (!owner) return;
   // An unusable name still needs a note, or the alert would take an older one.
-  const tool = typeof data.tool_name === 'string' && TOOL_NAME.test(data.tool_name) ? data.tool_name : UNNAMED;
+  const name = data.tool_name;
+  const tool = typeof name === 'string' && TOOL_NAME.test(name) && !quotesWebhook(name) ? name : UNNAMED;
   const askedAt = Math.round(Date.now() - process.uptime() * 1000);
   fs.mkdirSync(NOTE_DIR, { recursive: true });
   createEmpty(`${owner}.${askedAt}.${process.pid}.${tool}`);
@@ -167,7 +174,7 @@ function writeNote(data) {
   for (const { file, age } of listNotes()) {
     if (Math.abs(age) <= NOTE_MAX_AGE_MS) continue;
     try {
-      if (isEmptyFile(file)) fs.unlinkSync(path.join(NOTE_DIR, file));
+      if (isOwnFile(file)) fs.unlinkSync(path.join(NOTE_DIR, file));
     } catch {
       // Another prompt removed it, or the next one tries again.
     }
@@ -179,12 +186,12 @@ function writeNote(data) {
 // Returns false only when another alert has the note, and throws on every other failure.
 function claim({ file }) {
   const mark = `taken.${file}`;
-  if (!isEmptyFile(file)) throw new Error('not a note');
+  if (!isOwnFile(file)) throw new Error('not a note');
   try {
     createEmpty(mark);
     return true;
   } catch (e) {
-    if (e.code === 'EEXIST' && isEmptyFile(mark)) return false;
+    if (e.code === 'EEXIST' && isOwnFile(mark)) return false;
     throw e;
   }
 }
@@ -214,7 +221,8 @@ function getTool(data, type) {
   if (named) return named;
   // Any other text is about something that has no note, such as a sandboxed command that
   // wants network access.
-  return data.message === 'Claude needs your permission' ? takeNote(data.session_id) : undefined;
+  // An alert that cannot be sent leaves the note to the next one.
+  return data.message === 'Claude needs your permission' && isWebhookAddress(SLACK_WEBHOOK) ? takeNote(data.session_id) : undefined;
 }
 
 function getNotificationType(data) {
@@ -426,7 +434,7 @@ async function main() {
 
   try {
     const data = JSON.parse(input);
-    if (data.hook_event_name === 'PermissionRequest' && SLACK_WEBHOOK) writeNote(data);
+    if (data.hook_event_name === 'PermissionRequest' && isWebhookAddress(SLACK_WEBHOOK)) writeNote(data);
     if (data.hook_event_name !== 'Notification') return console.log('{}');
 
     const session_id = redact(data.session_id);
