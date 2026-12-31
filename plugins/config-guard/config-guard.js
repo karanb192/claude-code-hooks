@@ -1355,9 +1355,10 @@ function checkBashCommand(rawCmd = '', safetyLevel = SAFETY_LEVEL, cwd = process
 // These read and print. None has an option that writes a file or runs a program
 // the line names, which is why rg, sort, find and less are not here.
 const READER = /^(?:cat|diff|egrep|fgrep|grep|head|ls|tail|wc)$/;
-// The install of a package manager, by package name: no path and no option
-// that takes a value, so nothing on the line says where it writes.
-const NODE_INSTALL = /^(?:npm|pnpm|yarn|bun) install(?: (?:-D|--save-dev|--save-exact|--silent|--no-audit|--no-fund|--legacy-peer-deps|--ignore-scripts|--frozen-lockfile|(?:@[\w-]+\/)?\w[\w.-]*(?:@[\w.~-]+)?))*$/;
+// The install of a package manager with no operand: the manager decides whether
+// a name is a registry package, a local file or an address, and the text cannot
+// say. Each flag is a switch that takes no value.
+const NODE_INSTALL = /^(?:npm|pnpm|yarn|bun) install(?: (?:--silent|--no-audit|--no-fund|--legacy-peer-deps|--ignore-scripts|--frozen-lockfile))*$/;
 const LINE_WORD = /(?:~\/[\w.\/+@:,-]*|[\w.\/+@:,-][\w.\/+@:,=-]*|"[\w.\/+@:,=~ -]*"|'[\w.\/+@:,=~ -]*')/.source;
 const QUIET_REDIRECT = '(?:2>&1|>&2|2?>/dev/null)';
 const PLAIN_COMMAND = new RegExp(`^[ \\t]*${LINE_WORD}(?:[ \\t]+(?:${QUIET_REDIRECT}|${LINE_WORD}))*[ \\t]*$`);

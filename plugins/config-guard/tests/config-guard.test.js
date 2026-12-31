@@ -576,7 +576,8 @@ describe('Unit: a move or copy verb that is not a program on the line', () => {
     'grep -rn "npm install" .claude/hooks | head -5',
     "grep -n 'cp' .claude/hooks/pre-commit.sh",
     'diff scripts/pre-install.sh .claude/hooks/pre-install.sh',
-    'npm install --silent react@18.2.0 @types/node >/dev/null 2>&1 || tail -5 .mcp.json',
+    'npm install --silent --no-audit >/dev/null 2>&1 || tail -5 .mcp.json',
+    'grep -E "install.+" .claude/settings.json',
     'pnpm install --frozen-lockfile\ncat .claude/settings.json',
   ]) it(`allows: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashAllowed(c, level); });
 
@@ -592,6 +593,17 @@ describe('Unit: a move or copy verb that is not a program on the line', () => {
     'sudo install a.js .claude/hooks/a.js',
     '"install" a.js .claude/hooks/a.js',
     'find .claude/hooks -name a.js -exec install {} b.js +',
+    // The package manager decides what an operand is, so none is accepted.
+    'npm install local.tgz && cat .claude/settings.json',
+    'npm install foo@local.tar.gz && cat .claude/settings.json',
+    'npm install hooks.json.tgz',
+    'npm install lodash && cat .claude/settings.json',
+    'npm install @types/node; cat .claude/settings.json',
+    'yarn install ./x && cat .claude/settings.json',
+    'npm install "local.tgz" && cat .claude/settings.json',
+    'npm install --silent local.tgz && cat .claude/settings.json',
+    'npm install -- local.tgz && cat .claude/settings.json',
+    'npm install -g && cat .claude/hooks/pre-install.sh',
     // The package manager is told where to write.
     'npm install --prefix .claude/hooks',
     'npm install --prefix=.claude/hooks x',
@@ -622,7 +634,7 @@ describe('Unit: a move or copy verb that is not a program on the line', () => {
       'cat .claude/hooks/a install' + ' x'.repeat(50000) + ' !',
       'cat .claude/hooks/a install' + ' "x"'.repeat(20000) + ' "',
       'cat .claude/hooks/a ;' + 'cat install;'.repeat(5000) + '!',
-      'npm install' + ' a-a.a@1'.repeat(10000) + ' ; cat .claude/hooks/a !',
+      'npm install' + ' --silent'.repeat(10000) + ' x ; cat .claude/hooks/a',
       'npm install ' + 'a-'.repeat(50000) + '/ ; cat .claude/hooks/a',
     ]) {
       const start = process.hrtime.bigint();
