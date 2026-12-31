@@ -1643,6 +1643,30 @@ function withoutMention(line, commands) {
   return text.slice(0, at[1].from) + 'x' + text.slice(at[1].to);
 }
 
+// A named entry in a temp folder is no system folder, so an rm of one is judged as
+// if the folder were /tmp. This goes by the text of the path alone: one of these
+// folders and one plain name. Nothing may follow the name, not even a slash: the
+// entry can be a link, and rm then deletes in the folder it points to. The folder
+// under /var/folders is the one mktemp uses on macOS.
+const TEMP_FOLDER = '\\/(?:var\\/tmp|dev\\/shm|var\\/folders\\/[\\w+-]+\\/[\\w+-]+\\/T)';
+const TEMP_NAME = '\\/(?!\\.$)[\\w .,:@%#=+()-]+$';
+const TEMP_FOLDER_AHEAD = new RegExp(TEMP_FOLDER + '(?=\\/)');
+const TEMP_ENTRY = new RegExp('^' + TEMP_FOLDER + TEMP_NAME);
+const TMP_ENTRY = new RegExp('^\\/tmp' + TEMP_NAME);
+const isRm = ({ words }) => words[0] === 'rm';
+const deletesTempEntry = (c) => isRm(c) && c.words.some((w) => TEMP_ENTRY.test(w));
+const plainTargets = ({ words }) => words.every((w) => !w.includes('..') && (!/^~|\//.test(w) || TEMP_ENTRY.test(w) || TMP_ENTRY.test(w)));
+function spelledUnderTmp({ words, at, text }) {
+  let out = '';
+  let done = 0;
+  words.forEach((w, i) => {
+    if (!TEMP_ENTRY.test(w)) return;
+    out += text.slice(done, at[i].from) + text.slice(at[i].from, at[i].to).replace(TEMP_FOLDER_AHEAD, '/tmp');
+    done = at[i].to;
+  });
+  return out + text.slice(done);
+}
+
 const RM_NAMED = /\b[gs]?rm\b/i;
 const OTHER_RULES = PATTERNS.filter((p) => !p.id.startsWith('rm-'));
 
@@ -1666,14 +1690,19 @@ function judgedWhole(words) {
 // every command passes every rule when it is sent alone.
 // A command that names rm anywhere is also read as the operands of an rm, so a
 // path after operands without a flag before them still counts.
+// A line whose rm deletes a temp entry gets a second reading, as if the entry were
+// under /tmp. In that one every word of every rm on the line is such an entry, one
+// directly in /tmp, or holds no slash, no .. and no ~ at the start.
 function passesInParts(line, safetyLevel) {
   if (line.length > MAX_LITERAL_LENGTH || checkAsText(line, safetyLevel, OTHER_RULES).blocked) return false;
   const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel).blocked);
   const commands = literalCommands(line);
   const rest = withoutMention(line, commands);
   if (rest !== null) return passes(rest);
-  return commands !== null && commands.length > 1 &&
-    commands.every((c, i) => mayStandBesideRm(c, i === commands.length - 1) && !judgedWhole(c.words) && passes(c.text));
+  if (commands === null) return false;
+  const eachPasses = (read) => commands.every((c, i) => mayStandBesideRm(c, i === commands.length - 1) && !judgedWhole(c.words) && passes(read(c)));
+  if (commands.length > 1 && eachPasses((c) => c.text)) return true;
+  return commands.some(deletesTempEntry) && commands.filter(isRm).every(plainTargets) && eachPasses((c) => (isRm(c) ? spelledUnderTmp(c) : c.text));
 }
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
