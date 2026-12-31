@@ -115,8 +115,7 @@ function child() {
  * A case has an id, input(size) and size. It can also have
  *   given    a value for judge
  *   verdict  what judge must return for the long input
- *   limitMs  a limit on the CPU time of the long input, instead of the comparison:
- *            for code that is known to be out of step at that size
+ *   limitMs  a limit on the CPU time of the long input, instead of the comparison
  */
 function assertInStep(script, judge, cases, limits = {}) {
   assert.ok(cases.length > 0, 'nothing to measure');
