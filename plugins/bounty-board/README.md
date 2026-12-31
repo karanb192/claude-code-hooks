@@ -2,7 +2,7 @@
 
 > Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and verifies + pays out the bounties you genuinely clear.
 
-On SessionStart it scans your git-tracked files, matches comment markers (TODO/FIXME/HACK/XXX/BUG), skipped tests, and lint suppressions, and prices each as a "wanted poster" bounty whose XP scales with git-blame age and severity: older debt pays more. It renders the board as a card and injects the top 3 as side quests via `additionalContext`. A PostToolUse hook re-checks touched files after each edit and pays out bounties whose markers verifiably disappear (rewording transfers the bounty instead of paying; a rename never pays; see [When a payout is held back](#when-a-payout-is-held-back)). SessionEnd builds a payout card (XP earned, bounties cleared, and the remaining burn-down) and logs the totals; Claude Code does not display it (see the table). Scanning is cost-bounded (400 files, 256KB/file, ~1.8s total) so it stays cheap on large repos.
+On SessionStart it scans your git-tracked files, matches comment markers (TODO/FIXME/HACK/XXX/BUG), skipped tests, and lint suppressions, and prices each as a "wanted poster" bounty whose XP scales with git-blame age and severity: older debt pays more. It renders the board as a card and injects the top 3 as side quests via `additionalContext`. A PostToolUse hook re-checks touched files after each edit and pays out bounties whose markers verifiably disappear (rewording transfers the bounty instead of paying; see also [What pays differently](#what-pays-differently)). SessionEnd builds a payout card (XP earned, bounties cleared, and the remaining burn-down) and logs the totals; Claude Code does not display it (see the table). Scanning is cost-bounded (400 files, 256KB/file, ~1.8s total) so it stays cheap on large repos.
 
 ## Install
 
@@ -25,21 +25,21 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 `/bounty-board:board` renders the current bounty board on demand and calls out the fattest open bounties.
 
-## When a payout is held back
+## What pays differently
 
-A marker can leave its file without the debt being cleared. The payout is held back, and the bounty stays open, when the hook finds the marker elsewhere:
+XP is for fixes made by the session's own edits and commands. A command that only switches, stashes or moves takes markers out of files without fixing them, so it pays nothing:
 
-| Where the marker is now | Example |
+| The whole command is | Not |
 | --- | --- |
-| On the local branch that was left | `git switch main` |
-| In a new, untracked file, when its own file is gone | `mv new.js renamed.js` |
-| In a stash made during the session | `git stash` of a marker that was not committed |
+| `git switch ...` or `git checkout ...` | |
+| `git stash`, `git stash push ...` or `git stash save ...` | `git stash pop`, `apply`, `drop` and the rest |
+| `mv ...` or `git mv ...` | |
 
-Once the marker is gone from there too, the bounty is paid at the same price. A bounty that was held back is on the board again when a scan finds its marker in the same file. A fix that is committed before you leave the branch is paid as usual.
+The bounties whose markers went away in it leave the board without XP, and a later command does not collect them. A marker that is back in a tracked file is a new bounty at the next session start, which includes a resume and a compact. Until then a fix of it pays nothing either.
 
-Holding back takes proof. The marker is compared as a complete line, and each line found holds back one payout. A branch, stash or untracked file that had the line before the session began does not count. Nor does a further copy of the line that was added during the session and is on the branch or in the stash.
+This is also so when you switch to a branch where an earlier commit really fixed the marker: the switch pays nothing.
 
-The search is bounded: one second per event, session start included, and 100 new untracked files. It does not look for lines of 160 characters or more, nor for a renamed file when more than 1,000 untracked files were there at session start. Without proof, or past a limit, the bounty is paid. One that is already held back waits for the next event.
+It applies to one plain command: literal words, with or without quotes around a word. Anything else pays for every marker that went away, for example `git switch main && npm test`, a command with a variable, a wildcard or a redirect, or one that starts with `sudo` or `env`.
 
 ## Configuration
 
@@ -47,7 +47,7 @@ No configuration needed. State is stored under `~/.claude/bounty-board/` (one JS
 
 ## Data & privacy
 
-For each bounty it records the marker text, file path, line, git-blame age, and XP in a local JSON ledger. For the check above it also notes the current commit, the stashes and the names of up to 1,000 untracked files at session start. The ledger is deleted when the session ends. Everything stays on your machine: the hook makes no network calls (Node built-ins only, zero dependencies).
+For each bounty it records the marker text, file path, line, git-blame age, and XP in a local JSON ledger. Everything stays on your machine: the hook makes no network calls (Node built-ins only, zero dependencies).
 
 ## Uninstall
 
