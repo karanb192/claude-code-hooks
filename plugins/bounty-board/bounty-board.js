@@ -12,7 +12,7 @@
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files (a rename never pays).
+ *     marker text is gone from ALL tracked files (so `git mv` never pays).
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
