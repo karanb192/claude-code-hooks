@@ -17,6 +17,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const NO_TIME_LIMITS = require.resolve('../../../tests/no-time-limits.js');
+require(NO_TIME_LIMITS);
 const mod = require('../bounty-board.js');
 const {
   RULES,
@@ -62,7 +64,7 @@ function runHook(payload, homeDir) {
   return new Promise((resolve, reject) => {
     const env = { ...process.env, HOME: homeDir };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH], { env });
+    const child = spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT_PATH], { env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -472,10 +474,10 @@ describe('Unit: scanRepo()', () => {
     }
   });
 
-  it('reports scan metadata within the time budget', () => {
+  it('reports scan metadata', () => {
     const { scannedFiles, elapsedMs } = scanRepo(repo);
     assert.ok(scannedFiles >= 1);
-    assert.ok(elapsedMs < 5000, 'scan should be fast');
+    assert.strictEqual(typeof elapsedMs, 'number');
   });
 
   it('returns [] for a non-git directory', () => {
@@ -519,7 +521,7 @@ describe('Unit: scan caps and skip paths', () => {
     assert.ok(b.length <= 50, `expected <=50, got ${b.length}`);
   });
 
-  it('stays within the hard time budget on a synthetic large repo', () => {
+  it('stops at the file cap or at its time budget on a synthetic large repo', (t) => {
     const repo = mkTmp('cch-bounty-large-');
     try {
       initGitRepo(repo);
@@ -534,13 +536,20 @@ describe('Unit: scan caps and skip paths', () => {
         }
       }
       commitAll(repo, 'init');
-      const started = Date.now();
-      const { bounties, scannedFiles } = scanRepo(repo);
-      const wall = Date.now() - started;
-      assert.ok(scannedFiles <= 400, `file cap respected (${scannedFiles})`);
-      assert.ok(bounties.length <= 1000, `board cap respected (${bounties.length})`);
-      // scan+blame hard budget is 1800ms (+ one in-flight blame); allow slack for CI.
-      assert.ok(wall < 3000, `scan wall time ${wall}ms should stay bounded`);
+      // Time passes only when the scan looks at the clock, so a slow machine does not use it up.
+      const scan = (msPerLook) => {
+        let now = 0;
+        const clock = t.mock.method(Date, 'now', () => (now += msPerLook));
+        const { bounties, scannedFiles } = scanRepo(repo);
+        clock.mock.restore();
+        assert.ok(bounties.length <= 1000, `board cap respected (${bounties.length})`);
+        const dated = bounties.filter((b) => Number.isFinite(b.ageDays)).length;
+        assert.ok(dated > 0 && dated < bounties.length, `git blame stops with its budget (${dated} of ${bounties.length})`);
+        return scannedFiles;
+      };
+      assert.strictEqual(scan(2), 400, 'the file cap ends a fast scan');
+      const slow = scan(10);
+      assert.ok(slow > 0 && slow < 400, `the time budget ends a slow scan (${slow})`);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
@@ -848,7 +857,7 @@ function runRender(cwd, home) {
   return new Promise((resolve) => {
     const env = { ...process.env, HOME: home };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH, '--render'], { cwd, env });
+    const child = spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT_PATH, '--render'], { cwd, env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));

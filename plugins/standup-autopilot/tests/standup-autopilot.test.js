@@ -16,6 +16,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const mod = require('../standup-autopilot.js');
 const {
@@ -259,13 +260,16 @@ describe('Unit: redactSecrets', () => {
       assert.strictEqual(redactSecrets(s), s);
     }
   });
-  it('flag redaction stays fast on long input', () => {
-    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000),
-      'token=' + '\\'.repeat(100000), 'token=\\"'.repeat(10000), 'authorization: x' + ' '.repeat(100000)]) {
-      const t = process.hrtime.bigint();
-      redactSecrets(s);
-      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2000);
-    }
+  it('redacts flags in long input in time that grows in step with it', () => {
+    assertInStep(SCRIPT_PATH, (plugin, text) => { plugin.redactSecrets(text); }, [
+      { id: 'flags', size: 20000, input: (size) => '--token'.repeat(size) },
+      { id: 'open quotes', size: 10000, input: (size) => '--password "'.repeat(size) },
+      { id: 'dashes', size: 100000, input: (size) => '-'.repeat(size) },
+      { id: 'spaces after a flag', size: 100000, input: (size) => '--token' + ' '.repeat(size) },
+      { id: 'backslashes', size: 100000, input: (size) => 'token=' + '\\'.repeat(size) },
+      { id: 'escaped quotes', size: 10000, input: (size) => 'token=\\"'.repeat(size) },
+      { id: 'spaces after a header', size: 100000, input: (size) => 'authorization: x' + ' '.repeat(size) },
+    ]);
   });
   it('leaves prose about bearer tokens alone', () => {
     for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here', 'no bearer auth.']) {
@@ -1099,13 +1103,9 @@ describe('Integration: spawn with temp HOME', () => {
       for (const r of results) assert.strictEqual(r.code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
-      const files = fs.readdirSync(dir);
-      assert.strictEqual(files.length, 1);
-      const seen = new Set(
-        fs.readFileSync(path.join(dir, files[0]), 'utf-8')
-          .trim().split('\n')
-          .map((l) => JSON.parse(l).session_id)
-      );
+      // A run over midnight writes two files.
+      const seen = new Set(fs.readdirSync(dir).flatMap((file) =>
+        fs.readFileSync(path.join(dir, file), 'utf-8').trim().split('\n').map((l) => JSON.parse(l).session_id)));
       for (let i = 0; i < N; i++) {
         assert.ok(seen.has(`race-${i}`), `lost digest for race-${i}; saw ${[...seen]}`);
       }
@@ -1136,7 +1136,7 @@ describe('Integration: spawn with temp HOME', () => {
         hook_event_name: 'SessionEnd',
         session_id: 'git-1',
         cwd: repo,
-      }, [], home);
+      }, [], home, ['--require', require.resolve('../../../tests/no-time-limits.js')]);
       assert.strictEqual(code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
