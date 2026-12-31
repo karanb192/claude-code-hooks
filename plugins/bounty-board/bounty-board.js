@@ -8,14 +8,16 @@
  *     bounty) and its severity. The board is rendered as a shareable card and
  *     the top 3 are offered to Claude as opportunistic side quests via
  *     additionalContext. Re-fires on resume/compact without resetting earnings.
+ *     At a start, a resume and /clear the person gets the board as systemMessage.
  *   - PostToolUse (Edit|MultiEdit|Write|NotebookEdit|Bash): after Claude touches a file, re-checks the
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
  *     marker text is not found by git grep in the folder where the session
- *     last scanned the board (so a `git mv` normally does not pay).
+ *     last scanned the board (so a `git mv` normally does not pay). A payout
+ *     shows the person the payout card so far as systemMessage.
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
- *     cleared, and the remaining board burn-down.
+ *     cleared, and the remaining board burn-down. Claude Code discards it.
  *
  * Detector inventory (line-based, case-sensitive):
  *   - Comment markers (comment-context only: TODO in a string/URL/prose is
@@ -29,8 +31,8 @@
  * bounties per file/board, per-blame subprocess time, and a ~1.8s hard total
  * budget for scan + blame: cheap even on large monorepos. If you want
  * SessionStart fully off the critical path, add "async": true to the hook
- * entry (note: async SessionStart hooks cannot inject additionalContext, so
- * the side quests only work in the default synchronous mode).
+ * entry (note: what an async hook returns reaches Claude a turn later, and its
+ * systemMessage goes to Claude too, so the board is then not on the screen).
  * Security: marker text injected into context is sanitized, length-capped,
  * and framed as untrusted repo data (prompt-injection resistant).
  * Zero dependencies (Node built-ins).
@@ -509,6 +511,20 @@ function reconcileFile(openBounties, relPath, content) {
 
 // ── Event handlers ────────────────────────────────────────────────────────────
 
+/**
+ * Whether a person will see a systemMessage from this event. `claude -p` does not
+ * display one, and a compact or fork start does not open a session in front of the
+ * person. Neither variable is documented: both were read from a running 2.1.358, and
+ * the second is for a version that does not set the first.
+ */
+function isForPerson(data, env = process.env) {
+  const headless = env.CLAUDE_CODE_SESSION_ATTENDED
+    ? env.CLAUDE_CODE_SESSION_ATTENDED === '0'
+    : /^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+  if (headless) return false;
+  return data.hook_event_name !== 'SessionStart' || ['startup', 'resume', 'clear'].includes(data.source);
+}
+
 function handleSessionStart(data) {
   const cwd = data.cwd || process.cwd();
   const sessionId = data.session_id;
@@ -537,6 +553,7 @@ function handleSessionStart(data) {
   const board = renderBoard(open, path.basename(cwd));
   const quests = renderSideQuests(open);
   return {
+    ...(isForPerson(data) ? { systemMessage: board } : {}),
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
       additionalContext: `${board}\n\n${quests}`,
@@ -668,7 +685,10 @@ function handlePostToolUse(data) {
   const names = clearedNow
     .map((c) => `${c.rule} ${sanitizeForDisplay(c.file)}:${c.line} (+${c.xp} XP)`)
     .join(', ');
+  // Newest first: the card lists eight, and what was just paid is to be among them.
+  const newestFirst = [...state.cleared].reverse();
   return {
+    ...(isForPerson(data) ? { systemMessage: renderPayout(newestFirst, state.earnedXp, open.length) } : {}),
     hookSpecificOutput: {
       hookEventName: 'PostToolUse',
       additionalContext: `🏆 Bounty cleared! ${names}. Session total: ${fmtXp(state.earnedXp)} XP.`,
