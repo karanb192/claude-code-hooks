@@ -59,8 +59,18 @@ const GIT = '\\bgit(?:\\s+(?:-[Cc]\\s*' + GIT_VAL + '|--' + GIT_LONG_VAL + '(?:=
 // gh pr|issue|release|repo <verb>, with group flags such as -R owner/repo between the two words.
 const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*(?:\\s+[^-\\s;&|][^\\s;&|]*)?)*\\s+' + verb + '\\b');
 
-// Where a command name surely ends: the end of the text, or a character that ends a shell word and
-// can attach nothing to it. < > and ( are left out: merge-base<(:) is one word to the shell.
+// What a call that only ends a merge or a rebase, and the names merge-base, merge-tree and
+// commit-graph, are allowed on: a plain line. It is written with letters, digits, blanks and
+// . / : = @ ^ ~ , + - ; & | $ ( ) only, so every word ends exactly where it looks like it ends.
+// A quote, a backslash, a redirect, a brace, a glob or a comment can join or split words
+// (merge-base<(:) is one word to the shell), so any other line is judged as before.
+// Three quiet redirects are taken out first.
+const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t\n;&|)])/g;
+const PLAIN_LINE = /^[\w \t\n.\/:=@^~,+;&|$()-]*$/;
+const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
+// Set by checkCommand for the line it is judging.
+let plain = false;
+// Where a command name ends on a plain line.
 const END = '(?=$|[ \\t\\n;&|)])';
 const MERGE = 'merge\\b(?!-(?:base|tree)' + END + ')';
 
@@ -85,10 +95,11 @@ const PATTERNS = [
   { level: 'high', id: 'branch-delete-protected',   segment: true, regex: new RegExp(GIT + 'branch\\b(?=[^;&|\\n]*\\s["\']?(?:-[A-CE-Za-ce-z]*[dD]|--delete\\b))[^;&|\\n]*[\\s"\'](?:main|master)(?=$|[\\s;&|)"\'<>])'), reason: 'Deleting a protected branch is not allowed' },
 
   // Block direct changes when on a protected branch. commit-graph, merge-base and merge-tree are other commands
-  // and move no branch: the name has to end there (END), so merge-base.local or merge-base$x is still a merge.
-  // commit-tree still counts as a commit: git update-ref can put what it writes on the branch.
-  { level: 'high', id: 'commit-on-protected',       regex: new RegExp(GIT + 'commit\\b(?!-graph' + END + ')'),              reason: 'Committing directly on {branch} is not allowed', branchOnly: true },
-  { level: 'high', id: 'merge-on-protected',        regex: new RegExp(GIT + MERGE),                                      reason: 'Merging into {branch} is not allowed', branchOnly: true, sub: 'merge', mention: MERGE },
+  // and move no branch: on a plain line the name has to end there (END), so merge-base.local is still a merge.
+  // exact is the rule for every other line. commit-tree still counts as a commit: git update-ref can put
+  // what it writes on the branch.
+  { level: 'high', id: 'commit-on-protected',       regex: new RegExp(GIT + 'commit\\b(?!-graph' + END + ')'), exact: new RegExp(GIT + 'commit\\b'), reason: 'Committing directly on {branch} is not allowed', branchOnly: true },
+  { level: 'high', id: 'merge-on-protected',        regex: new RegExp(GIT + MERGE), exact: new RegExp(GIT + 'merge\\b'), reason: 'Merging into {branch} is not allowed', branchOnly: true, sub: 'merge', mention: MERGE },
   { level: 'high', id: 'rebase-on-protected',       regex: new RegExp(GIT + 'rebase\\b'),                                reason: 'Rebasing {branch} is not allowed', branchOnly: true, sub: 'rebase', mention: 'rebase\\b' },
   { level: 'high', id: 'reset-on-protected',        regex: new RegExp(GIT + 'reset\\b'),                                 reason: 'Resetting {branch} is not allowed', branchOnly: true },
   { level: 'high', id: 'push-on-protected',         regex: new RegExp(GIT + 'push\\b'),                                  reason: 'Pushing from {branch} is not allowed', branchOnly: true },
@@ -643,8 +654,8 @@ const PICK_FLAGS = /^--(?:no-)?(?:edit|signoff|rerere-autoupdate|gpg-sign)$|^--(
 const SHORT_VALUE = { 'cherry-pick': /^-[A-Za-z]*[mX]$/, revert: /^-[A-Za-z]*[mX]$/, am: /^-[A-Za-z]*[Cp]$/ };
 function commitFree(sub, words) {
   if (!NO_COMMIT[sub]) return false;
-  // git merge and git rebase take these options only on their own.
-  if (sub === 'merge' || sub === 'rebase') return words.length === 1 && NO_COMMIT[sub].test(words[0].value);
+  // git merge and git rebase take these options only on their own, and only a plain line is trusted.
+  if (sub === 'merge' || sub === 'rebase') return plain && words.length === 1 && !words[0].dynamic && NO_COMMIT[sub].test(words[0].value);
   let free = false;
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
@@ -1028,6 +1039,7 @@ function plusIsPushOption(cmd) {
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
+  plain = isPlain(cmd);
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
@@ -1037,7 +1049,8 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
   for (const p of PATTERNS) {
     if (LEVELS[p.level] > threshold) continue;
     const view = (v) => (!p.segment ? v.text : REF_RULES.has(p.id) ? v.ref : v.masked);
-    if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
+    const regex = p.exact && !plain ? p.exact : p.regex;
+    if (!views.some(v => regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
     if (p.branchOnly) {
