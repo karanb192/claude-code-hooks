@@ -2,7 +2,7 @@
 
 > Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and the lines tracked as agent edits) into your PR body on `gh pr create`.
 
-A PostToolUse hook keeps a per-session ledger: tool-call count, the lines in Claude's Edit and Write calls, and every test/typecheck/lint command with whether it passed. A command that exits non-zero is recorded as failed with the exit code Claude Code reports, and one that exits zero is a pass; [the exceptions](#how-a-test-result-is-decided) are a runner that reports failures anyway and a command line that hides the exit status (`pytest | tail -3`). When Claude runs `gh pr create` (or `glab mr create`), a PreToolUse (Bash) hook reads the session transcript for the real prompt count, estimated token/dollar spend, and models, asks git how many lines the branch adds, then appends a receipt to the PR `--body`. The hook never approves the command itself: it returns `ask`, so Claude Code shows you the rewritten command, receipt included, and you approve it. This means a stamped `gh pr create` prompts even when a permission rule would have allowed it. In an unattended run (`claude -p` with nothing set up to answer permission prompts) Claude Code refuses the stamped command, even when a permission rule or mode would have allowed the original, and the reason Claude reads says that the command did not run. A command the hook leaves untouched is not affected. If the command builds its body with a heredoc, `$(...)`, backticks, or process substitution, the hook defers and leaves the command untouched rather than risk corrupting it.
+A PostToolUse hook keeps a per-session ledger: tool-call count, the lines in Claude's Edit and Write calls, and every test/typecheck/lint command with whether it passed. A command that exits non-zero is recorded as failed with the exit code Claude Code reports, and one that exits zero is a pass; [the exceptions](#how-a-test-result-is-decided) are a runner that reports failures anyway and a command line that hides the exit status (`pytest | tail -3`). When Claude runs `gh pr create` (or `glab mr create`), a PreToolUse (Bash) hook reads the session transcript for the real prompt count, estimated token/dollar spend, and models, asks git how many lines the proposed commits add, then appends a receipt to the PR `--body`. The hook never approves the command itself: it returns `ask`, so Claude Code shows you the rewritten command, receipt included, and you approve it. This means a stamped `gh pr create` prompts even when a permission rule would have allowed it. In an unattended run (`claude -p` with nothing set up to answer permission prompts) Claude Code refuses the stamped command, even when a permission rule or mode would have allowed the original, and the reason Claude reads says that the command did not run. A command the hook leaves untouched is not affected. If the command builds its body with a heredoc, `$(...)`, backticks, or process substitution, the hook defers and leaves the command untouched rather than risk corrupting it.
 
 ## Install
 
@@ -23,19 +23,32 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install pr-provenanc
 | PostToolUseFailure (`Bash`) | async (zero added latency) | Records a test/typecheck command that exited non-zero as failed, with the exit code Claude Code reports. |
 | PreToolUse (`Bash`) | sync | On `gh pr create` / `glab mr create`, rewrites the `--body` to append the receipt (prompt count, est. spend, test tally, lines tracked as agent edits) and asks for approval; an unattended run with nothing to answer the prompt is refused with a reason that says so. Defers on unsafe shell constructs. |
 
-`/pr-provenance-stamp:provenance` renders the current session's receipt exactly as it would be stamped into a PR body, without creating one.
+`/pr-provenance-stamp:provenance` previews the current session's receipt without creating a pull request. It shows the test runs and tracked lines so far, and the branch count a plain `gh pr create` in the current folder would get. Prompt count, spend and models are added only when the receipt is stamped. On a Claude Code version that does not tell commands which session they run in (`CLAUDE_CODE_SESSION_ID`), it shows the newest ledger on the machine and says which session that is.
 
 ## What the line counts mean
 
 ```
-| Tracked as agent edits | 10 non-blank lines in the Edit and Write calls of this session |
-| Added on the branch | 40 lines, whoever wrote them |
+| Tracked as agent edits | 10 non-blank lines in the Edit and Write calls of this session, committed or not |
+| Added by the branch | 40 committed lines compared with main, whoever wrote them |
 ```
 
-These are two separate counts. The receipt gives no percentage and does not say who wrote the other lines, because the hook cannot know:
+These two counts measure different things, so do not set one against the other. The receipt gives no percentage and does not say who wrote the other lines, because the hook cannot know.
 
-- **Tracked as agent edits** counts the non-blank lines of text in each Edit, MultiEdit and Write call of the current session. It misses files Claude wrote through a Bash command and anything from an earlier session. It counts a line again each time it is rewritten, along with unchanged lines an edit repeats and files outside the branch. So it can be lower or higher than the lines that ended up in the pull request.
-- **Added on the branch** is what `git diff` reports against the point where the branch left the default branch: committed, staged and unstaged lines, each counted once, blank lines included. Files not yet added to git are not in it. When git cannot give the number, the receipt says `not known`.
+**Tracked as agent edits** counts the non-blank lines of text in each Edit, MultiEdit and Write call of the current session. It misses files Claude wrote through a Bash command and anything from an earlier session. It counts a line again each time it is rewritten, along with unchanged lines an edit repeats, files outside the branch and work that is not committed. So it can be lower or higher than the lines that end up in the pull request.
+
+**Added by the branch** is what the pull request will contain: the lines `git diff` reports between the commit being proposed and the point where it left the base branch, as last fetched. Work that is not committed is not in it. Blank lines are. The base is the one `gh` uses: `--base`, then the branch's `gh-merge-base` setting, then the repository's default branch.
+
+The receipt says `not known` instead of a number when the hook cannot tell what the command proposes, or git cannot give the count:
+
+- another command runs first, such as `cd`, `git commit` or `git checkout` (one plain `git push ... &&` is fine)
+- the command names a repository with `--repo`, `-R` or `GH_REPO`
+- `--head` names a branch that is not the current one, or one whose last known state on the remote is not the current commit
+- the repository has several remotes and none is marked as the default. `gh repo set-default` marks one
+- the default branch or the base branch has not been fetched, HEAD is detached, the clone is shallow, or a git command fails
+- an argument contains something the shell expands outside quotes, or a flag the hook does not know
+- the command is `glab mr create`
+
+The hook log gives the reason as `branchUnknown`.
 
 ## How a test result is decided
 
