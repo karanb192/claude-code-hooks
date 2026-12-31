@@ -50,6 +50,19 @@ function toolResult(text, isError = false) {
   return { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', is_error: isError, content: text }] } };
 }
 
+// One tool call as Claude Code records it: ids, the folder on both rows, an exit status.
+function call(id, command, text, { error = false, cwd = '/work/api', cwdAfter = cwd, name = 'Bash', input = { command }, details } = {}) {
+  return [
+    { type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } },
+    {
+      type: 'user',
+      cwd: cwdAfter,
+      toolUseResult: details,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error: error }] },
+    },
+  ];
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Unit: text / role extraction
 // ─────────────────────────────────────────────────────────────────────────────
@@ -458,13 +471,9 @@ describe('Unit: buildDigest', () => {
     assert.ok(d.blockers.some((b) => /tests failing/.test(b)), `blockers: ${JSON.stringify(d.blockers)}`);
   });
 
-  it('extracts PR numbers from urls and #refs', () => {
-    const msgs = [
-      assistantText('Opened https://github.com/acme/app/pull/412 and referenced PR #77.'),
-    ];
-    const d = buildDigest(msgs, { session_id: 's5' });
-    assert.ok(d.prs.includes('#412'));
-    assert.ok(d.prs.includes('#77'));
+  it('extracts the PR number a create printed', () => {
+    const d = buildDigest(call('c1', 'gh pr create --fill', 'https://github.com/acme/app/pull/412'), { session_id: 's5' });
+    assert.deepStrictEqual(d.prs, ['#412']);
   });
 
   it('captures an unresolved error as a blocker', () => {
@@ -566,10 +575,298 @@ describe('Unit: buildDigest', () => {
     assert.ok(!JSON.stringify(d).includes('DEMO_'), JSON.stringify(d));
   });
 
+  // What a later run of a failed test does to the report: nothing, whatever it printed.
+  it('keeps a failed test as a blocker, and in the totals, after a later pass', () => {
+    const FAIL = 'Exit code 1\n\n  9 passing (12ms)\n  1 failing';
+    const reports = {
+      '  10 passing (12ms)': 'tests 19/20 (failing)',
+      '9 passed, 1 error': 'tests 18/19 (failing)',
+      '3 passed\n--- FAIL: TestLogin (0.00s)': 'tests 12/13 (failing)',
+      'KeyboardInterrupt\n3 passed': 'tests 12/13 (failing)',
+    };
+    for (const [text, totals] of Object.entries(reports)) {
+      const d = buildDigest([...call('f', 'npm test', FAIL, { error: true }), ...call('p', 'npm test', text)], { session_id: 'pin' });
+      assert.ok(d.blockers.includes('tests failing: npm test (1 failed)'), text);
+      assert.strictEqual(testSummary(d.tests), totals, text);
+    }
+    const six = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const d = buildDigest([
+      ...six.flatMap((n) => call(`f${n}`, `jest ${n}`, FAIL, { error: true })),
+      ...six.flatMap((n) => call(`p${n}`, `jest ${n}`, '  10 passing (12ms)')),
+    ], { session_id: 'pin' });
+    assert.deepStrictEqual(d.blockers, six.slice(0, 5).map((n) => `tests failing: jest ${n} (1 failed)`));
+    assert.strictEqual(testSummary(d.tests), 'tests 114/120 (failing)');
+  });
+
+  it('makes no blocker of a stored log that was only read', () => {
+    const d = buildDigest([
+      ...call('c', 'cat fixtures/jest.log', 'not ok 1 - auth'), ...call('p', 'npm test', '  10 passing (12ms)'),
+    ], { session_id: 'pin' });
+    assert.deepStrictEqual(d.blockers, []);
+  });
+
   it('records branch and diffstat from ctx', () => {
     const d = buildDigest([], { session_id: 's14', branch: 'feat/x', diffstat: '2 files changed' });
     assert.strictEqual(d.branch, 'feat/x');
     assert.strictEqual(d.diffstat, '2 files changed');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit: only pull requests this session created
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Unit: PRs are listed only when a call created them', () => {
+  const url = (n) => `https://github.com/acme/app/pull/${n}`;
+  const prs = (...rows) => buildDigest(rows.flat(), { session_id: 'pr' }).prs;
+
+  it('leaves out PRs that were listed, viewed or mentioned', () => {
+    assert.deepStrictEqual(prs(
+      call('l', 'gh pr list', `${url(1)}\n${url(2)}`),
+      call('i', 'gh issue view 5', 'Follow-up to PR #977'),
+      call('v', 'gh pr view 3', url(3)),
+      userMsg(`look at ${url(4)}`),
+      assistantText('Two pull requests are waiting for review, see PR #6.')
+    ), []);
+  });
+
+  it('keeps what a create printed, in the order they are found', () => {
+    assert.deepStrictEqual(prs(
+      call('l', 'gh pr list', url(1)),
+      call('a', 'gh pr create --title "x" --body "after PR #8"', `Creating pull request for x into main in acme/app\n\n${url(12)}`),
+      call('b', '  gh pr new --fill', url(13)),
+      assistantText('Opened both.')
+    ), ['#12', '#13']);
+  });
+
+  it('accepts spaces and tabs between the words of the command', () => {
+    for (const command of ['gh  pr create --fill', 'gh\tpr\tcreate', 'gh pr   new --fill', ' \tgh pr \t create']) {
+      assert.deepStrictEqual(prs(call('x', command, url(31))), ['#31'], JSON.stringify(command));
+    }
+    assert.deepStrictEqual(prs(call('x', 'gh\npr create', url(31))), []);
+  });
+
+  it('without a record, trusts only one plain command', () => {
+    const viewed = `${url(31)}\n{"url":"${url(12)}"}`;
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill && gh pr view 12 --json url', viewed)), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill || gh pr view', url(12))), []);
+    for (const rest of ['; ls', ' && ls', ' || true', ' | tee x', ' & ls', '\nls', ' > x', ' 2>&1', ' < x', ' --body "$(cat x)"', ' --body "`cat x`"', ' --body "a & b"']) {
+      assert.deepStrictEqual(prs(call('x', 'gh pr create --fill' + rest, url(31))), [], rest);
+    }
+  });
+
+  it('without a record, wants exactly one address in the output', () => {
+    const other = 'https://github.com/acme/other/pull/31';
+    for (const text of [`${url(31)}\n${url(32)}`, `${url(31)}\n${other}`, `${url(31)}\n${url(32)}/files`, `${url(31)}\nhttps://git.example.com/a/b/pull/4`, `${url(31)}a`, 'fix/pull/31', 'PR #31', '']) {
+      assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', text), userMsg(url(31))), [], text);
+    }
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: `already exists: ${url(31)}` } })), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: url(32) } })), []);
+  });
+
+  it('takes no branch or path for an address, and one address printed twice for one', () => {
+    for (const text of [`Creating pull request for fix/pull/12 into main in acme/app\n\n${url(31)}`, `/pull/12 pull/13 ${url(31)}`, `${url(31)}\n${url(31)}`]) {
+      assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', text)), ['#31'], text);
+    }
+  });
+
+  it('does not take a PR on another host for the GitHub PR with that number', () => {
+    const elsewhere = 'https://git.example.com/a/b/pull/31';
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', elsewhere), userMsg(url(31))), []);
+    assert.deepStrictEqual(prs(call('m', '', elsewhere, { name: 'mcp__github__create_pull_request', input: {} }), userMsg(url(31))), []);
+  });
+
+  it('keeps the rest of the digest when a create printed 150,000 fragments', () => {
+    const rows = [
+      ...call('f', 'npm test', '9 passing\n1 failing', { error: true }),
+      ...call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: '/pull/1 '.repeat(150000) } }),
+    ];
+    const d = buildDigest(rows, { session_id: 'big' });
+    assert.deepStrictEqual(d.blockers, ['tests failing: npm test (1 failed)']);
+    assert.strictEqual(testSummary(d.tests), 'tests 9/10 (failing)');
+    assert.deepStrictEqual(d.prs, []); // longer than what is read
+  });
+
+  it('stays fast and quiet on long output', () => {
+    const N = 120000;
+    const big = [`${url(31)} `.repeat(N / 20), url(31) + ' https://'.repeat(N / 10), 'https://' + 'a'.repeat(N), 'https://a/'.repeat(N / 10), 'https://github.com/a/b/pull/' + '1'.repeat(N), ' '.repeat(N)];
+    for (const text of big) {
+      const started = Date.now();
+      const errors = [];
+      createdOnly(text, errors);
+      assert.ok(Date.now() - started < 2000, text.slice(0, 40));
+      assert.deepStrictEqual(errors, []);
+    }
+    function createdOnly(text, errors) {
+      const details = { stdout: url(31), stderr: text };
+      buildDigest(call('x', 'gh pr create --fill', url(31), { details }), { onError: (e) => errors.push(e) });
+      buildDigest(call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }), { onError: (e) => errors.push(e) });
+    }
+  });
+
+  describe('an error while the list is built', () => {
+    const rows = () => [
+      ...call('f', 'npm test', '9 passing\n1 failing', { error: true }),
+      ...call('x', 'gh pr create --fill', url(31)),
+      assistantText('Opened the pull request.'),
+    ];
+    // Only the list step reads this field, so only that step fails.
+    const breakList = (row) => Object.defineProperty(row, 'toolUseResult', { get() { throw new RangeError('secret text'); } });
+
+    it('leaves the list empty and everything else as it was', () => {
+      const good = buildDigest(rows(), { session_id: 'e', cwd: '/work/api' });
+      const broken = rows();
+      broken.forEach(breakList);
+      const errors = [];
+      const d = buildDigest(broken, { session_id: 'e', cwd: '/work/api', onError: (e) => errors.push(e) });
+      assert.deepStrictEqual(good.prs, ['#31']);
+      assert.deepStrictEqual({ ...d, updated_at: 0 }, { ...good, prs: [], updated_at: 0 });
+      assert.strictEqual(renderResumeContext([d]), renderResumeContext([good]));
+      assert.deepStrictEqual(errors, ['PR list not built']);
+      assert.deepStrictEqual(buildDigest(broken, {}).prs, []);
+    });
+
+    it('still saves the session, with one fixed line in the log', () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-prlist-'));
+      const saved = { HOME: process.env.HOME, parse: JSON.parse };
+      try {
+        const tp = path.join(home, 'transcript.jsonl');
+        fs.writeFileSync(tp, rows().map((m) => JSON.stringify(m)).join('\n') + '\n');
+        process.env.HOME = home;
+        JSON.parse = (text) => {
+          const row = saved.parse(text);
+          return row && row.message ? breakList(row) : row;
+        };
+        mod.handleStopOrEnd({ hook_event_name: 'Stop', session_id: 'e', cwd: home, transcript_path: tp });
+        JSON.parse = saved.parse;
+        const [row] = mod.readLedger();
+        assert.deepStrictEqual(row.blockers, ['tests failing: npm test (1 failed)']);
+        assert.deepStrictEqual(row.prs, []);
+        const logs = path.join(home, '.claude', 'hooks-logs');
+        const lines = fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n')).map((l) => JSON.parse(l));
+        assert.deepStrictEqual(lines.filter((l) => l.level === 'ERROR').map((l) => l.error), ['PR list not built']);
+        assert.ok(!JSON.stringify(lines).includes('secret text'));
+      } finally {
+        JSON.parse = saved.parse;
+        process.env.HOME = saved.HOME;
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('gives the same answer whatever the order of repeated rows', () => {
+    const [use, result] = call('x', 'gh pr create --fill', url(31));
+    const copy = { type: 'api-request-blob', message: result.message };
+    assert.deepStrictEqual(prs([use, result, copy]), ['#31']);
+    assert.deepStrictEqual(prs([use, copy, result]), ['#31']);
+    const others = [
+      { ...result, toolUseResult: { stdout: url(31), stderr: 'already exists' } },
+      { ...result, toolUseResult: { interrupted: true } },
+      { ...result, toolUseResult: { gitOperation: { pr: { action: 'edited', number: 31 } } } },
+      call('x', '', url(32))[1],
+      call('x', '', url(31), { error: true })[1],
+    ];
+    for (const other of others) {
+      assert.deepStrictEqual(prs([use, result, other]), [], JSON.stringify(other));
+      assert.deepStrictEqual(prs([use, other, result]), [], JSON.stringify(other));
+    }
+  });
+
+  it('gives no credit for a create that did not succeed', () => {
+    const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(31)}`;
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', `Exit code 1\n${exists}`, { error: true })), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', exists)), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { error: null })), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { interrupted: true } })), []);
+  });
+
+  it('takes the PR from the fields an MCP create returned, not from its text', () => {
+    const name = 'mcp__github__create_pull_request';
+    const mcp = (text, opts = {}) => prs(call('m', '', text, { name, input: { title: 'x' }, ...opts }));
+    const body = `Follow-up to ${url(7)} and PR #8`;
+    assert.deepStrictEqual(mcp(JSON.stringify({ number: 21, html_url: url(21), body })), ['#21']);
+    assert.deepStrictEqual(mcp(JSON.stringify({ id: '9', url: url(21), body })), ['#21']);
+    assert.deepStrictEqual(mcp([{ type: 'text', text: 'Created.' }, { type: 'text', text: JSON.stringify({ url: url(21), body }) }]), ['#21']);
+    assert.deepStrictEqual(mcp(url(21)), ['#21']);
+    assert.deepStrictEqual(mcp([{ type: 'text', text: `${url(21)}\n` }]), ['#21']);
+    for (const text of [`Created ${url(21)}`, `${url(21)} ${url(22)}`, `${url(21)}/files`, 'PR #21', JSON.stringify({ number: 22, html_url: url(21) })]) {
+      assert.deepStrictEqual(mcp(text), [], text);
+    }
+    assert.deepStrictEqual(mcp(body), []);
+    assert.deepStrictEqual(mcp(JSON.stringify({ body })), []);
+    assert.deepStrictEqual(mcp(JSON.stringify([url(21)])), []);
+    assert.deepStrictEqual(mcp(JSON.stringify({ number: 21, html_url: url(21) }), { error: true }), []);
+    const [use, result] = call('m', '', `Created. ${url(21)}. ${body}`, { name, input: { title: 'x' } });
+    assert.deepStrictEqual(prs([use, { ...result, mcpMeta: { structuredContent: { number: 21, html_url: url(21), body } } }]), ['#21']);
+  });
+
+  it('keeps what a GitHub MCP create tool returned', () => {
+    for (const name of ['mcp__github__create_pull_request', 'mcp__plugin_github_github__create_pull_request', 'mcp__my-github__create_pull_request']) {
+      assert.deepStrictEqual(prs(call('m', '', `{"url":"${url(21)}"}`, { name, input: { title: 'x' } })), ['#21'], name);
+    }
+    for (const name of ['mcp__github__list_pull_requests', 'mcp__github__pull_request_read', 'mcp__preview__create_pull_request']) {
+      assert.deepStrictEqual(prs(call('m', '', url(21), { name, input: {} })), [], name);
+    }
+  });
+
+  describe('the record Claude Code keeps of a created PR', () => {
+    const CHAINED = 'cd app && gh pr create --fill';
+    const recorded = (gitOperation, { command = CHAINED, text = url(31) } = {}) =>
+      prs(call('x', command, text, { details: { stdout: text, gitOperation } }));
+
+    it('keeps the PR of a create anywhere in the command line, and only that one', () => {
+      const both = { text: `${url(31)}\n${url(32)}` };
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31, url: url(31) } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31 } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', url: url(31) } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ push: { branch: 'x' }, pr: { action: 'created', number: 31 } }, both), ['#31']);
+    });
+
+    it('adds no PR that appears nowhere else in the session', () => {
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 99, url: url(99) } }), []);
+    });
+
+    it('drops the PR when the record is absent', () => {
+      assert.deepStrictEqual(prs(call('x', CHAINED, url(31))), []);
+      assert.deepStrictEqual(recorded(undefined), []);
+      assert.deepStrictEqual(recorded({ push: { branch: 'x' } }), []);
+    });
+
+    it('drops the PR when the action is not exactly "created"', () => {
+      for (const action of ['edited', 'merged', 'closed', 'commented', 'ready', 'Created', 'created ', '', null, true, ['created'], undefined]) {
+        assert.deepStrictEqual(recorded({ pr: { action, number: 31, url: url(31) } }), [], String(action));
+      }
+    });
+
+    it('reads a malformed record as no record', () => {
+      const broken = [null, 1, 'created', true, [], {}, { pr: null }, { pr: 'created' }, { pr: 31 }, { pr: [] }, { pr: {} },
+        { pr: { action: 'created' } },
+        ...['31', 31.5, null, {}, [31], true].map((number) => ({ pr: { action: 'created', number } })),
+        ...[31, null, {}, [url(31)], '', 'pull/31', 'https://example.com/pull/31'].map((u) => ({ pr: { action: 'created', url: u } }))];
+      for (const gitOperation of broken) assert.deepStrictEqual(recorded(gitOperation), [], JSON.stringify(gitOperation));
+      for (const details of [null, 1, 'gitOperation', [], { gitOperation: 0 }]) {
+        assert.deepStrictEqual(prs(call('x', CHAINED, url(31), { details })), [], JSON.stringify(details));
+      }
+    });
+
+    it('still lists a plain gh pr create without a usable record', () => {
+      for (const gitOperation of [undefined, null, { pr: 'x' }, { pr: { action: 'created' } }, { push: { branch: 'x' } }]) {
+        assert.deepStrictEqual(recorded(gitOperation, { command: 'gh pr create --fill' }), ['#31'], JSON.stringify(gitOperation));
+      }
+    });
+
+    it('lets the record alone decide when there is one', () => {
+      const both = { command: 'gh pr create --fill', text: url(31) };
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31, url: url(31) } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ pr: { action: 'edited', number: 31, url: url(31) } }, both), []);
+    });
+  });
+
+  it('takes no command apart', () => {
+    for (const command of ['git push && gh pr create --fill', 'cd app; gh pr create', 'echo gh pr create', 'gh pr create-later', '# gh pr create\ngh pr list']) {
+      assert.deepStrictEqual(prs(call('x', command, url(31))), [], command);
+    }
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { name: 'mcp__preview__run' })), []);
   });
 });
 
@@ -796,6 +1093,7 @@ describe('Integration: spawn with temp HOME', () => {
       userMsg('refactor the login flow'),
       toolUse('Bash', { command: 'npm test' }),
       toolResult('14 passing\n0 failing'),
+      ...call('c1', 'gh pr create --fill', 'https://github.com/acme/app/pull/412'),
       assistantText('Login flow refactored, opened https://github.com/acme/app/pull/412'),
     ].map((m) => JSON.stringify(m));
     fs.writeFileSync(tp, lines.join('\n') + '\n');
@@ -821,6 +1119,53 @@ describe('Integration: spawn with temp HOME', () => {
     assert.ok(row.prs.includes('#412'));
     assert.strictEqual(row.tests[0].passed, 14);
   });
+
+  // The two examples of issue 190, from the transcript to the next day's session.
+  // The fixed test is still a blocker, on purpose: see the README.
+  const issue190 = {
+    'a test that failed and was fixed stays a blocker': {
+      rows: [
+        ...call('t1', 'npm test', 'Exit code 1\n\n  9 passing (12ms)\n  1 failing', { error: true }),
+        ...call('t2', "echo '// fixed' > a.js", ''),
+        ...call('t3', 'npm test', '  10 passing (12ms)'),
+        assistantText('Fixed the bug, all 10 tests pass now.'),
+      ],
+      line: '  • [api] Fixed the bug, all 10 tests pass now.: tests 19/20 (failing)',
+      blocker: 'tests failing: npm test (1 failed)',
+    },
+    'PRs that were only read': {
+      rows: [
+        ...call('g1', 'gh pr list', 'https://github.com/acme/api/pull/1\nhttps://github.com/acme/api/pull/2'),
+        ...call('g2', 'gh issue view 5', 'See PR #977'),
+        assistantText('Two pull requests are waiting for review.'),
+      ],
+      line: '  • [api] Two pull requests are waiting for review.',
+    },
+  };
+  for (const [name, { rows, line, blocker }] of Object.entries(issue190)) {
+    it(`card and next-day context: ${name}`, async () => {
+      const home = fs.mkdtempSync(path.join(tmpHome, 'issue-'));
+      const tp = path.join(home, 'transcript.jsonl');
+      fs.writeFileSync(tp, rows.map((m) => JSON.stringify(m)).join('\n') + '\n');
+      await runHook({ hook_event_name: 'SessionEnd', session_id: 'i190', cwd: '/work/api', transcript_path: tp }, [], home);
+
+      // Files the row under the day before, as if the session had been yesterday.
+      const dir = path.join(home, '.claude', 'standup');
+      const [file] = fs.readdirSync(dir);
+      fs.renameSync(path.join(dir, file), path.join(dir, `${mod.shiftDate(mod.today(), -1)}.jsonl`));
+      const { stdout } = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'next' }, [], home);
+      const out = JSON.parse(stdout);
+      const card = out.systemMessage.split('\n');
+      assert.ok(card.includes(line), out.systemMessage);
+      if (blocker) {
+        assert.ok(card.includes(`  ⚠ [api] ${blocker}`), out.systemMessage);
+        assert.ok(out.hookSpecificOutput.additionalContext.includes(`- [api] ${blocker}`), stdout);
+      } else {
+        assert.ok(card.includes('Blocked on: nothing 🎉'), out.systemMessage);
+        assert.strictEqual(out.hookSpecificOutput, undefined);
+      }
+    });
+  }
 
   it('SessionStart injects yesterday blockers via additionalContext', async () => {
     // Seed a prior-day ledger with a blocker.
@@ -1206,6 +1551,7 @@ describe('Integration: --card render CLI', () => {
       const tp = path.join(home, 'transcript.jsonl');
       fs.writeFileSync(tp, [
         userMsg('refactor the billing service'),
+        ...call('c1', 'gh pr create --fill', 'https://github.com/acme/app/pull/900'),
         assistantText('Refactored billing and opened https://github.com/acme/app/pull/900'),
       ].map((m) => JSON.stringify(m)).join('\n') + '\n');
 
