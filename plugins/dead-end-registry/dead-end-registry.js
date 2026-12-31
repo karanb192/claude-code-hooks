@@ -24,7 +24,7 @@
  * required and never contacted in tests.
  *
  * Scope + hygiene:
- *   - Registries are keyed per-project (hash of cwd) and live under
+ *   - Registries are keyed per-project (hash of the repo's top folder) and live under
  *     ~/.claude/dead-end-registry/: OUTSIDE the repo, so nothing here can be
  *     accidentally committed. A dead end mined in repo A never warns in repo B.
  *   - Entries expire after MAX_AGE_DAYS and the file is compacted at mine time,
@@ -154,7 +154,22 @@ function log(data) {
   } catch {}
 }
 
-/** Stable, filesystem-safe registry file name for a repo/cwd. */
+/**
+ * The folder that the records of an event in cwd are kept for: the nearest folder at or
+ * above it with a .git entry, which is the top of its repo, and cwd itself without one.
+ */
+function repoTop(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    try {
+      const entry = fs.statSync(path.join(dir, '.git'));
+      if (entry.isDirectory() || entry.isFile()) return dir;
+    } catch {} // no .git here
+    if (path.dirname(dir) === dir) return cwd;
+  }
+}
+
+/** Stable, filesystem-safe registry file name for a folder. */
 function registryFileFor(cwd) {
   const key = cwd && String(cwd).trim() ? String(cwd).trim() : 'global';
   const slug = key.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(-40) || 'root';
@@ -499,9 +514,15 @@ function isFresh(entry, now = Date.now()) {
   return now - ms <= MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 }
 
+/** Opening a named pipe waits until something answers, so only an ordinary file is opened. */
+function isFileOrMissing(file) {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return !st || st.isFile();
+}
+
 function readRegistry(file) {
   try {
-    if (!fs.existsSync(file)) return [];
+    if (!fs.existsSync(file) || !isFileOrMissing(file)) return [];
     const raw = fs.readFileSync(file, 'utf-8');
     const out = [];
     for (const line of raw.split('\n')) {
@@ -519,6 +540,28 @@ function readRegistry(file) {
 }
 
 /**
+ * What applies in cwd: the repo's own dead ends, then the ones that 1.0.3 and earlier,
+ * which took every folder for a repo, kept for cwd. That older registry is only read.
+ * One dead end can be in both, with other keywords or code in each copy, so matching
+ * goes over all of them and once() then counts it once.
+ */
+function readRepo(cwd) {
+  const top = repoTop(cwd);
+  const own = readRegistry(registryFileFor(top));
+  return top === cwd ? own : [...own, ...readRegistry(registryFileFor(cwd))];
+}
+
+/** The first of the items that are about one dead end. */
+function once(items, entryOf = (e) => e) {
+  const seen = new Set();
+  return items.filter((item) => {
+    const entry = entryOf(item);
+    const id = (entry && entry.fingerprint) || JSON.stringify(entry);
+    return !seen.has(id) && seen.add(id);
+  });
+}
+
+/**
  * Bound registry file growth. The append path is O(1); when the file exceeds
  * the scan cap we rewrite it with only the fresh, most recent entries. Called
  * from the mining path only (Stop/PreCompact) so prompt-submit stays read-only
@@ -526,7 +569,7 @@ function readRegistry(file) {
  */
 function compactRegistry(file) {
   try {
-    if (!fs.existsSync(file)) return;
+    if (!fs.existsSync(file) || !isFileOrMissing(file)) return;
     const rawLines = fs.readFileSync(file, 'utf-8').split('\n').filter((l) => l.trim());
     if (rawLines.length <= MAX_REGISTRY_ENTRIES) return;
     const parsed = [];
@@ -545,6 +588,7 @@ function compactRegistry(file) {
 function appendRegistry(file, entry) {
   try {
     if (!fs.existsSync(REGISTRY_DIR)) fs.mkdirSync(REGISTRY_DIR, { recursive: true });
+    if (!isFileOrMissing(file)) return false;
     fs.appendFileSync(file, JSON.stringify(entry) + '\n');
     return true;
   } catch {
@@ -739,7 +783,7 @@ function renderEditReason(entry, score) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function handleMine(data) {
-  const file = registryFileFor(data.cwd);
+  const file = registryFileFor(repoTop(data.cwd));
   const messages = readTranscript(data.transcript_path);
   if (messages.length === 0) {
     log({ level: 'MINE_SKIP', reason: 'empty transcript', event: data.hook_event_name, session_id: data.session_id });
@@ -770,13 +814,13 @@ function handleMine(data) {
 }
 
 function handlePrompt(data) {
-  const file = registryFileFor(data.cwd);
-  const registry = readRegistry(file);
+  const registry = readRepo(data.cwd);
   if (registry.length === 0) return {};
   const prompt = typeof data.prompt === 'string' ? data.prompt : '';
   if (!prompt.trim()) return {};
 
-  const matches = matchPrompt(prompt, registry);
+  const found = matchPrompt(prompt, registry);
+  const matches = repoTop(data.cwd) === data.cwd ? found : once(found, (m) => m.entry);
   if (matches.length === 0) return {};
 
   log({
@@ -798,8 +842,7 @@ function handlePrompt(data) {
 function handleEdit(data) {
   const toolName = data.tool_name;
   if (toolName !== 'Edit' && toolName !== 'Write') return {};
-  const file = registryFileFor(data.cwd);
-  const registry = readRegistry(file);
+  const registry = readRepo(data.cwd);
   if (registry.length === 0) return {};
 
   const code = editCode(toolName, data.tool_input);
@@ -883,13 +926,15 @@ function renderRegistry(entries) {
 /**
  * CLI entry for `node dead-end-registry.js --render`. Prints the current repo's
  * registry straight to stdout (plain text, NOT a hook JSON envelope). Honors the
- * per-cwd registry file and degrades to a friendly empty-state; never throws.
+ * per-repo registry file and degrades to a friendly empty-state; never throws.
  */
 function renderCli() {
   try {
     const cwd = process.cwd();
-    const file = registryFileFor(cwd);
-    const entries = readRegistry(file);
+    const found = readRepo(cwd);
+    const at = (e) => Date.parse((e && (e.ts || e.date)) || '') || 0;
+    // of two copies the older one is listed: it has the day the approach was tried
+    const entries = repoTop(cwd) === cwd ? found : once(found.sort((a, b) => at(a) - at(b)));
     process.stdout.write(renderRegistry(entries) + '\n');
   } catch (e) {
     process.stdout.write('dead-end-registry: could not render registry (' + (e && e.message) + ')\n');
@@ -957,6 +1002,7 @@ if (require.main === module) {
     renderRegistry,
     renderCli,
     registryFileFor,
+    repoTop,
     readRegistry,
     appendRegistry,
     persistDeadEnds,
