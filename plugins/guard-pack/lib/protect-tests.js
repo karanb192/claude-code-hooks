@@ -79,7 +79,8 @@ const TEST_TOKEN = testTokenPattern('[\\w.*?[\\]-]');
 const CLASS_TEST_TOKEN = /(?:^|[\s'"/=*])(?:[\w?-]*Tests?|Test(?:(?!\*Test)[\w*?-])*)\.(?:java|kt|cs)(?![\w.])|[\w-]\.Tests?(?=[\s'"/;&|)]|$)/;
 const testToken = (cmd) => TEST_TOKEN.test(cmd) || CLASS_TEST_TOKEN.test(cmd);
 // A literal test file name anywhere in the command keeps the long-standing
-// whole-command pairing with a delete or rename verb. A glob or class name
+// whole-command pairing with a delete or rename verb, except on a line that
+// onlyMentionsVerbs understands whole. A glob or class name
 // counts only in the same command as the verb, so `ls *.test.js && rm x.log`
 // is not a delete of tests, unless a loop, xargs or a substitution can feed
 // the glob's matches to the verb.
@@ -509,6 +510,141 @@ function deletesInTestDir(cmd, cwd) {
   });
 }
 
+// The delete and rename rules read a line as text, so they also refuse one that
+// runs or reads a test and only mentions rm or mv: npx vitest run a.test.js &&
+// rm -rf coverage, docker run --rm node:22 npm test, grep -rn "rm " tests/.
+// Those rules are skipped only when the whole line is understood: every word is
+// literal and every command is one of the shapes below. None of them can hand a
+// name to a later command (no cd, variable, substitution, xargs, link or copy),
+// which is what the whole-line pairing is there for. A line with anything else
+// on it is judged as text.
+const MAX_PLAIN_LENGTH = 4096;
+const PLAIN_TOKEN = /([ \t]+)|(?:2>&1|[12]?>\/dev\/null)(?=[\s;&|]|$)|(&&|\|\||&(?!>)|[;|\n])|(?:([\w.\/:@+,-][\w.\/:@+,=-]*)|'([^'\x00-\x08\x0b-\x1f\x7f]*)'|"([^"$`\\!\x00-\x08\x0b-\x1f\x7f]*)")(?=[\s;&|>]|$)/y;
+
+// The commands of a line as { words, piped }, or null when it is not plain.
+// &> is left out: bash reads the words after it as more of the same command.
+function plainCommands(cmd) {
+  if (cmd.length > MAX_PLAIN_LENGTH) return null;
+  const commands = [];
+  let words = [];
+  let piped = false;
+  let separator = '';
+  PLAIN_TOKEN.lastIndex = 0;
+  while (PLAIN_TOKEN.lastIndex < cmd.length) {
+    const token = PLAIN_TOKEN.exec(cmd);
+    if (!token) return null;
+    const [, , sep, bare, sq, dq] = token;
+    const word = bare ?? sq ?? dq;
+    if (word !== undefined) {
+      // A quoted program name is left to the text rules.
+      if (!words.length && bare === undefined) return null;
+      words.push(word);
+    } else if (sep) {
+      if (words.length) commands.push({ words, piped });
+      else if (sep !== '\n') return null;
+      else continue;
+      words = [];
+      piped = sep === '|';
+      separator = sep;
+    }
+  }
+  if (words.length) commands.push({ words, piped });
+  else if (/^(?:&&|\|)/.test(separator)) return null;
+  return commands;
+}
+
+const NAMES_VERB = /\b(?:rm|unlink|shred|trash|mv)\b/i;
+const SUITE_FLAG = /^--(?:coverage|ci|bail|silent|verbose|runInBand)$/;
+const PYTEST_FLAG = /^-(?:q|v|vv|x|s)$/;
+// How a runner starts, and the options it may have. Its other words are the
+// tests to run.
+const RUNNERS = [
+  ['npx vitest run', SUITE_FLAG],
+  ['npx jest', SUITE_FLAG],
+  ['npx mocha', SUITE_FLAG],
+  ['npx playwright test', SUITE_FLAG],
+  ['pytest', PYTEST_FLAG],
+  ['python -m pytest', PYTEST_FLAG],
+  ['python3 -m pytest', PYTEST_FLAG],
+  ['go test', /^-(?:v|race)$/],
+  ['node --test', /^$/],
+].map(([start, flag]) => [start.split(' '), flag]);
+const TEST_SCRIPT = /^(?:npm|yarn|pnpm)(?: run)? test$/;
+
+function runsTests(words) {
+  if (words.some(w => NAMES_VERB.test(w))) return false;
+  if (TEST_SCRIPT.test(words.join(' '))) return true;
+  return RUNNERS.some(([start, flag]) => start.every((w, i) => words[i] === w) &&
+    words.slice(start.length).every(w => !w.startsWith('-') || flag.test(w)));
+}
+
+// docker run --rm IMAGE and a runner. No volume: with one, an image whose own
+// entry point is not the runner could reach the working tree.
+function runsTestsInDocker([program, run, ...rest]) {
+  if (program !== 'docker' || run !== 'run') return false;
+  const image = rest.findIndex(w => !/^(?:--rm|-i|-t|-it|-ti)$/.test(w));
+  return image >= 0 && /^[a-z0-9]/.test(rest[image]) && !NAMES_VERB.test(rest[image]) && runsTests(rest.slice(image + 1));
+}
+
+function recordsInGit([program, verb, ...rest]) {
+  if (program !== 'git') return false;
+  if (verb === 'add') return rest.every(w => !NAMES_VERB.test(w) && (!w.startsWith('-') || /^(?:-A|--all|-u|--)$/.test(w)));
+  if (verb === 'status' || verb === 'push') return !rest.length;
+  if (verb !== 'commit') return false;
+  for (let i = 0; i < rest.length; i++) {
+    if (/^(?:-m|-am|--message)$/.test(rest[i])) { if (++i >= rest.length) return false; }
+    else if (!/^(?:-a|-q|-s|--amend|--no-edit)$/.test(rest[i])) return false;
+  }
+  return true;
+}
+
+// Print what they are given and run nothing. A pattern of grep may hold a verb.
+const readsOnly = ([program, ...rest]) => program === 'grep' ||
+  (/^(?:cat|head|tail|wc|ls)$/.test(program) && !rest.some(w => NAMES_VERB.test(w)));
+
+// What may be deleted next to a test: a build or cache folder, or one file of a
+// kind that is not source code, since source can hold tests under any name.
+const OUTPUT_DIR = /^(?:__pycache__|\.pytest_cache|node_modules|coverage|\.cache|tmp|temp|dist|build|out)$/;
+const OUTPUT_FILE = /[^.]\.(?:log|tmp|out|err|txt|md|json|xml|html|csv|tap|info|pid)$/;
+
+function namesOutput(file, dir) {
+  if (!/^[\w.\/@+,-]+$/.test(file) || file.split('/').includes('..')) return false;
+  const abs = path.resolve(dir, file).replace(/\\/g, '/');
+  if ([file, abs].some(p => TEST_PATH.test(p) || testToken(p))) return false;
+  const name = path.posix.basename(file);
+  return OUTPUT_DIR.test(name) || OUTPUT_FILE.test(name);
+}
+
+// rm of output, and mv of an output file to its own name with a suffix. What
+// can take a folder along (rm -r, mv) must be inside the working folder and
+// must not be named anywhere else on the line: npx jest build/a.test.js &&
+// rm -rf build deletes the test it ran.
+function clearsOutput({ words }, commands, dir) {
+  const [program, ...rest] = words;
+  let files;
+  if (program === 'rm') {
+    const flags = rest.filter(w => w.startsWith('-'));
+    files = rest.filter(w => !w.startsWith('-'));
+    if (!files.length || !flags.every(w => /^-[rRfv]+$|^--(?:recursive|force|verbose)$/.test(w))) return false;
+    if (!files.every(f => namesOutput(f, dir))) return false;
+    if (!flags.some(w => /^-\w*[rR]|^--recursive$/.test(w))) return true;
+  } else if (program === 'mv') {
+    files = rest.slice(0, 1);
+    if (rest.length !== 2 || !['.bak', '.old', '.orig', '.tmp'].some(suffix => rest[1] === rest[0] + suffix)) return false;
+    if (!namesOutput(rest[0], dir) || !OUTPUT_FILE.test(rest[0])) return false;
+  } else return false;
+  const elsewhere = new Set(commands.filter(c => c.words !== words).flatMap(c => c.words).flatMap(w => w.toLowerCase().split(/[\/=:,]/)));
+  return files.every(f => !f.startsWith('/') && !elsewhere.has(path.posix.basename(f).toLowerCase()));
+}
+
+function onlyMentionsVerbs(cmd, cwd) {
+  const commands = plainCommands(cmd);
+  if (!commands || !commands.length) return false;
+  const dir = path.resolve(cwd || process.cwd());
+  return commands.every(c => readsOnly(c.words) || (!c.piped &&
+    (runsTests(c.words) || runsTestsInDocker(c.words) || recordsInGit(c.words) || clearsOutput(c, commands, dir))));
+}
+
 // Infer only small literal sed/perl substitutions or grep filters. Unsupported
 // syntax uses the command-text heuristic; no submitted command is executed.
 function simpleRedirectResult(cmd, cwd) {
@@ -729,14 +865,16 @@ function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = u
       if (!(e instanceof TooDeep)) throw e;
       return deny('critical', 'too-deep', e.message);
     }
-    if (dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
-    const moved = moveVerdict(cmd, cwd);
-    if (moved === 'delete-test') return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
-    // At the critical level a rename is allowed, but the delete checks below must still run.
-    if (moved === 'rename-test' && LEVELS.high <= threshold) return deny('high', 'rename-test', 'renaming a test file to a disabled name');
-    if (pairedWith(cmd, c => DELETE_VERB.test(c))) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
-    if (pairedWith(cmd, c => RENAME_VERB.test(c) && DISABLED_DEST.test(c)))
-      return deny('high', 'rename-test', 'renaming a test file to a disabled name');
+    if (!onlyMentionsVerbs(cmd, cwd)) {
+      if (dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+      const moved = moveVerdict(cmd, cwd);
+      if (moved === 'delete-test') return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+      // At the critical level a rename is allowed, but the delete checks below must still run.
+      if (moved === 'rename-test' && LEVELS.high <= threshold) return deny('high', 'rename-test', 'renaming a test file to a disabled name');
+      if (pairedWith(cmd, c => DELETE_VERB.test(c))) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+      if (pairedWith(cmd, c => RENAME_VERB.test(c) && DISABLED_DEST.test(c)))
+        return deny('high', 'rename-test', 'renaming a test file to a disabled name');
+    }
     // Runs without the TEST_TOKEN gate: it finds its own test target per command,
     // which a glob (find -name '*.test.js' | xargs sed -i) never puts in TEST_TOKEN.
     if (shellAddsMarker(cmd, cwd))
