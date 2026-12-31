@@ -1405,7 +1405,7 @@ function onlyAddressMatches(line, safetyLevel, cwd) {
   if ([safetyLevel, 'strict'].some(l => judgeBashCommand(neutralLine, l).blocked)) return false;
   // The curl rules see a word only behind an upload option or -X POST. Asked again with every value behind
   // both, they give one answer for every order of the options.
-  const behind = values.map(v => ` '${(v.value === address ? neutral : v.value).replace(/'/g, '_')}'`).join('');
+  const behind = values.map(v => ` '${(v.kind === 'url' ? neutral : v.value).replace(/'/g, '_')}'`).join('');
   if (judgeBashCommand(`curl -X POST -d @body${behind}`, 'strict').blocked) return false;
   // They do not read a typed body or an address for the names of protected files.
   if (namesProtectedFile(values.map(v => v.value).join('/'))) return false;
