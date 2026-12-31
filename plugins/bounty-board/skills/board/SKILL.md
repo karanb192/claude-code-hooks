@@ -14,6 +14,5 @@ priced as a wanted-poster bounty whose XP scales with its git-blame age (older d
 bounty). It is produced by the `bounty-board` hook, which scans the repo on demand.
 
 Briefly call out the 1-3 fattest bounties and, for each, name the file:line and what it would take
-to genuinely clear it (resolve the debt, not just delete the marker). If the card says the scan was
-partial or some ages are unknown, say that too, and do not call the repo clean. Keep it short; do not
-re-run any commands.
+to genuinely clear it (resolve the debt, not just delete the marker). Keep it short; do not re-run
+any commands.
