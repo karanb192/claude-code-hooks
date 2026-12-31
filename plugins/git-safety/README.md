@@ -69,15 +69,14 @@ Any other line with a heredoc commit is refused on `main`, including one with a 
 
 ### Pushing a commit read from main
 
-These lines are allowed on a feature branch, although the first command names `main`:
+This line is allowed on a feature branch, although the first command names `main`:
 
 ```sh
-S=$(git rev-parse main); git push origin ${S}:refs/heads/rel
-S=$(git log main --format=%h -1); git push origin ${S}:refs/heads/rel
+S=$(git rev-parse main) && git push origin ${S}:refs/heads/rel
 ```
 
-- The two commands are the whole line, joined by `;`, `&&` or a line break. An option on the push, a redirect, a pipe or a third command keeps the refusal.
-- The first is `git rev-parse` with `main` or `master` and nothing else, or `git log` with `main` or `master`, a count of one (`-1`, `-n 1`, `--max-count=1`) and a format of `%h` or `%H`. Other commands and formats can print more than one id, so they stay refused.
+- The two commands are the whole line, joined by `&&`. With `;` or a line break it is refused: a failed lookup can leave the source empty, and a push with an empty source deletes the branch. An option on the push, a redirect, a pipe or a third command keeps the refusal too.
+- The first is `git rev-parse` with `main` or `master` and nothing else. `git log main --format=%h -1` stays refused, because it can succeed and print nothing. Other commands that name `main` stay refused as well.
 - The variable is a single letter or has a name that ends in `sha`, `commit`, `hash`, `rev`, `oid`, `tip`, `head`, `base` or `ref`, such as `MAIN_SHA`. Names that start with `GIT` stay refused.
 - The branch is typed out after `refs/heads/`, and no part of it is `main` or `master`.
 
