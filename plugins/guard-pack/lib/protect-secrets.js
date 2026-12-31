@@ -1042,11 +1042,31 @@ const SEARCH_TOOLS = {
 };
 const NAME_FILTER = /^(?:g|--glob|--include)$/;
 const SECRET_DIR_PART = /(?:^|[\/=])\.(?:ssh|aws|kube|gnupg|azure|docker|config\/gcloud)(?:\/|$)/;
-// A file filter that leaves names out, or keeps plain extensions (*.ts, *.{ts,tsx}) of no secret file.
+// Extensions and rg type names of source code. A filter for anything else (*.json, *.yml, *.txt)
+// could pick a file that holds secrets, such as credentials.json.
+const SOURCE_EXT = new Set(['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rb', 'go', 'rs', 'rust', 'java', 'kt', 'kts',
+  'kotlin', 'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'php', 'vue', 'svelte', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'md', 'mdx',
+  'markdown', 'sql', 'lua', 'dart', 'ex', 'exs', 'scala', 'ruby', 'python']);
+// A file filter that leaves names out, or keeps source files only (*.ts, *.{ts,tsx}).
 function plainFilter(v) {
   if (v.startsWith('!')) return true;
   const m = /^\*\.(?:(\w+)|\{(\w+(?:,\w+)*)\})$/.exec(v);
-  return !!m && (m[1] || m[2]).split(',').every(ext => !checkFilePath('.' + ext, 'strict').blocked);
+  return !!m && (m[1] || m[2]).split(',').every(ext => SOURCE_EXT.has(ext.toLowerCase()));
+}
+// head, tail and wc with options that only cut or count the lines they are piped.
+const CUTS = { head: /^(?:-[nc]|-?\d+|-[nc]\d+)$/, tail: /^(?:-[nc]|-?\d+|-[nc]\d+)$/, wc: /^-[lwcm]+$/ };
+function onlyCuts(c) {
+  const args = argv(c);
+  const w = args[0];
+  return args.length === c.words.length && !!w && !w.spans.length && !w.dynamic && Object.hasOwn(CUTS, w.value)
+    && args.slice(1).every(x => !x.spans.length && !x.dynamic && CUTS[w.value].test(x.value));
+}
+// ls with options and plain paths: it prints names, which a search may filter.
+function onlyLists(c, src) {
+  const args = argv(c);
+  const w = args[0];
+  return args.length === c.words.length && !!w && !w.spans.length && !w.dynamic && w.value === 'ls'
+    && args.slice(1).every(x => !x.dynamic && !activeGlob(x, src));
 }
 // The shell passes the word on as typed, or expands a * that cannot name a dotfile. The braces of
 // --include=*.{ts,tsx} and --exclude-dir={a,b} only repeat the option. $'...' and $"..." are not read
@@ -1088,6 +1108,7 @@ function patternWords(tool, ops, src) {
     const word = glued ? ops[j] : ops[++j];
     if (!word) return null;
     if (NAME_FILTER.test(name) && !plainFilter(word.value.slice(glued))) return null;
+    if ((name === 't' || name === '--type') && !SOURCE_EXT.has(word.value.slice(glued))) return null;
     if (name !== 'e' && name !== '--regexp') continue;
     if (operands.length) return null;
     given.push({ word, option: v.slice(0, glued) });
@@ -1095,7 +1116,8 @@ function patternWords(tool, ops, src) {
   const found = given.length ? given : operands.slice(0, 1).map(word => ({ word, option: '' }));
   if (!found.length) return null;
   const last = found[found.length - 1].word;
-  return ops.some(w => w.start <= last.start && !/^--(?:include|exclude|exclude-dir)=/.test(w.lead) && activeGlob(w, src)) ? null : found;
+  // A glob anywhere among the words can add an option (a file named -eKEY) or name a secret file (id_*).
+  return ops.some(w => !/^--(?:include|exclude|exclude-dir)=/.test(w.lead) && activeGlob(w, src)) ? null : found;
 }
 function onlySearchedFor(cmd, safetyLevel) {
   // A joined line or a carriage return is not read here as every shell reads it. The length bound
@@ -1104,6 +1126,14 @@ function onlySearchedFor(cmd, safetyLevel) {
   const read = readShell(cmd);
   const words = read.top.cmds.flatMap(c => c.words).filter(w => !w.op);
   if (!read.sure || read.frames.length > 1 || !words.every(w => plainWord(w, cmd))) return false;
+  // The line is one search, alone, after an ls whose names it filters, or piped into head, tail or wc
+  // that only cut or count its lines. The refusal also covers what the rest of a longer line does
+  // (grep process.env src; cat id_*), so next to any other command it stays.
+  const cmds = read.top.cmds;
+  const at = cmds.length > 1 && onlyLists(cmds[0], cmd) ? 1 : 0;
+  if (cmds.length <= at || cmds[cmds.length - 1].op || cmds.slice(0, -1).some(c => c.op !== '|') || cmds.some(c => c.group)
+    || commandIndex(argv(cmds[at])) !== 0 || !Object.hasOwn(SEARCH_TOOLS, argv(cmds[at])[0]?.value || '')
+    || !cmds.slice(at + 1).every(onlyCuts)) return false;
   const patterns = [];
   const names = [];
   let piped = false;
