@@ -1,6 +1,6 @@
 {
   "name": "auto-stage",
-  "description": "Stage the edits of successful native Codex patches, including deletions and renames. Files that had unstaged changes of yours are left as they are.",
+  "description": "Stage files changed by successful native Codex patches, including deletions and renames. A file that had unstaged changes before an update is left as it is.",
   "version": "1.2.0",
   "author": {
     "name": "Karan Bansal",
