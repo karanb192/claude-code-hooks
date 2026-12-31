@@ -423,7 +423,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         </div>
       </article>
     </div>
-    <p style="color:var(--dim);margin-top:1.2rem">Codex support covers shell commands and native file-edit patches. Ask-mode matches become blocks. Coverage differs by host and plugin: read the <a href="https://github.com/karanb192/claude-code-hooks#-using-codex" style="color:var(--pass)">compatibility table</a> and <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/guard-pack#codex-cli" style="color:var(--pass)">known limits</a>. The lifecycle and full catalog below describe Claude Code.</p>
+    <p style="color:var(--dim);margin-top:1.2rem">Codex support covers shell commands and native file-edit patches. Ask-mode matches become blocks. Coverage differs by host and plugin: read the <a href="https://github.com/karanb192/claude-code-hooks#-using-codex" style="color:var(--pass)">compatibility table</a> and <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/guard-pack#codex-cli" style="color:var(--pass)">known limits</a>. The lifecycle and full catalog below describe Claude Code, except where a card names Codex.</p>
   </section>
 
   <!-- ═══════ PROTOCOL ═══════ -->
@@ -439,7 +439,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="proto-card obs">
         <div class="ic">01 · in</div>
         <h3>Claude sends <code class="b">stdin</code></h3>
-        <p>On each event your hook registers for, Claude Code pipes a JSON payload (the session and, for a tool call, the tool and its input) to its standard input.</p>
+        <p>On each event your hook registers for, Claude Code pipes a JSON payload (the session and, for a tool call, the tool and its input) to the hook's standard input.</p>
       </div>
       <div class="proto-card obs">
         <div class="ic">02 · decide</div>
@@ -603,7 +603,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 07 -->
     <article class="entry obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash · Edit · Write</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash · Edit · MultiEdit · Write</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">07</span>protect-tests</h3>
         <p>Stops the "fake green" ending: an agent that can't make a test pass will sometimes delete it, rename it out of discovery, or slip in a <em>.skip</em>. This hook checks for all three and refuses them. Taking a skip out is allowed.</p>
       </div>
@@ -657,7 +657,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 10 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash·Edit·Write</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash·Edit·MultiEdit·Write</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">10</span>config-guard</h3>
         <p>Who guards the guards? Refuses the agent's writes to its own guardrail config: <em>settings.json</em>, <em>.claude/hooks/</em>, the installed plugins in <em>~/.claude/plugins/</em>, <em>.mcp.json</em>, plugin manifests. Creating a protected file that doesn't exist yet counts as mutation (that exact gap was CVE-2026-25725). Plain reads pass.</p>
       </div>
@@ -752,7 +752,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <!-- 14 -->
       <article class="pcard obs">
         <h3><span class="no">14</span>cache-tax</h3>
-        <p>The comeback price of a cold prompt cache, before you pay it: warns when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate. Also a <a href="https://github.com/karanb192/cache-tax">Mod form</a> that asks before a cold send and can keep the cache warm.</p>
+        <p>The comeback price of a cold prompt cache, before you pay it: warns when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate. Below 50,000 tokens of context it says nothing by default. Also a <a href="https://github.com/karanb192/cache-tax">Mod form</a> that asks before a cold send and can keep the cache warm.</p>
         <span class="cmd">/cache-tax:status</span>
         <div class="events"><span class="tag evt">UserPromptSubmit</span><span class="tag evt">SessionStart</span></div>
       </article>
@@ -773,14 +773,14 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <!-- 17 -->
       <article class="pcard obs">
         <h3><span class="no">17</span>pr-provenance-stamp</h3>
-        <p>Stamps a prompts / spend / tests / agent-authored receipt into PR bodies on <em style="font-style:normal;color:var(--text)">gh pr create</em>, once you approve it.</p>
+        <p>Adds a receipt (prompts, estimated spend, tests run, lines tracked as agent edits) to the PR body of supported <em style="font-style:normal;color:var(--text)">gh pr create</em> commands, once you approve it. It leaves <em style="font-style:normal;color:var(--text)">--body-file</em>, <em style="font-style:normal;color:var(--text)">--fill</em> and shell forms it cannot read untouched.</p>
         <span class="cmd">/pr-provenance-stamp:provenance</span>
         <div class="events"><span class="tag evt">PreToolUse</span><span class="tag evt">PostToolUse</span><span class="tag evt">PostToolUseFailure</span></div>
       </article>
       <!-- 18 -->
       <article class="pcard obs">
         <h3><span class="no">18</span>standup-autopilot</h3>
-        <p>Writes your standup from what your agents actually did; re-injects the blockers still open from the last day you worked.</p>
+        <p>Writes your standup from what your agents actually did; re-injects the blockers still open from the last recorded day.</p>
         <span class="cmd">/standup-autopilot:standup</span>
         <div class="events"><span class="tag evt">SessionStart</span><span class="tag evt">Stop</span><span class="tag evt">SessionEnd</span></div>
       </article>
