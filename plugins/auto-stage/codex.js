@@ -5,7 +5,7 @@ const os = require('os');
 const { execFileSync } = require('child_process');
 const { record, run } = require('./lib/codex-workflow');
 const { parsePatch } = require('./lib/host');
-const { LOCK_WAIT_MS, SKIPPED, STAGE, decide, folderOf, gitEnv, indexEntry, isRegularFile, refuseDirectory, retryWhileLocked } = require('./auto-stage');
+const { LOCK_WAIT_MS, SKIPPED, STAGE, decide, describeFailure, folderOf, gitEnv, hasFilter, indexEntry, isRegularFile, retryWhileLocked } = require('./auto-stage');
 
 const gitArgs = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${os.devNull}`, '--literal-pathspecs'];
 function git(dir, args, input) {
@@ -32,10 +32,8 @@ function stage(cwd, { files, gone, check }, options) {
   return retryWhileLocked((beforeAdd) => {
     const root = fs.realpathSync(git(cwd, ['rev-parse', '--show-toplevel']).trim());
     for (const file of files) {
-      if (fs.realpathSync(git(folderOf(file), ['rev-parse', '--show-toplevel']).trim()) !== root) throw new Error('Refusing to stage a different repository');
-      const filter = git(root, ['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
-      if (filter !== 'unspecified' && filter !== 'unset') throw new Error('Filtered files require manual staging');
-      refuseDirectory(file);
+      if (fs.realpathSync(git(folderOf(file), ['rev-parse', '--show-toplevel']).trim()) !== root) return { success: false, skipped: SKIPPED.repository };
+      if (hasFilter((f, args) => git(folderOf(f), args), file)) return { success: false, skipped: SKIPPED.filter };
     }
     // Disable configured drivers too: attributes can change between inspection and add.
     const filters = filterOverrides(root);
@@ -137,8 +135,6 @@ function decideMove(run, from, to, hunks) {
     const decision = check();
     if (decision !== STAGE) return decision;
   }
-  // `git add` would skip an ignored new path and still stage the deletion.
-  if (!run(to, ['ls-files', '--others', '--exclude-standard', '-z', '--', to])) return 'Git ignores the new path of this file';
   return STAGE;
 }
 
@@ -160,8 +156,7 @@ function plan(cwd, text) {
   });
 }
 
-const main = (clock) => run('auto-stage', (data) => {
-  if (data.hook_event_name !== 'PostToolUse' || data.tool_name !== 'apply_patch') return;
+function stagePatch(data, clock) {
   const changes = plan(data.cwd, data.tool_input?.command ?? data.tool_input?.input);
   const all = changes.flatMap((change) => change.files);
   // One allowance for the whole patch: the hook is stopped after 10 seconds.
@@ -176,6 +171,15 @@ const main = (clock) => run('auto-stage', (data) => {
         ? { level: 'SKIP', file, reason: skipped, session_id: data.session_id }
         : { level: success ? 'STAGED' : 'ERROR', file, error, attempts, session_id: data.session_id });
     }
+  }
+}
+
+const main = (clock) => run('auto-stage', (data) => {
+  if (data.hook_event_name !== 'PostToolUse' || data.tool_name !== 'apply_patch') return;
+  try {
+    stagePatch(data, clock);
+  } catch (error) {
+    record('auto-stage', { level: 'ERROR', error: describeFailure(error), session_id: data.session_id });
   }
 });
 

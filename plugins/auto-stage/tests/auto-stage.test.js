@@ -15,7 +15,10 @@ const path = require('node:path');
 const os = require('node:os');
 
 const { STAGE, gitEnv, isInGitRepo, isLockHeld, stageFile } = require('../auto-stage.js');
+const { MARKER, noMarkerInLogs } = require('../../../tests/log-marker.js');
 const checked = { check: () => STAGE };
+
+after(() => noMarkerInLogs(TEST_HOME));
 
 const SCRIPT_PATH = path.join(__dirname, '../auto-stage.js');
 
@@ -176,7 +179,7 @@ describe('Integration: gitignore behavior', () => {
     const result = stageFile(ignoredFile, checked);
     // git add returns error for ignored files (exit code 1)
     assert.strictEqual(result.success, false);
-    assert.ok(result.error.includes('ignored'));
+    assert.strictEqual(result.error, 'a Git command failed with exit code 1');
   });
 });
 
@@ -215,7 +218,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     const result = await new Promise(resolve => {
       child.stdout.on('data', d => stdout += d);
       child.on('close', code => resolve({ code, output: stdout.trim() }));
-      child.stdin.write('not json');
+      child.stdin.write(`${MARKER} is not json`);
       child.stdin.end();
     });
     assert.strictEqual(result.output, '{}');
@@ -304,7 +307,7 @@ describe('Regression: glob characters in the written path (#218)', () => {
 
 describe('Regression: another process holds the index lock (#216)', () => {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-lock-')));
-  after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  after(() => { noMarkerInLogs(temp); fs.rmSync(temp, { recursive: true, force: true }); });
 
   // The real git behind a wrapper that records each `git add`. With RELEASE set
   // it removes the test's lock after a failed one, as if the holder had finished,
@@ -358,7 +361,7 @@ exit $rc
     fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
     for (const file of files) {
       fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
-      fs.writeFileSync(path.join(repo, file), 'value\n');
+      fs.writeFileSync(path.join(repo, file), `value ${MARKER}\n`);
     }
     const lock = path.join(repo, '.git', 'index.lock');
     return {
@@ -421,7 +424,7 @@ exit $rc
       assert.deepStrictEqual(f.staged(), []);
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', f.adds()]]);
       assert.ok(f.adds() > 1);
-      assert.match(logs[0].error, /index\.lock': File exists/);
+      assert.strictEqual(logs[0].error, 'another Git process kept the index locked');
     });
 
     it(`${name}: gives up in the same way with the real clock`, () => {
@@ -436,16 +439,16 @@ exit $rc
     it(`${name}: tries once when index.lock cannot be created for another reason`, () => {
       const f = fixture('a.txt');
       const logs = run(host, f, { GIT_INDEX_FILE: path.join(f.repo, 'missing', 'index') });
-      assert.match(logs[0].error, /index\.lock': No such file or directory/);
+      assert.strictEqual(logs[0].error, 'a Git command failed with exit code 128');
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
       assert.strictEqual(f.adds(), 1);
     });
 
-    it(`${name}: tries an ignored file once and leaves it unstaged`, () => {
+    it(`${name}: does not try an ignored file and leaves it unstaged`, () => {
       const f = fixture('ignored.txt');
       const logs = run(host, f);
       assert.deepStrictEqual(f.staged(), []);
-      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['SKIP', undefined]]);
     });
   }
 
@@ -459,7 +462,7 @@ exit $rc
       assert.strictEqual(f.adds(), 1);
       assert.deepStrictEqual(f.staged(), []);
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
-      assert.match(logs[0].error, /index\.lock': File exists/);
+      assert.strictEqual(logs[0].error, 'another Git process kept the index locked');
     });
   }
 
@@ -494,12 +497,12 @@ exit $rc
     it(`Claude Code: runs a failing clean filter once when it reports the lock of ${whose}`, () => {
       const f = fixture('a.txt');
       const text = path.join(f.home, 'text');
-      fs.writeFileSync(text, `fatal: Unable to create '${lockPath(f)}': File exists.\n\nAnother git process seems to be running\n`);
+      fs.writeFileSync(text, `fatal: Unable to create '${lockPath(f)}': File exists.\n\nAnother git process seems to be running\n${MARKER}\n`);
       fs.writeFileSync(path.join(f.repo, '.gitattributes'), 'a.txt filter=probe\n');
       git(f.repo, 'config', 'filter.probe.required', 'true');
       git(f.repo, 'config', 'filter.probe.clean', `cat '${text}' >&2; exit 1`);
       const logs = run(hosts['Claude Code'], f);
-      assert.match(logs[0].error, /clean filter 'probe' failed/);
+      assert.strictEqual(logs[0].error, 'a Git command failed with exit code 128');
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
       assert.strictEqual(f.adds(), 1);
     });

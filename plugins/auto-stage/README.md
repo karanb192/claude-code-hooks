@@ -23,7 +23,7 @@ Every outcome (`STAGED`, `SKIP`, `ERROR`) is appended to `~/.claude/hooks-logs/<
 
 ### When another process holds the index
 
-Git lets one process write the index at a time. Two sessions in one checkout, or a commit running beside an edit, can hold `.git/index.lock` at the moment a file should be staged. The hook then tries again, with short random pauses, for up to 2 seconds. Other failures, such as an ignored file, a denied permission or a failing clean filter, are not retried.
+Git lets one process write the index at a time. Two sessions in one checkout, or a commit running beside an edit, can hold `.git/index.lock` at the moment a file should be staged. The hook then tries again, with short random pauses, for up to 2 seconds. Other failures, such as a denied permission or a failing clean filter, are not retried.
 
 Each try starts from scratch and keeps nothing from the one before, so it does what the hook would do if it started at that moment. A path that has become a folder is not staged. In Codex CLI, a file that has gained a Git filter or now lies outside the session's repository is not staged either.
 
@@ -43,12 +43,14 @@ If the lock is still there after 2 seconds, this edit is not staged (a version s
 | The file was in the index but not on disk | Left alone |
 | A tracked file that became a folder, for each file in that folder | Left alone: staging the new file would drop the old one from the index |
 | A merge conflict, a file in place of a tracked folder, a link, mixed line endings, or text that is not UTF-8 | Left alone |
+| A Git filter on a tracked file, such as Git LFS or one that hides values | Left alone. A filter can turn different texts into one, so the index does not show what the file held. A new file is staged as `git add` would, filter included; in Codex no filter runs, so it is left alone too |
 | The event does not say what a file in the index held before | Left alone |
 | Codex: a file the patch adds | Staged when the index has no file at that path. All of its text is Codex's, also when it replaced an untracked file |
 | Codex: a file the patch deletes | Staged when the index has the version of the last commit. Left alone when it has anything else, or when there is no commit yet |
 | Codex: a file the patch moves | Both paths are staged in one step, when the old one had no changes since the last commit and the index has no file at the new one. Otherwise both are left alone, also when Git filters or ignores one of them |
 
 - **A check that fails.** `git add` runs only after every check has passed. When one of them cannot be made, for example because a Git command fails, the index stays as it is and the log says so. Right before `git add` the hook looks once more whether the path is still a regular file.
+- **What the log has.** File paths, fixed sentences and exit codes. What Git, a filter or anything else prints is never logged, because it can hold text of the file.
 - **After a skip.** The file keeps its unstaged changes, so later edits of it are skipped too. Run `git add` on it, or commit it, and the next edit is staged again. Changes that Claude makes with a shell command, or that another formatter makes, count as unstaged changes as well.
 - **Lines you staged yourself.** In a file without unstaged changes they stay staged, unless the edit changes them. Then the index gets the edited version, as the file has.
 - **If you save the file yourself** between the edit and the hook, or while the formatter of `format-code` is at work, that change is staged with it. The hook runs right after the edit.
@@ -63,7 +65,7 @@ None. The hook has no tunables, no safety levels, and no ask mode. The only envi
 
 ## Safety notes
 
-- **.gitignore is your guard, for files git does not track yet.** Ignored untracked files (`.env`, keys, etc.) fail `git add` and the failure is logged; nothing is ever force-added. A file that is already tracked is staged even when an ignore rule matches it, as with `git add` by hand.
+- **.gitignore is your guard, for files git does not track yet.** Ignored untracked files (`.env`, keys, etc.) are left alone, with a `SKIP` line; nothing is ever force-added. A file that is already tracked is staged even when an ignore rule matches it, as with `git add` by hand.
 - **Shell-free staging.** The path is passed as an argv element via `execFileSync`, so quotes, `$()`, and backticks in a filename cannot break out, and `--` stops a leading dash from being read as a git option.
 - **No network calls.** The script only uses `fs`, `path`, and `child_process` (for git), so everything stays on your local machine.
 

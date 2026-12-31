@@ -74,10 +74,6 @@ function gitEnv(env = process.env) {
   return out;
 }
 
-function refuseDirectory(file) {
-  if (fs.existsSync(file) && fs.lstatSync(file).isDirectory()) throw new Error('Refusing to stage a directory');
-}
-
 // True when the last thing git said is that its index lock exists. A missing
 // folder or a denied permission names the lock too, and waiting cannot help.
 // After a clean filter's own output, git ends with another fatal line.
@@ -95,6 +91,14 @@ const CLOCK = {
   // Synchronous, because the hook must not end before the file is staged.
   pause: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
 };
+
+// What the log says about an error. Never its message: that has what Git, or a
+// filter that Git started, wrote to stderr, and a filter can print the file.
+function describeFailure(error) {
+  if (isLockHeld(error)) return 'another Git process kept the index locked';
+  if (typeof error.status === 'number') return `a Git command failed with exit code ${error.status}`;
+  return `the hook could not finish${/^[A-Z0-9_]+$/.test(error.code) ? ` (${error.code})` : ''}`;
+}
 
 // Runs tryOnce until it returns, fails for another reason than the index lock,
 // or waitMs is used up. tryOnce is everything the hook does for one file, from
@@ -116,7 +120,7 @@ function retryWhileLocked(tryOnce, { waitMs = LOCK_WAIT_MS, clock = CLOCK } = {}
       firstFailure ??= clock.now();
       const left = waitMs - waitedMs();
       if (left <= 0 || !isLockHeld(error)) {
-        return { success: false, error: error.message, attempts, waitedMs: waitedMs() };
+        return { success: false, error: describeFailure(error), attempts, waitedMs: waitedMs() };
       }
       lockError = error;
       // Random, so that hooks which met the lock together do not meet it again.
@@ -140,6 +144,9 @@ const SKIPPED = {
   notFile: 'not a regular file',
   endings: 'the file mixes line endings, or is not UTF-8 text',
   large: 'the patch is too large to undo exactly',
+  filter: 'the file has a Git filter, so the hook cannot compare it',
+  ignored: 'Git ignores the file, or reaches it only through a link',
+  repository: 'the file is not in the repository of the session',
   twice: 'the patch names this file more than once',
   moved: 'the file has changed its kind since it was checked',
 };
@@ -176,6 +183,13 @@ function hasParentEntry(git, file) {
     .some((entry) => names.includes(entry.slice(entry.indexOf('\t') + 1).normalize()));
 }
 
+// Whether Git runs a program on the content of this file. Such a program can turn
+// different texts into one, so the index does not show what the file held.
+function hasFilter(git, file) {
+  const value = git(file, ['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
+  return value !== 'unspecified' && value !== 'unset';
+}
+
 const isRegularFile = (file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true;
 
 // STAGE when the version in the index is the file as it was before the edit, so
@@ -197,16 +211,20 @@ function decide(git, file, before, entryPath = file) {
   } else if (!entry) {
     // An empty file looks the same in the event as no file, and holds no work.
     if (before !== '') return SKIPPED.untracked;
+  }
+  if (!entry) {
+    if (!git(file, ['ls-files', '--others', '--exclude-standard', '-z', '--', file])) return SKIPPED.ignored;
   } else {
     if (entry.skipped) return entry.skipped;
     const { mode, blob, name } = entry;
     if (!mode.startsWith('100')) return SKIPPED.notFile;
+    if (hasFilter(git, file) || (entryPath !== file && hasFilter(git, entryPath))) return SKIPPED.filter;
     const bytes = fs.readFileSync(file);
     const text = bytes.toString('utf8');
     const crlf = text.includes('\r\n');
     if (!Buffer.from(text).equals(bytes) || (crlf && /(^|[^\r])\n/.test(text))) return SKIPPED.endings;
     const content = crlf ? before.replace(/\r?\n/g, '\r\n') : before;
-    // Git's own conversion, so that filters, attributes and line endings are its business.
+    // Git's own conversion, so that attributes and line endings are its business.
     if (git(entryPath, ['hash-object', `--path=${name}`, '--stdin'], content).trim() !== blob) return SKIPPED.dirty;
     const executable = (fs.lstatSync(file).mode & 0o100) !== 0;
     if (executable !== (mode === '100755') && git(entryPath, ['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() !== 'false') return SKIPPED.dirty;
@@ -228,7 +246,6 @@ function runGit(cwd, args, input) {
 function stageFile(filePath, { check = () => SKIPPED.unknown, ...options } = {}) {
   return retryWhileLocked((beforeAdd) => {
     if (!isInGitRepo(filePath)) return { success: false, skipped: 'not in git repo' };
-    refuseDirectory(filePath);
     const decision = check((file, args, input) => runGit(folderOf(file), args, input));
     if (decision !== STAGE) return { success: false, skipped: decision || SKIPPED.unknown };
     // Again, because the checks take time and `git add` walks into a folder.
@@ -275,7 +292,8 @@ async function main(clock) {
 
     console.log('{}');
   } catch (e) {
-    log({ level: 'ERROR', error: e.message });
+    // Not its message, which quotes the event.
+    log({ level: 'ERROR', error: e instanceof SyntaxError ? 'the hook event is not valid JSON' : describeFailure(e) });
     console.log('{}');
   }
 }
@@ -284,7 +302,7 @@ if (require.main === module) {
   main();
 } else {
   module.exports = {
-    LOCK_WAIT_MS, SKIPPED, STAGE, decide, folderOf, gitEnv, indexEntry, isInGitRepo, isLockHeld, isRegularFile, log, main, refuseDirectory,
-    retryWhileLocked, stageFile,
+    LOCK_WAIT_MS, SKIPPED, STAGE, decide, describeFailure, folderOf, gitEnv, hasFilter, indexEntry, isInGitRepo, isLockHeld, isRegularFile, log,
+    main, retryWhileLocked, stageFile,
   };
 }
