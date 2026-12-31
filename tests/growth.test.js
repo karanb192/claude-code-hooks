@@ -9,6 +9,10 @@
 require('./isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { assertInStep, outOfStep, PARTS, ROUNDS } = require('./growth.js');
 
 describe('the comparison', () => {
@@ -64,6 +68,14 @@ describe('the child process', () => {
     assert.throws(() => assertInStep(SCRIPT, (guard, size) => size, [...once('first', PARTS), ...once('second', 3)]), /second: gave 16, wanted 3/);
   });
 
+  it('fails when one verdict is wrong, also when all others are right', () => {
+    // The long input runs once to warm up and once to be measured, with the short ones in between.
+    const wrongAt = (guard, size, call) => { guard.calls = (guard.calls ?? 0) + 1; return guard.calls === call ? 'wrong' : size; };
+    for (const given of [1, PARTS + 2]) {
+      assert.throws(() => assertInStep(SCRIPT, wrongAt, [{ ...once(`call ${given}`, PARTS)[0], given }]), new RegExp(`call ${given}: gave wrong, wanted 16`));
+    }
+  });
+
   it('reports a real loop that grows with the square of its input', () => {
     const loop = (guard, size) => { let n = 0; for (let i = 0; i < size; i++) for (let j = 0; j < size; j++) n = (n + i * j) % 1000003; return n; };
     assert.throws(() => assertInStep(SCRIPT, loop, [{ id: 'loop', input: (size) => size, size: 4800 }]), /loop: (took \d+ ms of CPU, 16 inputs|stopped: one measurement used)/);
@@ -76,6 +88,20 @@ describe('the child process', () => {
   it('stops a process that waits for something that never comes', () => {
     const wait = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
     assert.throws(() => assertInStep(SCRIPT, wait, once('asleep'), { stalledMs: 1000 }), /asleep: stopped: no progress for 1000 ms/);
+  });
+
+  it('stops a process that gets stuck before it can watch itself', () => {
+    // The real path: Node takes a relative path after --require for the name of a package.
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'growth-test-')));
+    const stuck = path.join(dir, 'stuck.js');
+    fs.writeFileSync(stuck, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);');
+    // In a process of its own, so that a helper that waits forever fails this test instead of hanging it.
+    const program = `process.env.NODE_OPTIONS = ${JSON.stringify(`--require ${JSON.stringify(stuck)}`)};
+      require(${JSON.stringify(SCRIPT)}).assertInStep(${JSON.stringify(SCRIPT)}, () => {}, [{ id: 'never starts', input: (size) => size, size: 16 }], { stalledMs: 100 });`;
+    const { status, stderr } = spawnSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.strictEqual(status, 1, 'the helper itself had to be stopped');
+    assert.match(stderr, /stopped: the process did not end within 1000 ms, so it is stuck and not slow/);
   });
 
   it('fails when the code throws, and says what it threw', () => {

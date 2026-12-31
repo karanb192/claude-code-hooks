@@ -689,6 +689,113 @@ function shellViews(cmd) {
 }
 // <<< shell-reading
 
+// >>> search-text: kept identical in block-dangerous-commands and git-safety;
+// tests/search-text.test.js pins the two copies.
+
+// A search command only looks for the quoted text it gets. A line that a rule refuses is judged once
+// more with '' in place of that text, when the whole line is understood: every word is typed out,
+// every command is one of those below, with only the options listed, and nothing but /dev/null is
+// written. No command on such a line runs text or starts a program that an option names.
+const SEARCH_MAX_LENGTH = 4096;
+// In double quotes, a $ only at the end or after a backslash, where every shell reads it as a character.
+const QUOTED_PART = /'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\\[^\x00-\x1f\x7f]|\$(?="))*"/g;
+// The * in --include=*.js is not quoted, but whatever it expands to starts with the option's name.
+const SEARCH_WORD = '--(?:include|exclude|exclude-dir)=[\\w.*-]+|(?:~(?=[\\/ \\t\\n;&|]|$)|[\\w.\\/:@+,-]|' + QUOTED_PART.source + ')(?:[\\w.\\/:@+,=-]|' + QUOTED_PART.source + ')*';
+const SEARCH_LINE_TOKEN = new RegExp('[ \\t]+|(2>&1|[12]?>[ \\t]?\\/dev\\/null)(?=[ \\t\\n;&|]|$)|(&&|\\|\\||[;|\\n])|(' + SEARCH_WORD + ')(?=[ \\t\\n;&|]|$)', 'y');
+
+// Every word of a search command that starts with - must be one of these, wherever it stands. All its
+// quoted text is search text, so which word is the value of which option makes no difference.
+const SEARCH_OPTION = new RegExp('^(?:-|--|-\\d+|-e[^]*|-[ABCEFGHILNPRSTUWabcdefghijlmnopqrstuvwxy]+\\d*|--(?:' + [
+  'after-context', 'before-context', 'context', 'max-count', 'max-depth', 'max-columns', 'regexp', 'include', 'exclude', 'exclude-dir', 'glob', 'iglob', 'type', 'type-not', 'binary-files', 'sort', 'colou?r',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'no-color', 'files-with-matches', 'files-without-match', 'files', 'name-only', 'count', 'count-matches', 'line-number', 'no-line-number', 'column', 'ignore-case', 'smart-case', 'case-sensitive',
+  'fixed-strings', 'basic-regexp', 'extended-regexp', 'perl-regexp', 'pcre2', 'word-regexp', 'line-regexp', 'invert-match', 'only-matching', 'with-filename', 'no-filename', 'heading', 'no-heading',
+  'no-messages', 'quiet', 'silent', 'recursive', 'dereference-recursive', 'follow', 'text', 'null', 'hidden', 'no-ignore', 'no-ignore-vcs', 'trim', 'stats', 'json', 'vimgrep', 'multiline', 'multiline-dotall',
+  'cached', 'untracked', 'no-index', 'and', 'or', 'not', 'all-match', 'function-context', 'show-function', 'break', 'line-buffered',
+].join('|') + '))$');
+// In git log, show and diff only some text is a pattern, so no word may depend on the word before it. An
+// option that takes a value is here only with the value in the same word; without it, git takes the next
+// word. One that may go without a value (--pretty, --stat) never takes the next word.
+const GIT_READ_OPTION = new RegExp('^(?:--|-n?\\d+|-[bipsuEFP]|-sb|-[SG][^]+|--grep=[^]+|--(?:' + [
+  'max-count', 'since', 'after', 'until', 'before', 'author', 'committer', 'date', 'format',
+].join('|') + ')=[^]*|--(?:' + [
+  'pretty', 'branches', 'tags', 'remotes', 'decorate', 'stat', 'porcelain',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'all-match', 'invert-grep', 'regexp-ignore-case', 'extended-regexp', 'fixed-strings', 'perl-regexp', 'pickaxe-regex', 'oneline', 'all', 'graph', 'no-merges', 'merges', 'first-parent', 'reverse', 'follow',
+  'patch', 'no-patch', 'shortstat', 'numstat', 'name-only', 'name-status', 'abbrev-commit', 'no-color', 'cached', 'staged', 'short', 'branch',
+].join('|') + '))$');
+const GIT_PATTERN = /^(?:--grep=|-[SG])/;
+const isOption = (w) => w.value.startsWith('-');
+const optionsIn = (words, known) => words.every((w) => !isOption(w) || known.test(w.value));
+const SEARCHES = /^(?:grep|egrep|fgrep|rg)$/;
+// These run nothing and write no file, whatever their words are.
+const READS_ONLY = /^(?:cat|cut|echo|head|ls|nl|pwd|tail|tr|true|wc)$/;
+// sort -o and the second operand of uniq name a file to write.
+const FILTER_OPTIONS = { sort: /^-[bdfghnruV]*(?:k\d[\d.,bdfgnr]*)?$/, uniq: /^-[cdiu]+$/ };
+
+// The words of one command whose quoted text is a search pattern, or null when the command is not
+// one of those known here.
+function searchPatterns(words) {
+  const typed = (i) => (words[i] && words[i].text === words[i].value ? words[i].text : '');
+  const program = typed(0);
+  let k = 1;
+  if (READS_ONLY.test(program)) return [];
+  if (program === 'cd') return words.length <= 2 ? [] : null;
+  if (Object.prototype.hasOwnProperty.call(FILTER_OPTIONS, program)) return words.slice(1).every((w) => FILTER_OPTIONS[program].test(w.value)) ? [] : null;
+  if (program === 'git') {
+    for (; /^(?:-C|-P|--no-pager)$/.test(typed(k)); k++) if (typed(k) === '-C' && (!words[++k] || isOption(words[k]))) return null;
+    const sub = typed(k++);
+    if (/^(?:log|show|diff|status)$/.test(sub)) {
+      const args = words.slice(k);
+      if (!optionsIn(args, GIT_READ_OPTION)) return null;
+      // After -- every word is a file name, and git status searches for nothing.
+      const end = args.findIndex((w) => w.value === '--');
+      return sub === 'status' ? [] : args.slice(0, end < 0 ? args.length : end).filter((w) => GIT_PATTERN.test(w.value));
+    }
+    if (sub !== 'grep') return null;
+  } else if (!SEARCHES.test(program)) return null;
+  const args = words.slice(k);
+  return optionsIn(args, SEARCH_OPTION) ? args : null;
+}
+
+// The line with '' in place of the quoted text of every search pattern, or null when the line is not
+// understood to its end or holds no such text. Text next to the quotes stays, and still counts.
+function withoutSearchText(line) {
+  if (line.length > SEARCH_MAX_LENGTH) return null;
+  const commands = [];
+  let words = [];
+  let separator = '\n';
+  SEARCH_LINE_TOKEN.lastIndex = 0;
+  while (SEARCH_LINE_TOKEN.lastIndex < line.length) {
+    const from = SEARCH_LINE_TOKEN.lastIndex;
+    const token = SEARCH_LINE_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, , sep, word] = token;
+    if (word) words.push({ text, value: text.replace(QUOTED_PART, (q) => q.slice(1, -1)), from });
+    if (!sep) continue;
+    if (words.length) {
+      commands.push(words);
+      words = [];
+      separator = sep;
+    } else if (sep !== '\n') return null;
+  }
+  if (words.length) commands.push(words);
+  else if (separator !== ';' && separator !== '\n') return null;
+  let out = '';
+  let at = 0;
+  for (const command of commands) {
+    const patterns = searchPatterns(command);
+    if (!patterns) return null;
+    for (const { text, from } of patterns) {
+      out += line.slice(at, from) + text.replace(QUOTED_PART, "''");
+      at = from + text.length;
+    }
+  }
+  out += line.slice(at);
+  return out === line ? null : out;
+}
+// <<< search-text
+
 // Shells that run a script read on stdin. Wider than SHELL_NAME in the shared
 // reader, which only decides which -c programs it reads.
 const PIPE_SHELL = /^(?:ba|z|da|k|mk|a|c|tc|fi|y)?sh$/;
@@ -1707,7 +1814,10 @@ function passesInParts(line, safetyLevel) {
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   const verdict = checkAsText(cmd, safetyLevel);
-  if (!verdict.blocked || !verdict.pattern.id.startsWith('rm-')) return verdict;
+  if (!verdict.blocked) return verdict;
+  const searched = withoutSearchText(cmd);
+  if (searched !== null && !checkAsText(searched, safetyLevel).blocked) return { blocked: false, pattern: null };
+  if (!verdict.pattern.id.startsWith('rm-')) return verdict;
   return passesInParts(cmd, safetyLevel) ? { blocked: false, pattern: null } : verdict;
 }
 
