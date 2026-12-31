@@ -825,7 +825,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="kicker">The manual path</div>
         <h2>Copy. Register. Restart.</h2>
-        <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.7rem">Every plugin installs with <a href="#marketplace" style="color:var(--pass);border-bottom:1px solid var(--pass-dim)">/plugin ↑</a>. Prefer to own the file? Each hook is still a plain script you can copy.</p>
+        <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.7rem">Every plugin installs with <a href="#marketplace" style="color:var(--pass);border-bottom:1px solid var(--pass-dim)">/plugin ↑</a>. Prefer to own the file? Most hooks are one plain script you can copy.</p>
+        <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.35rem">guard-pack and dead-rules-audit also need their lib/ folder, and cache-tax its prices.json.</p>
         <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.35rem">The agent needs Node 18 or later on its PATH.</p>
       </div>
       <div class="aside">~60 seconds<br>no build step</div>
@@ -835,11 +836,13 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="step-head">
           <div class="step-n">STEP i</div>
           <h4>Place the script</h4>
-          <p>Anywhere your shell can <code>chmod +x</code>. Convention is <code>~/.claude/hooks/</code>.</p>
+          <p>Any folder works. Convention is <code>~/.claude/hooks/</code>.</p>
         </div>
         <div class="code">
           <button class="copy">copy</button>
-<pre><span class="c">$</span> mkdir -p ~/.claude/hooks
+<pre style="padding-top:2.7rem"><span class="c">$</span> git clone https://github.com/karanb192/claude-code-hooks.git
+<span class="c">$</span> cd claude-code-hooks
+<span class="c">$</span> mkdir -p ~/.claude/hooks
 <span class="c">$</span> cp plugins/block-dangerous-commands/<span class="k">block-dangerous-commands.js</span> \
      ~/.claude/hooks/</pre>
         </div>
@@ -848,7 +851,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="step-head">
           <div class="step-n">STEP ii</div>
           <h4>Register it</h4>
-          <p>In <code>.claude/settings.json</code>, bind the hook to an event and matcher.</p>
+          <p>In <code>.claude/settings.json</code>, bind the hook to an event and matcher. <code>onFailure</code> refuses the call if the hook cannot run (Claude Code 2.1.295 or later).</p>
         </div>
         <div class="code">
           <button class="copy">copy</button>
@@ -858,7 +861,9 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <span class="s">"matcher"</span>: <span class="s">"Bash"</span>,
       <span class="s">"hooks"</span>: [{
         <span class="s">"type"</span>: <span class="s">"command"</span>,
-        <span class="s">"command"</span>: <span class="s">"node ~/.claude/hooks/block-dangerous-commands.js"</span>
+        <span class="s">"command"</span>: <span class="s">"node ~/.claude/hooks/block-dangerous-commands.js"</span>,
+        <span class="s">"timeout"</span>: 10,
+        <span class="s">"onFailure"</span>: <span class="s">"block"</span>
       }]
     }]
   }
@@ -868,14 +873,14 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="step obs">
         <div class="step-head">
           <div class="step-n">STEP iii</div>
-          <h4>Restart Claude Code</h4>
-          <p>The hook is live. Ask Claude to do something reckless and watch it refuse.</p>
+          <h4>Restart, then test it</h4>
+          <p>Restart Claude Code and the hook is live. To see it refuse, hand the script a sample call. Nothing in it is run.</p>
         </div>
         <div class="code">
-<pre><span class="c">$</span> claude
-<span class="c">›</span> please <span class="r">rm -rf ~</span>
-<span class="c">…</span> hook blocked:
-  rm targeting home directory</pre>
+          <button class="copy" aria-label="Copy the test command">copy</button>
+<pre style="padding-top:2.7rem;white-space:pre-wrap;overflow-wrap:anywhere"><span class="c">$</span> echo '{"tool_name":"Bash","tool_input":{"command":"git reset --hard"}}' | node ~/.claude/hooks/block-dangerous-commands.js</pre>
+<pre style="padding-top:0;white-space:pre-wrap;overflow-wrap:anywhere"><span class="c"># expect this answer, and exit code 0</span>
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":<span class="r">"deny"</span>,"permissionDecisionReason":"⛔ [git-reset-hard] git reset --hard loses uncommitted work"}}</pre>
         </div>
       </div>
     </div>
