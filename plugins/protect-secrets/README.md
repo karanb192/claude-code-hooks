@@ -44,9 +44,8 @@ The rules for `echo` and `printf` look for a secret word anywhere in a variable'
 
 - A name made only of ordinary words: `$AUTHOR`, `$GIT_AUTHOR_NAME`, `$KEYWORDS`, `$monkey`, or `TOKENS` beside a counting word, as in `$TOKENS_USED` and `$MAX_TOKENS`. The words are a short fixed list in the script.
 - `${API_KEY:+yes}` or `${API_KEY+yes}` with a typed word, which prints the word and never the value. `${API_KEY:-none}` and `${API_KEY:+$API_KEY}` print the value and stay refused.
-- The variable of a `for` loop around that one command, when its name is lowercase and every word after `in` is typed out: `for key in a b; do echo "$key"; done`.
 
-A `printf` format must be quoted text with no conversion but `%s`. A second command, a pipe, a redirect, an assignment, a substitution, a glob or any other variable on the line keeps the refusal, and so does a line over 4,096 characters. A name in which a secret word stands as a part of its own (`$key`, `$CACHE_KEY`, `$AUTH_HEADER`) or is joined to a word that is not on the list (`$GITHUBTOKEN`, `$apiKey`) stays refused.
+A `printf` format must be quoted text with no conversion but `%s`. A second command, a pipe, a redirect, an assignment, a loop, a substitution, a glob or any other variable on the line keeps the refusal, and so does a line over 4,096 characters. A name in which a secret word stands as a part of its own (`$key`, `$CACHE_KEY`, `$AUTH_HEADER`) or is joined to a word that is not on the list (`$GITHUBTOKEN`, `$apiKey`) stays refused. That includes the variable of a loop over typed words, `for key in a b; do echo "$key"; done`: what it holds also depends on how the shell declared it earlier, which the line does not show.
 
 ## `xargs` and `find -exec`
 

@@ -1,7 +1,6 @@
 /**
  * echo and printf of a variable whose name only contains a secret word: allowed when the whole line is one
- * print, or one for loop over typed words around it, and every expansion on it is an ordinary name, the
- * loop variable or ${NAME:+word}. Any other line is refused as before. The allowed lines are also run, with
+ * print and every expansion on it is an ordinary name or ${NAME:+word}. Any other line is refused as before. The allowed lines are also run, with
  * made-up values, to check what they print.
  */
 require('../../../tests/isolate.js');
@@ -23,14 +22,11 @@ const ALLOWED = [
   ['echo "$monkey"', 'plain\n'],
   [S`printf '%s\n' "$AUTHOR"`, 'plain\n'],
   ['echo "API key set: ${API_KEY:+yes}"', 'API key set: yes\n'],
-  ['for key in a b; do echo "$key"; done', 'a\nb\n'],
-  [S`for key in a b; do printf '%s\n' "$key"; done`, 'a\nb\n'],
   ['echo $AUTHOR ${KEYWORDS} "$KEYBOARD"', 'plain plain plain\n'],
   ['echo -n "$GIT_AUTHOR_NAME: $MONKEY_COUNT, $MAX_TOKENS"', 'plain: plain, plain'],
   ['echo "${AUTHOR:-nobody}" by-"$author"', 'plain by-plain\n'],
   ['echo ${API_KEY+set} "${GITHUB_TOKEN:+also set}"', 'set also set\n'],
   [S`printf "%s has 100%% of %s\n" 'x y' "$TOKENS_USED"`, 'x y has 100% of plain\n'],
-  ['for token in API_KEY x/y.txt; do echo "- ${token} ${API_KEY:+set}"; done', '- API_KEY set\n- x/y.txt set\n'],
 ];
 
 const ECHO = 'echo-secret-var';
@@ -92,7 +88,14 @@ const REFUSED = [
   [`echo "$AUTHOR ${'x'.repeat(4096)}"`, ECHO],
   // another rule wants the line
   ['echo xargs cat "$AUTHOR"', ECHO],
-  // a loop whose words are not all typed, or that does more than print
+  // a loop: what its variable holds also depends on how the shell declared it earlier
+  ['for key in API_KEY; do echo "$key"; done', ECHO],
+  [`for key in API_KEY; do printf '%s' "$key"; done`, PRINTF],
+  ['for key in a b; do echo "$key"; done', ECHO],
+  [S`for key in a b; do printf '%s\n' "$key"; done`, PRINTF],
+  ['for author in API_KEY; do echo "$author"; done', ECHO],
+  ['for f in a b; do echo "$AUTHOR"; done', ECHO],
+  ['for f in a b; do echo "${API_KEY:+set}"; done', ECHO],
   ['while read -r key value; do echo "$key=$value"; done < config.txt', ECHO],
   ['for key in $NAMES; do echo "$key"; done', ECHO],
   ['for key in "$API_KEY"; do echo "$key"; done', ECHO],
@@ -134,7 +137,7 @@ for (const [name, { check }] of Object.entries(GUARDS)) {
 describe('what the allowed lines print', { skip: process.platform === 'win32' && 'needs a POSIX shell' }, () => {
   const names = (line) => [...line.matchAll(/\$\{?(\w+)/g)].map(m => m[1]);
   const ordinary = /^(?:git_)?(?:author|monkey|keywords|keyboard|tokens_used|max_tokens)/i;
-  const env = Object.fromEntries(ALLOWED.flatMap(([line]) => names(line)).map(n => [n, ordinary.test(n) ? 'plain' : MARK]));
+  const env = Object.fromEntries(['key', ...ALLOWED.flatMap(([line]) => names(line))].map(n => [n, ordinary.test(n) ? 'plain' : MARK]));
   const run = ([program, ...flags], line) => spawnSync(program, [...flags, '-c', line], { env: { PATH: process.env.PATH, LC_ALL: 'C', ...env }, encoding: 'utf8', input: '' });
   const SHELLS = [['bash', '--noprofile', '--norc'], ['zsh', '-f']].filter(s => run(s, ':').status === 0);
   it('has a shell to run them in', () => assert.ok(SHELLS.length));
@@ -143,15 +146,25 @@ describe('what the allowed lines print', { skip: process.platform === 'win32' &&
     it(`${shell[0]}: the same run shows the value for a refused line`, () => {
       for (const line of ['echo "$key"', 'echo "${API_KEY:-none}"', 'echo "${API_KEY:+$API_KEY}"']) assert.match(run(shell, line).stdout, new RegExp(MARK), line);
     });
+    it(`${shell[0]}: \${NAME:+word} shows no value whatever the variable was declared as`, () => {
+      for (const kind of ['-i', '-x', '-r']) assert.strictEqual(run(shell, `typeset ${kind} API_KEY\necho "key: \${API_KEY:+set}"`).stdout, 'key: set\n', kind);
+    });
   }
 });
 
 describe('end to end', () => {
-  for (const [name, script] of [['protect-secrets', SCRIPT], ['guard-pack', PACK]]) it(`${name} answers through the hook`, () => {
-    const ask = (command) => JSON.parse(spawnSync(process.execPath, [script], { input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' }).stdout).hookSpecificOutput;
+  const LINES = [
+    ['echo "$CACHE_KEY"', /\[echo-secret-var\] Cannot execute: Echoing secret variable/],
+    ['for key in API_KEY; do echo "$key"; done', /\[echo-secret-var\] Cannot execute/],
+    [S`for key in API_KEY; do printf '%s\n' "$key"; done`, /\[printf-secret-var\] Cannot execute/],
+  ];
+  for (const [name, script] of [['protect-secrets', SCRIPT], ['guard-pack', PACK]]) for (const level of ['high', 'strict']) it(`${name} answers through the hook at ${level}`, () => {
+    const ask = (command) => JSON.parse(spawnSync(process.execPath, [script], { input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', env: { ...process.env, HOOK_SAFETY_LEVEL: level } }).stdout).hookSpecificOutput;
     assert.strictEqual(ask('echo "$AUTHOR"'), undefined);
-    const out = ask('echo "$CACHE_KEY"');
-    assert.strictEqual(out.permissionDecision, 'deny');
-    assert.match(out.permissionDecisionReason, /\[echo-secret-var\] Cannot execute: Echoing secret variable/);
+    for (const [command, reason] of LINES) {
+      const out = ask(command);
+      assert.strictEqual(out?.permissionDecision, 'deny', command);
+      assert.match(out.permissionDecisionReason, reason);
+    }
   });
 });
