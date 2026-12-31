@@ -13,6 +13,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const {
   isToolFailure,
@@ -557,11 +558,12 @@ describe('Unit: parseTranscript()', () => {
       }
     });
 
-    it('reads a long run of unclosed tags without slowing down', () => {
-      const started = Date.now();
-      expectCount('<bash-stdout>'.repeat(200000), 1);
-      expectCount('<bash-stdout>x</bash-stdout>'.repeat(100000), 0);
-      assert.ok(Date.now() - started < 5000);
+    it('reads a long run of tags in time that grows in step with it', () => {
+      const judge = (plugin, text) => plugin.parseTranscript(JSON.stringify({ type: 'user', message: { role: 'user', content: text } })).userPrompts;
+      assertInStep(SCRIPT_PATH, judge, [
+        { id: 'unclosed', size: 200000, input: (size) => '<bash-stdout>'.repeat(size), verdict: 1 },
+        { id: 'closed', size: 100000, input: (size) => '<bash-stdout>x</bash-stdout>'.repeat(size), verdict: 0 },
+      ]);
     });
   });
 
