@@ -184,6 +184,9 @@ a setting yourself only where a test is about it. `npm test` also fails if any t
 to the home folder it was given. Resolve paths via `__dirname` so the suite passes from
 any cwd.
 
+Test speed with [`tests/growth.js`](tests/growth.js), which compares how the time grows with
+the input. A limit on the clock never decides a verdict: a busy machine would fail it.
+
 The `npm test` glob (`plugins/**/tests/*.test.js`) picks the file up automatically,
 **as long as it sits exactly one level under `plugins/<name>/tests/`**. The meta guard
 [`tests/test-discovery.test.js`](tests/test-discovery.test.js)
