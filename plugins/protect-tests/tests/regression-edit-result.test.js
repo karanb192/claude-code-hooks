@@ -75,9 +75,8 @@ describe('Regression: the final file decides', () => {
   });
 
   it('does not build an oversized replay for replace_all', () => {
-    const start = Date.now();
-    const r = checkTool('Edit', { file_path: 'big.test.js', old_string: 'x', new_string: 'y'.repeat(64), replace_all: true }, undefined, dir);
+    // The replayed file would be longer than any string can be, so building it would throw.
+    const r = checkTool('Edit', { file_path: 'big.test.js', old_string: 'x', new_string: 'y'.repeat(1024), replace_all: true }, undefined, dir);
     assert.strictEqual(r.blocked, false);
-    assert.ok(Date.now() - start < 2000, `took ${Date.now() - start} ms`);
   });
 });

@@ -291,8 +291,8 @@ const BASH_PATTERNS = [
   // A relative environ read after cd or pushd into /proc is judged by procEnvironRead, which tracks the
   // directory per shell scope.
   { level: 'high', id: 'proc-environ',           regex: /\/proc\/+(?:[^/\s]+\/+)*environ\b/, also: procEnvironRead, reason: 'Reading process environment' },
-  { level: 'high', id: 'xargs-cat-env',          regex: /xargs.*cat|\.env.*xargs/i,                                         reason: 'Reading .env via xargs' },
-  { level: 'high', id: 'find-exec-cat-env',      regex: /find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)/i,                 reason: 'Finding and reading .env files' },
+  { level: 'high', id: 'xargs-cat-env',          regex: /xargs.*cat|\.env.*xargs/i,                                         reason: 'Reading .env via xargs', unseen: 'xargs with cat on the same line. The guard cannot see which files the list holds, and one may be a secret file, so name the files instead' },
+  { level: 'high', id: 'find-exec-cat-env',      regex: /find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)/i,                 reason: 'Finding and reading .env files', unseen: 'find -exec with cat or less on the same line. The guard cannot see which files find will match, and one may be a secret file, so name the files instead' },
 
   // STRICT
   // The recursive flag may come after the pattern or the path, or sit in a cluster (-rn, -iR).
@@ -1016,7 +1016,472 @@ function spacedMatch(p, cmd) {
   return shellViews(spaced).some(v => p.regex.test(maskTemplates(v.text)) || p.regex.test(maskTemplates(maskSeparatorsApart(v.text))));
 }
 
-function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL) {
+// The xargs and find -exec rules refuse any line with cat after them, whatever the cat is. That refusal
+// is lifted only for a plain line taken apart at ; && and ||, when every part passes on its own:
+// - a list of file names that xargs or find -exec hands to a program that prints none of their text;
+// - a cat of files the line names, which must also pass checkBashCommand's rules as if sent alone.
+// One word this cannot place, and the refusal stands.
+const LIST_LINE = /^(?:[\w ./*'"|&;<>{}+~-]|\\[;()])+$/;
+const LIST_NAME = '(?:\\.{1,2}|\\w[\\w.-]*(?:~\\d*)?|\\*{1,2}|\\*(?:\\.\\w+)+)';
+// No name that starts with a dot, and * only as a whole name or before an extension.
+const LIST_PATH = new RegExp('^/?' + LIST_NAME + '(?:/' + LIST_NAME + ')*/?$');
+const LIST_SECRET = /env|id_|\.(?:pem|key|p12|pfx|jks|keystore)|secret|credential|token|passw|vault/i;
+const LIST_SECRET_DIR = /(?:^|\/)\.(?:ssh|aws|kube|azure|docker|gnupg|gem|config\/gcloud)(?:\/|$)/i;
+const LONE_CAT = /(?<!\w)(?:cat|less)(?!\w)/i;
+// Every mix of these letters that holds l, L, c or q was run on BSD and GNU grep: it prints names,
+// counts or nothing. An option outside this list may print lines.
+const GREP_OPTION = /^(?:-[lLcqiswxnHhEF]+|--(?:files-with-matches|files-without-match|count|quiet|silent|ignore-case|word-regexp))$/;
+const GREP_NO_TEXT = /^(?:-\w*[lLcq]|--(?:files|count|quiet|silent))/;
+const LIST_PROGRAMS = { grep: GREP_OPTION, egrep: GREP_OPTION, fgrep: GREP_OPTION, wc: /^-[lwcm]+$/, ls: /^-[A-Za-z0-9]+$/, rm: /^-[rRfiv]+$/ };
+const LIST_GIT = {
+  'ls-files': /^(?:-[zcmo]|--(?:cached|modified|others|exclude-standard))$/,
+  diff: /^(?:-z|--(?:name-only|cached|staged))$/,
+};
+// Filters read the pipe: none of these forms can name a file.
+const LIST_FILTER = /^(?:(?:head|tail)(?: -(?:\d+|n ?\d+))?|sort(?: -[nru]+)?|uniq(?: -[cdu]+)?|wc(?: -[lwcm]+)?)$/;
+// find's tests, with the form of the value each one takes.
+const FIND_NUMBER = /^[+-]?\d+[A-Za-z]?$/;
+const FIND_TESTS = {
+  '-name': LIST_PATH, '-iname': LIST_PATH, '-path': LIST_PATH, '-type': /^[fdl]$/, '-maxdepth': /^\d+$/, '-mindepth': /^\d+$/,
+  '-mtime': FIND_NUMBER, '-mmin': FIND_NUMBER, '-size': FIND_NUMBER,
+  '-not': null, '-o': null, '-print': null, '-print0': null, '(': null, ')': null,
+};
+
+const bareWord = (w) => (w && !w.spans.length ? w.value : '');
+const valuesOf = (words) => words.map(w => w.value);
+
+// A command's words, or null when one is not plain text, may name a secret file or is a cat other than
+// the command itself, or when a redirect is more than 2>&1 or one to /dev/null.
+function listWords(cmd) {
+  if (cmd.group || cmd.words[0].op) return null;
+  const words = [];
+  for (let i = 0; i < cmd.words.length; i++) {
+    const w = cmd.words[i];
+    if (w.op) {
+      const to = cmd.words[++i];
+      if (!to || !((w.op === '>' && to.value === '/dev/null') || (w.op === '>&' && /^[12]$/.test(to.value)))) return null;
+      continue;
+    }
+    if (w.dynamic || LIST_SECRET.test(w.value) || checkFilePath(w.value, 'strict').blocked) return null;
+    if (LONE_CAT.test(w.value) && (words.length || w.value !== 'cat')) return null;
+    words.push(w);
+  }
+  return words;
+}
+
+// The program xargs or find -exec runs prints names, counts or sizes and no text of the files it is
+// given. hole: it ends with {}, where the file goes.
+function showsNoFileText(words, hole) {
+  const name = bareWord(words[0]);
+  if (!Object.hasOwn(LIST_PROGRAMS, name)) return false;
+  const ops = valuesOf(words.slice(1));
+  if (hole && ops.pop() !== '{}') return false;
+  if (LIST_PROGRAMS[name] === GREP_OPTION && (!/^\w[\w -]*$/.test(ops.pop() || '') || !ops.some(o => GREP_NO_TEXT.test(o)))) return false;
+  return ops.every(o => LIST_PROGRAMS[name].test(o));
+}
+
+function xargsShowsNoFileText(words) {
+  let hole = false;
+  let j = 1;
+  for (; words[j] && words[j].value.startsWith('-'); j++) {
+    const v = words[j].value;
+    const next = words[j + 1]?.value;
+    if (/^-(?:[0r]+|[nPL]\d+)$/.test(v)) continue;
+    if (v === '-I{}') hole = true;
+    else if (v === '-I' && next === '{}') { hole = true; j++; }
+    else if (/^-[nPL]$/.test(v) && /^\d+$/.test(next)) j++;
+    else return false;
+  }
+  return showsNoFileText(words.slice(j), hole);
+}
+
+// 'list' for a find that only prints names, 'done' for one whose -exec shows no file text, else null.
+function findOutput(words) {
+  // An unquoted * is the shell's to expand, and could turn into anything.
+  const fits = (w, form) => !!w && form.test(w.value) && (!w.value.includes('*') || w.spans.some(s => s.start === w.start + 1 && s.end === w.end - 1));
+  let j = 1;
+  while (fits(words[j], LIST_PATH)) j++;
+  for (; j < words.length; j++) {
+    const v = words[j].value;
+    if (v === '-exec') return /^[;+]$/.test(words[words.length - 1].value) && showsNoFileText(words.slice(j + 1, -1), true) ? 'done' : null;
+    if (!Object.hasOwn(FIND_TESTS, v)) return null;
+    if (FIND_TESTS[v] && !fits(words[++j], FIND_TESTS[v])) return null;
+  }
+  return 'list';
+}
+
+function listOutput(words) {
+  const name = bareWord(words[0]);
+  if (name === 'find') return findOutput(words);
+  const values = valuesOf(words.slice(1));
+  if (name === 'ls') return values.every(v => LIST_PROGRAMS.ls.test(v) || LIST_PATH.test(v)) ? 'list' : null;
+  if (name !== 'git' || !Object.hasOwn(LIST_GIT, values[0] || '')) return null;
+  const [sub, ...rest] = values;
+  if (sub === 'diff' && !rest.slice(0, rest.concat('--').indexOf('--')).includes('--name-only')) return null;
+  return rest.every(v => v === '--' || LIST_GIT[sub].test(v) || LIST_PATH.test(v)) ? 'list' : null;
+}
+
+// The path a file operand reaches from the folder the command runs in, links followed, is not one the
+// file tools refuse and not in a folder of keys. An unknown folder counts as secret, and so does .. after
+// a name, which leaves a linked folder by its real parent. Reading the disk here is safe: no command this
+// exception accepts can create a file or a link.
+function opensNoSecret(file, cwd) {
+  if (!path.isAbsolute(file) && (typeof cwd !== 'string' || !path.isAbsolute(cwd))) return false;
+  if (/(?:^|\/)(?!\.{1,2}\/)[^/]+\/\.\.(?:\/|$)/.test(file)) return false;
+  // A path that is not there yet is judged by its name.
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch (e) { if (e.code === 'ENOENT') return path.resolve(p); throw e; } };
+  let paths;
+  try { paths = path.isAbsolute(file) ? [file, real(file)] : [path.resolve(cwd, file), real(real(cwd) + '/' + file)]; } catch { return false; }
+  return paths.map(toPosixPath).every(p => !checkFilePath(p, 'strict').blocked && !LIST_SECRET_DIR.test(p) && !/^\./.test(base(p)) && !LIST_SECRET.test(base(p)));
+}
+
+// One part of the line: the words of each command of its pipeline.
+function partIsHarmless(stages, text, safetyLevel, cwd) {
+  const [first, ...rest] = stages;
+  if (bareWord(first[0]) === 'cat') {
+    const files = valuesOf(first.slice(1)).filter(v => !/^-[benstuv]+$/.test(v));
+    if (!files.length || !files.every(f => LIST_PATH.test(f) && !f.includes('*') && opensNoSecret(f, cwd)) || judgeBashCommand(text, safetyLevel).blocked) return false;
+  } else {
+    const out = listOutput(first);
+    if (!out) return false;
+    if (out === 'list' && rest.length && bareWord(rest[0][0]) === 'xargs' && !xargsShowsNoFileText(rest.shift())) return false;
+  }
+  return rest.every(words => bareWord(words[0]) && LIST_FILTER.test(valuesOf(words).join(' ')));
+}
+
+function listReachesNoCat(cmd, safetyLevel, cwd) {
+  if (!LIST_LINE.test(cmd)) return false;
+  const read = readShell(cmd);
+  if (!read.sure || read.frames.length !== 1) return false;
+  // Another rule that wants the line keeps it, and with it the level of the first rule.
+  if (judgeBashCommand(cmd, safetyLevel, BASH_PATTERNS.filter(p => !p.unseen)).blocked) return false;
+  let stages = [];
+  let start = 0;
+  for (const c of read.top.cmds) {
+    const words = listWords(c);
+    if (!words) return false;
+    if (!stages.length) start = c.words[0].start;
+    stages.push(words);
+    if (c.op === '|') continue;
+    if (!['&&', '||', ';', ''].includes(c.op) || !partIsHarmless(stages, cmd.slice(start, c.words[c.words.length - 1].end), safetyLevel, cwd)) return false;
+    stages = [];
+  }
+  return !stages.length;
+}
+
+// cat-env, cat-ssh-key and rm-env read a line as text, so a name in a later command is taken for an
+// operand of the cat or rm. Such a refusal is lifted only for a plain line of several commands that each
+// pass on their own. One word this cannot place, and the refusal stands.
+const NAME_RULES = new Set(['cat-env', 'cat-ssh-key', 'rm-env']);
+const MAX_PLAIN_LENGTH = 4096;
+const PLAIN_LINE = /^[\w ./:@+,~|&;>()[\]'"-]+$/;
+// bash and zsh read 10> differently, and a plain line needs no descriptor but 1 and 2.
+const OTHER_DESCRIPTOR = /(?:[03-9]|\d\d)>/;
+
+// A command's words, or null when the shell would expand one or a redirect is more than 2>&1 or one to
+// /dev/null.
+function plainWords(cmd, line) {
+  if (cmd.group || cmd.words[0].op) return null;
+  const words = [];
+  for (let i = 0; i < cmd.words.length; i++) {
+    const w = cmd.words[i];
+    if (w.op) {
+      const to = cmd.words[++i];
+      if (!to || !((w.op === '>' && to.value === '/dev/null') || (w.op === '>&' && /^[12]$/.test(to.value)))) return null;
+    } else if (w.dynamic || expandsToMany(w, line)) return null;
+    else words.push(w);
+  }
+  return words;
+}
+
+// The parts of a plain line between ; && and ||, each { text, stages } with the words of every command of
+// its pipeline, or null when the line is not plain.
+function plainParts(line, characters = PLAIN_LINE) {
+  if (line.length > MAX_PLAIN_LENGTH || !characters.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
+  const read = readShell(line);
+  if (!read.sure || read.frames.length !== 1) return null;
+  const parts = [];
+  let stages = [];
+  let start = 0;
+  let op = '';
+  for (const c of read.top.cmds) {
+    const words = plainWords(c, line);
+    if (!words) return null;
+    if (!stages.length) start = c.words[0].start;
+    stages.push(words);
+    op = c.op;
+    if (op === '|') continue;
+    if (!['&&', '||', ';', ''].includes(op)) return null;
+    parts.push({ text: line.slice(start, c.words[c.words.length - 1].end), stages });
+    stages = [];
+  }
+  return op === '' || op === ';' ? parts : null;
+}
+
+// A second hard link may be another name of a secret file, and only a missing file has no names to count.
+function hasOneName(file, cwd) {
+  try {
+    const stat = fs.statSync(path.isAbsolute(file) ? file : cwd + '/' + file);
+    return !stat.isFile() || stat.nlink === 1;
+  } catch (e) { return e.code === 'ENOENT'; }
+}
+const opensPlainFile = (cwd) => (v) => LIST_PATH.test(v) && opensNoSecret(v, cwd) && hasOneName(v, cwd);
+const printsFiles = (option) => (args, cwd) => {
+  const files = args.filter(v => !option.test(v));
+  return files.length > 0 && files.every(opensPlainFile(cwd));
+};
+const withoutCount = (args) => (args[0] === '-n' && /^\d+$/.test(args[1] || '') ? args.slice(2) : args);
+const headOrTail = (args, cwd) => printsFiles(/^-n?\d+$/)(withoutCount(args), cwd);
+const REMOVED_PATH = /^\/?(?:\.\/)?(?!\.{1,2}(?:\/|$))[\w.@+][\w.@+-]*(?:\/(?!\.{1,2}(?:\/|$))[\w.@+-]+)*\/?$/;
+const JQ_PATH = /^\.(?:[A-Za-z_]\w*)?(?:\.[A-Za-z_]\w*|\[\d*\])*$/;
+const NODE_PRINTS_VARIABLE = /^(?:console\.log\(process\.env\.([A-Za-z_]\w*)\)|process\.env\.([A-Za-z_]\w*));?$/;
+// The programs a line of several commands may hold. Each one acts only on the files it names and starts no
+// other program. A program that is not here could read or copy files the line does not name.
+const PART_PROGRAMS = {
+  cat: printsFiles(/^-[benstuv]+$/),
+  head: headOrTail,
+  tail: headOrTail,
+  wc: printsFiles(/^-[clmw]+$/),
+  ls: (args) => args.every(v => LIST_PROGRAMS.ls.test(v) || LIST_PATH.test(v)),
+  mkdir: (args) => args.every(v => v === '-p' || LIST_PATH.test(v)),
+  rm: (args) => args.every(v => LIST_PROGRAMS.rm.test(v) || (REMOVED_PATH.test(v) && !LIST_SECRET.test(v) && !LIST_SECRET_DIR.test(v))),
+  echo: () => true,
+  pwd: (args) => !args.length,
+  true: (args) => !args.length,
+  jq: (args, cwd) => {
+    const filter = args.findIndex(v => !/^-[CMSacejrs]+$/.test(v));
+    const files = args.slice(filter + 1);
+    return filter >= 0 && JQ_PATH.test(args[filter]) && files.length > 0 && files.every(opensPlainFile(cwd));
+  },
+  // Only the code that prints one variable, and not one that echo may not print either.
+  node: ([flag, code, ...more]) => {
+    const m = NODE_PRINTS_VARIABLE.exec(code || '');
+    return !!m && !more.length && /^(?:-e|-p|--eval|--print)$/.test(flag) && !judgeBashCommand(`echo $${m[1] || m[2]}`, 'strict').blocked;
+  },
+};
+
+// Only filters whose reading depends on nothing but the line, so grep is not one of them.
+const filtersPipe = (words) => !!bareWord(words[0]) && (LIST_FILTER.test(valuesOf(words).join(' ')) || (words.length === 1 && words[0].value === 'cat'));
+
+// The text check decides, at strict whatever the level is. The look at the disk for a file a command prints
+// can only keep the refusal, and no program above can create a file or a link for a later command.
+function partPasses({ text, stages: [first, ...rest] }, cwd) {
+  const name = bareWord(first[0]);
+  return Object.hasOwn(PART_PROGRAMS, name) && PART_PROGRAMS[name](valuesOf(first.slice(1)), cwd)
+    && rest.every(filtersPipe) && !judgeBashCommand(text, 'strict').blocked;
+}
+
+function passesInParts(line, cwd) {
+  const parts = plainParts(line);
+  if (!parts || parts.length < 2) return false;
+  // Another rule that wants the line keeps it.
+  return !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !NAME_RULES.has(p.id))).blocked && parts.every(p => partPasses(p, cwd));
+}
+
+// echo-secret-var and printf-secret-var look for a secret word anywhere in a variable's name, so AUTHOR and
+// monkey count. Such a refusal is lifted only when the whole line is one echo or printf in the closed
+// form below, and every expansion on it is one of these:
+// - ${NAME:+word}, which prints the typed word and never the value;
+// - a name made only of the ordinary words below.
+// One character this cannot place, and the refusal stands. No loop fits: what its variable
+// holds also depends on how the shell declared it earlier, which the line does not show.
+const PRINT_RULES = new Set(['echo-secret-var', 'printf-secret-var']);
+const TYPED_WORD = '[\\w .,-]+';
+// zsh reads [ and most : after a bare $NAME as part of the expansion.
+const PRINTED_EXPANSION = '\\$(?:[A-Za-z_]\\w*(?![\\w[]|:[^ $"])|\\{[A-Za-z_]\\w*(?::?[+-]' + TYPED_WORD + ')?\\})';
+const PRINTED_WORD = '(?:[\\w.,:/@%+-]|' + PRINTED_EXPANSION + '|"(?:[\\w .,:/@%+=()#?\'-]|' + PRINTED_EXPANSION + ')*"|\'[\\w .,:/@%+=()#?-]*\')+';
+// %s only: zsh reads the argument of a number format as arithmetic, which can name another variable.
+const PRINTF_TEXT = '(?!-)(?:[\\w .,:/@+=()#?-]|%[s%]|\\\\[nt])*';
+const PRINT_COMMAND = '(?:echo|printf +(?:"' + PRINTF_TEXT + '"|\'' + PRINTF_TEXT + '\'))(?: +' + PRINTED_WORD + ')+';
+const PRINT_LINE = new RegExp('^ *' + PRINT_COMMAND + ' *$');
+const EXPANSIONS = new RegExp(PRINTED_EXPANSION, 'g');
+const ORDINARY_WORDS = new Set(['AUTHOR', 'AUTHORS', 'MONKEY', 'MONKEYS', 'DONKEY', 'TURKEY', 'KEYBOARD', 'KEYWORD', 'KEYWORDS', 'GIT', 'NAME', 'NAMES', 'EMAIL', 'DATE', 'COUNT', 'TOTAL']);
+// TOKENS alone, or after the name of a service, can be a list of secrets. Beside only these it is a number.
+const COUNT_WORDS = new Set(['USED', 'LEFT', 'REMAINING', 'COUNT', 'TOTAL', 'MAX', 'LIMIT']);
+
+function isOrdinaryName(name) {
+  const parts = name.split('_');
+  // One case per part, so a camel case name is not taken for one word.
+  if (!parts.every(s => /^(?:[A-Z]+|[A-Z]?[a-z]+)$/.test(s))) return false;
+  const words = parts.map(s => s.toUpperCase());
+  const rest = words.filter(w => w !== 'TOKENS');
+  return rest.length > 0 && rest.every(w => (rest.length < words.length ? COUNT_WORDS : ORDINARY_WORDS).has(w));
+}
+
+function printsNoSecret(line) {
+  if (line.length > MAX_PLAIN_LENGTH || !PRINT_LINE.test(line)) return false;
+  // Another rule that wants the line keeps it.
+  if (judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !PRINT_RULES.has(p.id))).blocked) return false;
+  return line.match(EXPANSIONS).every(e => {
+    const [, name, op] = /^\$\{?(\w+)(?::?([+-]))?/.exec(e);
+    return op === '+' || isOrdinaryName(name);
+  });
+}
+
+// The two curl rules read a line as text, so secrets or credentials in the address is taken for a file that
+// is sent. Such a refusal is lifted only for a line that is one plain curl in the closed form below, and the
+// rules above decide it: they must allow the same line with each part of the address's path that is exactly
+// one of these two words replaced by an ordinary one. Nothing else on the line is set aside.
+const CURL_RULES = new Set(['curl-upload-env', 'curl-post-secrets']);
+const MAX_CURL_LENGTH = 1024;
+const PLAIN_CURL = /^[\w ./:@+,|&;()[\]{}=%'"-]+$/;
+const QUIET_REDIRECT = /(?<= )(?:2>&1|[12]?> *\/dev\/null)(?= |$)/g;
+// The scheme is required: without one, a proto-default in a .curlrc can make the address a local file.
+const CURL_ADDRESS = /^https?:\/\/[A-Za-z0-9][\w.-]*(?::\d{1,5})?(?:\/[\w.-]+)*\/?$/;
+const CURL_SWITCH = new Set(['--silent', '--show-error', '--fail', '--include', '--insecure', '--location', '--compressed']);
+const CURL_LONG = { '--request': 'X', '--data': 'd', '--data-raw': 'd', '--data-binary': 'd', '--data-ascii': 'd', '--json': 'd', '--header': 'H', '--output': 'o', '--write-out': 'w', '--url': 'url' };
+const CURL_SHORT = /^-(?=.)([sSfikL]*)(?:([XdHow])(.*))?$/;
+const CURL_VALUE = {
+  X: /^(?:GET|POST|PUT|PATCH|DELETE)$/,
+  d: /^(?![-<=])/,
+  H: /^(?:content-type|accept): ?[\w.+-]+\/[\w.+-]+(?:; ?charset=[\w-]+)?$/i,
+  o: /^\/dev\/null$/,
+  w: /^%\{http_code\}$/,
+  url: CURL_ADDRESS,
+};
+const SECRET_FOLDER = /(?:^|\/)\.?(?:secrets?|credentials?)(?:\.\w+)?\//i;
+
+// The rules read the name of a body file and never the disk. This looks at the file: an existing regular
+// file with one name, not a link, whose real path does not look secret.
+function isPlainBodyFile(file, cwd) {
+  if (LIST_SECRET.test(file) || !opensPlainFile(cwd)(file)) return false;
+  try {
+    const typed = path.resolve(fs.realpathSync.native(path.isAbsolute(file) ? '/' : cwd), file);
+    const stat = fs.lstatSync(typed);
+    const real = fs.realpathSync.native(typed);
+    return stat.isFile() && stat.nlink === 1 && (real === typed || !LIST_SECRET.test(real))
+      && ![typed, real].map(toPosixPath).some(p => SECRET_FOLDER.test(p) || /^\/(?:dev|proc)\//.test(p));
+  } catch { return false; }
+}
+
+// The values a plain curl is given, each { kind, value, word }, or null when one is not of the closed form.
+function curlValues(words) {
+  const out = [];
+  for (let j = 1; j < words.length; j++) {
+    let word = words[j];
+    let { value } = word;
+    let kind = 'url';
+    if (value.startsWith('-')) {
+      if (CURL_SWITCH.has(value)) continue;
+      const short = CURL_SHORT.exec(value);
+      if (short && !short[2]) continue;
+      kind = short ? short[2] : Object.hasOwn(CURL_LONG, value) ? CURL_LONG[value] : '';
+      if (!kind) return null;
+      if (short && short[3]) value = short[3];
+      else if ((word = words[++j])) ({ value } = word);
+      else return null;
+    }
+    if (!CURL_VALUE[kind].test(value)) return null;
+    out.push({ kind, value, word });
+  }
+  return out;
+}
+
+// The file tools' own check, on every path that starts and ends at a name in the text.
+function namesProtectedFile(text) {
+  const names = text.replace(/[^\w.-]+/g, '/');
+  for (let i = 1; i <= names.length; i++) {
+    if ((i === names.length || names[i] === '/') && secretPath(names.slice(0, i), null, { safetyLevel: 'strict' }, true)) return true;
+  }
+  return false;
+}
+
+function onlyAddressMatches(line, safetyLevel, cwd) {
+  if (line.length > MAX_CURL_LENGTH) return false;
+  const bare = line.replace(QUIET_REDIRECT, m => ' '.repeat(m.length));
+  const parts = plainParts(bare, PLAIN_CURL);
+  if (!parts || parts.length !== 1 || parts[0].stages.length !== 1) return false;
+  const [words] = parts[0].stages;
+  // Inside quotes that text is no redirect.
+  if (words.some(w => line.slice(w.start, w.end) !== bare.slice(w.start, w.end))) return false;
+  const values = bareWord(words[0]) === 'curl' && curlValues(words);
+  const addresses = values && values.filter(v => v.kind === 'url');
+  if (!addresses || addresses.length !== 1) return false;
+  const [{ value: address, word: { start, end } }] = addresses;
+  const typed = line.slice(start, end);
+  if (![address, `"${address}"`, `'${address}'`].includes(typed)) return false;
+  const neutral = address.split('/').map((s, i) => (i > 2 && /^(?:secrets|credentials)$/.test(s) ? 'items' : s)).join('/');
+  const neutralLine = line.slice(0, start) + typed.replace(address, neutral) + line.slice(end);
+  if ([safetyLevel, 'strict'].some(l => judgeBashCommand(neutralLine, l).blocked)) return false;
+  // The curl rules see a word only behind an upload option or -X POST. Asked again with every value behind
+  // both, they give one answer for every order of the options.
+  const behind = values.map(v => ` '${(v.kind === 'url' ? neutral : v.value).replace(/'/g, '_')}'`).join('');
+  if (judgeBashCommand(`curl -X POST -d @body${behind}`, 'strict').blocked) return false;
+  // They do not read a typed body or an address for the names of protected files.
+  if (namesProtectedFile(values.map(v => v.value).join('/'))) return false;
+  // A .curlrc can save the reply under the address's last name.
+  if (checkFilePath(`${cwd}/${remoteName(address)}`, 'strict').blocked) return false;
+  return values.every(v => v.kind !== 'd' || !v.value.startsWith('@') || isPlainBodyFile(v.value.slice(1), cwd));
+}
+
+// Text a heredoc writes to a script stays on the line for the rules, because a later call can run the script
+// and no rule sees its text again. The patterns then name what the text does as if this command did it. The
+// functions below change the reason of such a refusal and nothing else: never the verdict, id or level.
+const SCRIPT_NAME = /\.(?:sh|bash|zsh|ksh|command)$/;
+// The cost of the rules grows faster than the text, and a reason is not worth a guard that runs out of time.
+const MAX_SCRIPT_LENGTH = 8192;
+const OTHER_NUMBER = /(?:^|\s)\d+[<>]+[|&-]?\s*$/;
+// Each of these matches from a cat, or a program like it, to the name of a file.
+const FILE_NAME_RULES = new Set(['cat-env', 'cat-ssh-key', 'cat-aws-creds', 'cat-secrets-file', 'cat-netrc']);
+
+// The path a heredoc's text is written to by cat > file, tee file or cat | tee file, when it is one that
+// lineIsPlain calls a script. '' in every other form, and when the shell expands the text as it is written.
+function writtenScript(h, src) {
+  if (h.frame.parent || (!h.quoted && /[$`\\]/.test(src.slice(h.bodyStart, h.bodyEnd)))) return '';
+  for (let cmd = h.cmd; cmd; cmd = cmd.op === '|' ? h.frame.cmds[cmd.index + 1] : null) {
+    const targets = cmd.words.filter(w => w.target);
+    const inputs = targets.filter(w => !WRITE_REDIRECT.has(w.target));
+    if (cmd.group || inputs.length !== (cmd === h.cmd ? 1 : 0) || targets.some(w => OTHER_NUMBER.test(src.slice(cmd.words[0].start, w.start)))) return '';
+    const args = argv(cmd).slice(1);
+    const name = bareWord(cmd.words[0]);
+    const outputs = targets.filter(w => WRITE_REDIRECT.has(w.target));
+    if (name === 'tee') return args.map(w => w.value).find(v => !v.startsWith('-') && scriptPath(v)) || '';
+    if (name !== 'cat' || args.length || outputs.length > 1) return '';
+    if (outputs.length) return /^>[>|]?$/.test(outputs[0].target) && scriptPath(outputs[0].value) ? outputs[0].value : '';
+  }
+  return '';
+}
+
+// The verdict with a reason that names the text of the script, when the same line without that text passes.
+// Only the rule that decided the verdict is asked about the text, so the reason is never that of another one.
+function namesScriptText(cmd, safetyLevel, verdict) {
+  const rule = BASH_PATTERNS.find(p => p.id === verdict.pattern.id);
+  if (!rule || cmd.length > MAX_SCRIPT_LENGTH) return verdict;
+  const read = readShell(cmd);
+  if (!read.sure) return verdict;
+  const scripts = [];
+  let rest = '';
+  let at = 0;
+  for (const h of read.heredocs) {
+    const file = writtenScript(h, cmd);
+    if (!file) continue;
+    rest += cmd.slice(at, h.bodyStart);
+    at = h.bodyEnd;
+    scripts.push({ file, text: cmd.slice(h.bodyStart, at), before: rest, delim: h.delim });
+  }
+  if (!scripts.length || judgeBashCommand(rest + cmd.slice(at), safetyLevel).blocked) return verdict;
+  const matches = (text) => judgeBashCommand(text, safetyLevel, [rule]).pattern?.id === rule.id;
+  let matched = '';
+  if (scripts.some(s => matches(s.text))) matched = 'matched this rule';
+  // The line passes without the text and matches when it ends with it, so the name is in the text.
+  else if (FILE_NAME_RULES.has(rule.id) && scripts.some(s => matches(s.before + s.text + s.delim))) matched = 'holds a name this rule covers';
+  if (!matched) return verdict;
+  const kind = scripts.every(s => SCRIPT_NAME.test(s.file)) ? 'script' : 'file';
+  return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}: ${verdict.pattern.reason}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
+}
+
+// cwd: the folder the command runs in, when the caller knows it.
+function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
+  const verdict = judgeBashCommand(cmd, safetyLevel);
+  if (!verdict.blocked) return verdict;
+  const { id, unseen } = verdict.pattern;
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd)
+    : PRINT_RULES.has(id) ? printsNoSecret(cmd)
+      : CURL_RULES.has(id) ? onlyAddressMatches(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
+  return lifted ? { blocked: false, pattern: null } : namesScriptText(cmd, safetyLevel, verdict);
+}
+
+function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
   if (!cmd) return { blocked: false, pattern: null };
   cmd = cmd.replace(/\\\r?\n\s*/g, ' ');
   const threshold = LEVELS[safetyLevel] || 2;
@@ -1027,10 +1492,11 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   // also: a check in code.
   const views = texts.flatMap(t => [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))]);
   const quoted = views.concat(read.map(v => maskTemplates(v.masked)));
-  let rule = BASH_PATTERNS.find(p => LEVELS[p.level] <= threshold
+  let rule = rules.find(p => LEVELS[p.level] <= threshold
     && ((p.quoted ? quoted : views).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v)) || (p.also && texts.some(t => p.also(t))))
     && (!p.stdinGrep || stdinGrepMatch(p, texts))
     && (!p.spaced || spacedMatch(p, cmd)));
+  if (rule && rule.unseen && !views.some(v => /\.env/i.test(v))) rule = { ...rule, reason: rule.unseen };
   // env-dump also reads each command in code, so a dump anywhere in the line counts.
   const dump = BASH_PATTERNS.find(p => p.id === 'env-dump');
   if (!rule && LEVELS[dump.level] <= threshold && texts.some(dumpsEnvironment)) rule = dump;
@@ -1908,7 +2374,7 @@ function commandName(command) {
   return undefined;
 }
 
-function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL) {
+function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   if (toolName === 'Grep') {
     const searchPath = typeof toolInput?.path === 'string' ? toPosixPath(toolInput.path) : '';
     const filters = [toolInput?.glob, toolInput?.include]
@@ -1925,7 +2391,7 @@ function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL) {
     return checkFilePath(toolInput?.file_path, safetyLevel);
   }
   if (toolName === 'Bash') {
-    return checkBashCommand(toolInput?.command, safetyLevel);
+    return checkBashCommand(toolInput?.command, safetyLevel, cwd);
   }
   return { blocked: false, pattern: null };
 }
@@ -1956,7 +2422,7 @@ async function main() {
       return console.log('{}');
     }
 
-    const result = check(tool_name, tool_input);
+    const result = check(tool_name, tool_input, SAFETY_LEVEL, cwd);
 
     if (result.blocked) {
       const p = result.pattern;

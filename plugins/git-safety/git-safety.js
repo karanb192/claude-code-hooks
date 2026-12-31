@@ -69,7 +69,7 @@ const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*
 const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t])/g;
 const PLAIN_LINE = /^[\w \t.\/:=@^~,+-]*$/;
 const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
-// Set by checkCommand for the line it is judging.
+// Set by checkLine for the line it is judging.
 let plain = false;
 // Other commands whose names start like a rule's command.
 const OTHER = { commit: ['commit-graph'], merge: ['merge-base', 'merge-tree'] };
@@ -638,6 +638,113 @@ function shellViews(cmd) {
 }
 // <<< shell-reading
 
+// >>> search-text: kept identical in block-dangerous-commands and git-safety;
+// tests/search-text.test.js pins the two copies.
+
+// A search command only looks for the quoted text it gets. A line that a rule refuses is judged once
+// more with '' in place of that text, when the whole line is understood: every word is typed out,
+// every command is one of those below, with only the options listed, and nothing but /dev/null is
+// written. No command on such a line runs text or starts a program that an option names.
+const SEARCH_MAX_LENGTH = 4096;
+// In double quotes, a $ only at the end or after a backslash, where every shell reads it as a character.
+const QUOTED_PART = /'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\\[^\x00-\x1f\x7f]|\$(?="))*"/g;
+// The * in --include=*.js is not quoted, but whatever it expands to starts with the option's name.
+const SEARCH_WORD = '--(?:include|exclude|exclude-dir)=[\\w.*-]+|(?:~(?=[\\/ \\t\\n;&|]|$)|[\\w.\\/:@+,-]|' + QUOTED_PART.source + ')(?:[\\w.\\/:@+,=-]|' + QUOTED_PART.source + ')*';
+const SEARCH_LINE_TOKEN = new RegExp('[ \\t]+|(2>&1|[12]?>[ \\t]?\\/dev\\/null)(?=[ \\t\\n;&|]|$)|(&&|\\|\\||[;|\\n])|(' + SEARCH_WORD + ')(?=[ \\t\\n;&|]|$)', 'y');
+
+// Every word of a search command that starts with - must be one of these, wherever it stands. All its
+// quoted text is search text, so which word is the value of which option makes no difference.
+const SEARCH_OPTION = new RegExp('^(?:-|--|-\\d+|-e[^]*|-[ABCEFGHILNPRSTUWabcdefghijlmnopqrstuvwxy]+\\d*|--(?:' + [
+  'after-context', 'before-context', 'context', 'max-count', 'max-depth', 'max-columns', 'regexp', 'include', 'exclude', 'exclude-dir', 'glob', 'iglob', 'type', 'type-not', 'binary-files', 'sort', 'colou?r',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'no-color', 'files-with-matches', 'files-without-match', 'files', 'name-only', 'count', 'count-matches', 'line-number', 'no-line-number', 'column', 'ignore-case', 'smart-case', 'case-sensitive',
+  'fixed-strings', 'basic-regexp', 'extended-regexp', 'perl-regexp', 'pcre2', 'word-regexp', 'line-regexp', 'invert-match', 'only-matching', 'with-filename', 'no-filename', 'heading', 'no-heading',
+  'no-messages', 'quiet', 'silent', 'recursive', 'dereference-recursive', 'follow', 'text', 'null', 'hidden', 'no-ignore', 'no-ignore-vcs', 'trim', 'stats', 'json', 'vimgrep', 'multiline', 'multiline-dotall',
+  'cached', 'untracked', 'no-index', 'and', 'or', 'not', 'all-match', 'function-context', 'show-function', 'break', 'line-buffered',
+].join('|') + '))$');
+// In git log, show and diff only some text is a pattern, so no word may depend on the word before it. An
+// option that takes a value is here only with the value in the same word; without it, git takes the next
+// word. One that may go without a value (--pretty, --stat) never takes the next word.
+const GIT_READ_OPTION = new RegExp('^(?:--|-n?\\d+|-[bipsuEFP]|-sb|-[SG][^]+|--grep=[^]+|--(?:' + [
+  'max-count', 'since', 'after', 'until', 'before', 'author', 'committer', 'date', 'format',
+].join('|') + ')=[^]*|--(?:' + [
+  'pretty', 'branches', 'tags', 'remotes', 'decorate', 'stat', 'porcelain',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'all-match', 'invert-grep', 'regexp-ignore-case', 'extended-regexp', 'fixed-strings', 'perl-regexp', 'pickaxe-regex', 'oneline', 'all', 'graph', 'no-merges', 'merges', 'first-parent', 'reverse', 'follow',
+  'patch', 'no-patch', 'shortstat', 'numstat', 'name-only', 'name-status', 'abbrev-commit', 'no-color', 'cached', 'staged', 'short', 'branch',
+].join('|') + '))$');
+const GIT_PATTERN = /^(?:--grep=|-[SG])/;
+const isOption = (w) => w.value.startsWith('-');
+const optionsIn = (words, known) => words.every((w) => !isOption(w) || known.test(w.value));
+const SEARCHES = /^(?:grep|egrep|fgrep|rg)$/;
+// These run nothing and write no file, whatever their words are.
+const READS_ONLY = /^(?:cat|cut|echo|head|ls|nl|pwd|tail|tr|true|wc)$/;
+// sort -o and the second operand of uniq name a file to write.
+const FILTER_OPTIONS = { sort: /^-[bdfghnruV]*(?:k\d[\d.,bdfgnr]*)?$/, uniq: /^-[cdiu]+$/ };
+
+// The words of one command whose quoted text is a search pattern, or null when the command is not
+// one of those known here.
+function searchPatterns(words) {
+  const typed = (i) => (words[i] && words[i].text === words[i].value ? words[i].text : '');
+  const program = typed(0);
+  let k = 1;
+  if (READS_ONLY.test(program)) return [];
+  if (program === 'cd') return words.length <= 2 ? [] : null;
+  if (Object.prototype.hasOwnProperty.call(FILTER_OPTIONS, program)) return words.slice(1).every((w) => FILTER_OPTIONS[program].test(w.value)) ? [] : null;
+  if (program === 'git') {
+    for (; /^(?:-C|-P|--no-pager)$/.test(typed(k)); k++) if (typed(k) === '-C' && (!words[++k] || isOption(words[k]))) return null;
+    const sub = typed(k++);
+    if (/^(?:log|show|diff|status)$/.test(sub)) {
+      const args = words.slice(k);
+      if (!optionsIn(args, GIT_READ_OPTION)) return null;
+      // After -- every word is a file name, and git status searches for nothing.
+      const end = args.findIndex((w) => w.value === '--');
+      return sub === 'status' ? [] : args.slice(0, end < 0 ? args.length : end).filter((w) => GIT_PATTERN.test(w.value));
+    }
+    if (sub !== 'grep') return null;
+  } else if (!SEARCHES.test(program)) return null;
+  const args = words.slice(k);
+  return optionsIn(args, SEARCH_OPTION) ? args : null;
+}
+
+// The line with '' in place of the quoted text of every search pattern, or null when the line is not
+// understood to its end or holds no such text. Text next to the quotes stays, and still counts.
+function withoutSearchText(line) {
+  if (line.length > SEARCH_MAX_LENGTH) return null;
+  const commands = [];
+  let words = [];
+  let separator = '\n';
+  SEARCH_LINE_TOKEN.lastIndex = 0;
+  while (SEARCH_LINE_TOKEN.lastIndex < line.length) {
+    const from = SEARCH_LINE_TOKEN.lastIndex;
+    const token = SEARCH_LINE_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, , sep, word] = token;
+    if (word) words.push({ text, value: text.replace(QUOTED_PART, (q) => q.slice(1, -1)), from });
+    if (!sep) continue;
+    if (words.length) {
+      commands.push(words);
+      words = [];
+      separator = sep;
+    } else if (sep !== '\n') return null;
+  }
+  if (words.length) commands.push(words);
+  else if (separator !== ';' && separator !== '\n') return null;
+  let out = '';
+  let at = 0;
+  for (const command of commands) {
+    const patterns = searchPatterns(command);
+    if (!patterns) return null;
+    for (const { text, from } of patterns) {
+      out += line.slice(at, from) + text.replace(QUOTED_PART, "''");
+      at = from + text.length;
+    }
+  }
+  out += line.slice(at);
+  return out === line ? null : out;
+}
+// <<< search-text
+
 // The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
 // commit-graph hold only when the line is that one call: git as the first word, no global option
 // but -C, -P or --no-pager, and one of these subcommands, all typed out.
@@ -654,6 +761,88 @@ function oneGitCall(read) {
     j += words[j].value === '-C' ? 2 : 1;
   }
   return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
+}
+
+// One more line is allowed on a protected branch: a commit on a branch the line itself creates, with
+// its message in a quoted heredoc.
+//
+//   git checkout -b new && git commit -m "$(cat <<'EOF' ... EOF
+//   )"
+//   git switch -c new && git commit -F - <<'EOF' ... EOF
+//
+// Outside the message the line is plain words joined by &&, and every command is one of: cd as the
+// first, git add, git status, git log, the one switch and, after it, the one commit. A line with
+// anything else on it is judged without this.
+const NAME = /^\w[\w.\/-]*$/;
+const FILE = /^[\w.\/][\w.\/@+,-]*$/;
+const CALL_WORDS = {
+  add: (w) => /^(?:-A|--all|-u|--update|-v|--verbose|--)$/.test(w) || FILE.test(w),
+  status: (w) => /^(?:-s|-b|-sb|--short|--branch|--porcelain)$/.test(w),
+  log: (w) => /^(?:--oneline|--stat|-\d+)$/.test(w),
+};
+const COMMIT_FLAG = /^(?:-[aqs]+|--all|--quiet|--signoff|--allow-empty)$/;
+
+// With cat, the message sits inside "$( )", and shells do not agree on how to read every text there. So
+// it is allowed only when it is short and made of characters that every shell the tests know hands to
+// cat unchanged, with one of a few delimiters that are not the name of a command. No quote, bracket ( ),
+// backslash, backtick, $ or << is among them. A message read from standard input needs none of this.
+const CAT_TEXT = /^(?!.*<<)[A-Za-z0-9 \n.,:;\/_+=@#%&*?![\]<>-]{0,4000}$/s;
+const CAT_DELIMITER = /^(?:EOF|EOT|EOM|END|MSG|COMMIT_MSG)$/;
+
+// false, or { onStdin, flag } for a line of the form above. onStdin is empty when the line is allowed.
+// When the cat form is refused for its message or delimiter alone, it is the same line with the message
+// on standard input, which the refusal can suggest. flag is the option that carries the message, -m or
+// a cluster such as -asm.
+function commitsOnNewBranch(typed) {
+  const open = /^([\w \t\n\\.\/@+,&-]+)("\$\(cat[ \t]+)?<<[ \t]*(['"])([A-Za-z_]\w*)\3([^\n]*)\n/.exec(typed);
+  if (!open || /[\x00-\x08\x0b-\x1f\x7f]/.test(typed)) return false;
+  const [all, before, cat, , delim, rest] = open;
+  const lines = typed.slice(all.length).split('\n');
+  // A line that only starts with the delimiter is refused too: it leaves the end of the message in doubt.
+  const end = lines.findIndex((l) => l.trimStart().startsWith(delim));
+  if (end < 0 || lines[end] !== delim) return false;
+  const after = lines.slice(end + 1).join('\n');
+  const message = lines.slice(0, end).join('\n');
+  let onStdin = '';
+  let flag = '';
+  // The line with " or < where the message was: neither can be typed in the rest of it.
+  let line;
+  if (cat) {
+    const close = /^[ \t]*\)"([\w \t\n\\.\/@+,&-]*)$/.exec(after);
+    if (!close || /[^ \t]/.test(rest)) return false;
+    line = before + '"' + close[1];
+    if (!CAT_TEXT.test(message) || !CAT_DELIMITER.test(delim)) onStdin = `${before.replace(/m[ \t]*$/, 'F -')} <<'EOF'${close[1].trimEnd()}\n${message}\nEOF`;
+  } else {
+    if (/[^ \t\n]/.test(after) || !/^(?:[ \t&]|$)/.test(rest) || !/^[\w \t.\/&-]*$/.test(rest)) return false;
+    line = before + ' <' + rest;
+  }
+  const value = cat ? [/^-[aqs]*m$/, '"'] : [/^-[aqs]*F$/, '-', '<'];
+  let created = false;
+  let committed = false;
+  // A line may break after &&, with or without a backslash. Any other line break stays in its word,
+  // which then is none of the words known here.
+  const calls = line.trim().split('&&').map((c, i) => (i ? c.replace(/^[ \t]*\\?\n/, '') : c).split(/[ \t]+/).filter(Boolean));
+  for (const [i, [program, sub, ...args]] of calls.entries()) {
+    if (program === 'cd' && i === 0) {
+      if (args.length || !FILE.test(sub || '')) return false;
+    } else if (program !== 'git') {
+      return false;
+    } else if (sub === 'checkout' || sub === 'switch') {
+      const [flag, name, start] = args;
+      if (created || args.length > 3 || !(sub === 'checkout' ? /^-b$/ : /^(?:-c|--create)$/).test(flag || '')) return false;
+      if (!NAME.test(name || '') || PROTECTED_BRANCHES.includes(name.toLowerCase()) || (start !== undefined && !NAME.test(start))) return false;
+      created = true;
+    } else if (sub === 'commit') {
+      const given = args.splice(-value.length);
+      if (!created || committed || given.length !== value.length || !given.every((w, k) => (k ? w === value[k] : value[0].test(w)))) return false;
+      if (!args.every((w) => COMMIT_FLAG.test(w))) return false;
+      flag = given[0];
+      committed = true;
+    } else if (!Object.hasOwn(CALL_WORDS, sub || '') || !args.every(CALL_WORDS[sub])) {
+      return false;
+    }
+  }
+  return committed && { onStdin, flag };
 }
 
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
@@ -1010,6 +1199,122 @@ function resolveBranches(cmd, sessionBranch, cwd) {
   return out;
 }
 
+// From a session on a protected branch, one commit that git runs in another folder gets the verdict of
+// the branch it lands on. The line must be exactly
+//
+//   git -C '<folder>' commit ...
+//
+// with the folder in one pair of quotes, single or double, and every other word typed out. A shell can
+// rewrite a word without quotes before git sees it, and then git is in another folder than the one asked.
+// Any other line, and any branch in doubt, is judged without this. A cd is not here: where it leads
+// depends on CDPATH, links and the shell's own idea of its folder. Nor is a push: which branch it
+// updates depends on the configuration there.
+//
+// One word: plain characters, or a quoted string with at most plain characters before it. Outside
+// quotes that leaves out every character a shell could act on, and = at the start (zsh reads =git
+// as a path). Inside double quotes it leaves out $, ` and backslash. No line break or control character.
+const LITERAL_WORD = /[ \t]*(?=\S)([\w.\/:@%+,-][\w.\/:@%+,=-]*)?(?:'([^'\x00-\x1f\x7f]*)'|"([^"$`\\\x00-\x1f\x7f]*)")?(?=[ \t]|$)/y;
+const QUIET_END = /^(?:[ \t]+(?:2>&1|[12]?>\/dev\/null|>&2))*[ \t]*$/;
+function literalWords(text) {
+  const words = [];
+  let end = 0;
+  LITERAL_WORD.lastIndex = 0;
+  for (let m; (m = LITERAL_WORD.exec(text)); end = LITERAL_WORD.lastIndex) {
+    const quoted = m[2] ?? m[3];
+    words.push({ value: (m[1] || '') + (quoted ?? ''), typed: quoted === undefined, inQuotes: quoted !== undefined && m[1] === undefined, start: end });
+  }
+  return { words, rest: text.slice(end) };
+}
+
+// { folder, call } for a line of the form above, or null. call is the git call without -C <folder>.
+function commitInFolder(typed) {
+  const is = (w, name) => !!w && w.typed && w.value === name;
+  const { words, rest } = literalWords(typed);
+  const [git, dashC, folder, sub] = words;
+  if (!is(git, 'git') || !is(dashC, '-C') || !folder?.inQuotes || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
+  if (!folder.value || folder.value.startsWith('-') || folder.value.length > 4096) return null;
+  return { folder: folder.value, call: 'git' + typed.slice(sub.start) };
+}
+
+// Names one place, whatever folder it is read from. On Windows that takes a drive letter and a separator,
+// or a network share: \work is on the drive of the folder it is read from, though path.isAbsolute takes it.
+const onWindows = () => process.platform === 'win32';
+const isFullPath = (p) => (onWindows() ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\/?.])/.test(p) : path.isAbsolute(p));
+
+// The folders judged on Windows: a full path, or one relative to the session's folder, made of ASCII names
+// that end in neither a dot nor a space. Others can reach git as another folder than the guard asks about:
+// Git Bash turns /c/work into C:/work, a backslash at the end can take the closing quote with it, and
+// C:work and \work depend on more than the folder they are read from.
+const WINDOWS_FOLDER = /^(?:[A-Za-z]:[\\/]|\\\\\w[\w.-]*\\\w[\w$.-]*\\)?(?:\.\.?|(?! )[\w .+-]*[\w+-])(?:[\\/](?:\.\.?|(?! )[\w .+-]*[\w+-]))*\/?$/;
+
+// Where the file system says a path leads. `path.join`, `path.resolve` and plain
+// `fs.realpathSync` drop `link/..` as text, which can name a different file.
+const realPath = fs.realpathSync.native;
+
+function isProgram(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The git this guard starts for such a line. A relative entry of PATH could name a program inside a
+// folder the command names. findRuff in format-code looks its program up the same way.
+function findGit() {
+  const name = onWindows() ? 'git.exe' : 'git';
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(isFullPath)) {
+    try {
+      const program = path.join(realPath(dir), name);
+      if (isProgram(program)) return program;
+    } catch {}
+  }
+  return null;
+}
+
+// The branch a commit in the folder lands on, or '' when it is in doubt. git answers it, asked from the
+// same folder and with the same words as the call itself, so it finds the repository the call will find.
+// It follows a symbolic ref to the end, and fails on a detached HEAD. The full ref name is read, because
+// --short prints heads/main when a tag is named main too. A name that only ends in main or master, or
+// has other letter case, is left in doubt: a link or the disk can make it the same ref file.
+const ASK_LIMIT_MS = 3000;
+function branchInFolder(folder, cwd) {
+  const git = findGit();
+  if (!git) return '';
+  let ref;
+  try {
+    ref = execFileSync(git, ['-C', folder, 'symbolic-ref', '--quiet', 'HEAD'], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: ASK_LIMIT_MS, killSignal: 'SIGKILL', maxBuffer: 4096, windowsHide: true });
+  } catch {
+    return '';
+  }
+  const branch = (/^refs\/heads\/([\x21-\x7e]+)\r?\n$/.exec(ref) || [])[1] || '';
+  return PROTECTED_BRANCHES.includes(branch) || !/(?:^|\/)(?:main|master)$/i.test(branch) ? branch : '';
+}
+
+// Codex reports the session's folder, and a command can run in another one, so there only a full path
+// says which folder a line reaches. codex.js runs this guard alone, --host codex runs it in guard-pack.
+const ON_CODEX = path.basename(process.argv[1] || '') === 'codex.js' || /(?:^| )--host[ =]codex(?: |$)/.test(process.argv.slice(2).join(' '));
+
+// git has to be asked about the folder exactly as typed, and the guard vouches for that only when the
+// name is in printable ASCII.
+const isAscii = (name) => /^[\x20-\x7e]+$/.test(name);
+
+// The verdict for such a line, or null when it is not one or its branch is in doubt.
+const GIT_ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND'];
+function verdictInFolder(typed, safetyLevel, cwd) {
+  if (!cwd || !isFullPath(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
+  const line = commitInFolder(typed);
+  if (!line || (onWindows() && !WINDOWS_FOLDER.test(line.folder)) || (ON_CODEX && !isFullPath(line.folder))) return null;
+  if (!isAscii(line.folder) || (!isFullPath(line.folder) && !isAscii(cwd))) return null;
+  const branch = branchInFolder(line.folder, cwd);
+  if (!branch) return null;
+  const outer = plain;
+  const verdict = checkCommand(line.call, branch, safetyLevel, cwd);
+  plain = outer;
+  return verdict;
+}
+
 // Inside quotes, ( ) < > are part of the ref, not shell operators: git accepts
 // 'main)fix' and 'master<preview' as branch names, so they cannot end a ref.
 // Only the push rules read this copy, and each also runs without the paren and
@@ -1062,12 +1367,44 @@ function plusIsPushOption(cmd) {
   return true;
 }
 
+// One line may name main or master beside a push: a commit id read from it, pushed to another branch.
+//
+//   S=$(git rev-parse main) && git push origin ${S}:refs/heads/rel
+//
+// The push rules read the variable as the text of its command, where main is a word. This is the whole
+// line, with nothing before, between or after the two commands, and the branch is typed out in full.
+// A push with nothing in front of the : deletes the branch, so the variable must not be empty: && stops
+// the line when the lookup fails, and a rev-parse that succeeds prints one word. git log can succeed and
+// print nothing (a tag named main on a tree, a folder named main), so it is not part of this. Any other
+// line is judged without it.
+const SOURCE_PUSH = /^[ \t\n]*(?<name>[A-Za-z]\w*)=(?<open>"?)\$\(git[ \t]+rev-parse[ \t]+(?:(?:refs\/)?heads\/)?(?:main|master)\)\k<open>[ \t]*&&[ \t\n]*git[ \t]+push[ \t]+(?<remote>\w[\w.-]*)[ \t]+(?<q1>"?)\$(?:\{\k<name>\}|\k<name>)(?<q2>"?):refs\/heads\/(?<branch>[\w.\/-]+)(?<q3>"?)[ \t\n]*$/;
+// A single letter, or a name that ends the way names for a commit do. No shell or git variable is
+// spelled like this once GIT is left out, so the variable holds what the line put in it.
+const COMMIT_NAME = /^(?!git)(?:[a-z]|\w*(?:sha|commit|hash|rev|oid|tip|head|base|ref))\d*$/i;
+const PUSH_NAMES = new Set(['push-main', 'push-master']);
+function pushesIdToSideBranch(typed) {
+  const m = SOURCE_PUSH.exec(typed);
+  if (!m) return false;
+  const { name, remote, q1, q2, q3, branch } = m.groups;
+  if (!COMMIT_NAME.test(name) || q1 !== q2 + q3) return false;
+  const isProtected = (w) => PROTECTED_BRANCHES.includes(w.toLowerCase());
+  return !isProtected(remote) && branch.split('/').every((part) => /^(?!.*\.lock$)\w(?:[\w.-]*\w)?$/.test(part) && !isProtected(part));
+}
+
 // cwd is the folder the command runs in (the payload's cwd); branches are read
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
+  const verdict = checkLine(cmd, branch, safetyLevel, cwd);
+  if (!verdict.blocked) return verdict;
+  const searched = withoutSearchText(String(cmd));
+  return searched !== null && !checkLine(searched, branch, safetyLevel, cwd).blocked ? { blocked: false } : verdict;
+}
+
+function checkLine(cmd, branch, safetyLevel, cwd) {
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
   const typed = String(cmd).replace(QUIET, '$1');
   plain = isPlain(cmd) && oneGitCall(readShell(typed));
+  const asTyped = String(cmd);
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
@@ -1078,12 +1415,16 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     if (LEVELS[p.level] > threshold) continue;
     const view = (v) => (!p.segment ? v.text : REF_RULES.has(p.id) ? v.ref : v.masked);
     if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
+    if (PUSH_NAMES.has(p.id) && pushesIdToSideBranch(asTyped)) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
+    let heredoc = false;
     if (p.branchOnly) {
       if (!branch) branch = getCurrentBranch(cwd);
       if (!isProtectedBranch(branch)) continue;
       if (!writesCommit(p, views, branch)) continue;
+      heredoc = p.sub === 'commit' && commitsOnNewBranch(asTyped);
+      if (heredoc && !heredoc.onStdin) continue;
       // The session is on a protected branch, but every such call in the line
       // runs only after a switch to a branch that is not protected.
       const r = resolve();
@@ -1093,10 +1434,15 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
       // origin master): the line was read with certainty, every mention of pull
       // is a plain git pull the reader judged, and none merges there.
       if (p.sub === 'pull' && r.known && !mine.length && r.pulls && r.pulls === (cmd.match(/(?<![\w-])pull(?![\w-])/g) || []).length) continue;
+      const there = p.sub === 'commit' && PROTECTED_BRANCHES.includes(branch) && verdictInFolder(asTyped, safetyLevel, cwd);
+      if (there && there.blocked) return there;
+      if (there) continue;
     }
 
     const reason = p.reason.replace('{branch}', branch || '');
-    return { blocked: true, pattern: p, reason };
+    const hint = heredoc && !checkLine(heredoc.onStdin, branch, safetyLevel, cwd).blocked
+      ? `. The same commit works with ${heredoc.flag.replace(/m$/, 'F')} - <<'EOF' in place of ${heredoc.flag} and its value; keep the other options` : '';
+    return { blocked: true, pattern: p, reason: reason + hint };
   }
 
   if (LEVELS.high <= threshold) {

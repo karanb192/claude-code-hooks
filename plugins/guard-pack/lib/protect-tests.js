@@ -802,6 +802,22 @@ function withoutMention({ text, words, at }) {
   return null;
 }
 
+// rm tests/__pycache__ as cd tests && rm __pycache__, the form deletesInTestDir
+// reads, or null. Every operand is one name in the same folder. That folder is a
+// test folder and not the working folder, or the names would not be looked at.
+// With .. the shell and rm can mean different folders.
+function asDeleteInDir({ words }, cwd) {
+  const first = words.findIndex((w, i) => i > 0 && !/^-[dfiIPRrv]+$/.test(w));
+  if (words[0] !== 'rm' || first < 0) return null;
+  const targets = words.slice(first).map(w => w.match(/^(?!-)([\w.@+,:\/-]*[\w.@+,:-])\/((?!-)[\w.@+,:-]+)$/));
+  if (!targets.every(t => t && t[1] === targets[0][1] && !t[0].split('/').includes('..') && t[2] !== '.')) return null;
+  const folder = targets[0][1];
+  const base = path.resolve(cwd || process.cwd());
+  const dir = path.resolve(base, folder);
+  if (dir === base || !TEST_PATH.test(dir.replace(/\\/g, '/') + '/')) return null;
+  return `cd ${folder} && rm ${[...words.slice(1, first), ...targets.map(t => t[2])].join(' ')}`;
+}
+
 // True when a plain line passes in parts: every command, sent alone, passes the
 // text rules. A look at the disk for any command but the first ends it, since
 // the commands before it can change what is there.
@@ -810,7 +826,7 @@ function judgedApart(line, safetyLevel, cwd) {
   if (!commands) return false;
   const passes = (command) => !checkAsText('Bash', { command }, safetyLevel, cwd).blocked;
   if (commands.length === 1) {
-    const rest = withoutMention(commands[0]);
+    const rest = withoutMention(commands[0]) ?? asDeleteInDir(commands[0], cwd);
     return rest !== null && passes(rest);
   }
   return commands.every(({ text }, i) => {

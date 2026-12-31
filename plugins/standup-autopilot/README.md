@@ -2,7 +2,7 @@
 
 > Writes your daily standup from what your agents actually did across your repos: tasks, tests, PRs, and blockers pulled from session transcripts, not commits or tickets.
 
-On every `Stop` and `SessionEnd`, it parses the session transcript and snapshots the outcome (task summary, git branch and diffstat, test commands with exit codes, opened PRs, and unresolved blockers) to a per-day JSONL ledger. Both events run the same idempotent upsert keyed by `session_id`, so whichever fires last wins. On `SessionStart` (startup), it re-injects the previous ledger day's open blockers into the agent via `additionalContext` and, on the first session of the day, shows you a standup-ready card in the terminal. Credential-shaped strings (`ghp_`/`sk-`/`xox` tokens, AWS keys, JWTs, `Authorization` headers, `--password`-style flags, `key=value` secrets) are redacted before anything is written to disk, and again when a ledger is shown.
+On every `Stop` and `SessionEnd`, it parses the session transcript and snapshots the outcome (task summary, git branch and diffstat, test commands with exit codes, PRs it created, and unresolved blockers) to a per-day JSONL ledger. Both events run the same idempotent upsert keyed by `session_id`, so whichever fires last wins. On `SessionStart` (startup), it re-injects the previous ledger day's open blockers into the agent via `additionalContext` and, on the first session of the day, shows you a standup-ready card in the terminal. Credential-shaped strings (`ghp_`/`sk-`/`xox` tokens, AWS keys, JWTs, `Authorization` headers, `--password`-style flags, `key=value` secrets) are redacted before anything is written to disk, and again when a ledger is shown.
 
 ## Install
 
@@ -23,9 +23,23 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install standup-auto
 | `Stop` | async (zero added latency) | Snapshots the session's outcome (task, branch + diffstat, tests + exit codes, PRs, blockers) to the day's ledger. |
 | `SessionEnd` | sync | Runs the same idempotent upsert as `Stop`, capturing the session's final state. |
 
-The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card; `/standup-autopilot:standup` shows it again at any time. A ledger that cannot be read does not use up the day.
+The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger, even when sessions were only opened and closed that day. Every new session counts, so a `claude -p` run in the early morning uses up that day's card. To see the card of any day again, run the script by hand with its date: `node standup-autopilot.js --render 2026-12-24`. The card lists up to eight blockers; add `--slack` for a plain text version that lists all of them. A ledger that cannot be read does not use up the day.
 
-`/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
+`/standup-autopilot:standup` renders the standup card for the most recent day with recorded sessions, today included: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update. A repo with several sessions that day gets a line for each session's task under it, for the latest eight, and a count of the earlier ones. The heading is "Today", "Yesterday" or the date. Unlike the card at a session start, the command passes over days on which sessions were only opened and closed when an earlier day has work. It moves on to today once a session with work of today has been recorded, and the session you run it in counts as one.
+
+### What counts as one repo
+
+A session is recorded under the repo it ended in: the nearest folder with a `.git` entry, at or above the folder Claude was in, with links followed. A linked worktree, a submodule and a repo inside another one count as their own. Outside git it is the folder itself. Repos are told apart by folder name, so two with the same name share a line.
+
+Sessions recorded by 1.0.6 or earlier keep the name they were recorded under, which can be that of a subfolder.
+
+### Which PRs are listed
+
+A PR is listed when the session created it. The list relies on the record of a created pull request that Claude Code writes to the session, when there is one. Without that record, a PR is listed only when a single plain `gh pr create` or `gh pr new` command succeeded and printed its address, or when a GitHub MCP server's `create_pull_request` tool returned it. PRs that were only listed, viewed or mentioned are left out.
+
+### A failed test that was fixed
+
+A test that failed is shown as a blocker even when a later run in the same session passed, because the transcript gives no dependable sign that the later run was clean.
 
 ## Configuration
 

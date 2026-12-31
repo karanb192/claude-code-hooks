@@ -6,11 +6,10 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-
-// A HOOK_SAFETY_LEVEL leaking in from the runner's shell would change the default level.
-delete process.env.HOOK_SAFETY_LEVEL;
+const { assertInStep } = require('../../../tests/growth.js');
 
 const { checkCommand } = require('../block-dangerous-commands.js');
 
@@ -36,10 +35,10 @@ describe('git global option value with a quoted or escaped space', () => {
     shouldAllow('git -c core.editor="code --wait" commit');
     shouldAllow('git -C my\\ repo status');
   });
-  it('a long run of quoted option values stays fast', () => {
-    const start = Date.now();
-    shouldAllow('git ' + '-c a="b c" '.repeat(5000) + 'status');
-    shouldAllow('git -C ' + '\\\\ '.repeat(10000) + 'x');
-    assert.ok(Date.now() - start < 1000, `took ${Date.now() - start} ms`);
+  it('reads a long run of quoted option values in time that grows in step with it', () => {
+    assertInStep(require.resolve('../block-dangerous-commands.js'), (guard, command) => guard.checkCommand(command).blocked, [
+      { id: 'quoted values', size: 5000, input: (size) => 'git ' + '-c a="b c" '.repeat(size) + 'status', verdict: false },
+      { id: 'escaped backslashes', size: 10000, input: (size) => 'git -C ' + '\\\\ '.repeat(size) + 'x', verdict: false },
+    ]);
   });
 });

@@ -14,7 +14,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
-const { gitEnv, isInGitRepo, isLockHeld, stageFile } = require('../auto-stage.js');
+const { STAGE, gitEnv, isInGitRepo, isLockHeld, stageFile } = require('../auto-stage.js');
+const { MARKER, noMarkerInLogs } = require('../../../tests/log-marker.js');
+const checked = { check: () => STAGE };
+
+after(() => noMarkerInLogs(TEST_HOME));
 
 const SCRIPT_PATH = path.join(__dirname, '../auto-stage.js');
 
@@ -110,14 +114,14 @@ describe('Unit: stageFile()', () => {
   });
 
   it('stages file successfully', () => {
-    const result = stageFile(testFile);
+    const result = stageFile(testFile, checked);
     assert.strictEqual(result.success, true);
     const status = execSync('git status --porcelain', { cwd: tempDir, encoding: 'utf8' });
     assert.ok(status.includes('A  test.txt') || status.includes('M  test.txt'));
   });
 
   it('handles nonexistent file', () => {
-    const result = stageFile(path.join(tempDir, 'nonexistent.txt'));
+    const result = stageFile(path.join(tempDir, 'nonexistent.txt'), checked);
     assert.ok('success' in result);
   });
 
@@ -130,7 +134,7 @@ describe('Unit: stageFile()', () => {
     const nasty = path.join(tempDir, 'a"b$(touch pwned).txt');
     fs.writeFileSync(nasty, 'x');
 
-    const result = stageFile(nasty);
+    const result = stageFile(nasty, checked);
 
     assert.strictEqual(fs.existsSync(sentinel), false, 'command substitution must not run');
     assert.strictEqual(result.success, true);
@@ -148,7 +152,7 @@ describe('Unit: stageFile()', () => {
     // `--` keeps git from reading the leading dash as an option.
     const dashed = path.join(tempDir, '-dashed.txt');
     fs.writeFileSync(dashed, 'x');
-    assert.strictEqual(stageFile(dashed).success, true);
+    assert.strictEqual(stageFile(dashed, checked).success, true);
   });
 });
 
@@ -172,10 +176,10 @@ describe('Integration: gitignore behavior', () => {
   });
 
   it('git add on ignored file fails gracefully', () => {
-    const result = stageFile(ignoredFile);
+    const result = stageFile(ignoredFile, checked);
     // git add returns error for ignored files (exit code 1)
     assert.strictEqual(result.success, false);
-    assert.ok(result.error.includes('ignored'));
+    assert.strictEqual(result.error, 'a Git command failed with exit code 1');
   });
 });
 
@@ -214,7 +218,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     const result = await new Promise(resolve => {
       child.stdout.on('data', d => stdout += d);
       child.on('close', code => resolve({ code, output: stdout.trim() }));
-      child.stdin.write('not json');
+      child.stdin.write(`${MARKER} is not json`);
       child.stdin.end();
     });
     assert.strictEqual(result.output, '{}');
@@ -251,6 +255,7 @@ describe('Regression: glob characters in the written path (#218)', () => {
         hook_event_name: 'PostToolUse',
         tool_name: 'Write',
         tool_input: { file_path: path.join(repo, written) },
+        tool_response: { type: 'create' },
         session_id: 'test-session',
         cwd: repo,
       });
@@ -302,7 +307,7 @@ describe('Regression: glob characters in the written path (#218)', () => {
 
 describe('Regression: another process holds the index lock (#216)', () => {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'auto-stage-lock-')));
-  after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  after(() => { noMarkerInLogs(temp); fs.rmSync(temp, { recursive: true, force: true }); });
 
   // The real git behind a wrapper that records each `git add`. With RELEASE set
   // it removes the test's lock after a failed one, as if the holder had finished,
@@ -356,7 +361,7 @@ exit $rc
     fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n');
     for (const file of files) {
       fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
-      fs.writeFileSync(path.join(repo, file), 'value\n');
+      fs.writeFileSync(path.join(repo, file), `value ${MARKER}\n`);
     }
     const lock = path.join(repo, '.git', 'index.lock');
     return {
@@ -373,7 +378,7 @@ exit $rc
   const hosts = {
     'Claude Code': {
       script: 'auto-stage.js', stdout: '{}\n', logs: '.claude/hooks-logs',
-      event: (f) => ({ tool_name: 'Write', tool_input: { file_path: path.join(f.repo, f.files[0]) } }),
+      event: (f) => ({ tool_name: 'Write', tool_input: { file_path: path.join(f.repo, f.files[0]) }, tool_response: { type: 'create' } }),
     },
     'Codex CLI': {
       script: 'codex.js', stdout: '', logs: '.codex/hooks-logs',
@@ -419,7 +424,7 @@ exit $rc
       assert.deepStrictEqual(f.staged(), []);
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', f.adds()]]);
       assert.ok(f.adds() > 1);
-      assert.match(logs[0].error, /index\.lock': File exists/);
+      assert.strictEqual(logs[0].error, 'another Git process kept the index locked');
     });
 
     it(`${name}: gives up in the same way with the real clock`, () => {
@@ -434,16 +439,16 @@ exit $rc
     it(`${name}: tries once when index.lock cannot be created for another reason`, () => {
       const f = fixture('a.txt');
       const logs = run(host, f, { GIT_INDEX_FILE: path.join(f.repo, 'missing', 'index') });
-      assert.match(logs[0].error, /index\.lock': No such file or directory/);
+      assert.strictEqual(logs[0].error, 'a Git command failed with exit code 128');
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
       assert.strictEqual(f.adds(), 1);
     });
 
-    it(`${name}: tries an ignored file once and leaves it unstaged`, () => {
+    it(`${name}: does not try an ignored file and leaves it unstaged`, () => {
       const f = fixture('ignored.txt');
       const logs = run(host, f);
       assert.deepStrictEqual(f.staged(), []);
-      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
+      assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['SKIP', undefined]]);
     });
   }
 
@@ -457,7 +462,7 @@ exit $rc
       assert.strictEqual(f.adds(), 1);
       assert.deepStrictEqual(f.staged(), []);
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
-      assert.match(logs[0].error, /index\.lock': File exists/);
+      assert.strictEqual(logs[0].error, 'another Git process kept the index locked');
     });
   }
 
@@ -492,12 +497,12 @@ exit $rc
     it(`Claude Code: runs a failing clean filter once when it reports the lock of ${whose}`, () => {
       const f = fixture('a.txt');
       const text = path.join(f.home, 'text');
-      fs.writeFileSync(text, `fatal: Unable to create '${lockPath(f)}': File exists.\n\nAnother git process seems to be running\n`);
+      fs.writeFileSync(text, `fatal: Unable to create '${lockPath(f)}': File exists.\n\nAnother git process seems to be running\n${MARKER}\n`);
       fs.writeFileSync(path.join(f.repo, '.gitattributes'), 'a.txt filter=probe\n');
       git(f.repo, 'config', 'filter.probe.required', 'true');
       git(f.repo, 'config', 'filter.probe.clean', `cat '${text}' >&2; exit 1`);
       const logs = run(hosts['Claude Code'], f);
-      assert.match(logs[0].error, /clean filter 'probe' failed/);
+      assert.strictEqual(logs[0].error, 'a Git command failed with exit code 128');
       assert.deepStrictEqual(logs.map((l) => [l.level, l.attempts]), [['ERROR', 1]]);
       assert.strictEqual(f.adds(), 1);
     });
@@ -505,9 +510,6 @@ exit $rc
 
   // No try does what a single attempt would not do at that moment. So whatever
   // changes during the wait, the result is that of a hook started afterwards.
-  // STAGED is what version 1.1.2, which had one attempt, stages in that state. It
-  // differs once: in Claude Code it also stages what is inside a folder that took
-  // the file's place, and a folder is refused here.
   const template = path.join(temp, 'template');
   before(() => {
     const write = (file, text) => {
@@ -533,7 +535,10 @@ exit $rc
     fs.cpSync(template, top, { recursive: true });
     if (locked) fs.writeFileSync(f.lock, '');
     else execFileSync('/bin/sh', ['-c', during], { cwd: f.repo, stdio: 'pipe' });
-    const logs = run(host, { ...f, repo: session, files: ['../sub/a.txt', '../sub/b.txt'] }, {
+    const event = () => (host.script === 'codex.js'
+      ? { tool_name: 'apply_patch', tool_input: { command: ['*** Begin Patch', '*** Update File: ../sub/a.txt', '@@', '-base', '+edited', '*** Add File: ../sub/b.txt', '+new', '*** End Patch'].join('\n') } }
+      : { tool_name: 'Write', tool_input: { file_path: path.join(session, '../sub/a.txt') }, tool_response: { type: 'update', originalFile: 'base' } });
+    const logs = run({ ...host, event }, { ...f, repo: session }, {
       GIT_CEILING_DIRECTORIES: temp, ...(locked && { RELEASE: '1', DURING: during }),
     });
     const staged = ['repo', 'repo/sub', 'repo/session', 'other'].flatMap((name) => {
@@ -551,21 +556,21 @@ exit $rc
     ['nothing changed', ':',
       { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': ['repo: sub/a.txt edited', 'repo: sub/b.txt new'] }],
     ['the file was edited again', 'printf again > sub/a.txt',
-      { 'Claude Code': ['repo: sub/a.txt again'], 'Codex CLI': ['repo: sub/a.txt again', 'repo: sub/b.txt new'] }],
+      { 'Claude Code': ['repo: sub/a.txt again'], 'Codex CLI': ['repo: sub/b.txt new'] }],
     ['the file was deleted', 'rm sub/a.txt',
-      { 'Claude Code': ['repo: sub/a.txt deleted'], 'Codex CLI': ['repo: sub/a.txt deleted', 'repo: sub/b.txt new'] }],
+      { 'Claude Code': [], 'Codex CLI': ['repo: sub/b.txt new'] }],
     ['the folder of the file was deleted', 'rm -r sub',
-      { 'Claude Code': [], 'Codex CLI': ['repo: sub/a.txt deleted'] }],
+      { 'Claude Code': [], 'Codex CLI': [] }],
     ['the file became a folder', 'rm sub/a.txt; mkdir sub/a.txt; printf x > sub/a.txt/unrelated.txt',
       { 'Claude Code': [], 'Codex CLI': ['repo: sub/b.txt new'] }],
     ['the file became a link', 'rm sub/a.txt; ln -s ../elsewhere/a.txt sub/a.txt',
-      { 'Claude Code': ['repo: sub/a.txt ../elsewhere/a.txt'], 'Codex CLI': ['repo: sub/a.txt ../elsewhere/a.txt', 'repo: sub/b.txt new'] }],
+      { 'Claude Code': [], 'Codex CLI': ['repo: sub/b.txt new'] }],
     ['the files became ignored', "echo '*.txt' > .gitignore",
       { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': ['repo: sub/a.txt edited'] }],
     ['the files gained a filter', "echo '*.txt filter=up' > .gitattributes; git config filter.up.clean 'tr a-z A-Z'",
-      { 'Claude Code': ['repo: sub/a.txt EDITED'], 'Codex CLI': [] }],
+      { 'Claude Code': [], 'Codex CLI': [] }],
     ['the folder of the file became a repository', 'git init -q sub',
-      { 'Claude Code': ['repo/sub: a.txt edited'], 'Codex CLI': [] }],
+      { 'Claude Code': [], 'Codex CLI': [] }],
     ['the session folder became a repository', 'git init -q session',
       { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': [] }],
     ['the folder of the file became a link inside the repository', 'rm -r sub; ln -s elsewhere sub',
@@ -573,7 +578,7 @@ exit $rc
     ['the folder of the file became a link to another repository', 'rm -r sub; ln -s ../other sub',
       { 'Claude Code': ['other: a.txt not by the agent'], 'Codex CLI': [] }],
     ['the repository was created again', 'rm -rf .git; git init -q',
-      { 'Claude Code': ['repo: sub/a.txt edited'], 'Codex CLI': ['repo: sub/a.txt edited', 'repo: sub/b.txt new'] }],
+      { 'Claude Code': [], 'Codex CLI': ['repo: sub/b.txt new'] }],
     ['the repository was removed', 'rm -rf .git',
       { 'Claude Code': [], 'Codex CLI': [] }],
   ];
@@ -601,7 +606,7 @@ exit $rc
     const f = fixture(...files);
     fs.writeFileSync(f.lock, '');
     // No wait limit here, so a slow machine cannot fail the test.
-    const code = `const r = require(${JSON.stringify(SCRIPT_PATH)}).stageFile(process.argv[1], { waitMs: Infinity }); if (!r.success) throw new Error(r.error);`;
+    const code = `const r = require(${JSON.stringify(SCRIPT_PATH)}).stageFile(process.argv[1], { waitMs: Infinity, check: () => 'stage' }); if (!r.success) throw new Error(r.error);`;
     let running = files.length;
     const exits = files.map((file) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['-e', code, path.join(f.repo, file)], { env: f.env, stdio: 'ignore' });
