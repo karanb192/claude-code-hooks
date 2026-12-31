@@ -626,20 +626,15 @@ describe('Unit: a move or copy verb that is not a program on the line', () => {
     '\u00a0cat .claude/hooks/pre-install.sh',
   ]) it(`blocks: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashBlocked(c, null, level); });
 
-  it('long lines are judged in linear time', () => {
-    for (const cmd of [
-      'cat .claude/hooks/a install' + ' '.repeat(100000) + '!',
-      'cat .claude/hooks/a install' + ' x'.repeat(50000) + ' !',
-      'cat .claude/hooks/a install' + ' "x"'.repeat(20000) + ' "',
-      'cat .claude/hooks/a ;' + 'cat install;'.repeat(5000) + '!',
-      'npm install' + ' --silent'.repeat(10000) + ' x ; cat .claude/hooks/a',
-      'npm install ' + 'a-'.repeat(50000) + '/ ; cat .claude/hooks/a',
-    ]) {
-      const start = process.hrtime.bigint();
-      checkBashCommand(cmd);
-      const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      assert.ok(ms < 1000, `${cmd.slice(0, 40)}: ${ms} ms`);
-    }
+  it('judges long lines in time that grows in step with them', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => { guard.checkBashCommand(command); }, [
+      { id: 'spaces', size: 100000, input: (size) => 'cat .claude/hooks/a install' + ' '.repeat(size) + '!' },
+      { id: 'words', size: 50000, input: (size) => 'cat .claude/hooks/a install' + ' x'.repeat(size) + ' !' },
+      { id: 'quoted words', size: 20000, input: (size) => 'cat .claude/hooks/a install' + ' "x"'.repeat(size) + ' "' },
+      { id: 'commands', size: 5000, input: (size) => 'cat .claude/hooks/a ;' + 'cat install;'.repeat(size) + '!' },
+      { id: 'options', size: 10000, input: (size) => 'npm install' + ' --silent'.repeat(size) + ' x ; cat .claude/hooks/a' },
+      { id: 'dashes', size: 50000, input: (size) => 'npm install ' + 'a-'.repeat(size) + '/ ; cat .claude/hooks/a' },
+    ]);
   });
 });
 
