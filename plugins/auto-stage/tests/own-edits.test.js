@@ -9,10 +9,11 @@ const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { MARKER, noMarkerInLogs } = require('../../../tests/log-marker.js');
 
 const plugins = path.join(__dirname, '..', '..');
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'own-edits-')));
-after(() => fs.rmSync(top, { recursive: true, force: true }));
+after(() => { noMarkerInLogs(top); fs.rmSync(top, { recursive: true, force: true }); });
 
 // Stands in for npx and prettier: it turns runs of spaces into one.
 const bin = path.join(top, 'bin');
@@ -25,7 +26,7 @@ else fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/ +/g, ' '));
 `, { mode: 0o755 });
 }
 
-const N = '1\n2\n3\n4\n5\n6\n7\n8\n9\n';
+const N = `1\n2 ${MARKER}\n3\n4\n5\n6\n7\n8\n9\n`;
 const MINE = N.replace('1', 'MINE');
 let count = 0;
 
@@ -198,15 +199,21 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       assert.deepEqual(levels(r), ['STAGED', 'SKIP']);
     });
 
-    it('stages what a clean filter makes of the file, and nothing in a filtered file with unstaged changes', async () => {
-      const r = repository({ '.gitattributes': 'sub/*.up filter=up\n', 'sub/f.up': 'one\ntwo\n', 'sub/g.up': 'one\ntwo\n' }, { 'filter.up.clean': 'tr a-z A-Z' });
-      r.git('add', '--renormalize', '.');
-      r.write('sub/g.up', 'mine\ntwo\n');
+    it('leaves a tracked file with a Git filter alone, and does not run the filter', async () => {
+      const r = repository({ '.gitattributes': 'sub/*.up filter=up\n', 'sub/f.up': 'one\ntwo\n' }, { 'filter.up.clean': 'tr a-z A-Z' });
+      const ran = path.join(r.dir, 'ran');
+      r.git('config', 'filter.up.clean', `echo ran >> '${ran}'; tr a-z A-Z`);
+      const index = r.index();
       await tool.edit(r, 'sub/f.up', 'two', 'three');
-      await tool.edit(r, 'sub/g.up', 'two', 'three');
-      // In Codex no filter of a repository may run, so filtered files are left alone.
-      assert.equal(r.staged('sub/f.up'), host === 'Codex CLI' ? 'ONE\nTWO\n' : 'ONE\nTHREE\n');
-      assert.equal(r.staged('sub/g.up'), 'ONE\nTWO\n');
+      assert.equal(r.index(), index);
+      assert.equal(fs.existsSync(ran), false);
+      assert.deepEqual(r.log().map((l) => [l.level, l.reason]), [['SKIP', 'the file has a Git filter, so the hook cannot compare it']]);
+    });
+
+    it('stages a new file with a Git filter as Git stores it, but not in Codex', async () => {
+      const r = repository({ '.gitattributes': '*.up filter=up\n' }, { 'filter.up.clean': 'tr a-z A-Z' });
+      await tool.create(r, 'new.up', 'one\n');
+      assert.equal(r.staged('new.up'), host === 'Codex CLI' ? null : 'ONE\n');
     });
 
     it('leaves a file alone whose line endings or executable bit you had changed', async () => {
@@ -424,7 +431,7 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         assert.ok(checks > 3);
         for (let n = 1; n <= checks; n++) {
           const r = start(), index = r.index();
-          const asked = standInGit(r, `if [ $n = ${n} ]; then echo 'fatal: no answer' >&2; exit 128; fi`);
+          const asked = standInGit(r, `if [ $n = ${n} ]; then echo 'fatal: ${MARKER}' | tee /dev/stderr; exit 128; fi`);
           await edit(r);
           assert.equal(r.index(), index, `${plugin}: ${asked()[n - 1]}`);
           assert.ok(!asked().some((call) => / add -- /.test(call)), `${plugin}: ${asked()[n - 1]}`);
@@ -472,12 +479,39 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       }
     });
 
-    it('applies a clean filter to the formatted text', async () => {
-      const config = { 'filter.mark.clean': "sed 's/a = 1/a = ONE/'" };
-      for (const order of Object.values(first)) {
-        const r = repository({ '.gitattributes': '*.js filter=mark\n', 'x.js': 'let z;\n' }, config);
-        await tool.edit(r, 'x.js', 'let z;', 'let   a =   1;', { order });
-        assert.equal(r.staged('x.js'), host === 'Codex CLI' ? 'let z;\n' : 'let a = ONE;\n');
+    // The filter hides the value only as it is written before formatting.
+    it('never stages a file with a filter that formatting could get around', async () => {
+      const secret = `secret-${MARKER}`;
+      for (const order of [['format-code'], ...Object.values(first)]) {
+        const r = repository({ '.gitattributes': '*.js filter=hide\n', 'x.js': 'let  z;\n' }, { 'filter.hide.clean': `sed 's/token  =  .*/token  =  HIDDEN/'` });
+        r.write('x.js', `token  =  "${secret}"\n`);
+        r.commit();
+        r.write('x.js', 'let  z;\n');
+        const index = r.index();
+        assert.equal(r.staged('x.js'), 'token  =  HIDDEN\n');
+        // The edit puts the text back that the index has in its hidden form.
+        await tool.edit(r, 'x.js', 'let  z;', `token  =  "${secret}"`, { order });
+        assert.equal(r.read('x.js'), `token = "${secret}"\n`);
+        assert.equal(r.index(), index);
+      }
+    });
+
+    it('does not start a filter for an untracked file, and never logs what one prints', async () => {
+      // Fails, and prints its input, as a filter can.
+      const config = { 'filter.loud.clean': 'tee /dev/stderr; exit 1', 'filter.loud.required': 'true' };
+      const text = `let   a = "${MARKER}";\n`;
+      for (const order of [['format-code'], ...Object.values(first)]) {
+        const r = repository({ 'x.js': 'let   z;\n' }, config);
+        r.write('.gitattributes', '*.js filter=loud\n');
+        const index = r.index();
+        r.write('mine.js', 'let   z;\n');
+        await tool.edit(r, 'mine.js', 'let   z;', text.trimEnd(), { order });
+        await tool.edit(r, 'x.js', 'let   z;', text.trimEnd(), { order });
+        await tool.create(r, 'new.js', text, { order });
+        assert.equal(r.index(), index);
+        const lines = [...r.log(), ...r.log('format-code')];
+        assert.ok(lines.length >= 3);
+        assert.doesNotMatch(JSON.stringify(lines), new RegExp(MARKER));
       }
     });
   });
@@ -566,7 +600,7 @@ describe('Codex CLI: deletions, renames and patches', () => {
     await codex.move(r, 'b.txt', 'b.up');
     await codex.move(r, 'c.txt', 'c.ignored');
     assert.equal(r.index(), index);
-    assert.deepEqual(levels(r), ['ERROR', 'ERROR', 'ERROR', 'ERROR', 'SKIP', 'SKIP']);
+    assert.deepEqual(levels(r), Array(6).fill('SKIP'));
   });
 
   it('stages neither side of a rename into a folder that is a file in the index', async () => {
@@ -628,6 +662,29 @@ describe('Codex CLI: deletions, renames and patches', () => {
     assert.equal(undo('a\nb\n', '@@', '+b'), 'a\n');
     assert.equal(undo('a\r\nB\r\n', '@@', ' a', '-b', '+B', '*** End of File'), 'a\nb\n');
     assert.equal(undo('B\nA\n', '@@', '-a', '+A', '@@', '-b', '+B'), undefined);
+  });
+});
+
+describe('Logs', () => {
+  it('have no text of a file that a formatter, a manifest or an event quotes', async () => {
+    const r = repository({ 'x.js': 'let z;\n' });
+    fs.mkdirSync(path.join(r.dir, 'loud'));
+    for (const name of ['npx', 'prettier']) {
+      fs.writeFileSync(path.join(r.dir, 'loud', name), `#!/bin/sh\ncase " $* " in *" --version "*) echo 3.10.1; exit;; esac\nfor last; do :; done\ntee /dev/stderr < "$last"; exit 2\n`, { mode: 0o755 });
+    }
+    r.env = { ...r.env, PATH: path.join(r.dir, 'loud') + path.delimiter + r.env.PATH };
+    await claude.edit(r, 'x.js', 'let z;', `let ${MARKER}`, { order: ['format-code'] });
+    await codex.edit(r, 'x.js', `let ${MARKER}`, `var ${MARKER}`, { order: ['format-code'] });
+    r.write('package.json', `${MARKER} is not JSON`);
+    await codex.edit(r, 'x.js', `var ${MARKER}`, `let ${MARKER}`, { order: ['format-code'] });
+    assert.deepEqual(r.log('format-code').map((l) => l.error), ['npx exited with code 2', 'prettier exited with code 2', 'the file could not be formatted']);
+    for (const plugin of ['auto-stage', 'format-code']) {
+      const child = spawn(process.execPath, [path.join(plugins, plugin, `${plugin}.js`)], { env: r.env, stdio: ['pipe', 'ignore', 'ignore'] });
+      child.stdin.end(`${MARKER} is not JSON`);
+      await new Promise((resolve) => child.on('close', resolve));
+      assert.ok(r.log(plugin).some((l) => l.error === 'the hook event is not valid JSON'), plugin);
+    }
+    assert.doesNotMatch(JSON.stringify([...r.log(), ...r.log('format-code')]), new RegExp(MARKER));
   });
 });
 

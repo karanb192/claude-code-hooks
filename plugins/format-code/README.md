@@ -19,9 +19,11 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 |-------|------|--------------|
 | PostToolUse (`Write\|Edit`) | sync | Formats the touched file in place with ruff (Python) or prettier (JS/TS/JSON/MD/YAML/HTML), then returns `{}` so the session continues either way. |
 
-If a formatter is missing, the hook logs which one, leaves the file as it is and moves on without blocking.
+If a formatter is missing or fails, the hook logs which one and its exit code, leaves the file as it is and moves on without blocking. What a formatter prints is not logged, because it quotes lines of the file; run it on the file yourself to see its message.
 
 If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged, whichever of the two hooks is first. After it has changed a file, this hook runs `git add` on it when the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. Any other version in the index stays as it is, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. Right before `git add` the file must still be a regular file with the bytes that were formatted, so a change you save after that is not staged. If a check fails or cannot be made, the index is left alone. The log has a `STAGED` line, or a `SKIP` line with the reason.
+
+A file with a Git filter, such as Git LFS or one that hides values before they are stored, is never put in the index by this hook, because formatting can change what the filter does to it. The filter is not run either. If `auto-stage` had staged such a file as new, the formatting stays an unstaged change.
 
 There is one case in which this hook stages something on its own, also without `auto-stage`: when a file is exactly what you had staged once the edit is done. For example, you staged `x=1`, changed the file to `x=2` without staging that, and Claude's edit puts `x=1` back. The hook then stages the formatted version of that same text, `x = 1`. It cannot tell this from a version that `auto-stage` staged.
 

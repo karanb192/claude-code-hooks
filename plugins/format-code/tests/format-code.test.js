@@ -7,7 +7,7 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, afterEach } = require('node:test');
+const { describe, it, after, afterEach } = require('node:test');
 const assert = require('node:assert');
 const { spawn, execFileSync } = require('node:child_process');
 const path = require('node:path');
@@ -16,6 +16,8 @@ const os = require('node:os');
 
 const { getFormatter, formatFile, log, FORMATTERS } = require('../format-code.js');
 const { needs } = require('../../../tests/formatters.js');
+
+const { MARKER, logLines, noMarkerInLogs } = require('../../../tests/log-marker.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../format-code.js');
 
@@ -35,8 +37,11 @@ const PRETTIER = needs('Prettier 3', ['npx', '--no-install', 'prettier'], { ...p
 
 const tmpDirs = [];
 
+after(() => noMarkerInLogs(TEST_HOME, process.env.HOME));
+
 afterEach(() => {
   for (const d of tmpDirs) {
+    assert.deepStrictEqual(logLines(d).filter((line) => line.includes(MARKER)), []);
     fs.rmSync(d, { recursive: true, force: true });
   }
   tmpDirs.length = 0;
@@ -151,11 +156,11 @@ describe('Unit: formatFile()', () => {
   });
 
   it('returns error for invalid Python syntax', RUFF, () => {
-    const fp = tmpFile('.py', 'def broken(\n');
+    const fp = tmpFile('.py', `def broken_${MARKER}(\n`);
     const result = formatFile(fp, '/tmp', 'test-session');
     assert.strictEqual(result.success, false);
     assert.strictEqual(result.formatter, 'ruff');
-    assert.match(result.error, /Failed to parse/);
+    assert.strictEqual(result.error, 'ruff exited with code 2');
   });
 
   it('formats .py files with ruff and fixes spacing', RUFF, () => {
@@ -303,7 +308,7 @@ describe('Integration: stdin/stdout hook flow', () => {
     const result = await new Promise((resolve) => {
       child.stdout.on('data', (data) => { stdout += data; });
       child.on('close', (code) => resolve({ code, output: stdout.trim() }));
-      child.stdin.write('not valid json');
+      child.stdin.write(`${MARKER} is not valid json`);
       child.stdin.end();
     });
 
@@ -459,10 +464,10 @@ describe('Integration: Python formatting', () => {
   });
 
   it('leaves invalid Python alone and logs why', RUFF, async () => {
-    const p = project({ 'a.py': 'import json\ndef broken(\n' });
+    const p = project({ 'a.py': `import json\ndef broken_${MARKER}(\n` });
     const entry = await p.format('a.py');
     assert.strictEqual(entry.level, 'ERROR');
-    assert.match(entry.error, /Failed to parse/);
+    assert.strictEqual(entry.error, 'ruff exited with code 2');
   });
 });
 

@@ -91,14 +91,19 @@ function findRuff() {
   return null;
 }
 
+// The code of a system error, such as EACCES, and nothing of its message.
+const codeOf = (error) => (/^[A-Z0-9_]+$/.test(error?.code) ? ` (${error.code})` : '');
+
+// What the log says when a program failed. Never what it printed: a formatter
+// quotes the lines it cannot read, and a Git filter can print the whole file.
 function failure(command, result) {
   if (result.error) {
     const missing = result.error.code === 'ENOENT' && !path.isAbsolute(command);
-    return `Could not start ${command}: ${missing ? 'not found on PATH' : result.error.message}`;
+    return `Could not start ${command}${missing ? ': not found on PATH' : codeOf(result.error)}`;
   }
   if (result.status === 0) return null;
-  return result.stderr.toString().trim()
-    || (result.signal ? `${command} was stopped by ${result.signal}` : `${command} exited with code ${result.status}`);
+  const name = path.basename(command);
+  return result.signal ? `${name} was stopped by ${result.signal}` : `${name} exited with code ${result.status}`;
 }
 
 // The one file to format, at its real path. Formatters walk into a folder named like
@@ -148,14 +153,18 @@ function decideRestage(git, file, before, after) {
   } catch {
     return null;
   }
-  const id = git(['hash-object', `--path=${path.basename(file)}`, '--stdin'], before).trim();
   for (const end = Date.now() + LOCK_WAIT_MS; fs.existsSync(`${index}.lock`);) {
     if (Date.now() >= end) return 'the index stayed locked';
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
   // Exactly one entry, of exactly this file: a path that was a folder finds the files in it.
   const entry = /^(100\d+) (\S+) 0\t([^\0]*)\0$/.exec(git(['ls-files', '--stage', '-z', '--', file]));
-  if (!entry || entry[2] !== id || entry[3].normalize() !== path.basename(file).normalize()) return null;
+  if (!entry || entry[3].normalize() !== path.basename(file).normalize()) return null;
+  // Before anything that converts content. A filter can turn different texts into
+  // one, so the index does not show what the file held; it is not run here at all.
+  const filter = git(['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
+  if (filter !== 'unspecified' && filter !== 'unset') return 'the file has a Git filter';
+  if (git(['hash-object', `--path=${entry[3]}`, '--stdin'], before).trim() !== entry[2]) return null;
   if (hasParentEntry(git, file)) return 'the index has a file where this file has a folder';
   const fileMode = git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim();
   // Last, right before `git add`, which walks into a folder: still the file that was formatted.
@@ -173,14 +182,14 @@ function restage(file, before, after, git = (args, input) => execFileSync('git',
   try {
     decision = decideRestage(git, file, before, after);
   } catch (e) {
-    decision = `a check failed: ${e.message}`;
+    decision = `a check failed${typeof e.status === 'number' ? ` with exit code ${e.status}` : codeOf(e)}`;
   }
   if (decision !== STAGE) return decision ? { level: 'SKIP', reason: `the formatted version is not staged: ${decision}` } : undefined;
   try {
     git(['add', '--', file]);
     return { level: 'STAGED', reason: 'the index held the version from before formatting' };
   } catch (e) {
-    return { level: 'ERROR', error: `the formatted version is not staged: ${e.message}` };
+    return { level: 'ERROR', error: `the formatted version is not staged: git add failed${typeof e.status === 'number' ? ` with exit code ${e.status}` : codeOf(e)}` };
   }
 }
 
@@ -218,8 +227,9 @@ function formatFile(filePath, cwd, sessionId) {
       changed = !before.equals(after);
       if (changed) staging = restage(absPath, before, after);
     } catch (e) {
-      log({ level: 'ERROR', formatter: formatterName, file: absPath, error: e.message, session_id: sessionId });
-      return { success: false, error: e.message, formatter: formatterName };
+      const error = `the file could not be formatted${codeOf(e)}`;
+      log({ level: 'ERROR', formatter: formatterName, file: absPath, error, session_id: sessionId });
+      return { success: false, error, formatter: formatterName };
     }
   }
 
@@ -236,7 +246,7 @@ async function main() {
   try {
     data = JSON.parse(input);
   } catch (e) {
-    log({ level: 'ERROR', error: e.message });
+    log({ level: 'ERROR', error: 'the hook event is not valid JSON' });
     return console.log('{}');
   }
   if (data === null || typeof data !== 'object') data = {};
@@ -254,5 +264,5 @@ async function main() {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { getFormatter, formatFile, log, restage, FORMATTERS };
+  module.exports = { getFormatter, codeOf, failure, formatFile, log, restage, FORMATTERS };
 }
