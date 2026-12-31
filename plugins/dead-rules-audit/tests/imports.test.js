@@ -371,7 +371,7 @@ describe('through the hook', () => {
     };
     const FAULTS = {
       'an error in reading': "const fs = require('fs'); fs.realpathSync.native = () => { throw Object.assign(new Error('no'), { code: 'EMFILE' }); };",
-      'no time left': 'let t = 0; performance.now = () => (t += 501);',
+      'no time left': "let t = 0; Object.defineProperty(globalThis, 'performance', { value: { now: () => (t += 501) } });",
     };
     for (const [name, fault] of Object.entries(FAULTS)) {
       it(name, () => {
