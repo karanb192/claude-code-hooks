@@ -345,7 +345,7 @@
       <span class="eyebrow">For Claude Code + Codex CLI</span>
       <h1 class="hero-title">Intercept the<br>agent <span class="loop">loop.</span></h1>
       <div class="hero-proto">
-        <span class="a">stdin</span><span class="arw">→</span>hook<span class="arw">→</span><span class="p">pass</span>&nbsp;&nbsp;/&nbsp;&nbsp;<span class="b">deny + reason</span>
+        <span class="a">stdin</span><span class="arw">→</span>hook<span class="arw">→</span><span class="p">pass</span>&nbsp;&nbsp;/&nbsp;&nbsp;<span style="color:var(--amber)">ask</span>&nbsp;&nbsp;/&nbsp;&nbsp;<span class="b">deny</span>
       </div>
       <p class="hero-deck">
         Check shell commands and file edits before they run.
@@ -365,7 +365,7 @@
       <div class="hero-stats">
         <div class="s"><b>22</b><span>Plugins</span></div>
         <div class="s"><a href="https://github.com/karanb192/claude-code-hooks/actions/workflows/test.yml"><b class="accent">CI</b><span>On every PR</span></a></div>
-        <div class="s"><b>~35<small style="font-size:.7rem">ms</small></b><span>Per call</span></div>
+        <div class="s"><b>~35<small style="font-size:.7rem">ms</small></b><span>Guard call</span></div>
         <div class="s"><b>deny</b><span>+ a reason</span></div>
       </div>
     </div>
@@ -439,17 +439,17 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="proto-card obs">
         <div class="ic">01 · in</div>
         <h3>Claude sends <code class="b">stdin</code></h3>
-        <p>On every lifecycle event, Claude Code pipes a JSON payload (the tool, its input, the session) to your hook's standard input.</p>
+        <p>On each event your hook registers for, Claude Code pipes a JSON payload (the session and, for a tool call, the tool and its input) to its standard input.</p>
       </div>
       <div class="proto-card obs">
         <div class="ic">02 · decide</div>
         <h3>Your hook runs</h3>
-        <p>A few hundred lines in Node, Python, or shell. Inspect the payload, check it against your rules, and choose a verdict.</p>
+        <p>A script in any language; the plugins here use Node. Inspect the payload, check it against your rules, and choose a verdict.</p>
       </div>
       <div class="proto-card obs">
         <div class="ic">03 · out</div>
-        <h3>Return <code>{}</code> or <code class="b">deny</code></h3>
-        <p><strong style="color:var(--pass)">{}</strong> lets the call continue. <strong style="color:var(--block)">deny</strong> blocks it and hands your reason back to Claude as guidance. On Claude Code the guards print the decision as JSON and exit 0, so test one by its output, not its exit code.</p>
+        <h3>Return <code>{}</code>, <code style="color:var(--amber)">ask</code> or <code class="b">deny</code></h3>
+        <p><strong style="color:var(--pass)">{}</strong> lets the call continue. <strong style="color:var(--amber)">ask</strong> leaves it to you. <strong style="color:var(--block)">deny</strong> blocks it and hands the reason back to Claude. On Claude Code the guards print the decision as JSON and exit 0, so test one by its output, not its exit code.</p>
       </div>
     </div>
   </section>
@@ -467,7 +467,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="rail-track">
         <div class="stop on"><div class="tick"></div><div class="nm">SessionStart</div><div class="nt">prepare context</div></div>
         <div class="stop on"><div class="tick"></div><div class="nm">UserPrompt</div><div class="nt">inspect / inject</div></div>
-        <div class="stop on"><div class="tick"></div><div class="nm">PreToolUse</div><div class="nt">block or pass</div></div>
+        <div class="stop on"><div class="tick"></div><div class="nm">PreToolUse</div><div class="nt">pass, ask, deny</div></div>
         <div class="stop off"><div class="tick"></div><div class="nm">· tool ·</div><div class="nt">execution</div></div>
         <div class="stop on"><div class="tick"></div><div class="nm">PostToolUse</div><div class="nt">react / log</div></div>
         <div class="stop on"><div class="tick"></div><div class="nm">Notification</div><div class="nt">alert you</div></div>
@@ -477,7 +477,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     </div>
     <div class="rail-key">
       <span><b>●</b> covered by this repo: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Notification, Stop, SessionEnd</span>
-      <span>○ the middle stop is tool execution; SubagentStop, PreCompact, ConfigChange, and InstructionsLoaded are covered too</span>
+      <span>○ the middle stop is tool execution; PostToolUseFailure, SubagentStop, PreCompact, ConfigChange, and InstructionsLoaded are covered too</span>
     </div>
   </section>
 
@@ -893,7 +893,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="lbl">Safety</div>
         <h4>Three levels of paranoia</h4>
         <div class="row"><b>critical</b><span class="d">catastrophes only: rm -rf ~, fork bombs, dd</span><span></span></div>
-        <div class="row rec"><b>high</b><span class="d">+ risky: force push, secrets, hard reset</span><span class="star">★ default</span></div>
+        <div class="row rec"><b>high</b><span class="d">+ risky: force push to main, secret exposure, hard reset</span><span class="star">★ default</span></div>
         <div class="row"><b>strict</b><span class="d">+ cautionary: any force push, sudo rm</span><span></span></div>
       </div>
       <div class="spec obs">
@@ -905,10 +905,11 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       </div>
       <div class="spec obs">
         <div class="lbl">Answers</div>
-        <h4>Two answers do the work</h4>
+        <h4>Three answers do the work</h4>
         <div class="row exit-row"><b class="zero">{}</b><span class="d">pass: let the call continue</span><span></span></div>
+        <div class="row exit-row"><b style="color:var(--amber)">ask</b><span class="d">you decide: the spawn cap does this by default, four other guards if you opt in</span><span></span></div>
         <div class="row exit-row"><b class="two">deny</b><span class="d">block: the reason goes back to Claude</span><span></span></div>
-        <div class="row exit-row"><b>exit 2</b><span class="d">also blocks: the guards on Codex, config-watch in block mode</span><span></span></div>
+        <div class="row exit-row"><b>exit 2</b><span class="d">also blocks: the guards on Codex, and the block modes of cache-tax and config-watch (never policy settings)</span><span></span></div>
       </div>
     </div>
   </section>
