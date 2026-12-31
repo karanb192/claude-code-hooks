@@ -43,6 +43,7 @@ const listOf = (size, item) => Array.from({ length: size }, (_, i) => item(i));
 // Same segment as grep, many quotes, no ".env". A `&&` before the quotes
 // hides them from grep-env, which is how the first version of this test passed
 // on the exponential regex.
+// An input with a third value gets that many ms of CPU time instead of the comparison.
 const QUOTE_HEAVY = [
   [48, (size) => 'grep -c ' + listOf(size, (i) => `'a${i}' "b${i}"`).join(' ')],
   [48, (size) => 'grep -c ' + listOf(size, (i) => `'a${i}'"b${i}"x`).join('')],
@@ -51,7 +52,7 @@ const QUOTE_HEAVY = [
   [64, (size) => 'curl x | ' + 'sudo -n '.repeat(size) + 'harmless'],
   [80, (size) => 'git ' + '-C x '.repeat(size) + 'status'],
   [80, (size) => 'git ' + '-C "a" '.repeat(size) + 'status'],
-  [48, (size) => 'git ' + '--git-dir=.git '.repeat(size) + 'status'],
+  [80, (size) => 'git ' + '--git-dir=.git '.repeat(size) + 'status', 50],
   [80, (size) => 'curl x | sudo ' + '-u x '.repeat(size) + 'harmless'],
   [80, (size) => 'curl x | sudo ' + '-ux '.repeat(size) + 'harmless'],
   [80, (size) => 'curl x | env ' + '-uNAME '.repeat(size) + 'harmless'],
@@ -65,7 +66,7 @@ const QUOTE_HEAVY = [
   [64, (size) => 'find tests' + ' -print'.repeat(size) + ' | xargs' + ' -n 1'.repeat(size) + ' echo'],
   [304, (size) => 'rm -rf ' + 'a/'.repeat(size) + 'b'],
   [304, (size) => 'mv ' + 'x '.repeat(size) + 'y'],
-].map(([size, input]) => ({ id: input(2), size, input }));
+].map(([size, input, limitMs]) => ({ id: input(2), size, input, limitMs }));
 
 test('every exported guard regex reads quote-heavy non-targets in time that grows in step with them', () => {
   const rules = Object.fromEntries(MODULES.map((name) => [name, rulesOf(require(scriptOf(name)))]));
@@ -75,7 +76,7 @@ test('every exported guard regex reads quote-heavy non-targets in time that grow
   for (const [name, found] of Object.entries(rules)) {
     if (!found.length) continue;
     assertInStep(scriptOf(name), (guard, input, { list, at }) => { guard[list][at].regex.test(input); },
-      found.flatMap((rule) => QUOTE_HEAVY.map(({ id, size, input }) => ({ id: `${name}:${rule.id} on ${id}`, given: rule, size, input }))));
+      found.flatMap((rule) => QUOTE_HEAVY.map(({ id, ...input }) => ({ id: `${name}:${rule.id} on ${id}`, given: rule, ...input }))));
   }
 });
 

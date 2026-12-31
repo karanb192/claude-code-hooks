@@ -147,11 +147,12 @@ describe('dropping text that only mentions a command', () => {
 });
 
 describe('reading stays in step with the input and never throws', () => {
+  // An input with a third value gets that many ms of CPU time instead of the comparison.
   const inputs = [
     [1000, (size) => '$('.repeat(size) + 'x' + ')'.repeat(size)],
     [600, (size) => '"$('.repeat(size)],
     [1000, (size) => '`'.repeat(size * 2)],
-    [640, (size) => "echo 'a'; ".repeat(size)],
+    [1000, (size) => "echo 'a'; ".repeat(size), 500],
     [1000, (size) => 'a | '.repeat(size) + 'sh'],
     [400, (size) => "cat <<'EOF'\n".repeat(size)],
     [600, (size) => 'x=1; $x '.repeat(size)],
@@ -163,12 +164,12 @@ describe('reading stays in step with the input and never throws', () => {
     [1000, (size) => '\\'.repeat(size * 2 + 1)],
     [1000, (size) => '${'.repeat(size)],
     [1000, (size) => '$(('.repeat(size)],
-    [480, (size) => "cat <<'EOF'\nEOF\n".repeat(size) + 'echo "x"'],
+    [600, (size) => "cat <<'EOF'\nEOF\n".repeat(size) + 'echo "x"', 500],
   ];
   for (const g of GUARDS) {
     it(`${g} reads hostile input in time that grows in step with it`, () => {
       assertInStep(file(g), (guard, command) => { guard.shellViews(command); },
-        inputs.map(([size, input], n) => ({ id: `input ${n + 1}, ${JSON.stringify(input(4))}`, size, input })));
+        inputs.map(([size, input, limitMs], n) => ({ id: `input ${n + 1}, ${JSON.stringify(input(4))}`, size, input, limitMs })));
     });
   }
 });

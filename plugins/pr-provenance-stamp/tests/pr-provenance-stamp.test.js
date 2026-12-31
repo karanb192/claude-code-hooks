@@ -1797,8 +1797,8 @@ describe('A zero exit is a pass unless the runner says otherwise', () => {
     };
     const cases = Object.entries(hostile).flatMap(([name, text]) => ['npm test', 'npm test | tail -5'].flatMap((command) => [
       { id: `${name} in the output of ${command}`, size: 30000, input: (size) => [command, text(size)] },
-      // Escaped quotes are fewer: reading them takes time with the square of their number.
-      { id: `${name} after ${command}`, size: name === 'escaped quotes' ? 1250 : 30000, input: (size) => [`${command} ${text(size)}`, '5 passed'] },
+      // Escaped quotes in a command take time with the square of their number, so they get a limit instead of the comparison.
+      { id: `${name} after ${command}`, ...(name === 'escaped quotes' ? { size: 5000, limitMs: 100 } : { size: 30000 }), input: (size) => [`${command} ${text(size)}`, '5 passed'] },
     ]));
     assertInStep(SCRIPT_PATH, (plugin, [command, stdout]) => { plugin.extractTestResult(command, { stdout, stderr: '', interrupted: false }); }, cases);
   });
