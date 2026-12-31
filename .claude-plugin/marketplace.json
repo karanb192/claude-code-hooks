@@ -291,7 +291,7 @@
     {
       "name": "notify-permission",
       "source": "./plugins/notify-permission",
-      "description": "Slack alerts when Claude Code needs you: posts a card (project, session and the notification's message) to your webhook on permission, idle, and choice prompts. Claude Code only.",
+      "description": "Slack alerts when Claude Code needs you: posts a card (project, session, the notification's message and, for a permission prompt, the tool's name) to your webhook on permission, idle, and choice prompts. Claude Code only.",
       "category": "notifications",
       "tags": [
         "notifications",
