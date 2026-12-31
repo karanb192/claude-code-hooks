@@ -62,11 +62,11 @@ The guard does not decide what a file is or holds from its name or mode. So a lo
 
 ## An address with `secrets` or `credentials` in it
 
-The upload rules for `curl` read a line as text, so a word in the address can look like a file that is sent. Such a refusal is lifted, at every level, when the line is one plain `curl` and only its address holds the word: `curl -X POST http://localhost:3000/api/secrets -d "{}"`, `curl -d @payload.json http://localhost/credentials/verify`. The word still counts in what is sent.
+The upload rules for `curl` read a line as text, so a word in the address can look like a file that is sent. Such a refusal is lifted, at every level, when the line is one plain `curl` and only its address holds the word: `curl -X POST http://localhost:3000/api/secrets -d "{}"`, `curl -d @payload.json http://localhost/credentials/verify`. The word still counts in what is sent. Each part is judged on its own, so the order of the options does not matter.
 
-- The line has one address. It starts with `http://` or `https://` and holds only a host, a port and a path of letters, digits, `_`, `.` and `-`: no user, query string, fragment, escape or glob. An address that ends in a protected file name (`/app/.env`) keeps the refusal.
+- The line has one address. It starts with `http://` or `https://` and holds only a host, a port and a path of letters, digits, `_`, `.` and `-`: no user, query string, fragment, escape or glob. Only these two words are set aside: an address with any other protected name in its host or path (`/secrets/.env/status`, `/id_rsa`, `/secrets.json`) keeps the refusal.
 - The options are `-X` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `-d`, `--data`, `--data-raw`, `--data-binary`, `--data-ascii`, `--json`, a `Content-Type` or `Accept` header, `--url`, `-o /dev/null`, `-w "%{http_code}"`, and `-s`, `-S`, `-f`, `-i`, `-k`, `-L`, `--compressed` with their long names. Any other option, such as `-F`, `-T`, `-K`, `-u`, `-b` or an `Authorization` header, keeps the refusal.
-- A body is text typed on the line, or `@` and a file. The file is judged by its name and by the path it reaches from the folder of the call, links followed, and may have no second hard link. A relative name stays refused when the folder is not known, which is always so on Codex.
+- A body is text typed on the line that holds no word of these rules and no protected name, or `@` and a file. The file must exist and be a regular file, not a link, a named pipe or a folder, with no second hard link. It is judged by its name and by the path it has from the folder of the call. A relative name stays refused when the folder is not known, which is always so on Codex.
 - A variable, a substitution, an unquoted glob, a backslash, a line break, `~`, a second command, a pipe, a wrapper such as `sudo` or `env`, or a redirect other than `2>&1` or one to `/dev/null` keeps the refusal. So does `wget`.
 
 ## Search and Windows coverage

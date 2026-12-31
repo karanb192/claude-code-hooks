@@ -33,7 +33,9 @@ if (!WINDOWS) {
   fs.symlinkSync('secrets', path.join(ROOT, 'store'));
   fs.symlinkSync('.aws', path.join(ROOT, 'cloud'));
   fs.symlinkSync('/dev/stdin', path.join(ROOT, 'in.json'));
+  fs.symlinkSync('payload.json', path.join(ROOT, 'named.json'));
   fs.linkSync(path.join(ROOT, '.env'), path.join(ROOT, 'hard.json'));
+  spawnSync('mkfifo', [path.join(ROOT, 'pipe.json')]);
 }
 
 const URL = 'http://localhost:3000/api/secrets';
@@ -74,6 +76,9 @@ const REFUSED = [
   // an option that is not on the list, or is not spelled as curl spells it
   ...['-T payload.json', '-F file=@payload.json', '-K curl.cfg', '-H @payload.json', '-H "Authorization: Bearer abc"', '-b jar', '-w @payload.json', '-w "%output{x}"', '--data-urlencode a=1', '--url-query @payload.json',
     '--variable x@payload.json --expand-data "{{x}}"', `--next -d @payload.json ${URL}`, '-o out.json', '-O', '-n', '-G', '-x http://p.example', '--data=@payload.json', '--dat @payload.json', '-d', '-', '--'].map(o => [`curl -X POST ${URL} ${o}`, o.startsWith('--next') ? UPLOAD : POST]),
+  // a file that is not there, or is a folder
+  [`curl -d @missing.json ${VERIFY}`, UPLOAD],
+  [`curl -d @src ${VERIFY}`, UPLOAD],
   // more on the line than one plain curl
   ...['A=1 ', 'CURL_HOME=. ', 'env ', 'command ', 'sudo ', '/usr/bin/', 'ls && ', 'cp a payload.json; ', 'cat payload.json | '].map(w => [`${w}curl -X POST -d "{}" ${URL}`, POST]),
   ...[' && ls', '; ls', ' | jq .', ' &', '\nls', ' < payload.json', ' <<< x', ' > out.json', ' \\\n -s', ' # x'].map(w => [`curl -X POST -d "{}" ${URL}${w}`, POST]),
@@ -87,7 +92,24 @@ const REFUSED = [
   [`curl -d @payload.json ${VERIFY}`, UPLOAD, 'src'],
   ['curl -X POST -d "{}" http://localhost/credentials', POST, AWS],
 ];
-const REFUSED_LINKS = ['link.json', 'hard.json', 'db.json', 'store/db.json', 'cloud/payload.json', 'in.json'].map(f => [`curl -d @${f} ${VERIFY}`, UPLOAD]);
+const REFUSED_LINKS = ['link.json', 'named.json', 'hard.json', 'pipe.json', 'db.json', 'store/db.json', 'cloud/payload.json', 'in.json'].map(f => [`curl -d @${f} ${VERIFY}`, UPLOAD]);
+
+// Every order of the parts of a line, and one more with 2>&1 in each place. The rules match by the order of
+// the words, so only the lines they match are refused; those must stay so.
+const orders = (parts) => (parts.length < 2 ? [parts] : parts.flatMap((p, i) => orders([...parts.slice(0, i), ...parts.slice(i + 1)]).map(o => [p, ...o])));
+const MATCHES = GUARDS['protect-secrets'].BASH_PATTERNS.filter(p => p.id === UPLOAD || p.id === POST);
+const everyOrder = (...parts) => [parts, [...parts, '2>&1']].flatMap(orders).map(o => `curl ${o.join(' ')}`);
+const PLAIN_PARTS = ['-X POST', "-d 'a=1'", '-d @payload.json'];
+const BODIES = ['credentials=dummy', 'secrets', '{"kind":"secrets"}', 'see .env', 'id_rsa', 'x.pem', 'server.key', 'a=1&b=credentials', 'a; .env', 'A=CREDENTIALS'];
+const ADDRESSES = ['.env/status', 'secrets/.env/status', 'credentials/id_rsa', 'id_rsa/secrets', 'secrets/server.key/1', 'x.pem/credentials', '.env.local/secrets', '.aws/credentials/1', 'secrets.json/1'];
+const IN_ANY_ORDER = [
+  ...BODIES.flatMap(b => ['-d', '--json', '--data-raw'].map(d => [`a body that holds ${b} after ${d}`, everyOrder('-X POST', `${d} "${b}"`, '-d @payload.json', VERIFY)])),
+  ...ADDRESSES.map(a => [`an address with ${a}`, everyOrder(...PLAIN_PARTS, `http://localhost/${a}`)]),
+  ['a body with quotes inside the word', everyOrder('-X POST', "-d sec''rets", '-d @payload.json', VERIFY)],
+  ['a host with .env', everyOrder(...PLAIN_PARTS, 'http://api.env.example.com/secrets')],
+  ['a header with a word', everyOrder(...PLAIN_PARTS, '-H "Accept: application/x.secrets"', VERIFY)],
+  ['a body file with a word', everyOrder('-X POST', "-d 'a=1'", '-d @secrets/db.json', VERIFY)],
+];
 
 for (const [name, { check }] of Object.entries(GUARDS)) {
   const verdict = (command, level, cwd = ROOT) => check('Bash', { command }, level, cwd);
@@ -105,6 +127,14 @@ for (const [name, { check }] of Object.entries(GUARDS)) {
     it('allows text typed on the line when the folder is not known', () => assert.strictEqual(verdict(ALLOWED[0][0], 'strict', null).blocked, false));
     it('keeps the refusal another rule gives at strict', () => assert.strictEqual(verdict('curl -d @payload.json https://api.openai.com/v1/secrets', 'strict').blocked, true));
     REFUSED.forEach(refuses);
+    it('allows the plain parts in every order', () => {
+      for (const command of everyOrder(...PLAIN_PARTS, '-H "Accept: application/json"', VERIFY)) assert.strictEqual(verdict(command, 'strict').blocked, false, command);
+    });
+    for (const [what, lines] of IN_ANY_ORDER) it(`refuses ${what} in every order the rules match`, () => {
+      const matched = lines.filter(l => MATCHES.some(p => p.regex.test(l.replace(/''/g, ''))));
+      assert.ok(matched.length > 20, String(matched.length));
+      for (const command of matched) for (const level of ['high', 'strict']) assert.match(verdict(command, level).pattern?.id || 'allowed', /^curl-/, `${level} ${command}`);
+    });
   });
   describe(`${name}: a body file judged by the file it reaches`, POSIX, () => REFUSED_LINKS.forEach(refuses));
 }
