@@ -8,7 +8,7 @@
  *
  *   Stop / SessionEnd -> snapshot the latest outcome of the session (task
  *                   summary, git branch + diffstat, tests run + exit codes,
- *                   PRs created, blockers) to ~/.claude/standup/<date>.jsonl. Both
+ *                   PRs, blockers) to ~/.claude/standup/<date>.jsonl. Both
  *                   events run the SAME idempotent upsert keyed by session_id,
  *                   so Stop keeps the digest fresh mid-session and SessionEnd
  *                   captures the final state: whichever fires last wins.
@@ -279,40 +279,6 @@ function redactSecrets(text) {
   return out;
 }
 
-// Claude Code also records is_error: false for a run that is still going in the
-// background and for some non-zero exits, and says so in one of these fields.
-const NOT_EXIT_ZERO = ['interrupted', 'backgroundTaskId', 'timedOutAfterMs', 'returnCodeInterpretation', 'exitMeaning', 'hiddenRunFailure'];
-
-function exitedZero(block, details) {
-  return block.is_error === false && !NOT_EXIT_ZERO.some((field) => details && details[field]);
-}
-
-// A long result is written to a file and only its start or end stays in the transcript.
-const CUT_RE = /<persisted-output>|truncated|\bomitted\b|output too large/i;
-
-function isComplete(text, details) {
-  return !CUT_RE.test(text) && !(details && (details.persistedOutputPath || details.persistedOutputSize));
-}
-
-const PR_LINK_RE = /^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)(?![\w-])/;
-
-// The PR one object describes, by its number or its address. '' when it names
-// neither, or two different ones.
-function prOf(number, links) {
-  const found = new Set(links.map((l) => typeof l === 'string' && PR_LINK_RE.exec(l)).filter(Boolean).map((m) => m[1]));
-  if (Number.isInteger(number)) found.add(String(number));
-  return found.size === 1 ? '#' + [...found][0] : '';
-}
-
-// Claude Code records what a gh command did, wherever in the command line it stood.
-// Returns the PR it created, '' when it did something else, and null without a record.
-// The field is not documented, so any shape but the one seen counts as no record.
-function recordedCreate(details) {
-  const pr = details && details.gitOperation && details.gitOperation.pr;
-  if (!pr || typeof pr.action !== 'string' || !pr.action) return null;
-  return pr.action === 'created' ? prOf(pr.number, [pr.url]) || null : '';
-}
-
 // Pull tool_use / tool_result pairs out of the transcript for signal extraction.
 function extractToolEvents(messages) {
   const events = [];
@@ -323,18 +289,14 @@ function extractToolEvents(messages) {
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
       if (block.type === 'tool_use') {
-        events.push({ kind: 'use', id: block.id || null, name: block.name, input: block.input || {}, cwd: msg.cwd });
+        events.push({ kind: 'use', id: block.id || null, name: block.name, input: block.input || {} });
       } else if (block.type === 'tool_result') {
         const t = typeof block.content === 'string'
           ? block.content
           : Array.isArray(block.content)
             ? block.content.map((c) => (c && c.text) || '').join(' ')
             : '';
-        events.push({
-          kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t,
-          cwd: msg.cwd, succeeded: exitedZero(block, msg.toolUseResult), complete: isComplete(t, msg.toolUseResult),
-          details: msg.toolUseResult, content: block.content, structured: msg.mcpMeta && msg.mcpMeta.structuredContent,
-        });
+        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t });
       }
     }
   }
@@ -381,120 +343,92 @@ function parseTestCounts(text) {
   return null;
 }
 
-// Any of these anywhere in the output keeps the blocker, whatever the counts say:
-// one command line can run two test runners, and a pipe can hide the exit status.
-const FAILURE_SIGN_RE = /fail|error|\berr\b|not ok|panic|exception|traceback|\bexit(?:ed)?\b|fatal|abort|crash|killed|bail out|unhandled|segmentation|core dumped|\bsig(?:abrt|bus|ill|int|kill|pipe|segv|term)\b|[\u2715-\u2718\u00d7\u274c]/i;
-// The one line that names a failure to say there was none: node --test.
-const NO_FAILURE_LINE_RE = /^(?:#|\u2139) fail 0$/gm;
-// "3/5 passed", "3 of 5 tests passed"
-const SHARE_PASSED_RE = /(\d{1,9})\s{0,3}(?:\/|(?:out )?of)\s{0,3}(\d{1,9})\s{1,3}(?:\w{1,30}\s{1,3})?(?:pass|succe|ok\b)/gi;
+const PR_ADDRESS_RE = /^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)\/?$/;
+const prNumber = (address) => (typeof address === 'string' && PR_ADDRESS_RE.exec(address.trim()) || [])[1];
+// One command and nothing else: no list, pipe, redirect, substitution or second line.
+const PLAIN_CREATE_RE = /^[ \t]*gh[ \t]+pr[ \t]+(?:create|new)(?![\w-])(?!.*\$\()[^;&|<>`\r\n]*$/;
+const MCP_CREATE_RE = /^mcp__[\w-]*github[\w-]*__create_pull_request$/i;
+// With is_error false, any of these still means the call did not finish with exit zero.
+const NOT_EXIT_ZERO = ['interrupted', 'backgroundTaskId', 'timedOutAfterMs', 'returnCodeInterpretation', 'exitMeaning', 'hiddenRunFailure'];
 
-function showsFailure(text) {
-  return [STRONG_ERROR_RE, ERROR_RE].some((re) => re.test(text)) ||
-    FAILURE_SIGN_RE.test(text.replace(NO_FAILURE_LINE_RE, '')) ||
-    [...text.matchAll(SHARE_PASSED_RE)].some((m) => Number(m[1]) !== Number(m[2]));
+// The PR numbers an object gives in its own fields. Its title and body are free text.
+function numbersIn(pr) {
+  if (!pr || typeof pr !== 'object') return [];
+  return [Number.isInteger(pr.number) ? String(pr.number) : '', prNumber(pr.html_url), prNumber(pr.url)].filter(Boolean);
 }
 
-function isCleanRun(result, counts) {
-  const { stdout, stderr } = result.details || {};
-  return result.succeeded && result.complete && !!counts && counts.passed > 0 && counts.failed === 0 &&
-    ![result.text, stdout, stderr].some((text) => typeof text === 'string' && showsFailure(text));
+const theOnly = (numbers) => (new Set(numbers).size === 1 ? numbers[0] : '');
+
+// Claude Code records what a gh command did, wherever in the command line it stood.
+// Returns the PR it created, '' when it did something else, null without a record.
+// The field is not documented, so any shape but the one seen counts as no record.
+function recordedCreate({ details }) {
+  const pr = details && details.gitOperation && details.gitOperation.pr;
+  if (!pr || typeof pr.action !== 'string' || !pr.action) return null;
+  return pr.action === 'created' ? theOnly(numbersIn(pr)) || null : '';
 }
 
-const commandOf = (use) => (use.input && (use.input.command || use.input.cmd)) || '';
+function printedPr(results) {
+  const found = [];
+  for (const { block, texts, details } of results) {
+    if (block.is_error !== false || NOT_EXIT_ZERO.some((field) => details && details[field])) return '';
+    const outputs = [texts.join(' '), details && details.stdout, details && details.stderr].filter((t) => typeof t === 'string');
+    if (outputs.some((t) => /already exists/i.test(t))) return '';
+    const addresses = outputs.map((t) => t.split(/\s+/).filter((word) => /\/pull\/\d/.test(word)));
+    if (addresses[0].length !== 1) return '';
+    found.push(...addresses.flat().map((word) => prNumber(word) || ''));
+  }
+  return theOnly(found);
+}
+
+function returnedPr(results) {
+  const found = [];
+  for (const { block, texts, structured } of results) {
+    if (block.is_error) return '';
+    found.push(...numbersIn(structured));
+    if (texts.length === 1 && prNumber(texts[0])) found.push(prNumber(texts[0]));
+    for (const text of texts) {
+      try { found.push(...numbersIn(JSON.parse(text))); } catch {}
+    }
+  }
+  return theOnly(found);
+}
 
 /**
- * Ids of the failed test calls that the same command, byte for byte, later passed
- * in the same recorded folder. Used only to remove what buildDigest reports, so
- * anything the transcript leaves open keeps the failure. countsOf holds what
- * buildDigest read from the result of each test call, by id.
+ * PRs this session created, as '#12'. A call's own record decides when it has one.
+ * Without it, only a plain gh pr create or a GitHub MCP create counts, and only for
+ * the one PR it reports. A call can be written several times; copies must agree.
  */
-function fixedTestCalls(toolEvents, countsOf) {
+function createdPrs(messages) {
   const calls = new Map();
-  toolEvents.forEach((ev, at) => {
-    if (!ev.id) return;
-    if (!calls.has(ev.id)) calls.set(ev.id, {});
-    const call = calls.get(ev.id);
-    const first = call[ev.kind];
-    if (!first) {
-      call[ev.kind] = { ...ev, at };
-      return;
-    }
-    // Claude Code writes most calls more than once, some copies without a folder.
-    // A copy is the same run, never a later one; copies that disagree prove nothing.
-    const same = ev.kind === 'use'
-      ? ev.name === first.name && commandOf(ev) === commandOf(first)
-      : ev.text === first.text && ev.is_error === first.is_error;
-    if (!same || (ev.cwd && ev.cwd !== first.cwd)) call.unclear = true;
-    if (!ev.succeeded) first.succeeded = false;
-    if (!ev.complete) first.complete = false;
-  });
-
-  // The folder is recorded with the call and again with its result. When the two
-  // differ, the run changed folder or ran beside something that did.
-  const testRuns = [...calls.values()].filter(({ use, result, unclear }) =>
-    use && result && !unclear && use.at < result.at && use.cwd && use.cwd === result.cwd && countsOf.has(use.id));
-  const failed = testRuns.filter(({ use, result }) => result.is_error || (countsOf.get(use.id) || {}).failed > 0);
-  const clean = failed.length ? testRuns.filter(({ use, result }) => isCleanRun(result, countsOf.get(use.id))) : [];
-
-  return new Set(failed.filter((run) => clean.some((later) =>
-    later.use.at > run.result.at &&
-    later.use.name === run.use.name &&
-    later.use.cwd === run.use.cwd &&
-    commandOf(later.use) === commandOf(run.use)
-  )).map((run) => run.use.id));
-}
-
-const GH_CREATE_RE = /^\s*gh[ \t]+pr[ \t]+(?:create|new)(?![\w-])/;
-const MCP_CREATE_RE = /^mcp__[\w-]*github[\w-]*__create_pull_request$/i;
-
-// The PR an MCP create call returned as data. Its title and body are free text and
-// may name other PRs, so only the fields of the result itself are read.
-function returnedPr(result) {
-  const blocks = Array.isArray(result.content) ? result.content.map((c) => c && c.text) : [result.content];
-  for (const data of [result.structured, ...blocks]) {
-    let pr = data;
-    if (typeof data === 'string') {
-      try { pr = JSON.parse(data); } catch { continue; }
-    }
-    const found = pr && typeof pr === 'object' && prOf(pr.number, [pr.html_url, pr.url]);
-    if (found) return found;
-  }
-  return '';
-}
-
-// PRs this session created. A call's own record decides when it has one. Without
-// it, a create that succeeded is taken at what it printed or returned.
-function createdPrs(toolEvents) {
-  const uses = new Map(toolEvents.filter((e) => e.kind === 'use' && e.id).map((e) => [e.id, e]));
-  const results = new Map();
-  for (const ev of toolEvents) {
-    if (ev.kind !== 'result') continue;
-    const copies = results.get(ev.id || ev) || [];
-    results.set(ev.id || ev, [...copies, ev]);
-  }
-  const numbers = new Set();
-  for (const [id, copies] of results) {
-    const records = copies.map((ev) => recordedCreate(ev.details)).filter((pr) => pr !== null);
-    if (records.length) {
-      records.forEach((pr) => numbers.add(pr));
-      continue;
-    }
-    const use = uses.get(id);
-    if (!use || copies.some((ev) => ev.is_error)) continue;
-    if (MCP_CREATE_RE.test(use.name || '')) {
-      copies.forEach((ev) => numbers.add(returnedPr(ev)));
-    } else if (use.name === 'Bash' && GH_CREATE_RE.test(commandOf(use)) &&
-        copies.every((ev) => ev.succeeded && !/already exists/i.test(ev.text))) {
-      for (const re of [PR_URL_RE, PR_HASH_RE]) {
-        for (const m of copies[0].text.matchAll(re)) numbers.add('#' + m[1]);
+  for (const msg of messages) {
+    const content = ((msg && msg.message) || msg || {}).content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block || (block.type !== 'tool_use' && block.type !== 'tool_result')) continue;
+      const key = (block.type === 'tool_use' ? block.id : block.tool_use_id) || block;
+      if (!calls.has(key)) calls.set(key, { uses: [], results: [] });
+      if (block.type === 'tool_use') {
+        calls.get(key).uses.push(block);
+      } else {
+        const texts = (Array.isArray(block.content) ? block.content.map((c) => c && c.text) : [block.content]).filter((t) => typeof t === 'string');
+        calls.get(key).results.push({ block, texts, details: msg.toolUseResult, structured: msg.mcpMeta && msg.mcpMeta.structuredContent });
       }
     }
   }
-  return numbers;
+  const created = new Set();
+  for (const { uses, results } of calls.values()) {
+    const records = results.map(recordedCreate).filter((pr) => pr !== null);
+    const command = (use) => use.input && use.input.command;
+    if (records.length) {
+      created.add('#' + theOnly(records));
+    } else if (uses.length && results.length && uses.every((u) => u.name === uses[0].name && command(u) === command(uses[0]))) {
+      if (uses[0].name === 'Bash' && PLAIN_CREATE_RE.test(command(uses[0]))) created.add('#' + printedPr(results));
+      if (MCP_CREATE_RE.test(uses[0].name)) created.add('#' + returnedPr(results));
+    }
+  }
+  return created;
 }
-
-const testBlocker = (t) => `tests failing: ${t.command}${t.failed ? ` (${t.failed} failed)` : ''}`;
 
 /**
  * Given transcript messages + the hook input, build the per-session digest.
@@ -526,8 +460,6 @@ function buildDigest(messages, ctx = {}) {
   // by tool_use_id when present (parallel tool calls interleave results),
   // falling back to the next result in sequence.
   const tests = [];
-  const testCalls = []; // the call id of each entry in tests
-  const countsOf = new Map();
   for (let i = 0; i < toolEvents.length; i++) {
     const ev = toolEvents[i];
     if (ev.kind !== 'use') continue;
@@ -562,8 +494,6 @@ function buildDigest(messages, ctx = {}) {
       passed: counts ? counts.passed : null,
       failed: counts ? counts.failed : null,
     });
-    testCalls.push(ev.id);
-    countsOf.set(ev.id, counts);
   }
 
   // PRs: scan all text for PR urls / #numbers, then keep the ones created here.
@@ -575,7 +505,7 @@ function buildDigest(messages, ctx = {}) {
   while ((m = PR_URL_RE.exec(allText))) prSet.add('#' + m[1]);
   PR_HASH_RE.lastIndex = 0;
   while ((m = PR_HASH_RE.exec(allText))) prSet.add('#' + m[1]);
-  const created = createdPrs(toolEvents);
+  const created = createdPrs(messages);
   const prs = [...prSet].filter((n) => created.has(n));
 
   // Blockers: unresolved errors: tool_results flagged is_error, or result
@@ -599,19 +529,16 @@ function buildDigest(messages, ctx = {}) {
     }
     if (resolvedLater) continue;
     const snippet = redactSecrets((ev.text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
-    if (snippet) blockers.push({ text: snippet, call: ev.id });
+    if (snippet) blockers.push(snippet);
   }
   // Any failing tests are blockers too.
-  tests.forEach((t, i) => {
-    if ((t.failed && t.failed > 0) || t.exitError) blockers.push({ text: testBlocker(t), call: testCalls[i] });
-  });
-  // What was fixed goes first, from the blockers and the test totals alike, so the
-  // cap below never decides which failures count. A text an open failure shares stays.
-  const fixed = fixedTestCalls(toolEvents, countsOf);
-  const openTests = tests.filter((t, i) => !fixed.has(testCalls[i]));
-  const open = new Set(blockers.filter((b) => !fixed.has(b.call)).map((b) => b.text));
+  for (const t of tests) {
+    if ((t.failed && t.failed > 0) || t.exitError) {
+      blockers.push(`tests failing: ${t.command}${t.failed ? ` (${t.failed} failed)` : ''}`);
+    }
+  }
   // Dedup + cap.
-  const blockerSet = [...new Set(blockers.map((b) => b.text))].filter((text) => open.has(text)).slice(0, 5);
+  const blockerSet = [...new Set(blockers)].slice(0, 5);
 
   return {
     session_id: ctx.session_id || '',
@@ -620,7 +547,7 @@ function buildDigest(messages, ctx = {}) {
     branch: ctx.branch || '',
     diffstat: ctx.diffstat || '',
     task: taskSummary,
-    tests: openTests,
+    tests,
     prs,
     blockers: blockerSet,
     reason: ctx.reason || '',

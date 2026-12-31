@@ -575,169 +575,40 @@ describe('Unit: buildDigest', () => {
     assert.ok(!JSON.stringify(d).includes('DEMO_'), JSON.stringify(d));
   });
 
+  // What a later run of a failed test does to the report: nothing, whatever it printed.
+  it('keeps a failed test as a blocker, and in the totals, after a later pass', () => {
+    const FAIL = 'Exit code 1\n\n  9 passing (12ms)\n  1 failing';
+    const reports = {
+      '  10 passing (12ms)': 'tests 19/20 (failing)',
+      '9 passed, 1 error': 'tests 18/19 (failing)',
+      '3 passed\n--- FAIL: TestLogin (0.00s)': 'tests 12/13 (failing)',
+      'KeyboardInterrupt\n3 passed': 'tests 12/13 (failing)',
+    };
+    for (const [text, totals] of Object.entries(reports)) {
+      const d = buildDigest([...call('f', 'npm test', FAIL, { error: true }), ...call('p', 'npm test', text)], { session_id: 'pin' });
+      assert.ok(d.blockers.includes('tests failing: npm test (1 failed)'), text);
+      assert.strictEqual(testSummary(d.tests), totals, text);
+    }
+    const six = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const d = buildDigest([
+      ...six.flatMap((n) => call(`f${n}`, `jest ${n}`, FAIL, { error: true })),
+      ...six.flatMap((n) => call(`p${n}`, `jest ${n}`, '  10 passing (12ms)')),
+    ], { session_id: 'pin' });
+    assert.deepStrictEqual(d.blockers, six.slice(0, 5).map((n) => `tests failing: jest ${n} (1 failed)`));
+    assert.strictEqual(testSummary(d.tests), 'tests 114/120 (failing)');
+  });
+
+  it('makes no blocker of a stored log that was only read', () => {
+    const d = buildDigest([
+      ...call('c', 'cat fixtures/jest.log', 'not ok 1 - auth'), ...call('p', 'npm test', '  10 passing (12ms)'),
+    ], { session_id: 'pin' });
+    assert.deepStrictEqual(d.blockers, []);
+  });
+
   it('records branch and diffstat from ctx', () => {
     const d = buildDigest([], { session_id: 's14', branch: 'feat/x', diffstat: '2 files changed' });
     assert.strictEqual(d.branch, 'feat/x');
     assert.strictEqual(d.diffstat, '2 files changed');
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Unit: a failed test that the same command later passed
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('Unit: a fixed test is no blocker', () => {
-  const FAIL = 'Exit code 1\n\n  9 passing (12ms)\n  1 failing';
-  const PASS = '  10 passing (12ms)';
-  const fail = (id = 'f', command = 'npm test', opts = {}) => call(id, command, FAIL, { error: true, ...opts });
-  const pass = (id = 'p', command = 'npm test', opts = {}) => call(id, command, PASS, opts);
-  const digest = (...rows) => buildDigest(rows.flat(), { session_id: 'fx', cwd: '/work/api' });
-  const summary = (d) => testSummary(d.tests);
-  const BLOCKER = 'tests failing: npm test (1 failed)';
-
-  it('drops the blocker, and the card shows the later run alone', () => {
-    const d = digest(fail(), call('e', 'sed -i s/a/b/ a.js', ''), pass());
-    assert.deepStrictEqual(d.blockers, []);
-    assert.strictEqual(summary(d), 'tests 10/10');
-    assert.deepStrictEqual(d.tests, digest(pass()).tests);
-    assert.strictEqual(renderResumeContext([d]), '');
-    assert.ok(renderCard([d]).includes('Blocked on: nothing'), renderCard([d]));
-  });
-
-  it('drops every earlier failure of that command, whatever its count', () => {
-    const d = digest(fail('f1'), call('f2', 'npm test', '7 passing\n3 failing', { error: true }), pass());
-    assert.deepStrictEqual(d.blockers, []);
-    assert.strictEqual(summary(d), 'tests 10/10');
-  });
-
-  it('reads the node --test line "fail 0" as no failure', () => {
-    const d = digest(fail('f', 'node --test'), call('p', 'node --test', 'TAP version 13\nok 1 - a\n# tests 1\n# pass 1\n# fail 0'));
-    assert.deepStrictEqual(d.blockers, []);
-  });
-
-  it('reads go test verdicts as main does', () => {
-    const d = digest(
-      call('f', 'go test ./...', '--- FAIL: TestThing (0.00s)\nFAIL\texample.com/pkg\t0.01s', { error: true }),
-      call('p', 'go test ./...', 'ok  \texample.com/pkg\t0.008s')
-    );
-    assert.deepStrictEqual(d.blockers, []);
-    assert.strictEqual(summary(d), 'tests 1/1');
-  });
-
-  it('keeps another command that still fails, and its count', () => {
-    const d = digest(fail(), fail('o', 'pytest'), pass());
-    assert.deepStrictEqual(d.blockers, ['tests failing: pytest (1 failed)']);
-    assert.strictEqual(summary(d), 'tests 19/20 (failing)');
-  });
-
-  it('keeps a failure that comes after the pass, with the totals as they were', () => {
-    const d = digest(pass(), fail());
-    assert.ok(d.blockers.includes(BLOCKER), JSON.stringify(d.blockers));
-    const again = digest(fail('f1'), pass(), fail('f2'));
-    assert.ok(again.blockers.includes(BLOCKER), JSON.stringify(again.blockers));
-    assert.strictEqual(summary(again), 'tests 19/20 (failing)');
-  });
-
-  it('keeps an unrelated failure that has the same text', () => {
-    // The failing call is copied after the pass, so only its id says it is an old one.
-    const f = fail();
-    const copy = { type: 'api-request-blob', message: f[1].message };
-    assert.deepStrictEqual(digest(f, pass(), copy).blockers, []);
-    const deploy = call('d', 'node deploy.js', FAIL, { error: true });
-    assert.deepStrictEqual(digest(f, pass(), copy, deploy).blockers, [FAIL.replace(/\s+/g, ' ')]);
-  });
-
-  describe('six failures, one more than the five blockers a session shows', () => {
-    const names = ['jest a', 'jest b', 'jest c', 'jest d', 'jest e', 'jest f'];
-    const failed = names.map((n) => fail(`f ${n}`, n));
-    const passed = names.map((n) => pass(`p ${n}`, n));
-
-    it('all six fixed: no blocker and no failing total', () => {
-      const d = digest(...failed, ...passed);
-      assert.deepStrictEqual(d.blockers, []);
-      assert.strictEqual(summary(d), 'tests 60/60');
-      assert.strictEqual(renderResumeContext([d]), '');
-    });
-
-    it('five fixed: the sixth is on the card and in the next-day context', () => {
-      const d = digest(...failed, ...passed.slice(0, 5));
-      assert.deepStrictEqual(d.blockers, ['tests failing: jest f (1 failed)']);
-      assert.strictEqual(summary(d), 'tests 59/60 (failing)');
-      assert.ok(renderResumeContext([d]).includes('jest f'), renderResumeContext([d]));
-    });
-  });
-
-  it('works on a session Claude Code recorded with repeated rows', () => {
-    const rows = mod.readTranscript(path.join(__dirname, 'fixtures', 'fixed-test-repeated-rows.jsonl'));
-    assert.ok(rows.some((r) => r.type === 'api-request-blob'));
-    const d = buildDigest(rows, { session_id: 'rec', cwd: '/work/api' });
-    assert.deepStrictEqual(d.blockers, []);
-    assert.strictEqual(summary(d), 'tests 10/10');
-  });
-
-  // Each keeps the blocker and the totals exactly as they are without this rule.
-  const kept = {
-    'the command differs by one space': [fail(), pass('p', 'npm test ')],
-    'the command differs by a comment': [fail(), pass('p', 'npm test # again')],
-    'the command differs by a redirect': [fail(), pass('p', 'npm test 2>&1')],
-    'another file, with # after an escaped space': [
-      fail('f', 'node --test tests/issue\\ #123.test.js'), pass('p', 'node --test tests/issue\\ #124.test.js')],
-    'it passed in another folder': [fail(), pass('p', 'npm test', { cwd: '/work/lib' })],
-    'the passing run changed folder': [fail(), pass('p', 'npm test', { cwdAfter: '/work/lib' })],
-    'the failing run changed folder': [fail('f', 'npm test', { cwdAfter: '/work/lib' }), pass()],
-    'no folder is recorded': [fail('f', 'npm test', { cwd: null }), pass('p', 'npm test', { cwd: null })],
-    'another tool took the same command': [fail(), pass('p', 'npm test', { name: 'mcp__preview__run' })],
-    'exit zero with an error count': [fail(), call('p', 'npm test', '9 passed, 1 error')],
-    'exit zero with an errors count': [fail(), call('p', 'npm test', '9 passed, 2 errors')],
-    'exit zero with a count after the word': [fail(), call('p', 'npm test', '9 passed\nErrors: 2')],
-    'exit zero, first suite clean, second failing': [
-      fail(), call('p', 'npm test', '10 passing\n0 failing\n\n5 passing\n1 failing')],
-    'exit zero with a TAP failure': [fail(), call('p', 'npm test', 'ok 1 - a\nnot ok 2 - b\n# pass 1\n# fail 1')],
-    'exit zero, another runner failed after the passes': [
-      fail('f', 'pytest -q && go test ./... | tee go.log'),
-      call('p', 'pytest -q && go test ./... | tee go.log', '3 passed in 0.1s\n--- FAIL: TestLogin (0.00s)\nFAIL\nFAIL\tx/auth\t0.01s')],
-    ...Object.fromEntries([
-      'FAIL x/auth', 'FAILED tests/a.py', '1 test failed', 'a failing test', 'failures=1', 'not ok 3 - b', 'AssertionError', '2 errors',
-      'npm ERR! code 1', 'panic: x', 'Traceback (most recent call last)', 'exit status 1', 'exited with 1', 'Killed', 'Aborted', 'Bail out!',
-      '\u2716 login', '\u2715 login', '3/5 passed', '3 of 5 tests passed',
-    ].map((sign) => [`exit zero, but the output says ${sign}`, [fail(), call('p', 'npm test', `${PASS}\n${sign}`)]])),
-    'a failure only in the recorded stdout': [fail(), pass('p', 'npm test', { details: { stdout: `${PASS}\nFAIL b`, stderr: '' } })],
-    'a failure only in the recorded stderr': [fail(), pass('p', 'npm test', { details: { stdout: PASS, stderr: 'FAIL b' } })],
-    'the output was cut': [fail(), call('p', 'npm test', `${PASS}\n... [120 lines truncated] ...`)],
-    'the output was saved to a file': [fail(), call('p', 'npm test', `<persisted-output>\n${PASS}\n</persisted-output>`)],
-    'the record says the output was saved to a file': [
-      fail(), pass('p', 'npm test', { details: { stdout: PASS, persistedOutputPath: '/x/out.txt', persistedOutputSize: 90000 } })],
-    'a non-zero exit with only passes': [fail(), call('p', 'npm test', PASS, { error: true })],
-    'an error in the output': [fail(), call('p', 'npm test', PASS + '\nTypeError: x is not a function')],
-    'no counts in the output': [fail(), call('p', 'npm test', 'done')],
-    'no test ran': [fail(), call('p', 'npm test', '0 passing (1ms)')],
-    'no exit status': [fail(), pass('p', 'npm test', { error: null })],
-    'a failure the pipe hid': [fail(), pass('p', 'npm test', { details: { hiddenRunFailure: 'tests' } })],
-    'the run moved to the background': [fail(), pass('p', 'npm test', { details: { backgroundTaskId: 'b1' } })],
-    'the run was interrupted': [fail(), pass('p', 'npm test', { details: { interrupted: true } })],
-    'the pass started before the failure was in': (() => {
-      const [fUse, fResult] = fail();
-      const [pUse, pResult] = pass();
-      return [[fUse, pUse, fResult, pResult]];
-    })(),
-    'the later pass is a copy of an earlier one': (() => {
-      const p = pass();
-      return [p, fail(), p];
-    })(),
-    'copies of the passing run disagree': [fail(), pass(), pass('p', 'npm test', { error: true })],
-  };
-  for (const [name, rows] of Object.entries(kept)) {
-    it(`keeps the blocker: ${name}`, () => {
-      const d = digest(...rows);
-      assert.ok(d.blockers.includes('tests failing: ' + rows.flat()
-        .map((r) => r.message.content[0]).find((b) => b.id === 'f').input.command + ' (1 failed)'), JSON.stringify(d.blockers));
-      assert.strictEqual(d.tests.length, rows.flat().filter((r) => r.type === 'assistant').length);
-    });
-  }
-
-  it('makes no blocker of a stored log that was only read', () => {
-    const d = digest(call('c', 'cat fixtures/jest.log', 'TAP version 13\nnot ok 1 - auth\n1 failed'), pass());
-    assert.ok(!d.blockers.some((b) => /auth/.test(b)), JSON.stringify(d.blockers));
   });
 });
 
@@ -762,8 +633,8 @@ describe('Unit: PRs are listed only when a call created them', () => {
   it('keeps what a create printed, in the order they are found', () => {
     assert.deepStrictEqual(prs(
       call('l', 'gh pr list', url(1)),
-      call('a', 'gh pr create --title "x" --body "after PR #8"', url(12)),
-      call('b', '\n  gh pr new --fill', url(13)),
+      call('a', 'gh pr create --title "x" --body "after PR #8"', `Creating pull request for x into main in acme/app\n\n${url(12)}`),
+      call('b', '  gh pr new --fill', url(13)),
       assistantText('Opened both.')
     ), ['#12', '#13']);
   });
@@ -775,10 +646,45 @@ describe('Unit: PRs are listed only when a call created them', () => {
     assert.deepStrictEqual(prs(call('x', 'gh\npr create', url(31))), []);
   });
 
+  it('without a record, trusts only one plain command', () => {
+    const viewed = `${url(31)}\n{"url":"${url(12)}"}`;
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill && gh pr view 12 --json url', viewed)), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill || gh pr view', url(12))), []);
+    for (const rest of ['; ls', ' && ls', ' || true', ' | tee x', ' & ls', '\nls', ' > x', ' 2>&1', ' < x', ' --body "$(cat x)"', ' --body "`cat x`"', ' --body "a & b"']) {
+      assert.deepStrictEqual(prs(call('x', 'gh pr create --fill' + rest, url(31))), [], rest);
+    }
+  });
+
+  it('without a record, wants exactly one address in the output', () => {
+    for (const text of [`${url(31)}\n${url(32)}`, `${url(31)} ${url(31)}`, `${url(31)}/files`, `see:${url(31)}`, `${url(31)}\nhttps://git.example.com/a/b/pull/4`, 'PR #31', '']) {
+      assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', text), userMsg(url(31))), [], text);
+    }
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: `already exists: ${url(31)}` } })), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: url(32) } })), []);
+  });
+
+  it('gives the same answer whatever the order of repeated rows', () => {
+    const [use, result] = call('x', 'gh pr create --fill', url(31));
+    const copy = { type: 'api-request-blob', message: result.message };
+    assert.deepStrictEqual(prs([use, result, copy]), ['#31']);
+    assert.deepStrictEqual(prs([use, copy, result]), ['#31']);
+    const others = [
+      { ...result, toolUseResult: { stdout: url(31), stderr: 'already exists' } },
+      { ...result, toolUseResult: { interrupted: true } },
+      { ...result, toolUseResult: { gitOperation: { pr: { action: 'edited', number: 31 } } } },
+      call('x', '', url(32))[1],
+      call('x', '', url(31), { error: true })[1],
+    ];
+    for (const other of others) {
+      assert.deepStrictEqual(prs([use, result, other]), [], JSON.stringify(other));
+      assert.deepStrictEqual(prs([use, other, result]), [], JSON.stringify(other));
+    }
+  });
+
   it('gives no credit for a create that did not succeed', () => {
     const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(31)}`;
     assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', `Exit code 1\n${exists}`, { error: true })), []);
-    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill || true', exists)), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', exists)), []);
     assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { error: null })), []);
     assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { interrupted: true } })), []);
   });
@@ -790,6 +696,11 @@ describe('Unit: PRs are listed only when a call created them', () => {
     assert.deepStrictEqual(mcp(JSON.stringify({ number: 21, html_url: url(21), body })), ['#21']);
     assert.deepStrictEqual(mcp(JSON.stringify({ id: '9', url: url(21), body })), ['#21']);
     assert.deepStrictEqual(mcp([{ type: 'text', text: 'Created.' }, { type: 'text', text: JSON.stringify({ url: url(21), body }) }]), ['#21']);
+    assert.deepStrictEqual(mcp(url(21)), ['#21']);
+    assert.deepStrictEqual(mcp([{ type: 'text', text: `${url(21)}\n` }]), ['#21']);
+    for (const text of [`Created ${url(21)}`, `${url(21)} ${url(22)}`, `${url(21)}/files`, 'PR #21', JSON.stringify({ number: 22, html_url: url(21) })]) {
+      assert.deepStrictEqual(mcp(text), [], text);
+    }
     assert.deepStrictEqual(mcp(body), []);
     assert.deepStrictEqual(mcp(JSON.stringify({ body })), []);
     assert.deepStrictEqual(mcp(JSON.stringify([url(21)])), []);
@@ -854,7 +765,7 @@ describe('Unit: PRs are listed only when a call created them', () => {
     });
 
     it('lets the record alone decide when there is one', () => {
-      const both = { command: 'gh pr create --fill && gh pr list', text: `${url(31)}\n${url(32)}` };
+      const both = { command: 'gh pr create --fill', text: url(31) };
       assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31, url: url(31) } }, both), ['#31']);
       assert.deepStrictEqual(recorded({ pr: { action: 'edited', number: 31, url: url(31) } }, both), []);
     });
@@ -1119,15 +1030,17 @@ describe('Integration: spawn with temp HOME', () => {
   });
 
   // The two examples of issue 190, from the transcript to the next day's session.
+  // The fixed test is still a blocker, on purpose: see the README.
   const issue190 = {
-    'a test that failed and was fixed': {
+    'a test that failed and was fixed stays a blocker': {
       rows: [
         ...call('t1', 'npm test', 'Exit code 1\n\n  9 passing (12ms)\n  1 failing', { error: true }),
         ...call('t2', "echo '// fixed' > a.js", ''),
         ...call('t3', 'npm test', '  10 passing (12ms)'),
         assistantText('Fixed the bug, all 10 tests pass now.'),
       ],
-      line: '  • [api] Fixed the bug, all 10 tests pass now.: tests 10/10',
+      line: '  • [api] Fixed the bug, all 10 tests pass now.: tests 19/20 (failing)',
+      blocker: 'tests failing: npm test (1 failed)',
     },
     'PRs that were only read': {
       rows: [
@@ -1138,7 +1051,7 @@ describe('Integration: spawn with temp HOME', () => {
       line: '  • [api] Two pull requests are waiting for review.',
     },
   };
-  for (const [name, { rows, line }] of Object.entries(issue190)) {
+  for (const [name, { rows, line, blocker }] of Object.entries(issue190)) {
     it(`card and next-day context: ${name}`, async () => {
       const home = fs.mkdtempSync(path.join(tmpHome, 'issue-'));
       const tp = path.join(home, 'transcript.jsonl');
@@ -1153,8 +1066,13 @@ describe('Integration: spawn with temp HOME', () => {
       const out = JSON.parse(stdout);
       const card = out.systemMessage.split('\n');
       assert.ok(card.includes(line), out.systemMessage);
-      assert.ok(card.includes('Blocked on: nothing 🎉'), out.systemMessage);
-      assert.strictEqual(out.hookSpecificOutput, undefined);
+      if (blocker) {
+        assert.ok(card.includes(`  ⚠ [api] ${blocker}`), out.systemMessage);
+        assert.ok(out.hookSpecificOutput.additionalContext.includes(`- [api] ${blocker}`), stdout);
+      } else {
+        assert.ok(card.includes('Blocked on: nothing 🎉'), out.systemMessage);
+        assert.strictEqual(out.hookSpecificOutput, undefined);
+      }
     });
   }
 

@@ -27,19 +27,13 @@ The card appears once per local calendar day, the first time a session starts th
 
 `/standup-autopilot:standup` renders today's standup card: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update.
 
-### When a failed test stops being a blocker
-
-A failed test run is dropped, from the blockers and from the test totals, once the same command passes later in the same session. The card then reads as if only the passing run had happened. All of this must hold, and in any other case the blocker stays:
-
-- The command is the same, character for character, and Claude Code recorded the same folder for both runs, before and after each one.
-- The later run finished with exit status zero, and its output has a pass count the plugin can read.
-- That output is complete in the transcript and shows no sign of a failure anywhere: no `FAIL`, `failed`, `error`, `not ok`, `panic`, `exit status` or similar, not even in a test name or in `0 failed` (which `cargo test` always prints).
-
-Git branches are not compared: the same command that passes after a branch switch counts as fixed.
-
 ### Which PRs are listed
 
-A PR is listed when a command that starts with `gh pr create` or `gh pr new` succeeded and printed it, or when a GitHub MCP server's `create_pull_request` tool returned it. For a PR created further along a command line, as in `cd app && gh pr create`, the list relies on the record of a created pull request that Claude Code writes to the session, when there is one. PRs that were only listed, viewed or mentioned are left out.
+A PR is listed when the session created it. The list relies on the record of a created pull request that Claude Code writes to the session, when there is one. Without that record, a PR is listed only when a single plain `gh pr create` or `gh pr new` command succeeded and printed its address, or when a GitHub MCP server's `create_pull_request` tool returned it. PRs that were only listed, viewed or mentioned are left out.
+
+### A failed test that was fixed
+
+A test that failed is shown as a blocker even when a later run in the same session passed, because the transcript gives no dependable sign that the later run was clean.
 
 ## Configuration
 
