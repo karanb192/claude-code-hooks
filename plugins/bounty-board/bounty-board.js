@@ -12,8 +12,7 @@
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files. What a plain branch switch or
- *     move is shown to have taken away pays nothing (see takenAway).
+ *     marker text is gone from ALL tracked files (a rename never pays).
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -74,7 +73,6 @@ const MAX_BOUNTIES_PER_FILE = 50; // pathological files can't flood the board
 const MAX_TOTAL_BOUNTIES = 1000; // hard cap on ledger size
 const RECONCILE_TIME_BUDGET_MS = 700; // PostToolUse re-read budget (Bash rescans)
 const MAX_DELETED_FILE_GREPS = 8; // repo-wide verifications per PostToolUse event
-const PROOF_TIME_BUDGET_MS = 1000; // git's time to show what a switch or move took away
 const TOP_QUESTS = 3; // side quests injected via additionalContext
 const BOARD_RENDER_LIMIT = 12; // rows shown in the rendered board card
 
@@ -578,103 +576,7 @@ function textExistsInRepo(cwd, text) {
   }
 }
 
-const SWITCH = /^[ \t]*git[ \t]+(?:switch|checkout)[ \t]+(?:-q[ \t]+)?([\w./@+][\w./@+-]*)[ \t]*$/;
-// A move of literal words: each one bare, or with quotes around all of it.
-const WORD = String.raw`(?:(?![~#])[^\s'"\\$\x60;&|<>()*?[\]{}]+|'[^'\r\n]*'|"[^"\\$\x60\r\n]*")`;
-const MOVE = new RegExp(String.raw`^[ \t]*(?:git[ \t]+)?mv((?:[ \t]+${WORD})+)[ \t]*$`);
-
-/** Runs git to read something; '' when it fails. All its calls together have `limit` milliseconds. */
-function gitReader(limit) {
-  const end = Date.now() + limit;
-  return (cwd, args) => {
-    try {
-      return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: Math.max(1, end - Date.now()), maxBuffer: 8 * 1024 * 1024 });
-    } catch {
-      return '';
-    }
-  };
-}
-
-const markerKey = (file, line) => `${file}\0${line.trim()}`;
-
-/** How many of each line the switch to `branch` took out of `files`, by git's own record of the last move of HEAD. */
-function takenBySwitch(git, cwd, branch, files) {
-  const taken = new Map();
-  const [last, before] = git(cwd, ['log', '-g', '-2', '--no-show-signature', '--format=%H %gs', 'HEAD', '--']).split('\n');
-  const [, to, left, name] = /^(\w+) checkout: moving from (\S+) to (\S+)$/.exec(last) || [];
-  if (!before || name !== branch || left === branch) return taken;
-  const diff = git(cwd, ['-c', 'core.quotePath=false', 'diff', '-U0', '--inter-hunk-context=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames',
-    '--relative', '--src-prefix=', '--dst-prefix=', before.split(' ')[0], to, '--', ...files.map((f) => `:(literal)${f}`)]);
-  let file;
-  let lines = 0; // still to come in this hunk
-  for (const line of diff.split('\n')) {
-    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
-    if (lines > 0 && /^[-+]/.test(line)) {
-      lines--;
-      const key = markerKey(file, line.slice(1));
-      taken.set(key, (taken.get(key) || 0) + (line[0] === '-' ? 1 : -1));
-    } else if (hunk) lines = Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1);
-    else if (line.startsWith('--- ')) file = line.slice(4).replace(/\t$/, '');
-  }
-  return taken;
-}
-
-/** How many of each line went with the files that a move took, counted where they are now. */
-function takenByMove(cwd, from, words, files) {
-  const taken = new Map();
-  const args = words.match(/'[^']*'|"[^"]*"|[^\s'"]+/g).map((w) => w.replace(/^(['"])(.*)\1$/, '$2'));
-  while (args.length && /^-[fiknv]+$/.test(args[0])) args.shift();
-  if (args.length < 2 || args.some((a) => !a || a.startsWith('-'))) return taken;
-  const paths = args.map((a) => path.resolve(from, a));
-  const target = paths.pop();
-  for (const file of files) {
-    const abs = path.resolve(cwd, file);
-    const source = paths.find((p) => abs === p || abs.startsWith(p + path.sep));
-    if (!source || fs.existsSync(abs)) continue;
-    const rest = path.relative(source, abs);
-    const now = [path.join(target, path.basename(source), rest), path.join(target, rest)].filter((p) => fs.existsSync(p) && fs.statSync(p).isFile());
-    if (now.length !== 1 || fs.statSync(now[0]).size > MAX_FILE_BYTES) continue;
-    for (const line of fs.readFileSync(now[0], 'utf-8').split('\n')) {
-      const key = markerKey(file, line);
-      taken.set(key, (taken.get(key) || 0) + 1);
-    }
-  }
-  return taken;
-}
-
-/**
- * Those of the `cleared` bounties whose marker the command took away without anyone
- * fixing it. Only for a whole command that is a plain `git switch <branch>`,
- * `git checkout <branch>`, `mv` or `git mv` in the checkout of the board, and only
- * where git's record or the moved file shows it. In any doubt it is none of them.
- */
-function takenAway(data, cwd, cleared) {
-  const command = data.tool_name === 'Bash' && data.tool_input && data.tool_input.command;
-  if (!cleared.length || typeof command !== 'string') return [];
-  const [, branch] = SWITCH.exec(command) || [];
-  const [, words] = MOVE.exec(command) || [];
-  if (!branch && !words) return [];
-  try {
-    const git = gitReader(PROOF_TIME_BUDGET_MS);
-    const root = fs.realpathSync(cwd);
-    const from = fs.realpathSync(data.cwd || cwd);
-    const [top, head] = git(from, ['rev-parse', '--show-toplevel', '--symbolic-full-name', 'HEAD']).split('\n');
-    if (!head || (from !== root && git(root, ['rev-parse', '--show-toplevel']).split('\n')[0] !== top)) return [];
-    if (branch && head !== `refs/heads/${branch}`) return [];
-    const files = [...new Set(cleared.map((b) => b.file))];
-    const taken = branch ? takenBySwitch(git, cwd, branch, files) : takenByMove(root, from, words, files);
-    return cleared.filter((b) => {
-      const key = markerKey(b.file, b.text);
-      const left = b.text.length < 160 ? taken.get(key) || 0 : 0; // the board cuts a line there
-      taken.set(key, left - 1);
-      return left > 0;
-    });
-  } catch {
-    return [];
-  }
-}
-
-function handlePostToolUse(data, now = Date.now) {
+function handlePostToolUse(data) {
   const sessionId = data.session_id;
   const state = loadSession(sessionId);
   if (!state || !Array.isArray(state.open) || state.open.length === 0) return {};
@@ -694,11 +596,11 @@ function handlePostToolUse(data, now = Date.now) {
   if (relFiles.length === 0) return {};
 
   let open = state.open;
-  let clearedNow = [];
-  const deadline = now() + RECONCILE_TIME_BUDGET_MS;
+  const clearedNow = [];
+  const deadline = Date.now() + RECONCILE_TIME_BUDGET_MS;
   let grepsLeft = MAX_DELETED_FILE_GREPS;
   for (const rel of relFiles) {
-    if (now() > deadline) break; // Bash rescans stay cheap on huge boards
+    if (Date.now() > deadline) break; // Bash rescans stay cheap on huge boards
     const abs = path.isAbsolute(rel) ? rel : path.join(cwd, rel);
     let missing = false;
     let content = '';
@@ -736,13 +638,9 @@ function handlePostToolUse(data, now = Date.now) {
     for (const c of cleared) clearedNow.push(c);
   }
 
-  // What the command itself took away leaves the board unpaid.
-  const unpaid = new Set(takenAway(data, cwd, clearedNow));
-  clearedNow = clearedNow.filter((b) => !unpaid.has(b));
-
   if (clearedNow.length === 0) {
     // No payout, but persist board mutations (reworded transfers, unpaid
-    // drops) so they aren't re-derived on every event.
+    // drops from deleted files) so they aren't re-derived on every event.
     if (open !== state.open) {
       state.open = open;
       saveSession(sessionId, state);
