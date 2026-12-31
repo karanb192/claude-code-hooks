@@ -12,18 +12,21 @@ const childProcess = require('node:child_process');
 
 // An emergency stop for a program that never answers. The scripts take a program
 // that was stopped for one that failed, so this process says why and ends.
-const STALLED_MS = Number(process.env.TEST_STALLED_MS) || 120000;
+// It is not read from the environment, where the caller could have set it.
+const limits = { stalledMs: 120000 };
 
 const { execFileSync } = childProcess;
 childProcess.execFileSync = (file, args, options) => {
   try {
-    return execFileSync(file, args, { ...options, timeout: STALLED_MS });
+    return execFileSync(file, args, { ...options, timeout: limits.stalledMs });
   } catch (error) {
     if (error.code !== 'ETIMEDOUT') throw error;
-    console.error(`${file} ${args.join(' ')}: no answer for ${STALLED_MS} ms, so it is stuck and not slow`);
+    console.error(`${file} ${args.join(' ')}: no answer for ${limits.stalledMs} ms, so it is stuck and not slow`);
     process.exit(1);
   }
 };
 
 const loadedAt = Date.now();
 Date.now = () => loadedAt;
+
+module.exports = { limits };
