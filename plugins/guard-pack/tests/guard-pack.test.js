@@ -116,9 +116,9 @@ describe('Integration: verdicts through the pack', () => {
   it('block-dangerous-commands: an rm refusal on a line with another command says the rule reads the whole line', async () => {
     const hint = 'This rule reads the whole line, so a path that belongs to another command on the line can trigger it.';
     for (const [command, start] of [
-      ['rm -f a.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
-      ['rm -rf dist && cd ..', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
-      ['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', '🚨 [rm-system] rm targeting system directory'],
+      ['rm -f *.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
+      ['rm -rf dist && cd .. && ls', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
+      ['rm -f out.png 2>/dev/null; cat /etc/hosts | sort', '🚨 [rm-system] rm targeting system directory'],
     ]) {
       const { output } = await runHook(payload('Bash', { command }));
       assert.strictEqual(decisionOf(output), 'deny');
@@ -207,6 +207,36 @@ describe('Integration: verdicts through the pack', () => {
     const { output } = await runHook(payload('Bash', { command: 'git push origin main' }));
     assert.strictEqual(decisionOf(output), 'deny');
     assert.match(reasonOf(output), /\[push-main\]/);
+  });
+
+  // The shell line, the name typed and the name on disk, as the refusal shows them.
+  const HIDDEN_CHARACTERS = [
+    ["rm -rf 'build/sub'", 'build', 'Build'],
+    ["rm -rf 'bu\tild/sub'", 'bu\\tild', 'Bu\\tild'],
+    ["rm -rf 'bu\\tild/sub'", 'bu\\\\tild', 'Bu\\\\tild'],
+  ];
+  const underFolder = (typed, actual) => `[case-collision] rm -r acts on a path under the folder '${typed}', which is spelled '${actual}' on disk: this directory is case-insensitive, so both names are the same folder`;
+
+  it('case-insensitive-guard: a tab, a backslash with a t, and neither give three different refusals', () => {
+    const guard = require('../lib/case-insensitive-guard.js');
+    const paths = ['Build', 'Bu\tild', 'Bu\\tild'].flatMap(n => [`/repo/${n}`, `/repo/${n}/sub`]);
+    const has = (p) => paths.some(q => q.toLowerCase() === p.toLowerCase());
+    const disk = { listDir: (d) => paths.filter(p => path.posix.dirname(p) === d).map(p => path.posix.basename(p)), pathExists: has, isDirectory: has };
+    const entry = GUARDS.find(g => g.name === 'case-insensitive-guard');
+    for (const [command, typed, actual] of HIDDEN_CHARACTERS) {
+      const verdict = entry.run({ ...guard, checkCommand: (c, cwd) => guard.checkCommand(c, cwd, 'high', disk) }, 'Bash', { command }, '/repo');
+      assert.strictEqual(verdict?.reason, underFolder(typed, actual));
+    }
+  });
+
+  it('case-insensitive-guard: the same three on a real disk that ignores case', async (t) => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(TMP_HOME, 'hidden-')));
+    for (const name of ['Build', 'Bu\tild', 'Bu\\tild']) fs.mkdirSync(path.join(dir, name, 'sub'), { recursive: true });
+    if (!fs.existsSync(path.join(dir, 'build'))) return t.skip('this disk is case-sensitive');
+    for (const [command, typed, actual] of HIDDEN_CHARACTERS) {
+      const { output } = await runHook(payload('Bash', { command }, { cwd: dir }));
+      assert.strictEqual(reasonOf(output), `🚨 ${underFolder(typed, actual)} (via guard-pack)`);
+    }
   });
 
   it('every deny carries the (via guard-pack) suffix', async () => {

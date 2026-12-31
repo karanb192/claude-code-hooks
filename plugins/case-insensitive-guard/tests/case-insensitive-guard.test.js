@@ -25,6 +25,7 @@ const {
   analyzeCommand,
   checkCommand,
   formatReason,
+  realFsx,
   LEVELS,
   ASK,
 } = require('../case-insensitive-guard.js');
@@ -34,10 +35,11 @@ const SCRIPT_PATH = path.join(__dirname, '../case-insensitive-guard.js');
 // ─────────────────────────────────────────────────────────────────────────────
 // Fake filesystem builder. `dirs`: map of dir -> entries[]. `dirPaths`: set of
 // paths that are directories (everything else present is a file). caseInsensitive
-// controls whether pathExists folds case.
+// controls whether pathExists folds case. Nothing in an `unreadable` folder can be
+// listed or found, and each call answers as realFsx does when the read fails.
 // ─────────────────────────────────────────────────────────────────────────────
 
-function makeFsx(dirs, dirPaths, { caseInsensitive = true } = {}) {
+function makeFsx(dirs, dirPaths, { caseInsensitive = true, unreadable = [] } = {}) {
   const fold = (p) => caseInsensitive ? p.toLowerCase() : p;
   const dirKey = Object.fromEntries(Object.keys(dirs).map(d => [fold(d), d]));
   const allPaths = new Set();
@@ -46,11 +48,13 @@ function makeFsx(dirs, dirPaths, { caseInsensitive = true } = {}) {
     for (const e of entries) allPaths.add(fold(path.join(d, e)));
   }
   const dirSet = new Set([...dirPaths].map(fold));
+  const locked = unreadable.map(fold);
+  const hidden = (p) => locked.some(d => fold(p).startsWith(d + '/'));
   return {
-    listDir: (d) => dirs[dirKey[fold(d)]] ?? null,
-    pathExists: (p) => allPaths.has(fold(p)),
-    isDirectory: (p) => dirSet.has(fold(p)),
-    nameIsFree: (p) => !allPaths.has(fold(p)),
+    listDir: (d) => locked.includes(fold(d)) || hidden(d) ? null : dirs[dirKey[fold(d)]] ?? null,
+    pathExists: (p) => !hidden(p) && allPaths.has(fold(p)),
+    isDirectory: (p) => !hidden(p) && dirSet.has(fold(p)),
+    nameIsFree: (p) => !hidden(p) && !allPaths.has(fold(p)),
   };
 }
 
@@ -346,7 +350,79 @@ describe('Unit: a case-only rename through a temporary name', () => {
   });
   it('refused: a miscased parent folder is not what the first mv moves', () => {
     const cmd = "mv 'Docs/README.md' 'Docs/tmp.md' && mv 'Docs/tmp.md' 'Docs/readme.md'";
-    for (const c of [cmd, withoutQuotes(cmd)]) assert.match(reasonAt(c), /targets 'Docs'.*would be hit$/);
+    for (const c of [cmd, withoutQuotes(cmd)]) assert.match(reasonAt(c), /^\[case-collision\] mv acts on a path under the folder 'Docs', which is spelled 'docs' on disk.*same folder$/);
+  });
+});
+
+describe('Unit: the refusal for a miscased parent folder', () => {
+  const DIRS = {
+    '/repo': ['Content', 'notes.txt', 'src'], '/repo/Content': ['sub', 'keep.txt', 'content'], '/repo/Content/sub': [],
+    '/repo/Content/content': ['keep.txt'], '/repo/src': ['content', 'Content2'], '/repo/src/content': ['sub'], '/repo/src/content/sub': [],
+    '/repo/src/Content2': ['a.txt'],
+  };
+  const DIR_PATHS = [...Object.keys(DIRS)];
+  const fsx = makeFsx(DIRS, DIR_PATHS);
+  const reasonAt = (cmd, level = 'strict', disk = fsx) => {
+    const r = checkCommand(cmd, '/repo', level, disk);
+    return r.blocked ? formatReason(r.hit) : null;
+  };
+  const underFolder = (cmd, typed, actual) => `[case-collision] ${cmd} acts on a path under the folder '${typed}', which is spelled '${actual}' on disk: this directory is case-insensitive, so both names are the same folder`;
+  const target = (cmd, typed, actual) => `[case-collision] ${cmd} targets '${typed}' but this case-insensitive directory contains '${actual}': same path on disk, so the differently-cased entry would be hit`;
+
+  it('names the folder and says the target is under it, at every level', () => {
+    for (const level of Object.keys(LEVELS)) {
+      for (const cmd of ['cd content && rm -rf sub', 'rm -rf content/sub']) assert.strictEqual(reasonAt(cmd, level), underFolder('rm -r', 'content', 'Content'), `${level}: ${cmd}`);
+    }
+  });
+  it('the same for every command the guard judges', () => {
+    for (const [line, cmd] of [
+      ['rm content/keep.txt', 'rm'],
+      ['rmdir content/sub', 'rmdir'],
+      ['find content/sub -delete', 'find -delete'],
+      ['find content/sub -type f | xargs rm', 'find | xargs rm'],
+      ['echo content/keep.txt | xargs rm', 'rm'],
+      ['env -C content rm keep.txt', 'rm'],
+      ['mv notes.txt content/keep.txt', 'mv'],
+      ['mkdir -p content/sub', 'mkdir'],
+      ['touch content/keep.txt', 'touch'],
+    ]) assert.strictEqual(reasonAt(line), underFolder(cmd, 'content', 'Content'), line);
+    assert.strictEqual(reasonAt('rm src/content2/a.txt'), underFolder('rm', 'content2', 'Content2'));
+  });
+  it('one spelling that stands for several paths: names the folder of the first miscased path', () => {
+    assert.strictEqual(reasonAt('rm -rf {,src/}content/sub'), underFolder('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('rm -rf {,src/}Content/sub'), underFolder('rm -r', 'Content', 'content'));
+    assert.strictEqual(reasonAt('echo content | xargs -I X rm X/X/keep.txt'), underFolder('rm', 'content', 'Content'));
+    assert.strictEqual(reasonAt('echo Content | xargs -I X rm X/X/keep.txt'), underFolder('rm', 'Content', 'content'));
+  });
+  it('a miscased target keeps its text', () => {
+    assert.strictEqual(reasonAt('rm -rf content'), target('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('rm -rf content/'), target('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('cd content && rm -rf .'), target('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('cd Content && rm -rf SUB'), target('rm -r', 'SUB', 'sub'));
+    assert.strictEqual(reasonAt('cd Content && rm KEEP.txt'), target('rm', 'KEEP.txt', 'keep.txt'));
+    assert.strictEqual(reasonAt('find content -delete'), target('find -delete', 'content', 'Content'));
+  });
+  it('the text is the same when a folder on the line cannot be read', () => {
+    const lockedSrc = makeFsx(DIRS, DIR_PATHS, { unreadable: ['/repo/src'] });
+    assert.strictEqual(reasonAt('rm content/keep.txt src/content/sub', 'high', lockedSrc), underFolder('rm', 'content', 'Content'));
+    const lockedContent = makeFsx(DIRS, DIR_PATHS, { unreadable: ['/repo/Content'] });
+    assert.strictEqual(reasonAt('rm -rf content', 'high', lockedContent), target('rm -r', 'content', 'Content'));
+  });
+  it('a character that does not show is written as an escape, so no two folders read the same', () => {
+    const shown = {
+      'Build': 'Build', 'Bu\tild': 'Bu\\tild', 'Bu\\tild': 'Bu\\\\tild', 'Bu\\\tild': 'Bu\\\\\\tild', 'Bu\nild': 'Bu\\nild', 'Bu\rild': 'Bu\\rild',
+      'Bu\x1bild': 'Bu\\x1bild', 'Bu\\x1bild': 'Bu\\\\x1bild', 'Bu\x07ild': 'Bu\\x07ild', 'Bu\x7fild': 'Bu\\x7fild', 'Bu\x85ild': 'Bu\\x85ild',
+      'Bu\u2028ild': 'Bu\\u{2028}ild', 'Bu\u2029ild': 'Bu\\u{2029}ild', 'Bu\u202eild': 'Bu\\u{202e}ild', 'Bu\u200bild': 'Bu\\u{200b}ild',
+      'Bu ild': 'Bu ild', 'B\u00fcild': 'B\u00fcild',
+    };
+    const names = Object.keys(shown), folders = names.map(n => `/repo/${n}`);
+    const disk = makeFsx({ '/repo': names, ...Object.fromEntries(folders.map(f => [f, ['sub']])) }, ['/repo', ...folders, ...folders.map(f => `${f}/sub`)]);
+    const lower = (name) => `b${name.slice(1)}`;
+    const texts = names.map(name => reasonAt(`rm -rf '${lower(name)}/sub'`, 'high', disk));
+    names.forEach((name, i) => assert.strictEqual(texts[i], underFolder('rm -r', lower(shown[name]), shown[name])));
+    assert.strictEqual(new Set(texts).size, names.length);
+    // a miscased target keeps the name as it is
+    assert.strictEqual(reasonAt("rm -rf 'bu\tild'", 'high', disk), target('rm -r', 'bu\tild', 'Bu\tild'));
   });
 });
 
@@ -496,6 +572,30 @@ describe('Integration: real collisions', { skip: !TMP_IS_CASE_INSENSITIVE && 'tm
   it('denies cd <missing> ; rm (the runs-in-original-dir bypass)', () =>
     withRepo(async (d) => {
       assert.strictEqual(deny((await runHook(bash('cd nope ; rm -rf Content', d))).output), 'deny');
+    }));
+  it('says when only a parent folder is miscased', () =>
+    withRepo(async (d) => {
+      fs.mkdirSync(path.join(d, 'content/sub'));
+      for (const cmd of ['cd Content && rm -rf sub', 'rm -rf Content/sub']) {
+        const { output } = await runHook(bash(cmd, d));
+        assert.strictEqual(deny(output), 'deny');
+        assert.strictEqual(output.hookSpecificOutput.permissionDecisionReason, "🚨 [case-collision] rm -r acts on a path under the folder 'Content', which is spelled 'content' on disk: this directory is case-insensitive, so both names are the same folder");
+      }
+    }));
+  it('an unreadable folder: the real reads fail as the fake ones do, and the refusal is the same', { skip: process.getuid?.() === 0 && 'root reads every folder' }, () =>
+    withRepo(async (d) => {
+      const locked = path.join(d, 'locked'), inside = path.join(locked, 'in.txt');
+      fs.mkdirSync(locked); fs.writeFileSync(inside, 'x'); fs.writeFileSync(path.join(d, 'content/keep.txt'), 'x');
+      fs.chmodSync(locked, 0o000);
+      try {
+        const fake = makeFsx({ [d]: ['locked'], [locked]: ['in.txt'] }, [d, locked], { unreadable: [locked] });
+        for (const fsx of [realFsx, fake]) {
+          assert.deepStrictEqual([fsx.listDir(locked), fsx.pathExists(inside), fsx.isDirectory(inside), fsx.nameIsFree(inside)], [null, false, false, false]);
+          assert.deepStrictEqual([fsx.pathExists(locked), fsx.isDirectory(locked)], [true, true]);
+        }
+        const { output } = await runHook(bash('rm Content/keep.txt locked/in.txt', d));
+        assert.strictEqual(output.hookSpecificOutput?.permissionDecisionReason, "⛔ [case-collision] rm acts on a path under the folder 'Content', which is spelled 'content' on disk: this directory is case-insensitive, so both names are the same folder");
+      } finally { fs.chmodSync(locked, 0o700); }
     }));
   it('allows mkdir -p onto a case-variant (PR #8 false positive)', () =>
     withRepo(async (d) => {
