@@ -47,6 +47,8 @@ PostToolUse:Bash says:
 - The card lists the eight bounties paid last. The totals count all of them.
 - SessionEnd removes the session's ledger, so a session that you leave and resume counts from zero again.
 - A bounty that a subagent clears is paid, but Claude Code does not show that card in your conversation. The next payout card counts it.
+- No card is shown when the session's ledger could not be saved, so XP that was not stored is not shown as earned.
+- An invisible or text-reordering character in a file name is shown as `�`.
 - `claude -p` does not display the cards.
 - Showing a card changes no XP, no price and nothing that is stored.
 

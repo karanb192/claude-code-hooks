@@ -379,6 +379,29 @@ describe('Unit: renderBoard()', () => {
     const card = renderBoard(bounties, 'r');
     assert.ok(card.indexOf('FIXME') < card.indexOf('TODO'));
   });
+
+  const row = (b) => renderBoard([{ line: 7, ageDays: NaN, ...b }], 'r').split('\n')[4];
+
+  it('never cuts a price or a line number, whatever the rule, the age and the path', () => {
+    for (const { id, severity } of RULES) {
+      for (const ageDays of [NaN, 0.5, 29, 360, 800, 9000]) {
+        for (const file of ['a.js', 'src/components/authn.js', `${'deep/'.repeat(12)}login.js`]) {
+          const xp = priceBounty(severity, ageDays);
+          const text = row({ rule: id, file, line: 1234, xp, ageDays });
+          assert.strictEqual(text.length, 64);
+          assert.ok(text.endsWith(` ${ageLabel(ageDays)} · ${xp.toLocaleString('en-US')} XP║`), text);
+          if (text.includes(':1234 ')) continue;
+          assert.ok(file.length > 23 && ageLabel(ageDays).length < 8, text); // a path cut at 28, as before
+        }
+      }
+    }
+    assert.strictEqual(row({ rule: 'FIXME', file: 'auth.js', xp: 1410, ageDays: 364 }), '║  WANTED: FIXME    auth.js:7               12mo old · 1,410 XP║');
+    assert.strictEqual(row({ rule: 'FIXME', file: 'src/components/authn.js', xp: 1410, ageDays: 364 }), '║  WANTED: FIXME    src/components/authn.:7 12mo old · 1,410 XP║');
+  });
+
+  it('leaves a row whose price fits as it was', () => {
+    assert.strictEqual(row({ rule: 'TODO', file: 'src/components/forms/login.js', xp: 100 }), '║  WANTED: TODO     src/components/forms/login.j   new · 100 XP║');
+  });
 });
 
 describe('Unit: renderSideQuests()', () => {
@@ -960,6 +983,55 @@ describe('Integration: the cards on the screen', () => {
     const card = edited('auth.js').systemMessage;
     assert.match(card, /XP earned: +880 /);
     assert.deepStrictEqual(rows(card), ['FIXME auth.js:1', 'XXX old.js:4']);
+  });
+
+  const damaged = (file) => {
+    const state = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    state.cleared.push({ id: 'x', file: 'old.js', line: 1, xp: 100 }); // no rule
+    fs.writeFileSync(file, JSON.stringify(state));
+  };
+  const logged = () => {
+    const logs = path.join(dir, 'home', '.claude', 'hooks-logs');
+    return fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n').map(JSON.parse));
+  };
+
+  it('still tells Claude of a payout when the card cannot be made', () => {
+    start('startup');
+    damaged(ledger());
+    write('auth.js', 'let a = 1;\n');
+    const text = '🏆 Bounty cleared! FIXME auth.js:1 (+500 XP). Session total: 500 XP.';
+    assert.deepStrictEqual(edited('auth.js'), { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
+    assert.strictEqual(run({ hook_event_name: 'SessionEnd' }), '{}\n');
+    assert.strictEqual(fs.existsSync(ledger()), false);
+    const errors = logged().filter((l) => l.level === 'ERROR').map(({ ts, ...l }) => l);
+    assert.deepStrictEqual(errors, ['PostToolUse', 'SessionEnd'].map((event) => ({ hook: 'bounty-board', level: 'ERROR', where: 'card', event })));
+  });
+
+  it('shows no card when the ledger cannot be saved', () => {
+    const noRename = path.join(dir, 'no-rename.js');
+    fs.writeFileSync(noRename, "require('fs').renameSync = () => { throw new Error('disk full'); };\n");
+    const FULL = { ...PERSON, NODE_OPTIONS: `--require "${noRename}"` };
+    const unsaved = start('startup', FULL);
+    assert.deepStrictEqual(Object.keys(unsaved), ['hookSpecificOutput']);
+    assert.strictEqual(fs.existsSync(ledger()), false);
+    assert.deepStrictEqual(start('startup').hookSpecificOutput, unsaved.hookSpecificOutput);
+    write('auth.js', 'let a = 1;\n');
+    const paid = edited('auth.js', FULL);
+    assert.deepStrictEqual(Object.keys(paid), ['hookSpecificOutput']);
+    assert.match(paid.hookSpecificOutput.additionalContext, /\+500 XP/);
+    assert.strictEqual(JSON.parse(fs.readFileSync(ledger(), 'utf-8')).earnedXp, 0);
+    assert.match(edited('auth.js').systemMessage, /XP earned: +500 /);
+  });
+
+  it('shows a mark for each invisible or reordering character of a file name', () => {
+    const name = 'a\u202Esj.txt\u200B.js';
+    write(name, '// FIXME hidden\n');
+    commitAll(repo, 'odd name');
+    const { systemMessage, hookSpecificOutput } = start('startup');
+    assert.ok(systemMessage.includes('a\uFFFDsj.txt\uFFFD.js:1'));
+    assert.ok(hookSpecificOutput.additionalContext.includes(`${name}:1`), 'what Claude gets is as before');
+    write(name, '\n');
+    assert.ok(edited(name).systemMessage.includes('a\uFFFDsj.txt\uFFFD.js:1'));
   });
 
   it('shows nothing when there are no open bounties', () => {

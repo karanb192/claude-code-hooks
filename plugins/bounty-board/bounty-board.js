@@ -271,12 +271,17 @@ function renderBoard(bounties, cwdName) {
     lines.push(cardRow('No debt found: this repo is squeaky clean. 🏆'));
   }
   for (const b of shown) {
-    const tag = `WANTED: ${b.rule}`;
-    const loc = sanitizeForDisplay(`${b.file}:${b.line}`);
+    const tag = `WANTED: ${b.rule}`.padEnd(16);
     const meta = `${ageLabel(b.ageDays)} · ${fmtXp(b.xp)} XP`;
-    // tag(16) + loc(28) + gap + meta(right): pre-fit each column so the
-    // combined body never overflows the inner width.
-    const left = `${tag.padEnd(16)} ${String(loc).slice(0, 28).padEnd(28)}`;
+    // tag(16) + loc(28) + gap + meta(right). A longer tag or meta takes its
+    // room from the path, so the price and the line number stay whole.
+    const width = Math.min(28, CARD_INNER - 2 - tag.length - 2 - meta.length);
+    let loc = sanitizeForDisplay(`${b.file}:${b.line}`);
+    if (width < 28 && loc.length > width) {
+      const line = `:${b.line}`;
+      loc = sanitizeForDisplay(b.file).slice(0, width - line.length) + line;
+    }
+    const left = `${tag} ${loc.slice(0, 28).padEnd(width)}`;
     const room = (CARD_INNER - 2) - left.length - 1;
     lines.push(cardRow(`${left} ${meta.padStart(Math.max(0, room))}`));
   }
@@ -443,6 +448,7 @@ function loadSession(sessionId) {
   }
 }
 
+/** Returns whether the ledger was written. */
 function saveSession(sessionId, state) {
   try {
     if (!fs.existsSync(STATE_DIR)) fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -452,7 +458,10 @@ function saveSession(sessionId, state) {
     const tmp = `${target}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state));
     fs.renameSync(tmp, target);
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -525,6 +534,20 @@ function isForPerson(data, env = process.env) {
   return data.hook_event_name !== 'SessionStart' || ['startup', 'resume', 'clear'].includes(data.source);
 }
 
+// Characters that are not seen, or that reorder the text around them.
+const INVISIBLE_RE =
+  /[\u0080-\u009F\u00AD\u034F\u061C\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFE00-\uFE0F\uFEFF]|[\u{E0001}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+
+/** The field that shows a card, or none: a card that fails costs the response nothing else. */
+function showCard(event, render) {
+  try {
+    return { systemMessage: render().replace(INVISIBLE_RE, (c) => '\uFFFD'.repeat(c.length)) };
+  } catch {
+    log({ level: 'ERROR', where: 'card', event });
+    return {};
+  }
+}
+
 function handleSessionStart(data) {
   const cwd = data.cwd || process.cwd();
   const sessionId = data.session_id;
@@ -537,7 +560,7 @@ function handleSessionStart(data) {
   const paidIds = new Set(((prev && prev.cleared) || []).map((c) => c.id));
   const open = paidIds.size ? bounties.filter((b) => !paidIds.has(b.id)) : bounties;
 
-  saveSession(sessionId, {
+  const saved = saveSession(sessionId, {
     cwd,
     startedAt: (prev && prev.startedAt) || new Date().toISOString(),
     open,
@@ -552,13 +575,15 @@ function handleSessionStart(data) {
 
   const board = renderBoard(open, path.basename(cwd));
   const quests = renderSideQuests(open);
-  return {
-    ...(isForPerson(data) ? { systemMessage: board } : {}),
+  const response = {
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
       additionalContext: `${board}\n\n${quests}`,
     },
   };
+  // Without a ledger none of these bounties can be paid, so the person is not offered them.
+  if (!saved || !isForPerson(data)) return response;
+  return { ...showCard('SessionStart', () => board), ...response };
 }
 
 /** Extract the set of file paths a PostToolUse event touched. */
@@ -671,7 +696,7 @@ function handlePostToolUse(data) {
   state.open = open;
   state.cleared = (state.cleared || []).concat(clearedNow);
   state.earnedXp = (state.earnedXp || 0) + gained;
-  saveSession(sessionId, state);
+  const saved = saveSession(sessionId, state);
 
   log({
     event: 'PostToolUse',
@@ -685,15 +710,17 @@ function handlePostToolUse(data) {
   const names = clearedNow
     .map((c) => `${c.rule} ${sanitizeForDisplay(c.file)}:${c.line} (+${c.xp} XP)`)
     .join(', ');
-  // Newest first: the card lists eight, and what was just paid is to be among them.
-  const newestFirst = [...state.cleared].reverse();
-  return {
-    ...(isForPerson(data) ? { systemMessage: renderPayout(newestFirst, state.earnedXp, open.length) } : {}),
+  const response = {
     hookSpecificOutput: {
       hookEventName: 'PostToolUse',
       additionalContext: `🏆 Bounty cleared! ${names}. Session total: ${fmtXp(state.earnedXp)} XP.`,
     },
   };
+  // A card is a receipt: none for XP that was not stored.
+  if (!saved || !isForPerson(data)) return response;
+  // Newest first: the card lists eight, and what was just paid is to be among them.
+  const card = showCard('PostToolUse', () => renderPayout([...state.cleared].reverse(), state.earnedXp, open.length));
+  return { ...card, ...response };
 }
 
 function handleSessionEnd(data) {
@@ -712,8 +739,7 @@ function handleSessionEnd(data) {
     fs.unlinkSync(sessionFile(sessionId));
   } catch {}
 
-  const card = renderPayout(cleared, earned, remaining);
-  return { systemMessage: card };
+  return showCard('SessionEnd', () => renderPayout(cleared, earned, remaining));
 }
 
 async function main() {
