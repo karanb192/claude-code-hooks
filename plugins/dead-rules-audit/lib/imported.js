@@ -26,7 +26,8 @@ function timer() {
 const shorten = (text, max) => (text.length > max ? text.slice(0, max - 3) + '...' : text);
 const cut = (text) => text.slice(0, MAX_LINE);
 
-// A path or a rule is the project's own text, on a card that the model reads.
+// A name, a path or a rule is the project's own text, on a card that goes to the terminal
+// and to the model.
 const printable = (text) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '');
 
 // The imported rules, each text once, and the imports that were not read. A rule that
@@ -79,4 +80,4 @@ function importedCard(context) {
   return lines.length ? ['┌─ Rules from imported files ' + '─'.repeat(41), ...lines, '└' + '─'.repeat(68), ''].join('\n') : '';
 }
 
-module.exports = { importedCard };
+module.exports = { importedCard, printable };
