@@ -47,7 +47,7 @@ All optional, set via environment variables:
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `HOOK_SAFETY_LEVEL` | `high` | Safety level: `critical`, `high`, or `strict`. Invalid values fall back to `high`. Env-only on purpose: plugin updates overwrite installed files, so never edit the script. |
-| `CONFIG_GUARD_ALLOW` | unset | Escape hatch for an intentional, human-approved config change: the literal string `true` lets every call through (anything else still denies). Set it in the environment you start Claude Code or Codex in; it lasts until that session ends. The guard gets its environment from there, before a command runs, so setting the variable inside the refused command changes nothing. |
+| `CONFIG_GUARD_ALLOW` | unset | Escape hatch for an intentional, human-approved config change: the literal string `true` lets every call through (anything else still denies). Set it for the one launch that needs it, in front of the command that starts Claude Code or Codex, and it lasts until that session ends. Do not `export` it: an exported value stays in that shell, and every later session started from it runs without this guard. The guard gets its environment from there, before a command runs, so setting the variable inside the refused command changes nothing. |
 | `HOOK_ASK_CRITICAL` | unset | `true` prompts the user instead of denying for `critical`-level matches. |
 | `HOOK_ASK_HIGH` | unset | `true` prompts instead of denying for `high`-level matches. |
 | `HOOK_ASK_STRICT` | unset | `true` prompts instead of denying for `strict`-level matches. |
