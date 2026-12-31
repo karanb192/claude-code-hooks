@@ -525,7 +525,7 @@ function findCollision(resolved, fsx, roots = []) {
     const variant = entries.find(e => e.toLowerCase() === parts[i].toLowerCase());
     if (!variant) return null;
     if (!fsx.pathExists(resolved)) return null; // case-sensitive volume: harmless miss
-    return { typed: parts[i], actual: variant, parent, actualIsDir: fsx.isDirectory(resolved) };
+    return { typed: parts[i], actual: variant, parent, actualIsDir: fsx.isDirectory(resolved), isParent: i < parts.length - 1 };
   }
   return null;
 }
@@ -799,8 +799,21 @@ function checkCommand(command, cwd, safetyLevel = SAFETY_LEVEL, fsx = realFsx) {
   return { blocked: true, hit };
 }
 
+// A name with every character that does not show, or that can reorder the text,
+// written as an escape. A backslash is doubled, so different names give different text.
+const ESCAPES = { '\\': '\\\\', '\t': '\\t', '\n': '\\n', '\r': '\\r' };
+function visible(name) {
+  return name.replace(/[\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => {
+    const code = ch.codePointAt(0), hex = code.toString(16);
+    return ESCAPES[ch] ?? (code < 0x100 ? `\\x${hex.padStart(2, '0')}` : `\\u{${hex}}`);
+  });
+}
+
 // The refusal without its emoji. The shared dispatcher uses it too.
 function formatReason(hit) {
+  if (hit.isParent) {
+    return `[case-collision] ${hit.cmd} acts on a path under the folder '${visible(hit.typed)}', which is spelled '${visible(hit.actual)}' on disk: this directory is case-insensitive, so both names are the same folder`;
+  }
   const quote = hit.quoteNames ? '. To change only the case, write the same two commands with each name in single quotes.' : '';
   return `[case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit${quote}`;
 }
