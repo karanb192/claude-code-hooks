@@ -8,8 +8,9 @@
  * ledger per project under ~/.claude/dead-rules-audit/projects/. At SessionEnd
  * (and on manual invocation) it renders that project's worst-first compliance
  * scorecard: rule text, times relevant, times violated, compliance %, plus a
- * "promote to hook?" suggestion for chronically-ignored rules. Zero deps, zero
- * network, fully deterministic.
+ * "promote to hook?" suggestion for chronically-ignored rules. Rules of files that
+ * CLAUDE.md imports with `@path` are listed below the scorecard and never judged. Zero
+ * deps, zero network, fully deterministic.
  *
  * Registers on THREE events (branch on hook_event_name):
  *   - SessionStart : parse CLAUDE.md, remember which project's card the end shows
@@ -60,6 +61,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
+const { importedCard } = require('./lib/imported.js');
 
 function home() {
   return process.env.HOME || os.homedir();
@@ -157,20 +159,9 @@ function parseRules(mdText, projectName = '') {
     const fence = /^\s*(?:```|~~~)/.test(rawLine);
     if (fence) { inFence = !inFence; continue; }
     if (inFence) continue;
-    // A line is a candidate rule only if it is structurally instruction-shaped:
-    // a list item (bullet/numbered) or blockquote. Free-flowing prose sentences
-    // that merely mention "never"/"use" mid-sentence are NOT rules.
-    const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine) || /^\s*>\s+/.test(rawLine);
-    const cleaned = stripMarkdown(rawLine);      // still has `backticks`
-    const display = displayText(cleaned);        // human-readable, no ticks
-    if (display.length < 6) continue;
-    if (!DIRECTIVE_RE.test(display)) continue;
-    // Non-list lines qualify only if the imperative leads the sentence AND the
-    // line is short/checklist-y: otherwise it is almost certainly prose.
-    const startsImperative = /^(always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i.test(display);
-    if (!isListItem && !startsImperative) continue;
-    // Skip long prose sentences even if they lead with a directive-ish word.
-    if (!isListItem && display.split(/\s+/).length > 18) continue;
+    const line = ruleLine(rawLine);
+    if (!line) continue;
+    const { cleaned, display } = line;
     n += 1;
     if (n > MAX_RULES) break;
     const entry = read.get(index);            // none for a line that goes on with another rule
@@ -188,9 +179,38 @@ function parseRules(mdText, projectName = '') {
   return rules;
 }
 
+// The rule that a line holds: its text with and without `backticks`, or null.
+function ruleLine(rawLine) {
+  // A line is a candidate rule only if it is structurally instruction-shaped:
+  // a list item (bullet/numbered) or blockquote. Free-flowing prose sentences
+  // that merely mention "never"/"use" mid-sentence are NOT rules.
+  const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine) || /^\s*>\s+/.test(rawLine);
+  const cleaned = stripMarkdown(rawLine);      // still has `backticks`
+  const display = displayText(cleaned);        // human-readable, no ticks
+  if (display.length < 6) return null;
+  if (!DIRECTIVE_RE.test(display)) return null;
+  // Non-list lines qualify only if the imperative leads the sentence AND the
+  // line is short/checklist-y: otherwise it is almost certainly prose.
+  const startsImperative = /^(always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i.test(display);
+  if (!isListItem && !startsImperative) return null;
+  // Skip long prose sentences even if they lead with a directive-ish word.
+  if (!isListItem && display.split(/\s+/).length > 18) return null;
+  return { cleaned, display };
+}
+
 // Find the nearest CLAUDE.md walking up from a folder, then fall back to ~/.claude.
 // The folder itself may be gone by now: its parents still count.
 function findClaudeMd(cwd) {
+  for (const c of claudeMdPaths(cwd)) {
+    try {
+      const st = fs.statSync(c);
+      if (st.isFile() && st.size > 0 && st.size <= MAX_CLAUDE_MD_BYTES) return c;
+    } catch {}
+  }
+  return null;
+}
+
+function claudeMdPaths(cwd) {
   const candidates = [];
   let dir = cwd ? path.resolve(cwd) : null;
   let guard = 0;
@@ -203,13 +223,7 @@ function findClaudeMd(cwd) {
     guard += 1;
   }
   candidates.push(path.join(home(), '.claude', 'CLAUDE.md'));
-  for (const c of candidates) {
-    try {
-      const st = fs.statSync(c);
-      if (st.isFile() && st.size > 0 && st.size <= MAX_CLAUDE_MD_BYTES) return c;
-    } catch {}
-  }
-  return null;
+  return candidates;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -286,13 +300,40 @@ function configFolder(source) {
 // git it is the folder that has the CLAUDE.md. With only the personal one,
 // nothing says where a project begins, so all such folders are together in none.
 function resolveProject(folder, source) {
+  return placeProject(folder, source).project;
+}
+
+// The same with the project's own folder: the checkout, or outside git the folder that has
+// the CLAUDE.md. null for folders outside any project.
+function placeProject(folder, source) {
   const { repo, checkout } = locate(folder);
   const owner = source ? configFolder(source) : null;
   const config = owner ? locate(owner) : null;
   // A CLAUDE.md above the checkout covers several projects and names none, also
   // when that checkout is a worktree inside another checkout of the repository.
   const place = config && config.checkout === checkout ? config.path : repo ? '.' : null;
-  return { repo, path: place, name: projectName(repo, place) };
+  return { project: { repo, path: place, name: projectName(repo, place) }, root: repo ? checkout : place };
+}
+
+// Returns a function that tells whether `root` is still the folder it is now, with the same
+// repository or none. A card is made in steps, and all of it has to be about one project.
+function pinRoot(root, repo) {
+  const identity = () => {
+    const git = path.join(root, '.git');
+    const ids = [root, git].map((p) => {
+      try { const { dev, ino } = fs.lstatSync(p); return `${dev}:${ino}`; } catch (e) {
+        if (e.code === 'ENOENT') return '';
+        throw e;
+      }
+    });
+    return JSON.stringify([gitCommonDir(git), ...ids]);
+  };
+  let pinned = null;
+  try { pinned = identity(); } catch {}
+  if (pinned === null || JSON.parse(pinned)[0] !== repo) return () => false;
+  return () => {
+    try { return identity() === pinned; } catch { return false; }
+  };
 }
 
 // The name is printed on the card, which the skill puts in front of the model:
@@ -550,7 +591,7 @@ function pad(s, n) {
 
 // opts.project: name for the header. opts.rules: the rules in force now.
 // opts.unattributed: the pre-1.0.5 ledger, to mention under a project's card.
-// opts.note: a line for the header.
+// opts.note: a line for the header. opts.notices: why there are no rules, if that is so.
 function renderScorecard(ledger, opts = {}) {
   const rows = scorecardRows(ledger, opts.rules);
   const lines = [];
@@ -562,6 +603,7 @@ function renderScorecard(ledger, opts = {}) {
   const overall = totalJudged ? Math.round(((totalJudged - totalViol) / totalJudged) * 100) : null;
   lines.push(`│ ${rows.length} rules tracked · ${ledger.diffs || 0} diffs observed · ${ledger.sessions || 0} sessions`);
   lines.push(`│ overall compliance on judgeable rules: ${overall === null ? 'n/a' : overall + '%'} (heuristic est.)`);
+  for (const notice of opts.notices || []) lines.push(`│ ${notice}`);
   lines.push('├' + '─'.repeat(68));
   const older = opts.unattributed;
   const close = () => {
@@ -573,7 +615,7 @@ function renderScorecard(ledger, opts = {}) {
     return lines.join('\n');
   };
   if (rows.length === 0) {
-    lines.push(opts.note ? (hasHistory(ledger) ? '│ No rules were exercised.' : '│ Nothing recorded.')
+    lines.push(opts.note || (opts.notices && !opts.rules.length) ? (hasHistory(ledger) ? '│ No rules were exercised.' : '│ Nothing recorded.')
       : '│ No rules have been exercised in this project yet: edit some files, then run /dead-rules-audit:scorecard again.');
     return close();
   }
@@ -596,10 +638,42 @@ function renderScorecard(ledger, opts = {}) {
   return close();
 }
 
+// What keeps a card short of rules when it is not that nothing has been edited yet: more
+// edits do not help then. Old rows must not hide it, so it goes in the header.
+function ruleNotices({ cwd, source, rules }) {
+  const notices = [];
+  if (source === undefined) return notices; // a session whose folder is another project by now
+  const skipped = skippedClaudeMd(cwd, source);
+  if (skipped) notices.push(`The nearest CLAUDE.md ${skipped}${source ? '. The rules are those of the next one found.' : ', so there are no rules to score.'}`);
+  if (rules.length) return notices;
+  if (source) {
+    notices.push(isReadable(source) ? 'CLAUDE.md has no rules of its own. A rule is a list item such as "- Never use eval".'
+      : 'CLAUDE.md cannot be read, so there are no rules to score.');
+  } else if (!skipped) notices.push('No CLAUDE.md found for this folder, so there are no rules to score.');
+  return notices;
+}
+
+// Why the first CLAUDE.md is passed over on the way to `source`, or null.
+function skippedClaudeMd(cwd, source) {
+  for (const c of claudeMdPaths(cwd)) {
+    if (c === source) return null;
+    try {
+      const st = fs.statSync(c);
+      if (st.isFile()) return st.size ? `is larger than ${MAX_CLAUDE_MD_BYTES / 1024} KB and is not read` : 'is empty';
+    } catch {}
+  }
+  return null;
+}
+
+function isReadable(file) {
+  try { fs.accessSync(file, fs.constants.R_OK); return true; } catch { return false; }
+}
+
 function renderProjectCard(session, ledger) {
   return renderScorecard(ledger, {
     project: session.project.name,
     rules: session.rules,
+    notices: ruleNotices(session),
     unattributed: readLedger(unattributedLedgerPath()),
   });
 }
@@ -651,10 +725,22 @@ function pruneStaleSessionState() {
 function readProject(folder) {
   const cwd = realPath(folder || process.cwd());
   const source = findClaudeMd(cwd);
-  const project = resolveProject(cwd, source);
+  const { project, root } = placeProject(cwd, source);
+  const isSameRoot = root === null ? () => true : pinRoot(root, project.repo);
   let rules = [];
-  try { if (source) rules = parseRules(fs.readFileSync(source, 'utf-8'), project.path ? project.name : ''); } catch {}
-  return { cwd, project, source, rules };
+  let text = '';
+  try {
+    if (source) text = fs.readFileSync(source, 'utf-8');
+    rules = parseRules(text, project.path ? project.name : '');
+  } catch {}
+  return { cwd, project, source, rules, text, root, isSameRoot };
+}
+
+// The list of imported rules, as a second card below the first one, or ''. It is made when
+// everything about the rules of CLAUDE.md itself is done, and lib/imported.js cannot throw.
+function listOfImports({ source, rules, text, root, isSameRoot }) {
+  if (!text || !text.includes('@')) return ''; // no text: a session whose folder is another project by now
+  return importedCard({ source, text, rules, home, root, isSameRoot, ruleLine, maxRules: MAX_RULES });
 }
 
 // The project the session started in, wherever a `cd` has taken it since and
@@ -731,7 +817,7 @@ function handleSessionEnd(data) {
     promote: promotions(scorecardRows(ledger, session.rules)).map(r => r.id), card,
   });
   try { fs.unlinkSync(sessionStatePath(data.session_id)); } catch {}
-  return { systemMessage: '\n' + card + '\n' };
+  return { systemMessage: '\n' + card + '\n' + listOfImports(session) };
 }
 
 async function readStdin() {
@@ -748,6 +834,7 @@ async function readStdin() {
 function renderCli() {
   try {
     let card;
+    let list = '';
     if (process.argv.includes('--unattributed')) {
       card = renderScorecard(readLedger(unattributedLedgerPath()), {
         rules: [], note: 'recorded before 1.0.5: all projects together',
@@ -755,8 +842,9 @@ function renderCli() {
     } else {
       const here = readProject(process.cwd());
       card = renderProjectCard(here, loadLedger(here.project));
+      list = listOfImports(here);
     }
-    process.stdout.write('\n' + card + '\n');
+    process.stdout.write('\n' + card + '\n' + list);
   } catch (e) {
     process.stdout.write(
       '\ndead-rules-audit: could not render scorecard (' + (e && e.message) + ')\n'
@@ -793,7 +881,7 @@ async function main() {
       // Explicit, well-formed manual payload: the documented scripted way to
       // fetch the card as hook-shaped JSON.
       const here = readProject(data.cwd);
-      out = { systemMessage: '\n' + renderProjectCard(here, loadLedger(here.project)) + '\n' };
+      out = { systemMessage: '\n' + renderProjectCard(here, loadLedger(here.project)) + '\n' + listOfImports(here) };
     }
     // Any other/missing event name is a deliberate no-op ({}).
     process.stdout.write(JSON.stringify(out || {}));
@@ -814,7 +902,7 @@ if (require.main === module) {
     parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition, isRelevant, judge,
     containsToken, changeOf,
     scoreDiff, ruleKey, extractAddedText, extractFilePath, findClaudeMd,
-    realPath, resolveProject, ledgerPath,
+    realPath, resolveProject, pinRoot, ledgerPath,
     emptyLedger, compliancePct, shouldPromote, rankRules, renderScorecard,
     PROMOTE_MIN_VIOLATIONS, PROMOTE_RATE,
     handleSessionStart, handlePostToolUse, handleSessionEnd,
