@@ -567,15 +567,15 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 05 -->
     <article class="entry obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PostToolUse</span><span class="tag">Write·Edit</span><span class="tag rt">Node · ~115ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PostToolUse</span><span class="tag">Write·Edit</span><span class="tag rt">Node</span></div>
         <h3><span class="no">05</span>format-code</h3>
-        <p>Formats edited files with <em>ruff</em> for Python and <em>prettier</em> for JS/TS/HTML/JSON/Markdown/YAML. Codex skips project settings and ignore files; unconfigured files use installed tools with no lint autofixes or downloads. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/format-code#codex-cli">Codex setup and limits</a>.</p>
+        <p>Formats edited files with <em>ruff format</em> for Python and <em>prettier</em> for JS/TS/HTML/JSON/Markdown/YAML. Python needs <em>ruff</em> on your PATH; the hook never downloads it and applies no lint fixes. On Codex, files with project formatter settings are left unchanged. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/format-code#codex-cli">Codex setup and limits</a>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">format-code</div></div>
         <div class="term-body">
           <span class="l comment"># after Write app.py</span>
-          <span class="l prompt">ruff format app.py</span>
+          <span class="l prompt">ruff format --no-cache app.py</span>
           <span class="l verdict pass"><span class="badge">✓ formatted</span><span class="code">exit 0</span></span>
           <span class="l verdict-note">1 file reformatted</span>
         </div>
@@ -900,7 +900,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="lbl">Runtime</div>
         <h4>Match language to event rate</h4>
         <div class="row"><b>Bash</b><span class="d">tiny guards</span><span class="n">10-20ms</span></div>
-        <div class="row"><b>Node</b><span class="d">per-tool, JSON-heavy</span><span class="n">35-115ms</span></div>
+        <div class="row"><b>Node</b><span class="d">per-tool, JSON-heavy</span><span class="n">from 35ms</span></div>
         <div class="row"><b>Python</b><span class="d">session events</span><span class="n">200-400ms</span></div>
       </div>
       <div class="spec obs">
