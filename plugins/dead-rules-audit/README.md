@@ -2,7 +2,7 @@
 
 > A CLAUDE.md compliance scorecard that tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook.
 
-At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand.
+At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand. Rules in files that CLAUDE.md imports are [listed, not judged](#rules-in-imported-files).
 
 ## Install
 
@@ -24,6 +24,38 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 | SessionEnd | sync | Render the worst-first compliance scorecard and persist it. Claude Code discards a hook's output at SessionEnd, so it is not shown then: run `/dead-rules-audit:scorecard` to see it. |
 
 `/dead-rules-audit:scorecard` renders the current project's worst-first compliance scorecard on demand, highlighting the worst offenders and any `promote→hook` rules.
+
+## Rules in imported files
+
+Only rules written in CLAUDE.md itself are judged. Rules in files that it imports with `@path` are listed on a second card below, marked `@` and `imported`:
+
+```
+┌─ Rules from imported files ─────────────────────────────────────────
+│ 2 rules, listed and not judged. Only rules in CLAUDE.md itself are.
+│ @   Never use eval in handlers                          · imported
+│ @   Never use any in types                              · imported
+└────────────────────────────────────────────────────────────────────
+```
+
+An imported rule has no counts, no compliance and no `promote→hook` flag. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md.
+
+The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200.
+
+An import is `@` and a path, at the start of a line or behind a space, outside inline code and fenced code blocks. The path is relative to the file that has the import, or begins with `~/` for the home folder. Only files whose names end in `.md`, `.markdown`, `.mdc` or `.txt` are read, in small or capital letters. Imported files can import others, five levels deep. Every line outside a fenced block that is written as a rule is listed, also in an HTML comment.
+
+**Only files that belong to the project's own checkout are read:** they are in its folder, and no folder between has a `.git` of its own, as a nested repository, a submodule or a worktree has. Outside git, the folder of the CLAUDE.md takes the place of the checkout. It counts where a file really is, links followed, whichever file has the import. The card of one project must not show the text of another. These imports are named on the card as they are written, and not opened:
+
+- anything else than a Markdown or text file, by its name or by the name of the file that a link leads to, such as `@.env`, `@README` or `@run.py`. The `@someone` of a sentence is named too, because the plugin does not look whether there is such a file;
+- an import of a file outside that folder, which `@~/...` usually is, or of a file that belongs to another checkout inside it;
+- all imports of a CLAUDE.md that does not belong to that checkout: one above several repositories, or your personal `~/.claude/CLAUDE.md`. The rules in that CLAUDE.md itself are judged as always.
+
+An import of a Markdown or text file that is not there is not named.
+
+These checks are made while the card is built, and are repeated on the opened file. They are not a lock: a folder that another program is rearranging at that very moment can be read as it was an instant earlier. Imported rules are only listed, never judged, and nothing is written.
+
+**The list is complete or not there.** When something keeps the plugin from reading all imports, the card says "The list is not available this time" and why: a file that cannot be read or is no ordinary file, more than 500 ms of work, more than 64 imports in one file, a file of more than 2 MB, or more than 200 files or 16 MB together.
+
+**A card without rules says why:** there is no CLAUDE.md, the nearest one is empty, larger than 256 KB or cannot be read, or it has no rules of its own. `AGENTS.md` is read only when a CLAUDE.md imports it. `CLAUDE.local.md` and `.claude/rules/` are not read.
 
 ## Which rules it judges
 
@@ -66,7 +98,7 @@ Rules, totals and `promote→hook` flags on a card come from one project only. T
 
 | The file is in | The project is |
 |-------------|----------------|
-| A git repository | The repository. All its worktrees share one scorecard. A submodule, or a repository inside another folder or repository, is a project of its own. |
+| A git repository | The repository. All its worktrees share one scorecard. A submodule, or a repository inside another folder or repository, is a project of its own, and its files are not read for the card of the one around it. |
 | A folder inside a repository that has its own CLAUDE.md | That folder, with its own scorecard. |
 | A folder that is not in a git repository | The folder that holds the nearest CLAUDE.md. |
 | The same, with no CLAUDE.md except your personal `~/.claude/CLAUDE.md` | None. Nothing says where a project begins there, so all such folders share one scorecard, called `folders outside any project`. |
@@ -95,11 +127,11 @@ Versions up to 1.0.5 could count a rule as violated when its replacement was add
 
 ## Configuration
 
-No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards. Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
+No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards (as many again for imported rules). Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
 
 ## Data & privacy
 
-It records your CLAUDE.md rule text, per-rule relevant/followed/violated tallies, and the paths of the project folder and the edited files. Everything stays on the local machine: the source requires only `fs`, `path`, `os`, and `crypto`, makes zero network calls, and is fully deterministic.
+It records your CLAUDE.md rule text, per-rule relevant/followed/violated tallies, and the paths of the project folder and the edited files. Rules of imported files are shown on the card and not recorded. Everything stays on the local machine: the source requires only `fs`, `path`, `os`, and `crypto`, makes zero network calls, and is fully deterministic.
 
 ## Uninstall
 
