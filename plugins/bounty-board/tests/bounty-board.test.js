@@ -51,6 +51,8 @@ function initGitRepo(dir) {
   execFileSync('git', ['config', 'user.email', 'test@example.com'], opts);
   execFileSync('git', ['config', 'user.name', 'Test'], opts);
   execFileSync('git', ['config', 'commit.gpgsign', 'false'], opts);
+  // Its housekeeping goes on after a commit has returned, and would still write while a test removes the repository.
+  execFileSync('git', ['config', 'maintenance.auto', 'false'], opts);
 }
 
 function commitAll(dir, msg) {
