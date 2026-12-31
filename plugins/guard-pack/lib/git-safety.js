@@ -535,24 +535,6 @@ function lineIsPlain(read) {
   return !(writes && (git || moves));
 }
 
-// The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
-// commit-graph hold only when the line is that one call: git as the first word, no global option
-// but -C, -P or --no-pager, and one of these subcommands, all typed out.
-const GIT_ALONE = /^(?:merge|rebase|merge-base|merge-tree|commit-graph)$/;
-function oneGitCall(read) {
-  if (!read.sure || read.frames.length !== 1 || read.frames[0].cmds.length !== 1) return false;
-  const cmd = read.frames[0].cmds[0];
-  const words = argv(cmd);
-  if (cmd.group || words.length !== cmd.words.length || words.some(x => x.dynamic || x.spans.length)) return false;
-  if (!words[0] || words[0].value !== 'git') return false;
-  let j = 1;
-  while (j < words.length && words[j].value.startsWith('-')) {
-    if (!GIT_INERT_GLOBALS.has(words[j].value)) return false;
-    j += words[j].value === '-C' ? 2 : 1;
-  }
-  return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
-}
-
 // The command with text that only mentions commands taken out: the body of a
 // heredoc fed to a reader that never runs it, and the quoted text of echo,
 // printf, git commit and gh pr/issue create|edit|comment, on a line where no
@@ -655,6 +637,24 @@ function shellViews(cmd) {
   return views;
 }
 // <<< shell-reading
+
+// The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
+// commit-graph hold only when the line is that one call: git as the first word, no global option
+// but -C, -P or --no-pager, and one of these subcommands, all typed out.
+const GIT_ALONE = /^(?:merge|rebase|merge-base|merge-tree|commit-graph)$/;
+function oneGitCall(read) {
+  if (!read.sure || read.frames.length !== 1 || read.frames[0].cmds.length !== 1) return false;
+  const cmd = read.frames[0].cmds[0];
+  const words = argv(cmd);
+  if (cmd.group || words.length !== cmd.words.length || words.some(x => x.dynamic || x.spans.length)) return false;
+  if (!words[0] || words[0].value !== 'git') return false;
+  let j = 1;
+  while (j < words.length && words[j].value.startsWith('-')) {
+    if (!GIT_INERT_GLOBALS.has(words[j].value)) return false;
+    j += words[j].value === '-C' ? 2 : 1;
+  }
+  return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
+}
 
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
 
