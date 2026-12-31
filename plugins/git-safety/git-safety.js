@@ -69,7 +69,7 @@ const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*
 const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t])/g;
 const PLAIN_LINE = /^[\w \t.\/:=@^~,+-]*$/;
 const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
-// Set by checkCommand for the line it is judging.
+// Set by checkLine for the line it is judging.
 let plain = false;
 // Other commands whose names start like a rule's command.
 const OTHER = { commit: ['commit-graph'], merge: ['merge-base', 'merge-tree'] };
@@ -637,6 +637,104 @@ function shellViews(cmd) {
   return views;
 }
 // <<< shell-reading
+
+// >>> search-text: kept identical in block-dangerous-commands and git-safety;
+// tests/search-text.test.js pins the two copies.
+
+// A search command only looks for the quoted text it gets. A line that a rule refuses is judged once
+// more with that text replaced by x, when the whole line is understood: every word is typed out,
+// every command is one of those below, with only the options listed, and nothing but /dev/null is
+// written. No command on such a line runs text or starts a program that an option names.
+const SEARCH_MAX_LENGTH = 4096;
+// In double quotes, a $ only at the end or after a backslash, where every shell reads it as a character.
+const QUOTED_PART = /'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\\[^\x00-\x1f\x7f]|\$(?="))*"/g;
+// The * in --include=*.js is not quoted, but whatever it expands to starts with the option's name.
+const SEARCH_WORD = '--(?:include|exclude|exclude-dir)=[\\w.*-]+|(?:~(?=[\\/ \\t\\n;&|]|$)|[\\w.\\/:@+,-]|' + QUOTED_PART.source + ')(?:[\\w.\\/:@+,=-]|' + QUOTED_PART.source + ')*';
+const SEARCH_LINE_TOKEN = new RegExp('[ \\t]+|(2>&1|[12]?>[ \\t]?\\/dev\\/null)(?=[ \\t\\n;&|]|$)|(&&|\\|\\||[;|\\n])|(' + SEARCH_WORD + ')(?=[ \\t\\n;&|]|$)', 'y');
+
+// Every word of a search command or a git call that starts with - must be one of these, wherever it
+// stands, so which word is the value of which option makes no difference.
+const SEARCH_OPTION = new RegExp('^(?:-|--|-\\d+|-e[^]*|-[ABCEFGHILNPRSTUWabcdefghijlmnopqrstuvwxy]+\\d*|--(?:' + [
+  'after-context', 'before-context', 'context', 'max-count', 'max-depth', 'max-columns', 'regexp', 'include', 'exclude', 'exclude-dir', 'glob', 'iglob', 'type', 'type-not', 'binary-files', 'sort', 'colou?r',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'no-color', 'files-with-matches', 'files-without-match', 'files', 'name-only', 'count', 'count-matches', 'line-number', 'no-line-number', 'column', 'ignore-case', 'smart-case', 'case-sensitive',
+  'fixed-strings', 'basic-regexp', 'extended-regexp', 'perl-regexp', 'pcre2', 'word-regexp', 'line-regexp', 'invert-match', 'only-matching', 'with-filename', 'no-filename', 'heading', 'no-heading',
+  'no-messages', 'quiet', 'silent', 'recursive', 'dereference-recursive', 'follow', 'text', 'null', 'hidden', 'no-ignore', 'no-ignore-vcs', 'trim', 'stats', 'json', 'vimgrep', 'multiline', 'multiline-dotall',
+  'cached', 'untracked', 'no-index', 'and', 'or', 'not', 'all-match', 'function-context', 'show-function', 'break', 'line-buffered',
+].join('|') + '))$');
+const GIT_READ_OPTION = new RegExp('^(?:--|-\\d+|-n\\d*|-[bipsuEFP]|-sb|-[SG][^]*|--(?:' + [
+  'grep', 'max-count', 'since', 'after', 'until', 'before', 'author', 'committer', 'date', 'format', 'pretty', 'branches', 'tags', 'remotes', 'decorate', 'stat', 'porcelain',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'all-match', 'invert-grep', 'regexp-ignore-case', 'extended-regexp', 'fixed-strings', 'perl-regexp', 'pickaxe-regex', 'oneline', 'all', 'graph', 'no-merges', 'merges', 'first-parent', 'reverse', 'follow',
+  'patch', 'no-patch', 'shortstat', 'numstat', 'name-only', 'name-status', 'abbrev-commit', 'no-color', 'cached', 'staged', 'short', 'branch',
+].join('|') + '))$');
+const isOption = (w) => w.value.startsWith('-');
+const optionsIn = (words, known) => words.every((w) => !isOption(w) || known.test(w.value));
+const SEARCHES = /^(?:grep|egrep|fgrep|rg)$/;
+// These run nothing and write no file, whatever their words are.
+const READS_ONLY = /^(?:cat|cut|echo|head|ls|nl|pwd|tail|tr|true|wc)$/;
+// sort -o and the second operand of uniq name a file to write.
+const FILTER_OPTIONS = { sort: /^-[bdfghnruV]*(?:k\d[\d.,bdfgnr]*)?$/, uniq: /^-[cdiu]+$/ };
+
+// The words of one command whose quoted text is a search pattern, or null when the command is not
+// one of those known here.
+function searchPatterns(words) {
+  const typed = (i) => (words[i] && words[i].text === words[i].value ? words[i].text : '');
+  const program = typed(0);
+  let k = 1;
+  if (READS_ONLY.test(program)) return [];
+  if (program === 'cd') return words.length <= 2 ? [] : null;
+  if (Object.prototype.hasOwnProperty.call(FILTER_OPTIONS, program)) return words.slice(1).every((w) => FILTER_OPTIONS[program].test(w.value)) ? [] : null;
+  if (program === 'git') {
+    for (; /^(?:-C|-P|--no-pager)$/.test(typed(k)); k++) if (typed(k) === '-C' && (!words[++k] || isOption(words[k]))) return null;
+    const sub = typed(k++);
+    if (/^(?:log|show|diff|status)$/.test(sub)) {
+      const args = words.slice(k);
+      return optionsIn(args, GIT_READ_OPTION) ? args.filter((w, i) => /^(?:--grep=|-[SG])/.test(w.value) || (i > 0 && /^(?:--grep|-[SG])$/.test(args[i - 1].value))) : null;
+    }
+    if (sub !== 'grep') return null;
+  } else if (!SEARCHES.test(program)) return null;
+  const args = words.slice(k);
+  return optionsIn(args, SEARCH_OPTION) ? args : null;
+}
+
+// The line with the quoted text of every search pattern replaced by x, or null when the line is not
+// understood to its end or holds no such text.
+function withoutSearchText(line) {
+  if (line.length > SEARCH_MAX_LENGTH) return null;
+  const commands = [];
+  let words = [];
+  let separator = '\n';
+  SEARCH_LINE_TOKEN.lastIndex = 0;
+  while (SEARCH_LINE_TOKEN.lastIndex < line.length) {
+    const from = SEARCH_LINE_TOKEN.lastIndex;
+    const token = SEARCH_LINE_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, , sep, word] = token;
+    if (word) words.push({ text, value: text.replace(QUOTED_PART, (q) => q.slice(1, -1)), from });
+    if (!sep) continue;
+    if (words.length) {
+      commands.push(words);
+      words = [];
+      separator = sep;
+    } else if (sep !== '\n') return null;
+  }
+  if (words.length) commands.push(words);
+  else if (separator !== ';' && separator !== '\n') return null;
+  let out = '';
+  let at = 0;
+  for (const command of commands) {
+    const patterns = searchPatterns(command);
+    if (!patterns) return null;
+    for (const { text, from } of patterns) {
+      out += line.slice(at, from) + text.replace(QUOTED_PART, 'x');
+      at = from + text.length;
+    }
+  }
+  out += line.slice(at);
+  return out === line ? null : out;
+}
+// <<< search-text
 
 // The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
 // commit-graph hold only when the line is that one call: git as the first word, no global option
@@ -1287,6 +1385,13 @@ function pushesIdToSideBranch(typed) {
 // cwd is the folder the command runs in (the payload's cwd); branches are read
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
+  const verdict = checkLine(cmd, branch, safetyLevel, cwd);
+  if (!verdict.blocked) return verdict;
+  const searched = withoutSearchText(String(cmd));
+  return searched !== null && !checkLine(searched, branch, safetyLevel, cwd).blocked ? { blocked: false } : verdict;
+}
+
+function checkLine(cmd, branch, safetyLevel, cwd) {
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
   const typed = String(cmd).replace(QUIET, '$1');
   plain = isPlain(cmd) && oneGitCall(readShell(typed));
@@ -1326,7 +1431,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     }
 
     const reason = p.reason.replace('{branch}', branch || '');
-    const hint = heredoc && !checkCommand(heredoc.onStdin, branch, safetyLevel, cwd).blocked
+    const hint = heredoc && !checkLine(heredoc.onStdin, branch, safetyLevel, cwd).blocked
       ? `. The same commit works with ${heredoc.flag.replace(/m$/, 'F')} - <<'EOF' in place of ${heredoc.flag} and its value; keep the other options` : '';
     return { blocked: true, pattern: p, reason: reason + hint };
   }
