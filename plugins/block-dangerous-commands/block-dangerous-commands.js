@@ -153,7 +153,7 @@ const PATTERNS = [
   // A bare --force-with-lease never matches the (?=\s|...) after --force, so it needs no exception.
   { level: 'high', id: 'git-force-main', segment: true, regex: new RegExp(GIT + 'push\\b(?=[^;&|\\n]*' + FORCE_FLAG + ')(?=[^;&|\\n]*' + MAIN_REF + ')|' + GIT + 'push\\b[^;&|\\n]*\\s["\']?\\+(?:[^\\s:]*:)?(?:refs\\/heads\\/)?(?:main|master)(?=$|[\\s;&|)<>"\'])'), reason: 'force push to main/master' },
   { level: 'high', id: 'git-reset-hard', regex: new RegExp(GIT + 'reset\\b[^;&|\\n]*\\s--h(?:a(?:rd?)?)?(?![\\w-])'),     reason: 'git reset --hard loses uncommitted work' },
-  { level: 'high', id: 'git-clean-f',    regex: new RegExp(GIT + 'clean\\s+(-\\w*f|-f)|' + GIT + 'clean\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s["\']?(?:--f(?:o(?:r(?:ce?)?)?)?(?![\\w-])|-[A-Za-df-z]*f)'), confirm: (t) => cleanForces(t), reason: 'git clean -f deletes untracked files' },
+  { level: 'high', id: 'git-clean-f',    regex: new RegExp(GIT + 'clean\\s+(-\\w*f|-f)|' + GIT + 'clean\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s["\']?(?:--f(?:o(?:r(?:ce?)?)?)?(?![\\w-])|-[A-Za-df-z]*f)'), confirm: (t, line, typed) => cleanForces(t) && !cleansAreDryRuns(typed), reason: 'git clean -f deletes untracked files' },
   // 777 with a leading 0 or a special bit (0777, 1777), or rwx for everyone spelled symbolically (a+rwx), as the mode.
   { level: 'high', id: 'chmod-777',      regex: new RegExp('\\bchmod\\b.+\\b777\\b|' + CHMOD + '["\']?(?:0*[1-7]?777|(?:a|ugo|uog|gou|guo|ogu|oug)[+=](?=[rwxXst]*r)(?=[rwxXst]*w)(?=[rwxXst]*x)[rwxXst]+)["\']?(?=\\s|$|[;&|)<>])'), confirm: (t, line, typed) => !chmodSparesAll(typed), reason: 'chmod 777 is a security risk' },
   // docker volume rm|remove|prune after global options, compose down -v, system prune --volumes.
@@ -1358,8 +1358,9 @@ function gitArgs(cmd, sub, textRegex) {
 
 // git clean deletes only with a force flag and no dry run. The value of -e or
 // --exclude is a pattern (-e -foo), not a flag. A force flag in the first word
-// after clean (-f, -nf, -fn, -efoo) counts on its own, as it always has, and a
-// force flag after a redirect counts too; a dry run after a redirect is not read.
+// after clean (-f, -nf, -fn, -efoo) counts on its own here, and a force flag
+// after a redirect counts too; a dry run after a redirect is not read.
+// cleansAreDryRuns lets -nf and -f -n through on a line it understands whole.
 const GIT_CLEAN = new RegExp(GIT + 'clean\\b', 'g');
 const GIT_CLEAN_FIRST = new RegExp(GIT + 'clean\\s+(-\\w*f|-f)');
 function cleanForces(cmd) {
@@ -1440,6 +1441,34 @@ function chmodSparesAll(typed) {
     }
     if (!CALM.has(program) && !(program.includes('/') && named.has(samePath(program)))) return false;
     return args.every((w, i) => PLAIN_ARG.test(w) && (!w.includes('777') || w === '--port=777' || (w === '777' && args[i - 1] === '--port') || (plainName(w) && /\D/.test(w))));
+  });
+}
+
+// True when every git call on the line is a clean that only lists files. In git a
+// dry run wins over any force flag, in any order and with any
+// clean.requireForce; only a later --no-dry-run undoes it, and an n that belongs
+// to -e (-fden, -fd -e -n) is a pattern. So every option is one of these, -e is a
+// word of its own before a plain pattern, and -- and -i stay with the rule.
+const CLEAN_FLAG = /^(?:-[dfnqxX]+|--(?:dry-run|force|quiet))$/;
+function cleansAreDryRuns(typed) {
+  const cmds = plainCommands(typed);
+  return !!cmds && cmds.every(([program, ...args]) => {
+    if (CALM.has(program)) return args.every((w) => PLAIN_ARG.test(w) && w !== 'clean');
+    if (program !== 'git') return false;
+    let k = 0;
+    while (GIT_INERT_GLOBALS.has(args[k])) {
+      if (args[k] === '-C' && !plainName(args[++k] || '')) return false;
+      k++;
+    }
+    if (args[k] !== 'clean') return false;
+    let dry = false;
+    for (k++; k < args.length; k++) {
+      const w = args[k];
+      if (CLEAN_FLAG.test(w)) dry = dry || w === '--dry-run' || /^-\w*n/.test(w);
+      else if (w === '-e') { if (!plainName(args[++k] || '')) return false; }
+      else if (!plainName(w) && !(w.startsWith('--exclude=') && PLAIN_ARG.test(w))) return false;
+    }
+    return dry;
   });
 }
 
