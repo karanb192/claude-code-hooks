@@ -16,13 +16,13 @@ No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook
 
 - Median is the headline number; min/max show spread.
 - Numbers are dominated by Node interpreter startup, not hook logic. The first row, Node alone, is that startup on the machine of the run: about 30 ms on an M3 Pro in August 2026, 58 ms on an M5 Pro in December 2026. No hook is in that row, so the difference says nothing about the hooks. "Above Node alone" is the hook's own share, and the column to compare between machines and versions.
-- The medians are an upper bound on per-call overhead on that machine, not a cross-machine latency ladder.
+- The medians are what a call typically cost on that machine, not a limit and not a cross-machine latency ladder.
 - `auto-stage` is slower because it starts up to six git subprocesses per call. That is its real cost, not harness overhead.
 - `format-code` runs `ruff format` on the touched file, one more subprocess on top of Node startup. The harness verifies ruff really reformatted the sample file and aborts if it did not, so a machine without the formatters can never report a meaningless fast number.
 
 ## Scope
 
-Covers the eleven PreToolUse/PostToolUse hook plugins in `plugins/`: block-dangerous-commands, case-insensitive-guard, git-safety, protect-secrets, protect-tests, config-guard, instructions-audit (its PreToolUse enforcement arm, measured with no lockdown flag set), guard-pack (all seven guards in one process, driven with a Bash payload so it exercises the six pattern guards; compare its row against the sum of those six individual rows), subagent-spawn-cap (an `Agent` payload with the caps raised far above the sample count, so every sample takes the real read-and-append path and none returns a verdict), auto-stage, format-code. The format-code payload writes a small unformatted Python file, so `ruff` must be on PATH (CI installs it); without it the run aborts instead of reporting a no-op.
+Covers the eleven PreToolUse/PostToolUse hook plugins in `plugins/`: block-dangerous-commands, case-insensitive-guard, git-safety, protect-secrets, protect-tests, config-guard, instructions-audit (its PreToolUse enforcement arm, measured with no lockdown flag set), guard-pack (all seven guards in one process, driven with a Bash payload so it exercises the six pattern guards; the other rows have payloads of their own and each ran alone, so they do not add up to what the separate plugins cost on that call), subagent-spawn-cap (an `Agent` payload with the caps raised far above the sample count, so every sample takes the real read-and-append path and none returns a verdict), auto-stage, format-code. The format-code payload writes a small unformatted Python file, so `ruff` must be on PATH (CI installs it); without it the run aborts instead of reporting a no-op.
 
 Excluded:
 

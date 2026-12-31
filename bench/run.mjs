@@ -25,8 +25,9 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-bench-'));
 const repoDir = path.join(sandbox, 'repo');
 fs.mkdirSync(repoDir);
 // Every command of the run gets this environment. A GIT_ variable of the caller,
-// such as GIT_INDEX_FILE, would point it at another repository.
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+// such as GIT_INDEX_FILE, would point it at another repository, and a guard's own
+// setting, such as CONFIG_GUARD_ALLOW, would have it skip the work that is timed.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT_|HOOK_|CONFIG_GUARD_|SPAWN_CAP_)/i.test(name)));
 Object.assign(env, { HOME: sandbox, USERPROFILE: sandbox, GIT_CONFIG_NOSYSTEM: '1' });
 execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir, env });
 const stagedFile = path.join(repoDir, 'file.js');
@@ -80,8 +81,9 @@ const HOOKS = [
   },
   {
     // All seven guards in one process. A Bash payload exercises the six pattern
-    // guards (the spawn cap returns on its tool-name compare); compare against
-    // the sum of the six rows above.
+    // guards (the spawn cap returns on its tool-name compare). The rows above
+    // have payloads of their own and each ran alone, so they do not add up to
+    // what the separate plugins cost on this call.
     script: 'plugins/guard-pack/guard-pack.js',
     payload: { ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash',
       tool_input: { command: 'git status && ls -la src/' } },
@@ -220,8 +222,8 @@ ${table}
 Single-machine spot measurement. The first row is Node starting and ending with
 no hook in it, which differs a lot between machines and Node builds. "Above Node
 alone" is a hook's median less the median of the Node-alone samples timed beside
-it: the hook's own share. Treat the medians as an upper bound on per-call
-overhead on this machine, not a cross-machine latency ladder.
+it: the hook's own share. Treat the medians as what a call typically cost on
+this machine, not as a limit and not as a cross-machine latency ladder.
 
 Reproduce: \`node bench/run.mjs --n=${N} --write\`
 `;

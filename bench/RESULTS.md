@@ -23,7 +23,7 @@
 Single-machine spot measurement. The first row is Node starting and ending with
 no hook in it, which differs a lot between machines and Node builds. "Above Node
 alone" is a hook's median less the median of the Node-alone samples timed beside
-it: the hook's own share. Treat the medians as an upper bound on per-call
-overhead on this machine, not a cross-machine latency ladder.
+it: the hook's own share. Treat the medians as what a call typically cost on
+this machine, not as a limit and not as a cross-machine latency ladder.
 
 Reproduce: `node bench/run.mjs --n=50 --write`
