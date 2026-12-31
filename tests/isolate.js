@@ -26,7 +26,7 @@ const path = require('node:path');
 //    too: with it, a `cd name` in such a shell can land in a folder of the caller.
 // NODE_OPTIONS and NODE_V8_COVERAGE stay: they are requests about this run.
 const AMBIENT = new RegExp('^(?:'
-  + '(?:HOOK|CONFIG_GUARD|CONFIG_WATCH|SPAWN_CAP|CACHE_TAX|CONTEXT_HOGS|CC_SESSION|CCH|CLAUDE|CODEX)_.*'
+  + '(?:HOOK|CONFIG_GUARD|CONFIG_WATCH|SPAWN_CAP|CACHE_TAX|CONTEXT_HOGS|FORMAT_CODE|CC_SESSION|CCH|CLAUDE|CODEX)_.*'
   + '|(?:GIT|UV|RUFF|PRETTIER)_.*|npm_config_(?!(?:(?:global|local)_)?prefix$).*'
   + '|.*_(?:CACHE|LOGS?|CONFIG|STATE)_(?:DIR|HOME)|XDG_DATA_HOME|NODE_COMPILE_CACHE'
   + '|BASH_ENV|ENV|ZDOTDIR|CDPATH'
