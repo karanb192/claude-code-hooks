@@ -9,6 +9,7 @@
  * Run: node --test tests/shell-reading.test.js
  */
 
+require('./isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');

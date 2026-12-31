@@ -5,6 +5,7 @@
  * Run: node --test plugins/protect-tests/tests/regression-skip-markers.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 

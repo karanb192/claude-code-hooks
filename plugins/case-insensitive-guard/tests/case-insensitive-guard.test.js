@@ -10,6 +10,7 @@
  * case-insensitive volume self-skip where the tmpdir is case-sensitive.
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
