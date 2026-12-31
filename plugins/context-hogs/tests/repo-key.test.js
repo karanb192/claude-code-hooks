@@ -268,6 +268,56 @@ it('a file outside the repo is not added to one in it, nor suggested in its plac
   assert.ok(block.includes('"Read(a.js)"') && block.includes(`"Read(${dir}/other/a.js)"`), block);
 });
 
+describe('a file has one name, recorded before the update or read after it', { skip: process.platform === 'win32' }, () => {
+  // the path Claude reads, what 1.0.7 stored for it in the ledger of src, what is shown
+  const files = [
+    ['src/a.js', 'a.js', 'src/a.js'],
+    ['src/ a.js', ' a.js', 'src/ a.js'],
+    ["src/'a.js", "'a.js", "src/'a.js"],
+    ['src/"a.js', '"a.js', 'src/"a.js'],
+    ["src/it's.js", "it's.js", "src/it's.js"],
+    ["src/'b'.js", "'b'.js", "src/'b'.js"],
+    ['src/c.js ', 'c.js', 'src/c.js'], // both drop a space or a quote at the very end
+    ["src/d.js'", 'd.js', 'src/d.js'],
+    ['src/e\nf.js', 'ef.js', 'src/ef.js'],
+    ['src/übër 漢字.js', 'übër 漢字.js', 'src/übër 漢字.js'],
+    ['src/~g.js', '~g.js', 'src/~g.js'],
+    ['src/out/h.js', 'out/h.js', '{dir}/mono/src/out/h.js'],
+    ['link/i.js', '{dir}/mono/link/i.js', '{dir}/mono/link/i.js'],
+    [' j.js', '{dir}/mono/ j.js', ' j.js'],
+    ["'k.js", "{dir}/mono/'k.js", "'k.js"],
+  ];
+  const at = (text) => text.replace('{dir}', dir);
+  /** The full names behind the card: it shortens long ones. */
+  const shown = (cwd) => {
+    const code = `process.stdout.write(JSON.stringify(require(${JSON.stringify(SCRIPT)}).readRepo(process.cwd()).rows.map((r) => r.path)))`;
+    return JSON.parse(spawnSync(process.execPath, ['-e', code], { cwd, encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } }).stdout);
+  };
+
+  beforeEach(() => {
+    fs.symlinkSync(folder('other/app'), path.join(mono, 'link'));
+    fs.symlinkSync(folder('other/app'), path.join(src, 'out'));
+  });
+
+  it('the same list from older records, from new reads and from both', () => {
+    const want = files.map(([, , name]) => at(name));
+    older(src, files.map(([, stored]) => at(stored)));
+    assert.deepStrictEqual(shown(src), want);
+    for (const [name] of files) read(src, `${mono}/${name}`);
+    assert.deepStrictEqual(rows(mono).map((r) => r.path), want);
+    assert.match(card(src), new RegExp(`${files.length} files · ${2 * files.length} reads`));
+    fs.rmSync(ledgerOf(src));
+    assert.deepStrictEqual(shown(src), want);
+  });
+
+  for (const [name, other] of [['a space', ' a.js'], ['an apostrophe', "'a.js"]]) {
+    it(`a name that begins with ${name} is another file`, () => {
+      older(src, [other, 'a.js']);
+      assert.deepStrictEqual(listed(card(src)), [`src/${other} 1`, 'src/a.js 1'].sort());
+    });
+  }
+});
+
 it('at the top paths are as they were, links and ".." included', { skip: process.platform === 'win32' }, () => {
   const paths = (written) => attributePaths('Read', { file_path: written }, mono, locate(mono))[0];
   assert.deepStrictEqual(['./a.js', 'src/../a.js', `${mono}/src/a.js`, '/etc/hosts', mono].map(paths), ['./a.js', 'src/../a.js', 'src/a.js', '/etc/hosts', mono]);

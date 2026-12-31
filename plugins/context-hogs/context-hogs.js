@@ -160,26 +160,27 @@ function realFile(file) {
   }
 }
 
+// Control chars (incl. newlines) go: paths are rendered into the systemMessage card and
+// the suggested CLAUDE.md block, so a hostile filename must not be able to inject extra
+// lines/directives there.
+const withoutControls = (text) => text.replace(/[\x00-\x1f\x7f]/g, '');
+
+/** A path as an event gives it, cleaned once. A recorded path has been here before. */
+function cleanPath(p) {
+  const s = p ? String(p).trim().replace(/^['"]|['"]$/g, '') : ''; // surrounding quotes
+  return withoutControls(s) || null;
+}
+
 /**
- * The one way from a path in an event or an older row to what is stored and shown, for
- * readable, groupable leaderboard rows. place is what locate() found for cwd.
+ * The one way from a cleaned path to what is stored and shown, for readable, groupable
+ * leaderboard rows. place is what locate() found for cwd. s is taken as it is: a space or
+ * quote it still has is part of a name.
  *
  * With Claude at the top, or in no repo, it is the path as written, relative when it is
  * written as inside that folder. From a subfolder it is settled which file it is first:
  * then a file in the repo is relative to the top, and any other a full path.
  */
-function normalizePath(p, cwd, { top, folder } = { top: cwd, folder: cwd }) {
-  if (!p) return null;
-  let s = String(p).trim();
-  if (!s) return null;
-  // strip surrounding quotes
-  s = s.replace(/^['"]|['"]$/g, '');
-  // strip control chars (incl. newlines): paths are rendered into the
-  // systemMessage card and the suggested CLAUDE.md block, so a hostile
-  // filename must not be able to inject extra lines/directives there.
-  const clean = (text) => text.replace(/[\x00-\x1f\x7f]/g, '');
-  s = clean(s);
-  if (!s) return null;
+function placePath(s, cwd, { top, folder }) {
   // null when it leaves the folder (a leading ..)
   const fromTop = (full) => {
     const rel = path.relative(top, full);
@@ -188,13 +189,19 @@ function normalizePath(p, cwd, { top, folder } = { top: cwd, folder: cwd }) {
   if (top === folder && (cwd === top || path.resolve(cwd) === top)) {
     return (top && path.isAbsolute(s) && fromTop(s)) || s;
   }
-  if (s.startsWith('~')) return s;
+  if (/^~(?:[^\\/]*[\\/]|$)/.test(s)) return s; // ~/x and ~user/x, but a file can be named ~x
   const written = path.isAbsolute(s) ? s : UP.test(s) ? `${folder}/${s}` : path.join(folder, s);
   const real = realFile(written);
   const rel = real && fromTop(real);
   // the names of folders can have control chars too, so clean what they were added to
-  if (rel !== null) return clean(rel) || '.';
-  return clean(UP.test(written) ? real || written : path.normalize(written));
+  if (rel !== null) return withoutControls(rel) || '.';
+  return withoutControls(UP.test(written) ? real || written : path.normalize(written));
+}
+
+/** What is stored for a path of an event in cwd; null without one. */
+function normalizePath(p, cwd, place = { top: cwd, folder: cwd }) {
+  const s = cleanPath(p);
+  return s && placePath(s, cwd, place);
 }
 
 // The model ids from Claude 3 to 4.6. Only these get the lower image limits: an id
@@ -641,7 +648,7 @@ function readRepo(cwd) {
   const have = new Set(own.map((r) => JSON.stringify(r)));
   const turned = new Map(); // SessionEnd has 1.5 seconds, and a path can have thousands of rows
   const older = readLedger(cwd).filter((r) => r && r.path).map((r) => {
-    if (!turned.has(r.path)) turned.set(r.path, normalizePath(r.path, cwd, place));
+    if (!turned.has(r.path)) turned.set(r.path, placePath(String(r.path), cwd, place));
     return { ...r, path: turned.get(r.path) };
   }).filter((r) => !have.size || !have.has(JSON.stringify(r)));
   return { top, own, rows: [...own, ...older] };
@@ -852,6 +859,7 @@ if (require.main === module) {
     renderCli,
     stateDir,
     readLedger,
+    readRepo,
     compactLedger,
   };
 }
