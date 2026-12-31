@@ -10,7 +10,7 @@
  *              Node cannot cancel that, and waits for it on exit.
  * failedLookup error code that every name lookup ends with.
  * names        names that a lookup answers with 127.0.0.1.
- * record       file that receives the arguments and environment of every process.
+ * record       file that receives the process id, arguments and environment of every process.
  */
 const dns = require('dns');
 const fs = require('fs');
@@ -26,5 +26,5 @@ module.exports = ({ deadline, stuckLookup, failedLookup, names, record }) => {
   if (failedLookup) dns.lookup = (name, options, callback) => callback(Object.assign(new Error(`${failedLookup} ${name}`), { code: failedLookup }));
   if (names) dns.lookup = (name, ...rest) => lookup(names.includes(name) ? '127.0.0.1' : name, ...rest);
 
-  if (record) fs.appendFileSync(record, JSON.stringify({ argv: process.argv, execArgv: process.execArgv, env: process.env }) + '\n');
+  if (record) fs.appendFileSync(record, JSON.stringify({ pid: process.pid, argv: process.argv, execArgv: process.execArgv, env: process.env }) + '\n');
 };

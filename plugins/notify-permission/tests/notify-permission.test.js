@@ -319,6 +319,21 @@ function recordingServer() {
 // Resolves once every client has disconnected, which includes a process left behind.
 const closed = (server) => new Promise((resolve) => server.close(resolve));
 
+// A killed process can stay visible for a moment. One that is still there after the time in
+// which a hook counts as hung is stopped here, so that it does not outlive the test.
+async function ends(pid) {
+  for (const startedAt = Date.now(); Date.now() - startedAt < HUNG_AFTER_MS;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  process.kill(pid, 'SIGKILL');
+  return false;
+}
+
 async function notify(webhook, deadline, { env, fields, args, onCommandLine, ...conditions } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
   const preload = path.join(dir, 'preload.js');
@@ -436,6 +451,7 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
         const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo, onCommandLine });
         assertOutcome(run, 'NONE', TIMED_OUT);
         assert.strictEqual(run.lookups.length, 1);
+        assert.ok(await ends(run.lookups[0].pid), 'the lookup process was left behind');
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
