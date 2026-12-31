@@ -16,7 +16,7 @@ const { spawnSync } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
 
 const PARTS = 16;
-// Healthy code stays below 3 at the sizes the tests use.
+// Healthy code that takes long enough to compare stays below 3 at the sizes the tests use.
 const LIMIT = 5;
 const ROUNDS = 5;
 // Too little to compare. Code that is out of step takes longer at the sizes the tests use.
