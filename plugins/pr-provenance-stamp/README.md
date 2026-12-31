@@ -1,10 +1,12 @@
 # pr-provenance-stamp
 
-> Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and a truthful agent-authored line split) into your PR body on `gh pr create`.
+> Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and the lines tracked as agent edits) into your PR body on `gh pr create`.
 
-A PostToolUse hook keeps a per-session ledger: tool-call count, agent-authored line count, and every test/typecheck/lint command with whether it passed. A command that exits non-zero is recorded as failed with the exit code Claude Code reports, and one that exits zero is a pass; [the exceptions](#how-a-test-result-is-decided) are a runner that reports failures anyway and a command line that hides the exit status (`pytest | tail -3`). When Claude runs `gh pr create` (or `glab mr create`), a PreToolUse (Bash) hook reads the session transcript for the real prompt count, estimated token/dollar spend, and models, asks git for the branch's total added lines to derive an agent-vs-human split, then appends a one-line receipt to the PR `--body`. The hook never approves the command itself: it returns `ask`, so Claude Code shows you the rewritten command, receipt included, and you approve it. This means a stamped `gh pr create` prompts even when a permission rule would have allowed it. In an unattended run (`claude -p` with nothing set up to answer permission prompts) Claude Code refuses the stamped command, even when a permission rule or mode would have allowed the original, and the reason Claude reads says that the command did not run. A command the hook leaves untouched is not affected. If the command builds its body with a heredoc, `$(...)`, backticks, or process substitution, the hook defers and leaves the command untouched rather than risk corrupting it.
+A PostToolUse hook keeps a per-session ledger: tool-call count, the lines in Claude's Edit and Write calls, and every test/typecheck/lint command with whether it passed. A command that exits non-zero is recorded as failed with the exit code Claude Code reports, and one that exits zero is a pass; [the exceptions](#how-a-test-result-is-decided) are a runner that reports failures anyway and a command line that hides the exit status (`pytest | tail -3`). When Claude runs `gh pr create` (or `glab mr create`), a PreToolUse (Bash) hook reads the session transcript for the real prompt count, estimated token/dollar spend, and models, then appends a receipt to the PR `--body`. The hook never approves the command itself: it returns `ask`, so Claude Code shows you the rewritten command, receipt included, and you approve it. This means a stamped `gh pr create` prompts even when a permission rule would have allowed it. In an unattended run (`claude -p` with nothing set up to answer permission prompts) Claude Code refuses the stamped command, even when a permission rule or mode would have allowed the original, and the reason Claude reads says that the command did not run. A command the hook leaves untouched is not affected. If the command builds its body with a heredoc, `$(...)`, backticks, or process substitution, the hook defers and leaves the command untouched rather than risk corrupting it.
 
 ## Install
+
+Claude Code only. It reads the transcript Claude Code writes and counts lines from Claude Code's edit events. Codex CLI will install this plugin, but it is not supported there.
 
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
@@ -17,11 +19,21 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install pr-provenanc
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| PostToolUse (`Edit\|MultiEdit\|Write\|Bash`) | async (zero added latency) | Appends to the session ledger: tool-call count, agent-authored line count, and each test/typecheck command that exited zero, checked against the runner's own summary. |
+| PostToolUse (`Edit\|MultiEdit\|Write\|Bash`) | async (zero added latency) | Appends to the session ledger: tool-call count, the non-blank lines in an Edit or Write call, and each test/typecheck command that exited zero, checked against the runner's own summary. |
 | PostToolUseFailure (`Bash`) | async (zero added latency) | Records a test/typecheck command that exited non-zero as failed, with the exit code Claude Code reports. |
-| PreToolUse (`Bash`) | sync | On `gh pr create` / `glab mr create`, rewrites the `--body` to append the receipt (prompt count, est. spend, test tally, agent-vs-human line split) and asks for approval; an unattended run with nothing to answer the prompt is refused with a reason that says so. Defers on unsafe shell constructs. |
+| PreToolUse (`Bash`) | sync | On `gh pr create` / `glab mr create`, rewrites the `--body` to append the receipt (prompt count, est. spend, test tally, lines tracked as agent edits) and asks for approval; an unattended run with nothing to answer the prompt is refused with a reason that says so. Defers on unsafe shell constructs. |
 
-`/pr-provenance-stamp:provenance` renders the current session's receipt exactly as it would be stamped into a PR body, without creating one.
+`/pr-provenance-stamp:provenance` previews the current session's receipt without creating a pull request. It shows the block `gh pr create` would add from what is recorded so far, also when nothing is recorded yet. Prompt count, spend and models are added only when the receipt is stamped. On a Claude Code version that does not tell commands which session they run in (`CLAUDE_CODE_SESSION_ID`), it shows the newest ledger on the machine and says which session that is.
+
+## What the line count means
+
+```
+| Tracked as agent edits | 10 non-blank lines in the Edit and Write calls of this session, whether or not they are in this pull request |
+```
+
+It counts the non-blank lines of text in each Edit, MultiEdit and Write call of the current session. It misses files Claude wrote through a Bash command and anything from an earlier session. It counts a line again each time it is rewritten, along with unchanged lines an edit repeats, files outside the branch and work that is not committed. So it can be lower or higher than the lines that end up in the pull request.
+
+The receipt gives no percentage and does not say who wrote the other lines, because the hook cannot know. It does not give the size of the pull request either: the pull request page shows that. When no line was tracked, the receipt has no line count.
 
 ## How a test result is decided
 
@@ -61,7 +73,7 @@ No configuration needed. State is stored per session at `~/.claude/pr-provenance
 
 ## Data & privacy
 
-Records tool-call counts, test commands with exit codes, agent line counts, and transcript-derived prompt/spend estimates. Everything is read and computed on your machine: the hook makes no network calls of its own; it only shells out to `git` for the line diff. It does rewrite the `--body` of your `gh pr create` command, so the receipt text becomes part of the public PR description that gets published to GitHub.
+Records tool-call counts, test commands with exit codes, counts of lines in Edit and Write calls, and transcript-derived prompt/spend estimates. Everything is read and computed on your machine: the hook makes no network calls and starts no other program. It does rewrite the `--body` of your `gh pr create` command, so the receipt text becomes part of the public PR description that gets published to GitHub.
 
 ## Uninstall
 

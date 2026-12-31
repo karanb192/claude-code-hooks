@@ -33,12 +33,13 @@
  *   strict   - + instruction files: CLAUDE.md, CLAUDE.local.md,
  *              .claude/rules/, .claude/agents/, .claude/commands/
  *
- * Escape hatch: set CONFIG_GUARD_ALLOW to the literal string "true" for an
- * intentional, human-approved config change (e.g. prefix a single hook
- * command with it in settings.json, or export it for one shell call).
+ * Escape hatch: the user starts the session with CONFIG_GUARD_ALLOW set to the
+ * literal string "true", and every call in that session passes. A command
+ * cannot set it: this process gets its environment from Claude Code or Codex.
  * Ask mode (opt-in, per level): set HOOK_ASK_CRITICAL / HOOK_ASK_HIGH /
  * HOOK_ASK_STRICT to "true" to prompt the user instead of denying outright,
- * so intentional edits degrade to a question instead of a hard wall.
+ * so intentional edits degrade to a question instead of a hard wall. Codex
+ * hooks cannot ask, so there the call is still blocked.
  *
  * Known limits (deliberately NOT a full shell parser, same trade as
  * protect-tests): a mutation verb and a protected path in the same Bash
@@ -1346,6 +1347,31 @@ function checkBashCommand(rawCmd = '', safetyLevel = SAFETY_LEVEL, cwd = process
   return viaCd ? checkCommandText(viaCd, safetyLevel, cwd, true) : direct;
 }
 
+// MOVE_COPY_VERB matches its words anywhere in the text, so a search term, a
+// file name or `npm install` reads like the program. It is set aside only on a
+// line made of nothing but the commands below, every word of it literal: no
+// expansion, glob, escape, substitution or subshell, no redirect but the quiet
+// ones. Any other line keeps the match.
+// These read and print. None has an option that writes a file or runs a program
+// the line names, which is why rg, sort, find and less are not here.
+const READER = /^(?:cat|diff|egrep|fgrep|grep|head|ls|tail|wc)$/;
+// The install of a package manager with no operand: the manager decides whether
+// a name is a registry package, a local file or an address, and the text cannot
+// say. Each flag is a switch that takes no value.
+const NODE_INSTALL = /^(?:npm|pnpm|yarn|bun) install(?: (?:--silent|--no-audit|--no-fund|--legacy-peer-deps|--ignore-scripts|--frozen-lockfile))*$/;
+const LINE_WORD = /(?:~\/[\w.\/+@:,-]*|[\w.\/+@:,-][\w.\/+@:,=-]*|"[\w.\/+@:,=~ -]*"|'[\w.\/+@:,=~ -]*')/.source;
+const QUIET_REDIRECT = '(?:2>&1|>&2|2?>/dev/null)';
+const PLAIN_COMMAND = new RegExp(`^[ \\t]*${LINE_WORD}(?:[ \\t]+(?:${QUIET_REDIRECT}|${LINE_WORD}))*[ \\t]*$`);
+const QUIET_WORD = new RegExp(` ${QUIET_REDIRECT}(?= |$)`, 'g');
+function onlyReadsOrInstallsPackages(line) {
+  // A separator inside quotes leaves a piece with an open quote, which is not plain.
+  return line.split(/&&|\|\||[;|\n]/).every((piece) => {
+    if (!PLAIN_COMMAND.test(piece)) return false;
+    const plain = piece.trim().replace(/[ \t]+/g, ' ').replace(QUIET_WORD, '');
+    return READER.test(plain.split(' ')[0]) || NODE_INSTALL.test(plain);
+  });
+}
+
 function checkCommandText(rawCmd, safetyLevel, cwd, dirMoves = true) {
   // Quotes around part of a word do not change the path: .claude/"settings.json".
   const cmd = stripTextHeredocs(rawCmd).replace(/(?<=[\w./~-])(["'])([^"'\s]*)\1|(["'])([^"'\s]*)\3(?=[\w./-])/g, '$2$4');
@@ -1366,7 +1392,7 @@ function checkCommandText(rawCmd, safetyLevel, cwd, dirMoves = true) {
       return { blocked: true, id: t.id, level: t.level, reason: `in-place edit of protected config: ${t.reason}` };
     if (DELETE_VERB.test(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `deleting protected config: ${t.reason}` };
-    if (MOVE_COPY_VERB.test(cmd))
+    if (MOVE_COPY_VERB.test(cmd) && !onlyReadsOrInstallsPackages(rawCmd))
       return { blocked: true, id: t.id, level: t.level, reason: `moving/copying/linking a protected config path: ${t.reason}` };
     if (WRITE_VERB.test(cmd) || patchWrites(cmd) || tarWrites(cmd, t.regex) || unzipWrites(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `writing to protected config: ${t.reason}` };
@@ -1419,6 +1445,12 @@ function guardError(e) {
   });
 }
 
+// The model reads this, so it says what the user can do and names no variable.
+// In ask mode the user reads it, in the prompt.
+function formatReason({ id, reason }) {
+  return `[${id}] ${reason}. Guardrail config is protected by config-guard. The user can make this change in their own terminal or editor, or choose a config-guard setting that allows it.`;
+}
+
 async function main() {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
@@ -1444,7 +1476,7 @@ async function main() {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: decision,
-          permissionDecisionReason: `${EMOJIS[result.level]} [${result.id}] ${result.reason}. Guardrail config is protected; if this change is intentional and human-approved, set CONFIG_GUARD_ALLOW=true for this call or edit the file yourself.`
+          permissionDecisionReason: `${EMOJIS[result.level]} ${formatReason(result)}`
         }
       }));
     }
@@ -1462,6 +1494,6 @@ if (require.main === module) {
 } else {
   module.exports = {
     PROTECTED_PATHS, BASH_TOKENS, LEVELS, SAFETY_LEVEL, ASK,
-    checkTool, checkFilePath, checkBashCommand, stripTextHeredocs, registeredHookScripts, commandName,
+    checkTool, checkFilePath, checkBashCommand, stripTextHeredocs, registeredHookScripts, commandName, formatReason,
   };
 }

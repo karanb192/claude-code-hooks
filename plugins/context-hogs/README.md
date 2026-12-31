@@ -6,6 +6,8 @@ A `PostToolUse` hook fires after every `Read`, `Grep`, `Glob`, and `Bash` call, 
 
 ## Install
 
+Claude Code only. It measures the results of Claude Code's `Read`, `Grep`, `Glob` and `Bash` tools, and Codex has no Read or Grep tool. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install context-hogs@claude-code-hooks
@@ -18,9 +20,27 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install context-hogs
 | Event | Runs | What happens |
 |-------|------|--------------|
 | PostToolUse (`Read\|Grep\|Glob\|Bash`) | async (zero added latency) | Measures the tool result (text in bytes, images by width and height), resolves the file path(s) it belongs to, appends a ledger row. |
-| SessionEnd | sync | Aggregates the ledger rows it has kept, builds the leaderboard card, and writes a suggested CLAUDE.md ignore block when files qualify. Claude Code discards a hook's output at SessionEnd, so the card is not shown then: run `/context-hogs:leaderboard` to see it. |
+| SessionEnd | sync | Aggregates the ledger rows it has kept, builds the leaderboard card, and writes a suggested CLAUDE.md ignore block when files qualify. Claude Code discards a hook's output at SessionEnd, so the card is not shown then. |
+| SessionStart (`startup\|resume\|clear`) | sync | Shows the leaderboard on your screen. |
 
 `/context-hogs:leaderboard` renders this repo's context-cost leaderboard on demand.
+
+## When you see the card
+
+Each time a session starts, resumes or is cleared, you see what `/context-hogs:leaderboard` prints for this folder:
+
+```
+SessionStart:startup says: 🐷 Context Hogs: most expensive files · shop
+   2 files · 3 reads · ~24.0K tokens · ~$0.07 est
+```
+
+- The totals are for everything recorded in the folder. If nothing was recorded since the last session, you see the same totals again.
+- The card is on your screen and is not sent to the model, so it costs no tokens. Claude cannot see it: run the slash command when you want to discuss it.
+- Each folder has its own ledger. What Claude read after it moved to another folder is on the card, and on the leaderboard, of that folder.
+- `claude -p` does not display the card.
+- Showing it writes nothing.
+
+There is no setting that turns only the card off. If you copied the script instead of installing the plugin, the card comes from the `SessionStart` entry in your `settings.json`: add it from the top of `context-hogs.js` to see the card, leave it out if you do not want it.
 
 ## Images
 

@@ -153,9 +153,9 @@ const PATTERNS = [
   // A bare --force-with-lease never matches the (?=\s|...) after --force, so it needs no exception.
   { level: 'high', id: 'git-force-main', segment: true, regex: new RegExp(GIT + 'push\\b(?=[^;&|\\n]*' + FORCE_FLAG + ')(?=[^;&|\\n]*' + MAIN_REF + ')|' + GIT + 'push\\b[^;&|\\n]*\\s["\']?\\+(?:[^\\s:]*:)?(?:refs\\/heads\\/)?(?:main|master)(?=$|[\\s;&|)<>"\'])'), reason: 'force push to main/master' },
   { level: 'high', id: 'git-reset-hard', regex: new RegExp(GIT + 'reset\\b[^;&|\\n]*\\s--h(?:a(?:rd?)?)?(?![\\w-])'),     reason: 'git reset --hard loses uncommitted work' },
-  { level: 'high', id: 'git-clean-f',    regex: new RegExp(GIT + 'clean\\s+(-\\w*f|-f)|' + GIT + 'clean\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s["\']?(?:--f(?:o(?:r(?:ce?)?)?)?(?![\\w-])|-[A-Za-df-z]*f)'), confirm: (t) => cleanForces(t), reason: 'git clean -f deletes untracked files' },
+  { level: 'high', id: 'git-clean-f',    regex: new RegExp(GIT + 'clean\\s+(-\\w*f|-f)|' + GIT + 'clean\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s["\']?(?:--f(?:o(?:r(?:ce?)?)?)?(?![\\w-])|-[A-Za-df-z]*f)'), confirm: (t, line, typed) => cleanForces(t) && !cleansAreDryRuns(typed), reason: 'git clean -f deletes untracked files' },
   // 777 with a leading 0 or a special bit (0777, 1777), or rwx for everyone spelled symbolically (a+rwx), as the mode.
-  { level: 'high', id: 'chmod-777',      regex: new RegExp('\\bchmod\\b.+\\b777\\b|' + CHMOD + '["\']?(?:0*[1-7]?777|(?:a|ugo|uog|gou|guo|ogu|oug)[+=](?=[rwxXst]*r)(?=[rwxXst]*w)(?=[rwxXst]*x)[rwxXst]+)["\']?(?=\\s|$|[;&|)<>])'), reason: 'chmod 777 is a security risk' },
+  { level: 'high', id: 'chmod-777',      regex: new RegExp('\\bchmod\\b.+\\b777\\b|' + CHMOD + '["\']?(?:0*[1-7]?777|(?:a|ugo|uog|gou|guo|ogu|oug)[+=](?=[rwxXst]*r)(?=[rwxXst]*w)(?=[rwxXst]*x)[rwxXst]+)["\']?(?=\\s|$|[;&|)<>])'), confirm: (t, line, typed) => !chmodSparesAll(typed), reason: 'chmod 777 is a security risk' },
   // docker volume rm|remove|prune after global options, compose down -v, system prune --volumes.
   { level: 'high', id: 'docker-vol-rm',  regex: new RegExp(volumeRemoval(DOCKER, COMPOSE) + '|' + volumeRemoval(DOCKER_FLAT, COMPOSE_FLAT) + '|' + volumeRemoval(DOCKER_PLAIN, COMPOSE_PLAIN)), reason: 'docker volume deletion loses data' },
 
@@ -199,7 +199,7 @@ function log(data) {
   try {
     if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
     const file = path.join(LOG_DIR, `${new Date().toISOString().slice(0, 10)}.jsonl`);
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...data }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), hook: 'block-dangerous-commands', ...data }) + '\n');
   } catch {}
 }
 
@@ -1358,8 +1358,9 @@ function gitArgs(cmd, sub, textRegex) {
 
 // git clean deletes only with a force flag and no dry run. The value of -e or
 // --exclude is a pattern (-e -foo), not a flag. A force flag in the first word
-// after clean (-f, -nf, -fn, -efoo) counts on its own, as it always has, and a
-// force flag after a redirect counts too; a dry run after a redirect is not read.
+// after clean (-f, -nf, -fn, -efoo) counts on its own here, and a force flag
+// after a redirect counts too; a dry run after a redirect is not read.
+// cleansAreDryRuns lets -nf and -f -n through on a line it understands whole.
 const GIT_CLEAN = new RegExp(GIT + 'clean\\b', 'g');
 const GIT_CLEAN_FIRST = new RegExp(GIT + 'clean\\s+(-\\w*f|-f)');
 function cleanForces(cmd) {
@@ -1387,6 +1388,93 @@ function cleanForces(cmd) {
       }
     }
     return force && !dry;
+  });
+}
+
+// chmod-777 and git-clean-f refuse a whole line for one match in it. Each lets a
+// harmless form through only on a line that is understood to its end: the
+// commands below joined by ; & && || or a line break, every word typed out with
+// letters, digits and . / : @ = ~ , + - only. A quote, a backslash, a variable, a
+// glob, a pipe or a redirect to a file leaves the line to the rule, because the
+// text can then reach a program that turns it into another command. Quiet
+// redirects may end a command.
+const QUIET_END = /(?<=[\w.\/:@=~,+-])(?:[ \t]+(?:2>&1|1?>&2|[12]?>[ \t]?\/dev\/null)){1,3}(?=[ \t]*(?:$|[;&|\n]))/g;
+const PLAIN_LINE = /^[\w \t\n.\/:@=~,+;&|-]*$/;
+const JOINS = new Set(['', '\n', ';', '&', '&&', '||']);
+// Run nothing they are handed and change no file.
+const CALM = new Set(['cd', 'ls', 'pwd', 'echo']);
+// No + or , and no = but in --name=value, so never a symbolic mode.
+const PLAIN_ARG = /^(?:--[\w-]+=)?(?:~\/)?[\w.\/:@-]+$/;
+const plainName = (w) => PLAIN_ARG.test(w) && !w.startsWith('-');
+
+// The words of each command on such a line, or null.
+function plainCommands(typed) {
+  const line = typed.replace(QUIET_END, '');
+  if (!PLAIN_LINE.test(line)) return null;
+  const read = readShell(line);
+  if (!read.sure || read.frames.length !== 1) return null;
+  const cmds = read.top.cmds;
+  if (cmds.some((c) => c.group || !JOINS.has(c.op) || c.words.some((w) => w.op || w.dynamic || w.spans.length))) return null;
+  return cmds.map((c) => c.words.map((w) => w.value));
+}
+
+// True when 777 on the line is only a file name or a port. Every chmod is the
+// program itself with a mode that gives others no write access. Beside it stand
+// ls, pwd and echo, and at most one other program: ./ and the exact characters
+// of a bare file name that an earlier chmod with no options was given
+// (chmod +x run.sh && ./run.sh --port 777). No path is compared in any other
+// spelling, and cd leaves the line to the rule, since text cannot tell whether
+// two spellings name one file. One program, because a shell with autocd set
+// enters a folder that is run; no options, because BSD chmod -R passes over a
+// link that running the name follows.
+const CHMOD_FLAG = /^(?:-[Rvfc]+|--(?:recursive|verbose|changes|silent|quiet))$/;
+const CHMOD_MODE = /^(?:0?[0-7]{2}[0145]|(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+)(?:,(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+))*)$/;
+const bareName = (w) => /^\w[\w.-]*$/.test(w) && !w.includes('..');
+function chmodSparesAll(typed) {
+  const cmds = plainCommands(typed);
+  if (!cmds) return false;
+  const runnable = new Set();
+  let ran = false;
+  return cmds.every(([program, ...args]) => {
+    if (args.some((w) => /chmod/i.test(w))) return false;
+    if (program === 'chmod') {
+      const k = args.findIndex((w) => !CHMOD_FLAG.test(w));
+      const files = args.slice(k + 1);
+      if (k < 0 || !CHMOD_MODE.test(args[k]) || !files.length || !files.every(plainName)) return false;
+      if (k === 0) for (const w of files) if (bareName(w)) runnable.add('./' + w);
+      return true;
+    }
+    if (runnable.has(program) && !ran) ran = true;
+    else if (program === 'cd' || !CALM.has(program)) return false;
+    return args.every((w, i) => PLAIN_ARG.test(w) && (!w.includes('777') || w === '--port=777' || (w === '777' && args[i - 1] === '--port') || (plainName(w) && /\D/.test(w))));
+  });
+}
+
+// True when every git call on the line is a clean that only lists files. In git a
+// dry run wins over any force flag, in any order and with any
+// clean.requireForce; only a later --no-dry-run undoes it, and an n that belongs
+// to -e (-fden, -fd -e -n) is a pattern. So every option is one of these, -e is a
+// word of its own before a plain pattern, and -- and -i stay with the rule.
+const CLEAN_FLAG = /^(?:-[dfnqxX]+|--(?:dry-run|force|quiet))$/;
+function cleansAreDryRuns(typed) {
+  const cmds = plainCommands(typed);
+  return !!cmds && cmds.every(([program, ...args]) => {
+    if (CALM.has(program)) return args.every((w) => PLAIN_ARG.test(w) && w !== 'clean');
+    if (program !== 'git') return false;
+    let k = 0;
+    while (GIT_INERT_GLOBALS.has(args[k])) {
+      if (args[k] === '-C' && !plainName(args[++k] || '')) return false;
+      k++;
+    }
+    if (args[k] !== 'clean') return false;
+    let dry = false;
+    for (k++; k < args.length; k++) {
+      const w = args[k];
+      if (CLEAN_FLAG.test(w)) dry = dry || w === '--dry-run' || /^-\w*n/.test(w);
+      else if (w === '-e') { if (!plainName(args[++k] || '')) return false; }
+      else if (!plainName(w) && !(w.startsWith('--exclude=') && PLAIN_ARG.test(w))) return false;
+    }
+    return dry;
   });
 }
 
@@ -1451,13 +1539,14 @@ function withWholeLineNote(p, cmd) {
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   const threshold = LEVELS[safetyLevel] || 2;
+  const typed = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd);
   const quoted = /["'\\]/.test(cmd);
   const blanked = quotedGlobsBlanked(cmd);
   const globViews = blanked === cmd ? null : shellViews(blanked);
-  const hit = (p, regex, vs) => vs.some((v) => regex.test(p.segment ? v.masked : v.text) && (!p.confirm || p.confirm(v.text, cmd)));
+  const hit = (p, regex, vs) => vs.some((v) => regex.test(p.segment ? v.masked : v.text) && (!p.confirm || p.confirm(v.text, cmd, typed)));
   const reduce = (vs) => {
     if (!vs) return null;
     const out = vs.map((v) => { const text = reducedPaths(v.text); return text === v.text ? null : { text, masked: maskQuotedSeparators(text) }; }).filter(Boolean);

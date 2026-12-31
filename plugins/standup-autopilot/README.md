@@ -6,6 +6,8 @@ On every `Stop` and `SessionEnd`, it parses the session transcript and snapshots
 
 ## Install
 
+Claude Code only. It builds the standup from the transcript Claude Code writes. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install standup-autopilot@claude-code-hooks

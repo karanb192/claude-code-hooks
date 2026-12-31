@@ -40,7 +40,7 @@ const GUARDS = [
       if (!r.blocked) return null;
       return {
         id: r.id, level: r.level, ask: mod.ASK[r.level] === true,
-        reason: `[${r.id}] ${r.reason}. Guardrail config is protected; if this change is intentional and human-approved, set CONFIG_GUARD_ALLOW=true for this call or edit the file yourself.`,
+        reason: mod.formatReason(r),
       };
     },
   },
@@ -99,7 +99,7 @@ const GUARDS = [
       const hit = r.hit;
       return {
         id: 'case-collision', level: hit.level, ask: mod.ASK[hit.level] === true,
-        reason: `[case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit`,
+        reason: mod.formatReason(hit),
       };
     },
   },

@@ -10,7 +10,7 @@
     {
       "name": "context-hogs",
       "source": "./plugins/context-hogs",
-      "description": "Per-file context-cost leaderboard: attributes every tool result's tokens to the files it loaded, so you know which files cost you the most.",
+      "description": "Per-file context-cost leaderboard: attributes every tool result's tokens to the files it loaded, so you know which files cost you the most. Claude Code only.",
       "category": "cost",
       "tags": [
         "cost",
@@ -23,7 +23,7 @@
     {
       "name": "cache-tax",
       "source": "./plugins/cache-tax",
-      "description": "The comeback price of a cold prompt cache, shown before you pay it: a UserPromptSubmit guard that warns (or refuses once) when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate, a SessionStart hook that prices a stale resume, and a one-line status line segment with minutes left and the cold-comeback cost.",
+      "description": "The comeback price of a cold prompt cache, shown before you pay it: a UserPromptSubmit guard that warns (or refuses once) when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate, a SessionStart hook that prices a stale resume, and a one-line status line segment with minutes left and the cold-comeback cost. Claude Code only.",
       "category": "cost",
       "tags": [
         "cost",
@@ -38,7 +38,7 @@
     {
       "name": "nerf-receipts",
       "source": "./plugins/nerf-receipts",
-      "description": "A personal flight recorder for Claude Code quality: records your own per-session failure rate, edit churn, and tokens/task by model version, and flags real shifts when a model changes.",
+      "description": "A personal flight recorder for Claude Code quality: records your own per-session failure rate, edit churn, and tokens/task by model version, and flags real shifts when a model changes. Claude Code only.",
       "category": "observability",
       "tags": [
         "quality",
@@ -51,7 +51,7 @@
     {
       "name": "dead-rules-audit",
       "source": "./plugins/dead-rules-audit",
-      "description": "CLAUDE.md compliance scorecard: tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook.",
+      "description": "CLAUDE.md compliance scorecard: tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook. Claude Code only.",
       "category": "observability",
       "tags": [
         "compliance",
@@ -66,7 +66,7 @@
     {
       "name": "pr-provenance-stamp",
       "source": "./plugins/pr-provenance-stamp",
-      "description": "Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and a truthful agent-authored line split) into your PR body on `gh pr create`.",
+      "description": "Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and the lines tracked as agent edits) into your PR body on `gh pr create`. Claude Code only.",
       "category": "git",
       "tags": [
         "pr",
@@ -80,7 +80,7 @@
     {
       "name": "standup-autopilot",
       "source": "./plugins/standup-autopilot",
-      "description": "Writes your daily standup from what your agents actually did across repos: captures tasks, tests, PRs, and blockers from session transcripts and re-injects yesterday's open blockers next session.",
+      "description": "Writes your daily standup from what your agents actually did across repos: captures tasks, tests, PRs, and blockers from session transcripts and re-injects yesterday's open blockers next session. Claude Code only.",
       "category": "productivity",
       "tags": [
         "standup",
@@ -94,7 +94,7 @@
     {
       "name": "dead-end-registry",
       "source": "./plugins/dead-end-registry",
-      "description": "Remembers approaches you tried and reverted (with reason and estimated token cost) and warns before you retry them, via a prompt-submit card and an ask-before-edit guard.",
+      "description": "Remembers approaches you tried and reverted (with reason and estimated token cost) and warns before you retry them, via a prompt-submit card and an ask-before-edit guard. Claude Code only.",
       "category": "memory",
       "tags": [
         "memory",
@@ -111,7 +111,7 @@
     {
       "name": "bounty-board",
       "source": "./plugins/bounty-board",
-      "description": "Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and verifies + pays out bounties you genuinely clear.",
+      "description": "Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and verifies + pays out bounties you genuinely clear. Claude Code only.",
       "category": "productivity",
       "tags": [
         "tech-debt",
@@ -220,7 +220,7 @@
     {
       "name": "config-watch",
       "source": "./plugins/config-watch",
-      "description": "Tripwire for out-of-band config changes: warns on every mid-session settings/skills change (or blocks it with CONFIG_WATCH_BLOCK=true) to catch installer scripts and npm payloads rewriting settings behind Claude Code's back.",
+      "description": "Tripwire for out-of-band config changes: warns on every mid-session settings/skills change (or blocks it with CONFIG_WATCH_BLOCK=true) to catch installer scripts and npm payloads rewriting settings behind Claude Code's back. Claude Code only.",
       "category": "safety",
       "tags": [
         "security",
@@ -276,7 +276,7 @@
     {
       "name": "instructions-audit",
       "source": "./plugins/instructions-audit",
-      "description": "Prompt-injection tripwire for CLAUDE.md, AGENTS.md and .claude/rules files: flags invisible-Unicode smuggling, secret read/exfil directives, curl|sh, decode-and-execute, and hook/settings tampering in start-up files (audited on the first prompt or tool call, including ones the current configuration may not load) and in files that load later, then locks the session (every prompt and tool call denied) until a human clears it.",
+      "description": "Prompt-injection tripwire for CLAUDE.md, AGENTS.md and .claude/rules files: flags invisible-Unicode smuggling, secret read/exfil directives, curl|sh, decode-and-execute, and hook/settings tampering in start-up files (audited on the first prompt or tool call, including ones the current configuration may not load) and in files that load later, then locks the session (every prompt and tool call denied) until a human clears it. Claude Code only.",
       "category": "security",
       "tags": [
         "security",
@@ -291,7 +291,7 @@
     {
       "name": "notify-permission",
       "source": "./plugins/notify-permission",
-      "description": "Slack alerts when Claude Code needs you: posts a rich card (project, session, and what needs approval) to your webhook on permission, idle, and choice prompts.",
+      "description": "Slack alerts when Claude Code needs you: posts a card (project, session and the notification's message) to your webhook on permission, idle, and choice prompts. Claude Code only.",
       "category": "notifications",
       "tags": [
         "notifications",

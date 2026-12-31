@@ -10,8 +10,8 @@
  * are not recorded. Logs to: ~/.claude/hooks-logs/
  *
  * Env (validated positive integers, invalid values fall back):
- *   SPAWN_CAP_ASK=20  SPAWN_CAP_ASK_STEP=10  SPAWN_CAP_DENY=60 (clamped up
- *   to SPAWN_CAP_ASK if lower; equal to it = no asks)
+ *   SPAWN_CAP_ASK=20  SPAWN_CAP_ASK_STEP=10  SPAWN_CAP_DENY=60 (at or below
+ *   SPAWN_CAP_ASK = no asks; left unset it rises to a higher SPAWN_CAP_ASK)
  *   SPAWN_CAP_ALLOW=true lets spawns through while set (still counted).
  * Unattended (-p, dontAsk) runs turn asks into denies: set ASK equal to DENY.
  * HOOK_SAFETY_LEVEL is not read; a budget is a number, not a pattern set.
@@ -72,11 +72,18 @@ function parsePositiveInt(raw, fallback) {
 }
 
 function readThresholds(env = process.env) {
-  const ask = parsePositiveInt(env.SPAWN_CAP_ASK, DEFAULT_ASK);
+  const setAsk = parsePositiveInt(env.SPAWN_CAP_ASK, null);
+  const setDeny = parsePositiveInt(env.SPAWN_CAP_DENY, null);
   const step = parsePositiveInt(env.SPAWN_CAP_ASK_STEP, DEFAULT_ASK_STEP);
-  let deny = parsePositiveInt(env.SPAWN_CAP_DENY, DEFAULT_DENY);
-  let clamped = false;
-  if (deny < ask) { deny = ask; clamped = true; }
+  let ask = setAsk ?? DEFAULT_ASK;
+  let deny = setDeny ?? DEFAULT_DENY;
+  // Lowering the default ask threshold overrides nothing the user set, so it is not reported.
+  const clamped = deny < ask && setAsk !== null;
+  // A deny cap the user set is kept; only the default one gives way to a higher ask threshold.
+  if (deny < ask) {
+    if (setDeny === null) deny = ask;
+    else ask = deny;
+  }
   return { ask, step, deny, clamped };
 }
 
