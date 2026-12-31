@@ -48,8 +48,8 @@ const shouldNotNote = (cmd, id) => assert.strictEqual(reasonFor(cmd, id), plainR
 
 describe('the hook output of an rm refusal', () => {
   const LINES = [
-    ['rm -f a.txt && git add .', 'rm-cwd', ['rm -f a.txt', 'git add .']],
-    ['rm -rf dist && cd ..', 'rm-parent', ['rm -rf dist', 'cd ..']],
+    ['rm -f *.txt && git add .', 'rm-cwd', ['rm -f *.txt', 'git add .']],
+    ['rm -rf dist && cd .. && ls', 'rm-parent', ['rm -rf dist', 'cd .. && ls']],
     ['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', 'rm-system', ['rm -f out.png 2>/dev/null', 'cat /etc/hosts | head -1']],
   ];
   for (const [line, id, calls] of LINES) {
@@ -74,21 +74,21 @@ describe('the hook output of an rm refusal', () => {
 
 describe('which refusals carry the note', () => {
   it('every rm rule, on a line with a command separator', () => {
-    shouldNote('rm -rf out && du -sh ~', 'rm-home');
+    shouldNote('rm -rf $OUT && du -sh ~', 'rm-home');
     shouldNote('rm -rf out && ls "$HOME"', 'rm-home-var');
-    shouldNote('rm a.txt && du -sh ~', 'rm-home-trailing');
-    shouldNote('rm -rf out && cp -r build /home/me/', 'rm-home-abs');
-    shouldNote('rm -rf out; ls /', 'rm-root');
+    shouldNote('rm *.txt && du -sh ~', 'rm-home-trailing');
+    shouldNote('rm -rf $OUT && cp -r build /home/me/', 'rm-home-abs');
+    shouldNote('rm -rf $OUT; ls /', 'rm-root');
     shouldNote('rm -rf out | tee /dev/null', 'rm-system');
-    shouldNote('rm -rf out && git add .', 'rm-cwd');
-    shouldNote('rm -rf out || cd ..', 'rm-parent');
+    shouldNote('rm -rf $OUT && git add .', 'rm-cwd');
+    shouldNote('rm -rf $OUT || cd ..', 'rm-parent');
     shouldNote('echo start\nrm -rf ~', 'rm-home');
     shouldNote('S=/tmp/scratch; rm -rf $S; mkdir -p $S; ls /usr/local/bin | head', 'rm-system');
   });
   it('not a line without one', () => {
     for (const c of ['rm -rf ~', 'sudo rm -rf ~', 'rm -rf ~ 2>/dev/null', '(rm -rf ~)']) shouldNotNote(c, 'rm-home');
-    shouldNotNote('git rm -r --cached .', 'rm-cwd');
-    shouldNotNote('docker run --rm -e A=1 caddy:2 caddy validate --config /etc/caddy/Caddyfile', 'rm-system');
+    shouldNotNote('git rm -r .', 'rm-cwd');
+    shouldNotNote('docker run -v data:/data --rm -e A=1 caddy:2 caddy validate --config /etc/caddy/Caddyfile', 'rm-system');
   });
   it('not a rule about something other than rm', () => {
     const { pattern } = checkCommand('git reset --hard && ls');
@@ -104,8 +104,8 @@ describe('the note gives no advice', () => {
     assert.doesNotMatch(NOTE, /\b(?:run|retry|split|separate|instead|try|should|must)\b/i);
   });
   it('is the same sentence whatever joins the commands', () => {
-    shouldNote('grep -F "rm -rf build" Makefile && git add .', 'rm-cwd');
-    shouldNote('rm -f stale.pid || cp /etc/app/defaults.conf app.conf', 'rm-system');
+    shouldNote('grep -F "rm -rf build" *.mk && git add .', 'rm-cwd');
+    shouldNote('rm -f *.pid || cp /etc/app/defaults.conf app.conf', 'rm-system');
     shouldNote('cleanup() { rm -rf build; ls /etc; }', 'rm-system');
     shouldNote('exec true && rm -f a.txt && git add .', 'rm-cwd');
   });

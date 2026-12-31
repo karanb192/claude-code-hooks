@@ -83,7 +83,13 @@ The exception holds only for a line in which no command can make the dropped tex
 
 What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' ... git add notes.md && git commit`) is matched as before, so a body that mentions a dangerous command is refused. Write the file and commit in separate calls.
 
-The `rm` rules read the whole line, so a path that belongs to another command can be refused as the target of the `rm`: `rm -f a.txt && git add .` is. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.
+The `rm` rules read the line as text, so a path that belongs to another command can look like the target of the `rm`. When one of them refuses a line, three harmless forms are looked for:
+
+- **A literal line is judged command by command.** `rm -f a.txt && git add .` and `rm -rf dist && cd ..` are allowed, because each command is allowed when it is sent alone. Every word must be typed out, the commands may be joined only by `;`, `&&` and `||`, and the only redirects are `2>&1`, `>/dev/null` and `2>/dev/null`. No command may change the shell for the next one: no assignment, `export`, `alias` or loop, a `cd` only as the last command, and no path run without arguments unless it is last. A command that names `rm` must hold no protected path anywhere in it. The line is at most 4,096 characters.
+- **`docker run --rm` is judged without the flag**, which removes only the container it started: `docker run --rm -v "$PWD":/src node:22 npx eslint .` is allowed, `docker run --rm alpine rm -rf .` is not. It must be the only command on the line, with nothing between `docker run` and `--rm` but `-d`, `-i`, `-t`, `--init` or their long forms. Words after it may hold `$NAME`, but no substitution or glob.
+- **`git rm --cached` leaves the files**, so `git rm -r --cached .` is allowed. It must be the only command on a literal line, with no other option than `-r`, `-q` and `--`, and the options before the paths.
+
+A line that any other rule refuses, and any other line, is judged as a whole. So `rm -rf out && ls "$HOME"`, `rm -f a.txt; ls / | head -1` and `git rm -r --cached . && git add .` are refused. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.
 
 ### What it does not catch
 

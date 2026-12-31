@@ -1537,7 +1537,107 @@ function withWholeLineNote(p, cmd) {
   return p.id.startsWith('rm-') && /[;&|\n]/.test(cmd) ? { ...p, reason: `${p.reason}. ${WHOLE_LINE_NOTE}` } : p;
 }
 
+// The rm rules read a line as text, so a path in one command is taken for the
+// target of an rm in another. A literal line is judged once more in parts: every
+// word typed out, no redirect but the quiet ones, nothing that changes the shell
+// for the next command, and only ; && || between commands.
+const MAX_LITERAL_LENGTH = 4096;
+const LITERAL_TOKEN = /[ \t]+|(2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t;&|]|$)|(&&|\|\||;)|(?:((?!\d+>)(?:~(?=[\/ \t;&|>]|$)|[\w.\/:@+,-])[\w.\/:@+,=-]*)|'([^'$`\\\x00-\x1f\x7f]*)'|"([^"$`\\!\x00-\x1f\x7f]*)")(?=[ \t;&|>]|$)/y;
+const CHANGES_SHELL = new Set(('cd chdir pushd popd alias unalias export declare typeset integer float local readonly read readarray mapfile printf getopts let vared set unset setopt unsetopt shopt emulate autoload ' +
+  'zmodload enable disable hash rehash unhash functions source . eval exec trap command builtin noglob nocorrect time coproc - umask ulimit limit unlimit bind bindkey fc history r print private strftime zparseopts zstyle wait ' +
+  'if then elif else fi for foreach while until do done case esac select function repeat end').split(' '));
+
+// A cd that ends the line has no later command to move. A path run with no
+// arguments can be a folder, which a shell with autocd set enters.
+function sparesNextCommand(words, isLast) {
+  const [program] = words;
+  if (isLast && program === 'cd') return words.length <= 2;
+  if (!program || program.includes('=') || CHANGES_SHELL.has(program)) return false;
+  return isLast || words.length > 1 || !/^[.~]|\//.test(program);
+}
+
+// The commands of a literal line, each { text, words, at } with at the place of
+// every word in text, or null when the line is not literal.
+function literalCommands(line) {
+  const commands = [];
+  let command = null;
+  let separator = '';
+  const finish = (end) => {
+    if (!command || !command.words.length) return false;
+    commands.push({ words: command.words, at: command.at, text: line.slice(command.start, end) });
+    command = null;
+    return true;
+  };
+  LITERAL_TOKEN.lastIndex = 0;
+  while (LITERAL_TOKEN.lastIndex < line.length) {
+    const from = LITERAL_TOKEN.lastIndex;
+    const token = LITERAL_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, quiet, sep, bare, sq, dq] = token;
+    const word = bare ?? sq ?? dq;
+    if (sep) {
+      if (!finish(from)) return null;
+      separator = sep;
+    } else if (quiet || word !== undefined) {
+      command ??= { words: [], at: [], start: from };
+      if (word === undefined) continue;
+      command.words.push(word);
+      command.at.push({ from: from - command.start, to: from - command.start + text.length });
+    }
+  }
+  if (!(command ? finish(line.length) : separator === ';')) return null;
+  return commands.every(({ words }, i) => sparesNextCommand(words, i === commands.length - 1)) ? commands : null;
+}
+
+// docker run --rm removes the container it started. The flag is cut only where
+// nothing before it but docker run and options that take no value can make it
+// anything else. What follows is one command, whose words may hold $NAME.
+const DOCKER_RUN_RM = /^([ \t]*docker[ \t]+run(?:[ \t]+(?:-[dit]+|--(?:detach|init|interactive|tty)))*[ \t]+)--rm((?:[ \t]+(?:(?:2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t]|$)|(?!\d+>)(?:[\w.\/:@+,=~-]|\$(?=[A-Za-z_])|\$\{[A-Za-z_]\w*\}|'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\$(?=[A-Za-z_])|\$\{[A-Za-z_]\w*\})*")+(?=[ \t]|$)))+[ \t]*)$/;
+
+// git rm --cached takes paths out of the index and leaves the files.
+function unstagesOnly([program, sub, ...args]) {
+  if (program !== 'git' || sub !== 'rm') return false;
+  let k = 0;
+  while (/^(?:--cached|-r|-q|-rq|-qr)$/.test(args[k] || '')) k++;
+  if (!args.slice(0, k).includes('--cached')) return false;
+  const dashes = args[k] === '--';
+  const paths = args.slice(dashes ? k + 1 : k);
+  return paths.length > 0 && (dashes || paths.every((w) => !w.startsWith('-')));
+}
+
+// One command in which rm deletes no file of the user's, with the word taken
+// out, or null.
+function withoutMention(line, commands) {
+  const docker = DOCKER_RUN_RM.exec(line);
+  if (docker) return docker[1] + docker[2];
+  if (!commands || commands.length !== 1 || !unstagesOnly(commands[0].words)) return null;
+  const [{ text, at }] = commands;
+  return text.slice(0, at[1].from) + 'x' + text.slice(at[1].to);
+}
+
+const RM_NAMED = /\b[gs]?rm\b/i;
+const OTHER_RULES = PATTERNS.filter((p) => !p.id.startsWith('rm-'));
+
+// True when a line that an rm rule refused passes in parts: no other rule
+// refuses the line, and every command passes every rule when it is sent alone.
+// A command that names rm anywhere is also read as the operands of an rm, so a
+// path after operands without a flag before them still counts.
+function passesInParts(line, safetyLevel) {
+  if (line.length > MAX_LITERAL_LENGTH || checkAsText(line, safetyLevel, OTHER_RULES).blocked) return false;
+  const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel).blocked);
+  const commands = literalCommands(line);
+  const rest = withoutMention(line, commands);
+  if (rest !== null) return passes(rest);
+  return commands !== null && commands.length > 1 && commands.every(({ text }) => passes(text));
+}
+
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
+  const verdict = checkAsText(cmd, safetyLevel);
+  if (!verdict.blocked || !verdict.pattern.id.startsWith('rm-')) return verdict;
+  return passesInParts(cmd, safetyLevel) ? { blocked: false, pattern: null } : verdict;
+}
+
+function checkAsText(cmd, safetyLevel, rules = PATTERNS) {
   const threshold = LEVELS[safetyLevel] || 2;
   const typed = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
@@ -1553,7 +1653,7 @@ function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
     return out.length ? out : null;
   };
   let reduced;
-  for (const p of PATTERNS) {
+  for (const p of rules) {
     if (LEVELS[p.level] > threshold) continue;
     const full = quoted && p.quoted ? p.quoted : p.regex;
     const plain = p.plain && (quoted && p.plainQuoted ? p.plainQuoted : p.plain);
