@@ -12,6 +12,7 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
@@ -29,42 +30,22 @@ const CHAIN = 'cd a;'.repeat(3000);
 // and each ( ) level read its text again, so a long chain of either took
 // longer than the hook timeout to answer.
 describe('Regression: commands too deep to follow', () => {
-  // In a child, over stdin: a slow check is killed instead of hanging the
-  // suite, and the inputs are larger than one argument may be.
-  it('answers 100,000 characters of cd or of nesting in under 2 seconds', () => {
-    const size = 100000;
+  it('answers 100,000 characters of cd or of nesting in time that grows in step with them', () => {
     const cases = [
-      ['cd a; chain', 'cd a;'.repeat(size / 5), 'too-deep'],
-      ['cd a && chain', 'cd a && '.repeat(size / 8) + 'ls', 'too-deep'],
-      ['pushd chain', 'pushd a; '.repeat(size / 9), 'too-deep'],
-      ['cd then a command, repeated', 'cd a; rm x; '.repeat(size / 12), 'too-deep'],
-      ['one cd into a long path', `cd ${'a/'.repeat(size / 2)}; ls`, 'too-deep'],
-      ['nested groups', nested(size / 2, 'x'), 'too-deep'],
-      ['nested groups, spaced', '( '.repeat(size / 4) + 'rm x' + ' )'.repeat(size / 4), 'too-deep'],
-      ['nested groups around a test delete', nested(size / 2, 'rm -rf tests/unit/foo.test.js'), 'too-deep'],
-      ['cd up and down', 'cd a; cd ..; '.repeat(size / 13) + 'ls', 'allow'],
-      ['groups side by side', '(cd a && ls); '.repeat(size / 14), 'allow'],
-      ['cd up and down, then a test delete', 'cd a; cd ..; '.repeat(size / 13) + 'cd tests && rm -r unit', 'delete-test'],
-    ].map(([id, command, verdict]) => ({ id, command, verdict }));
-    const script = `
-      const { checkTool } = require(${JSON.stringify(SCRIPT)});
-      const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-      checkTool('Bash', { command: 'echo warm' });
-      for (const level of ['critical', 'high', 'strict']) for (const { id, command, verdict } of cases) {
-        process.stdout.write(id + ' at ' + level + '\\n');
-        const start = process.hrtime.bigint();
-        const result = checkTool('Bash', { command }, level, '/work/repo');
-        const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        const got = result.blocked ? result.id : 'allow';
-        if (!(ms < 2000)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
-        if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
-      }
-      process.stdout.write('OK\\n');
-    `;
-    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 120000, encoding: 'utf8' });
-    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
-    if (child.error) assert.fail(`${child.error.code} on: ${last}`);
-    assert.strictEqual(child.status, 0, last + child.stderr);
+      ['cd a; chain', (size) => 'cd a;'.repeat(size / 5), 'too-deep'],
+      ['cd a && chain', (size) => 'cd a && '.repeat(size / 8) + 'ls', 'too-deep'],
+      ['pushd chain', (size) => 'pushd a; '.repeat(size / 9), 'too-deep'],
+      ['cd then a command, repeated', (size) => 'cd a; rm x; '.repeat(size / 12), 'too-deep'],
+      ['one cd into a long path', (size) => `cd ${'a/'.repeat(size / 2)}; ls`, 'too-deep'],
+      ['nested groups', (size) => nested(size / 2, 'x'), 'too-deep'],
+      ['nested groups, spaced', (size) => '( '.repeat(size / 4) + 'rm x' + ' )'.repeat(size / 4), 'too-deep'],
+      ['nested groups around a test delete', (size) => nested(size / 2, 'rm -rf tests/unit/foo.test.js'), 'too-deep'],
+      ['cd up and down', (size) => 'cd a; cd ..; '.repeat(size / 13) + 'ls', 'allow'],
+      ['groups side by side', (size) => '(cd a && ls); '.repeat(size / 14), 'allow'],
+      ['cd up and down, then a test delete', (size) => 'cd a; cd ..; '.repeat(size / 13) + 'cd tests && rm -r unit', 'delete-test'],
+    ];
+    assertInStep(SCRIPT, (guard, command, level) => guard.checkTool('Bash', { command }, level, '/work/repo').id ?? 'allow',
+      ['critical', 'high', 'strict'].flatMap(level => cases.map(([id, input, verdict]) => ({ id: `${id} at ${level}`, given: level, size: 100000, input, verdict }))));
   });
 
   it('follows a directory up to 4,096 characters and refuses a longer one', () => {
