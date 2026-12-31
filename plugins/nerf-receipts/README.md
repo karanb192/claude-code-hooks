@@ -13,6 +13,8 @@ The same card is available on demand via `/nerf-receipts:receipts`.
 
 ## Install
 
+Claude Code only. It reads the transcript Claude Code writes and counts Claude Code's edit events. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install nerf-receipts@claude-code-hooks

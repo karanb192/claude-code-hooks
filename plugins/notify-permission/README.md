@@ -6,6 +6,8 @@ A `Notification` hook fires on `permission_prompt`, `idle_prompt`, and `elicitat
 
 ## Install
 
+Claude Code only. Its only hook is `Notification`, an event Codex doesn't have. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install notify-permission@claude-code-hooks
