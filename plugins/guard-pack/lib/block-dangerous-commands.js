@@ -1624,7 +1624,7 @@ function unstagesOnly([program, sub, ...args]) {
 // out, or null.
 function withoutMention(line, commands) {
   const docker = DOCKER_RUN_RM.exec(line);
-  if (docker) return docker[1] + docker[2];
+  if (docker) return judgedWhole([docker[2]]) ? null : docker[1] + docker[2];
   if (!commands || commands.length !== 1 || commands[0].piped || !unstagesOnly(commands[0].words)) return null;
   const [{ text, at }] = commands;
   return text.slice(0, at[1].from) + 'x' + text.slice(at[1].to);
@@ -1636,16 +1636,16 @@ const OTHER_RULES = PATTERNS.filter((p) => !p.id.startsWith('rm-'));
 // A line that holds one of these commands is judged as a whole. The name counts
 // as any word of a command, by its path or in quoted text (sudo mv, sh -c "mv a b").
 const WHOLE_LINE_PROGRAM = /^g?(?:find|rsync|mv|shred|truncate|dd|xargs)$/i;
-const WHOLE_LINE_GIT = /^(?:checkout|restore|clean|reset)$/;
+const WHOLE_LINE_GIT = /^(?:checkout|restore|clean|reset|stash|switch)$/;
 const holdsWholeLineGit = (words) => {
   const git = words.findIndex((w) => /^git$/i.test(base(w)));
   return git >= 0 && words.slice(git + 1).some((w) => WHOLE_LINE_GIT.test(w));
 };
-function judgedWhole({ words }) {
-  return holdsWholeLineGit(words) || words.some((w) => {
-    const names = w.split(/[^\w.\/+-]+/);
+function judgedWhole(words) {
+  return holdsWholeLineGit(words) || words.some((w) => [w, w.replace(/\$\{\w+\}|\$\w+|["'\\]/g, '')].some((text) => {
+    const names = text.split(/[^\w.\/+-]+/);
     return names.some((n) => WHOLE_LINE_PROGRAM.test(base(n))) || holdsWholeLineGit(names);
-  });
+  }));
 }
 
 // True when a line that an rm rule refused passes in parts: no other rule
@@ -1658,7 +1658,7 @@ function passesInParts(line, safetyLevel) {
   const commands = literalCommands(line);
   const rest = withoutMention(line, commands);
   if (rest !== null) return passes(rest);
-  return commands !== null && commands.length > 1 && !commands.some(judgedWhole) && commands.every(({ text }) => passes(text));
+  return commands !== null && commands.length > 1 && !commands.some(({ words }) => judgedWhole(words)) && commands.every(({ text }) => passes(text));
 }
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
