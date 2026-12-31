@@ -134,11 +134,14 @@ const NOTE_NAME = /^(taken\.)?([0-9a-f]{16})\.([1-9]\d{12})\.[1-9]\d{0,9}\.([A-Z
 // of the address in a note any more, so none may get in, not even as a hash.
 const quotesWebhook = (text) => redact(text) !== text;
 
+// A note is for one session and one webhook: what was noted for one destination is not sent to
+// another. The address is the key of the digest, so there is no key to store, and the name of
+// a note does not give the address away.
 // Without a session id, a note of one project could name the tool in the alert of another.
 function noteOwner(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId || quotesWebhook(sessionId)) return undefined;
   // As UTF-8, ids that differ only in half a character would be the same.
-  return crypto.createHash('sha256').update(sessionId, 'utf16le').digest('hex').slice(0, 16);
+  return crypto.createHmac('sha256', SLACK_WEBHOOK).update(sessionId, 'utf16le').digest('hex').slice(0, 16);
 }
 
 function createEmpty(file) {
@@ -296,6 +299,7 @@ function describeFailure(error) {
 
 async function readStdin() {
   let input = '';
+  process.stdin.setEncoding('utf8'); // don't split multibyte chars across chunks
   for await (const chunk of process.stdin) input += chunk;
   return input;
 }

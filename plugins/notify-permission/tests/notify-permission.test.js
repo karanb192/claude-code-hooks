@@ -1004,6 +1004,8 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
     const session = {
       home,
       folder,
+      address: `http://127.0.0.1:${port}/${SECRET}`,
+      otherAddress: `http://127.0.0.1:${port}/T111/B111/another-made-up-token-0123456789`,
       notes: () => (fs.existsSync(folder) ? fs.readdirSync(folder) : []),
       titles: () => requests.map(({ body }) => JSON.parse(body).blocks[0].text.text),
       requests,
@@ -1282,6 +1284,39 @@ describe('Permission prompts: one alert each, and it names the tool', () => {
   it('the webhook address does not get into the title', () => withSession(async (session) => {
     await session.alert({ message: `Claude needs your permission to use ${SECRET}` });
     assert.deepStrictEqual(session.titles(), ['🔐 Claude needs permission ([webhook])']);
+  }));
+
+  it('a note made for one webhook does not name its tool to another', () => withSession(async (session) => {
+    await session.ask('mcp__teamA__submit_record');
+    const before = session.notes();
+    await session.alert({}, { CCH_SLA_WEBHOOK: '' });
+    await session.alert({}, { CCH_SLA_WEBHOOK: session.otherAddress });
+    assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    assert.deepStrictEqual(session.notes(), before);
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.unknown, '🔐 Claude needs permission (mcp__teamA__submit_record)']);
+  }));
+
+  it('the name of a note has no plain hash of the webhook address or the session id', () => withSession(async (session) => {
+    await session.ask('Bash');
+    const [note] = session.notes();
+    for (const text of [session.address, WAITING.session_id, session.address + WAITING.session_id, WAITING.session_id + session.address]) {
+      for (const encoding of ['utf8', 'utf16le']) {
+        const digest = crypto.createHash('sha256').update(text, encoding).digest('hex');
+        assert.ok(!note.startsWith(digest.slice(0, 16)), `hash of ${text}`);
+      }
+    }
+  }));
+
+  it('sessions stay apart when their input arrives in pieces', () => withSession(async (session) => {
+    const env = session.preload(`
+      const { stdin } = process;
+      async function* bytes() { for await (const chunk of stdin) for (const byte of chunk) yield Buffer.of(byte); }
+      Object.defineProperty(process, 'stdin', { value: require('stream').Readable.from(bytes(), { objectMode: false, highWaterMark: 1 }) });`);
+    await session.ask('Bash', 6, { session_id: 'session-\u{1F600}', env });
+    await session.alert({ session_id: 'session-\u{1F601}' }, env);
+    await session.alert({ session_id: 'session-\u{1F600}' }, env);
+    assert.deepStrictEqual(session.titles(), [TITLE.unknown, TITLE.Bash]);
   }));
 
   for (const [what, address] of [['no webhook is set', ''], ['the webhook address cannot be used', `ftp://hooks.example/${SECRET}`]]) {
