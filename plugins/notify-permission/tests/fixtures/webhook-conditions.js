@@ -15,12 +15,20 @@
  * names        names that a replacement for dns.lookup answers with 127.0.0.1.
  * record       file that receives the process id, arguments, environment and order of
  *              addresses of every process.
+ * connections  file that gets a line for every TCP connection that any process attempts.
  */
+const asyncHooks = require('async_hooks');
 const childProcess = require('child_process');
 const dns = require('dns');
 const fs = require('fs');
 
-module.exports = ({ deadline, stuckLookup, failedLookup, replaced, names, record }, preload) => {
+module.exports = ({ deadline, stuckLookup, failedLookup, replaced, names, record, connections }, preload) => {
+  asyncHooks.createHook({
+    init(id, type) {
+      if (type === 'TCPCONNECTWRAP') fs.appendFileSync(connections, 'attempt\n');
+    },
+  }).enable();
+
   if (deadline) {
     const signalAfter = AbortSignal.timeout.bind(AbortSignal);
     AbortSignal.timeout = () => signalAfter(deadline);

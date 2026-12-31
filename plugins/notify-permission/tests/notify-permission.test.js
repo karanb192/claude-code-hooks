@@ -311,10 +311,10 @@ const NOTIFICATION = {
   cwd: '/tmp/my-project',
 };
 
-async function listen(server, host = '127.0.0.1') {
+async function listen(server, host = '127.0.0.1', port = 0) {
   await new Promise((resolve, reject) => {
     server.on('error', reject);
-    server.listen(0, host, resolve);
+    server.listen(port, host, resolve);
   });
   // A test that fails before it closes the server must not keep the run from ending.
   server.unref();
@@ -336,6 +336,45 @@ function recordingServer() {
 // Resolves once every client has disconnected, which includes a process left behind.
 const closed = (server) => new Promise((resolve) => server.close(resolve));
 
+// Every address of this machine that a request to localhost can reach. A machine without an
+// IPv6 loopback has no ::1, so nothing can listen there either.
+const loopback = (async () => {
+  const found = await dns.promises.lookup('localhost', { all: true });
+  const usable = [];
+  for (const address of new Set(['127.0.0.1', '::1', ...found.map((f) => f.address)])) {
+    const probe = net.createServer();
+    try {
+      await listen(probe, address);
+    } catch (e) {
+      if (!['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(e.code)) throw e;
+      continue;
+    }
+    await closed(probe);
+    usable.push(address);
+  }
+  return usable;
+})();
+
+// One server per loopback address, all on the same port. With only one of them, a request to
+// localhost could end at another program that listens on that port at another address.
+async function listenOnLoopback(createServer) {
+  for (;;) {
+    const servers = {};
+    let port = 0;
+    try {
+      for (const address of await loopback) {
+        const server = createServer();
+        port = await listen(server, address, port);
+        servers[address] = server;
+      }
+      return { port, closed: () => Promise.all(Object.values(servers).map(closed)) };
+    } catch (e) {
+      await Promise.all(Object.values(servers).map(closed));
+      if (e.code !== 'EADDRINUSE') throw e;
+    }
+  }
+}
+
 // A killed process can stay visible for a moment. One that is still there after the time in
 // which a hook counts as hung is stopped here, so that it does not outlive the test.
 async function ends(pid) {
@@ -356,7 +395,9 @@ async function notify(webhook, deadline, { env, fields, args, onCommandLine, onO
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
   const preload = path.join(dir, 'preload.js');
   const record = path.join(dir, 'processes.jsonl');
-  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, record, ...conditions })}, __filename);
+  const connections = path.join(dir, 'connections');
+  fs.writeFileSync(connections, '');
+  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, record, connections, ...conditions })}, __filename);
 if (!process.argv.includes('--lookup')) { ${atStart} }`);
   try {
     const run = await runScript(JSON.stringify({ ...NOTIFICATION, ...fields }), {
@@ -368,7 +409,12 @@ if (!process.argv.includes('--lookup')) { ${atStart} }`);
     // Missing when the process ended before it loaded the conditions.
     const recorded = fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '';
     const processes = recorded.split('\n').filter(Boolean).map((l) => JSON.parse(l));
-    return { ...run, processes, lookups: processes.filter((p) => p.argv.includes('--lookup')) };
+    return {
+      ...run,
+      processes,
+      lookups: processes.filter((p) => p.argv.includes('--lookup')),
+      connections: fs.readFileSync(connections, 'utf8').split('\n').length - 1,
+    };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -406,6 +452,12 @@ function assertOutcome(run, level, failure) {
   assertNothingLeaked(run);
 }
 
+// For an address whose port no test owns: nothing may even try to reach it.
+function assertNoConnection(run) {
+  assert.ok(run.processes.length > 0, 'the connections were not counted');
+  assert.strictEqual(run.connections, 0);
+}
+
 const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
 describe('Webhook: every outcome ends the hook and is logged as what it was', () => {
@@ -416,6 +468,8 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     await closed(server);
 
     assertOutcome(run, 'SENT');
+    // Shows that a connection is counted, for the tests that want none.
+    assert.strictEqual(run.connections, 1);
     assert.strictEqual(requests.length, 1);
     assert.strictEqual(requests[0].method, 'POST');
     assert.strictEqual(requests[0].url, `/${SECRET}`);
@@ -430,12 +484,12 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     assertOutcome(run, 'NONE', 'HTTP 404');
   });
 
+  // A port that refuses connections is one that nobody listens on, so any program could take
+  // it. The code of the refusal comes from the lookup instead, before there is a connection.
   it('logs a refused connection', async () => {
-    const server = net.createServer();
-    const port = await listen(server);
-    await closed(server);
-    const run = await notify(`http://127.0.0.1:${port}/${SECRET}`, LONG_DEADLINE_MS);
+    const run = await notify(`http://hooks.example/${SECRET}`, LONG_DEADLINE_MS, { failedLookup: 'ECONNREFUSED' });
     assertOutcome(run, 'NONE', 'connection refused');
+    assertNoConnection(run);
   });
 
   it('gives up on a server that accepts the connection and never answers', async () => {
@@ -482,15 +536,16 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
   const needsFifo = { skip: process.platform === 'win32' && 'needs mkfifo' };
 
   it("gives up on a name lookup that never returns: Node's own lookup", needsFifo, () => withFifo(async (fifo) => {
-    const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo });
+    const run = await notify(`http://hooks.example/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo });
     assertOutcome(run, 'NONE', TIMED_OUT);
+    assertNoConnection(run);
     assert.strictEqual(run.lookups.length, 1);
     assert.ok(await ends(run.lookups[0].pid), 'the lookup process was left behind');
   }));
 
   for (const onCommandLine of [false, true]) {
     it(`logs and answers at the deadline while a replaced lookup is stuck, preloaded from ${onCommandLine ? 'the command line' : 'NODE_OPTIONS'}`, needsFifo, () => withFifo(async (fifo) => {
-      const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, {
+      const run = await notify(`http://hooks.example/${SECRET}`, SHORT_DEADLINE_MS, {
         stuckLookup: fifo,
         replaced: true,
         onCommandLine,
@@ -499,6 +554,7 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
         onOutput: () => letReturn(fifo),
       });
       assertOutcome(run, 'NONE', TIMED_OUT);
+      assertNoConnection(run);
       assert.strictEqual(run.lookups.length, 0);
     }));
   }
@@ -510,10 +566,11 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     ['when code sets another order', "require('dns').setDefaultResultOrder('ipv4first');", 'ipv4first'],
   ]) {
     it(`looks up a name with the order of addresses in effect in the hook: ${what}`, async () => {
-      const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, {
+      const run = await notify(`http://hooks.example/${SECRET}`, LONG_DEADLINE_MS, {
         failedLookup: 'ENOTFOUND', nodeOptions: '--dns-result-order=ipv6first', atStart,
       });
       assertOutcome(run, 'NONE', 'request failed (ENOTFOUND)');
+      assertNoConnection(run);
       assert.deepStrictEqual(run.lookups.map((p) => p.order), [expected]);
     });
   }
@@ -533,26 +590,31 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
   }
 
   it('logs a failure when a replacement for the lookup throws', async () => {
-    const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, {
+    const run = await notify(`http://hooks.example/${SECRET}`, LONG_DEADLINE_MS, {
       atStart: "require('dns').lookup = (name) => { throw new Error(name); };",
     });
     assertOutcome(run, 'NONE', 'request failed');
+    assertNoConnection(run);
   });
 
   it('looks up a name with the resolver of the machine', async () => {
-    const { server, requests } = recordingServer();
-    const port = await listen(server, 'localhost');
-    const run = await notify(`http://localhost:${port}/${SECRET}`, LONG_DEADLINE_MS);
-    await closed(server);
+    const receivers = [];
+    const target = await listenOnLoopback(() => {
+      receivers.push(recordingServer());
+      return receivers[receivers.length - 1].server;
+    });
+    const run = await notify(`http://localhost:${target.port}/${SECRET}`, LONG_DEADLINE_MS);
+    await target.closed();
     assertOutcome(run, 'SENT');
-    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(receivers.flatMap((receiver) => receiver.requests).length, 1);
     assert.strictEqual(run.lookups.length, 1);
   });
 
   for (const replaced of [false, true]) {
     it(`logs the code of a name lookup that fails: ${replaced ? 'a replacement' : "Node's own lookup"}`, async () => {
-      const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, { failedLookup: 'ENOTFOUND', replaced });
+      const run = await notify(`http://hooks.example/${SECRET}`, LONG_DEADLINE_MS, { failedLookup: 'ENOTFOUND', replaced });
       assertOutcome(run, 'NONE', 'request failed (ENOTFOUND)');
+      assertNoConnection(run);
     });
   }
 
@@ -563,7 +625,9 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     ['carries a user name and password', `https://user:made-up-secret@hooks.example/${SECRET}`],
   ]) {
     it(`logs a bad address, and not the address, when it ${what}`, async () => {
-      assertOutcome(await notify(address, LONG_DEADLINE_MS), 'NONE', 'bad webhook address');
+      const run = await notify(address, LONG_DEADLINE_MS);
+      assertOutcome(run, 'NONE', 'bad webhook address');
+      assertNoConnection(run);
     });
   }
 });
@@ -579,7 +643,7 @@ describe('Webhook: the address stays out of output, log and process descriptions
   const CASES = {
     accepted: { level: 'SENT', server: () => http.createServer((req, res) => { req.resume(); res.end('ok'); }) },
     refused: { level: 'NONE', failure: 'HTTP 404', server: () => http.createServer((req, res) => { req.resume(); res.statusCode = 404; res.end(); }) },
-    'connection refused': { level: 'NONE', failure: 'connection refused' },
+    'connection refused': { level: 'NONE', failure: 'connection refused', address: `http://hooks.example/${SECRET}`, conditions: { failedLookup: 'ECONNREFUSED' } },
     'never answered': {
       level: 'NONE',
       failure: TIMED_OUT,
@@ -601,15 +665,14 @@ describe('Webhook: the address stays out of output, log and process descriptions
       assert.match(run.stderr, /made-up-credential/);
     });
 
-    for (const [name, { level, failure, server, address, deadline = LONG_DEADLINE_MS }] of Object.entries(CASES)) {
+    for (const [name, { level, failure, server, address, conditions, deadline = LONG_DEADLINE_MS }] of Object.entries(CASES)) {
       it(`with ${setting}, alert: ${name}`, async () => {
-        const target = server ? server() : net.createServer();
-        const port = await listen(target, 'localhost');
-        if (!server) await closed(target);
+        const target = server && await listenOnLoopback(server);
         // By name, so that the hook starts a process that Node could describe.
-        const run = await notify(address || `http://localhost:${port}/${SECRET}`, deadline, { env });
-        if (server) await closed(target);
-        if (!address) assert.ok(run.lookups.length > 0, 'no lookup process was started');
+        const run = await notify(address || `http://localhost:${target.port}/${SECRET}`, deadline, { env, ...conditions });
+        if (target) await target.closed();
+        else assertNoConnection(run);
+        if (failure !== 'bad webhook address') assert.ok(run.lookups.length > 0, 'no lookup process was started');
         assertOutcome(run, level, failure);
       });
     }
@@ -682,21 +745,28 @@ describe('Webhook: the address stays out of output, log and process descriptions
     it(`a notification that quotes an address the hook cannot use is logged without it: ${shown}`, async () => {
       const run = await notify(address, LONG_DEADLINE_MS, { fields: { message: quoted } });
       assertOutcome(run, 'NONE', 'bad webhook address');
+      assertNoConnection(run);
       assert.strictEqual(run.log[0].message, shown);
     });
   }
 
   it('input that is not JSON is not quoted in the log', async () => {
-    const run = await runScript(`made-up-secret-token`, { CCH_SLA_WEBHOOK: `http://127.0.0.1:49151/${SECRET}` });
+    const { server, requests } = recordingServer();
+    const run = await runScript(`made-up-secret-token`, { CCH_SLA_WEBHOOK: `http://127.0.0.1:${await listen(server)}/${SECRET}` });
+    await closed(server);
+    assert.deepStrictEqual(requests, []);
     assert.strictEqual(run.stdout, '{}');
     assert.deepStrictEqual(run.log.map((l) => [l.level, l.error]), [['ERROR', 'input is not valid JSON']]);
     assert.ok(!run.logText.includes('made-up'), run.logText);
   });
 
   it('a notification of the wrong shape is not quoted in the log', async () => {
+    const { server, requests } = recordingServer();
     const run = await runScript(JSON.stringify({ ...NOTIFICATION, cwd: { path: 'made-up-secret-token' }, message: { text: 'made-up-secret-token' } }), {
-      CCH_SLA_WEBHOOK: `http://127.0.0.1:49151/${SECRET}`,
+      CCH_SLA_WEBHOOK: `http://127.0.0.1:${await listen(server)}/${SECRET}`,
     });
+    await closed(server);
+    assert.deepStrictEqual(requests, []);
     assert.strictEqual(run.stdout, '{}');
     assert.strictEqual(run.log[run.log.length - 1].level, 'ERROR');
     assert.ok(!run.logText.includes('made-up'), run.logText);
@@ -843,54 +913,29 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
     const patient = isKnown(PATIENCE) ? [`${PATIENCE}=${HUNG_AFTER_MS}`] : [];
 
     const missing = (async () => {
-      const probe = net.createServer();
-      try {
-        await listen(probe, '::1');
-      } catch (e) {
-        return `this machine has no IPv6 loopback (${e.code})`;
-      }
-      await closed(probe);
+      if (!(await loopback).includes('::1')) return 'this machine has no IPv6 loopback';
       const found = await dns.promises.lookup('localhost', { all: true, hints: dns.ADDRCONFIG });
       return ['127.0.0.1', '::1'].every((address) => found.some((f) => f.address === address))
         ? null
         : `localhost is only ${found.map((f) => f.address).join(', ')} on this machine`;
     })();
 
-    async function listenOnBoth(ipv4, ipv6) {
-      for (;;) {
-        const port = await listen(ipv6, '::1');
-        try {
-          await new Promise((resolve, reject) => {
-            ipv4.once('error', reject);
-            ipv4.listen(port, '127.0.0.1', resolve);
-          });
-          ipv4.unref();
-          return port;
-        } catch (e) {
-          if (e.code !== 'EADDRINUSE') throw e;
-          await closed(ipv6);
-        }
-      }
-    }
-
-    async function ask(script, port, { env = {}, args = [] }) {
+    async function ask(script, { env = {}, args = [] }) {
       const questions = path.join(fs.mkdtempSync(path.join(dir, 'questions-')), 'questions');
       fs.writeFileSync(questions, '');
+      const requests = [];
+      const target = await listenOnLoopback(() => http.createServer((req, res) => {
+        requests.push(req.socket.localAddress);
+        req.resume();
+        res.end('ok');
+      }));
       const run = await runScript(
         JSON.stringify(NOTIFICATION),
-        { CCH_SLA_WEBHOOK: `http://localhost:${port}/${SECRET}`, QUESTIONS: questions, ...env },
+        { CCH_SLA_WEBHOOK: `http://localhost:${target.port}/${SECRET}`, QUESTIONS: questions, ...env },
         ['--require', COUNT_LOOKUPS_PATH, ...patient, ...args, script],
       );
-      return { run, questions: fs.readFileSync(questions, 'utf8').split('\n').filter(Boolean) };
-    }
-
-    async function receiverOf(script, settings) {
-      const ipv4 = recordingServer();
-      const ipv6 = recordingServer();
-      const port = await listenOnBoth(ipv4.server, ipv6.server);
-      const { run, questions } = await ask(script, port, settings);
-      await Promise.all([closed(ipv4.server), closed(ipv6.server)]);
-      return { run, received: { code: run.code, questions, '127.0.0.1': ipv4.requests.length, '::1': ipv6.requests.length } };
+      await target.closed();
+      return { run, received: { code: run.code, questions: fs.readFileSync(questions, 'utf8').split('\n').filter(Boolean), requests } };
     }
 
     // expected: given where every Node agrees, so that both receivers occur.
@@ -915,21 +960,22 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
       ['ipv4first, and a resolver for other processes only', started(order('ipv4first'), 'others.js', forOthersOnly), '127.0.0.1'],
       ['a resolver, and another one for other processes', started('', 'both.js', `${resolver('question', '127.0.0.1')} ${forOthersOnly}`), '127.0.0.1'],
     ]) {
-      // Without a receiver, so that it also runs where localhost has one address.
+      // Wherever the name leads, so that it also runs where localhost has one address.
       it(`is asked for once: ${name}`, async () => {
-        assert.deepStrictEqual((await ask(PLAIN_FETCH_PATH, 49151, settings)).questions, ['question']);
-        assert.deepStrictEqual((await ask(SCRIPT_PATH, 49151, settings)).questions, ['question']);
+        assert.deepStrictEqual((await ask(PLAIN_FETCH_PATH, settings)).received.questions, ['question']);
+        assert.deepStrictEqual((await ask(SCRIPT_PATH, settings)).received.questions, ['question']);
       });
 
       it(`leads to the same receiver, IPv4 or IPv6: ${name}`, async (t) => {
         const reason = await missing;
         if (reason) return t.skip(reason);
-        const plain = await receiverOf(PLAIN_FETCH_PATH, settings);
-        const hook = await receiverOf(SCRIPT_PATH, settings);
+        const plain = await ask(PLAIN_FETCH_PATH, settings);
+        const hook = await ask(SCRIPT_PATH, settings);
         assert.deepStrictEqual(hook.received, plain.received);
         assert.deepStrictEqual(hook.received.questions, ['question']);
         assertOutcome(hook.run, 'SENT');
-        if (expected) assert.strictEqual(hook.received[expected], 1);
+        assert.strictEqual(hook.received.requests.length, 1);
+        if (expected) assert.deepStrictEqual(hook.received.requests, [expected]);
       });
     }
   });
