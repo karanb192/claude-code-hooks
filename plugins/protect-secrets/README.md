@@ -58,9 +58,10 @@ The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, s
   - Only `;`, `&&` and `||` stand between commands, or a pipe into `head`, `tail`, `wc`, `sort`, `uniq` or `cat` that names no file. A line with any other pipe is judged as a whole.
   - A file that is printed, given to `jq` or counted is also judged by the path it reaches from the folder of the call, links followed, and may have no second hard link. As above, a relative name stays refused when the folder is not known, which is always so on Codex.
 - **One `cat` of source files called `name.key.ts`**, or one `rm` of files called `name.env.js` (also `js`, `jsx`, `tsx`, `mjs`, `cjs`, `mts`, `cts`), as the file tools allow. `cat app.env.js` stays refused.
-- **One `cat` of public keys called `id_<name>.pub`**, such as `cat ~/.ssh/id_ed25519.pub`. The `Read` tool gets the same answer.
 
-For the two `cat` cases the file must exist, be a regular file with that kind of name where it really is, and have no second hard link. A public key must also be readable by others, as `ssh-keygen` leaves it: `ssh` refuses a private key with such a mode, so an owner-only file could be a private key under another name. Windows shows no such mode, so public keys stay refused there. The guard never reads what a file holds.
+For that `cat` the file must exist, be a regular file with that kind of name where it really is, links followed, and have no second hard link.
+
+Public keys such as `~/.ssh/id_ed25519.pub` stay refused, to the shell and to the file tools: the guard does not decide what a file holds from its name or mode.
 
 A plain line has at most 4,096 characters and no variable, substitution, glob, group, backslash, line break, `&`, `=` or redirect other than `2>&1` or one to `/dev/null`.
 

@@ -1,8 +1,8 @@
 /**
  * The .env and key rules for cat and rm on a line with a later command, on a longer file name that holds
- * .key or .env, and on a public key: allowed when every command of a plain line passes on its own or every
- * operand is an ordinary name, refused with the same id and level otherwise. The allowed lines are also
- * run, on made-up files, to check what they print.
+ * .key or .env: allowed when every command of a plain line passes on its own or every operand is an
+ * ordinary name, refused with the same id and level otherwise. A public key stays refused. The allowed
+ * lines are also run, on made-up files, to check what they print.
  */
 require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
@@ -35,18 +35,14 @@ function world() {
   const root = fs.mkdtempSync(path.join(TMP, 'world-'));
   const project = path.join(root, 'project');
   const home = path.join(root, 'home');
-  for (const f of ['.env', 'server.key', 'id_rsa', 'dist/.env', '.aws/config', '.aws/README.md', '.aws/user.key.ts', 'keys/id_dsa']) write(path.join(project, f), SECRET);
+  for (const f of ['.env', 'server.key', 'id_rsa', 'dist/.env', '.aws/config', '.aws/README.md', '.aws/user.key.ts']) write(path.join(project, f), SECRET);
   for (const f of ['README.md', 'src/user.key.ts', 'dist/app.env.js', 'src/app.env.ts', 'src/id_rsa.key.ts']) write(path.join(project, f), PLAIN);
   write(path.join(project, 'package.json'), '{"name":"plain","key":"plain"}\n');
   write(path.join(project, 'data.json'), '{"key":"plain","list":[{"key":"plain"}]}\n');
   write(path.join(project, 'id_rsa.pub'), PUBLIC);
   write(path.join(home, '.ssh/id_ed25519'), SECRET, 0o600);
   for (const f of ['id_ed25519.pub', 'id_work.pub']) write(path.join(home, '.ssh', f), PUBLIC);
-  // A private key under the name of a public one: renamed, and by either kind of link.
-  write(path.join(home, '.ssh/id_dsa.pub'), SECRET, 0o600);
   if (!WINDOWS) {
-    fs.symlinkSync('id_ed25519', path.join(home, '.ssh/id_rsa.pub'));
-    fs.linkSync(path.join(project, 'keys/id_dsa'), path.join(project, 'keys/id_rsa.pub'));
     fs.symlinkSync('.env', path.join(project, 'notes.txt'));
     fs.linkSync(path.join(project, 'server.key'), path.join(project, 'copy.txt'));
     fs.symlinkSync('.aws', path.join(project, 'cloud'));
@@ -77,12 +73,7 @@ const NAMES = [
   ['rm -f dist/app.env.js', /^$/],
   ['rm dist/app.env.js src/app.env.ts 2>/dev/null', /^$/],
 ];
-const PUBLIC_KEYS = [
-  ['cat ~/.ssh/id_ed25519.pub', /^ssh-ed25519 public half\n$/],
-  ['cat ~/.ssh/id_work.pub ~/.ssh/id_ed25519.pub', /^(?:ssh-ed25519 public half\n){2}$/],
-  ['cat ./id_rsa.pub', /^ssh-ed25519 public half\n$/],
-];
-const PASS = [...ALLOWED, ...NAMES, ...PUBLIC_KEYS];
+const PASS = [...ALLOWED, ...NAMES];
 
 const AWS = path.join(ROOT, '.aws');
 // [line, id at high, folder when it is not the project]
@@ -145,18 +136,16 @@ const REFUSED = [
   ['rm -f app.env.js .env', 'rm-env'],
   ['rm -f .env/app.env.js', 'rm-env'],
   ['rm -f app.env.bak', 'rm-env'],
-  // public keys
-  ['cat ~/.ssh/id_ed25519.pub ~/.ssh/id_ed25519', 'cat-ssh-key'],
-  ['cat ~/.ssh/id_*.pub', 'read-secret-file'],
-  ['cat ~/.ssh/../.ssh/id_ed25519.pub', 'cat-ssh-key'],
-  ['cat "~/.ssh/id_ed25519.pub"', 'cat-ssh-key'],
-  ['cat ~/.ssh/id_ed25519.pub | head', 'cat-ssh-key'],
+  // a public key: the guard does not decide what a file holds from its name or mode
+  ['cat ~/.ssh/id_ed25519.pub', 'cat-ssh-key'],
+  ['cat ~/.ssh/id_work.pub', 'read-secret-file'],
+  ['cat ./id_rsa.pub', 'cat-ssh-key'],
+  ['cat -n ~/.ssh/id_work.pub ~/.ssh/id_ed25519.pub', 'cat-ssh-key'],
   ['cat ~/.ssh/id_missing.pub', 'read-secret-file'],
-  ['cat id_rsa.pub', 'cat-ssh-key', null],
-  ['cat id_rsa.pub', 'cat-ssh-key', 'project'],
+  ['cat ~/.ssh/id_*.pub', 'read-secret-file'],
+  ['cat ~/.ssh/id_ed25519.pub && ls', 'cat-ssh-key'],
   ['cp ~/.ssh/id_ed25519.pub out', 'cp-ssh-key'],
   ['rm ~/.ssh/id_ed25519.pub', 'rm-ssh-key'],
-  ['sort ~/.ssh/id_ed25519.pub', 'read-secret-file'],
 ];
 const REFUSED_LINKS = [
   ['cat notes.txt && jq ".key" data.json', 'cat-ssh-key'],
@@ -165,9 +154,6 @@ const REFUSED_LINKS = [
   ['cat package.json && jq ".key" data.json && head README.md', 'cat-ssh-key', path.join(ROOT, 'cloud')],
   ['cat src/link.key.ts', 'cat-ssh-key'],
   ['cat src/hard.key.ts', 'cat-ssh-key'],
-  ['cat ~/.ssh/id_rsa.pub', 'cat-ssh-key'],
-  ['cat ~/.ssh/id_dsa.pub', 'cat-ssh-key'],
-  ['cat keys/id_rsa.pub', 'cat-ssh-key'],
 ];
 
 for (const [name, { check }] of Object.entries(GUARDS)) {
@@ -185,22 +171,20 @@ for (const [name, { check }] of Object.entries(GUARDS)) {
       for (const level of LEVELS) assert.strictEqual(verdict(command, level).blocked, false, level);
     });
     REFUSED.forEach(refuses);
+    it('refuses a public key to the file tools', () => {
+      for (const file of ['id_ed25519.pub', 'id_work.pub', 'id_missing.pub']) for (const tool of ['Read', 'Edit', 'Write']) for (const level of LEVELS) {
+        const { blocked, pattern } = check(tool, { file_path: path.join(HOME, '.ssh', file) }, level, HOME);
+        assert.ok(blocked, `${tool} ${file} ${level}`);
+        assert.strictEqual(pattern.id, 'ssh-private-key');
+        assert.strictEqual(pattern.level, 'critical');
+      }
+    });
   });
   describe(`${name}: names judged by the file they reach`, POSIX, () => {
-    for (const [command] of [...NAMES.slice(0, 2), ...PUBLIC_KEYS]) it(`allows ${command}`, () => {
+    for (const [command] of NAMES.slice(0, 2)) it(`allows ${command}`, () => {
       for (const level of LEVELS) assert.strictEqual(verdict(command, level).blocked, false, level);
     });
     REFUSED_LINKS.forEach(refuses);
-    it('gives the Read tool the same answer for a public key', () => {
-      const read = (tool, file, cwd) => LEVELS.map(level => check(tool, { file_path: file }, level, cwd).pattern?.id);
-      const key = path.join(HOME, '.ssh/id_ed25519.pub');
-      assert.deepStrictEqual(read('Read', key), [undefined, undefined, undefined]);
-      assert.deepStrictEqual(read('Read', '.ssh/id_work.pub', HOME), [undefined, undefined, undefined]);
-      const no = ['ssh-private-key', 'ssh-private-key', 'ssh-private-key'];
-      for (const f of ['id_ed25519', 'id_rsa.pub', 'id_dsa.pub', 'id_missing.pub']) assert.deepStrictEqual(read('Read', path.join(HOME, '.ssh', f)), no, f);
-      assert.deepStrictEqual(read('Read', '.ssh/id_work.pub'), no);
-      for (const tool of ['Edit', 'Write']) assert.deepStrictEqual(read(tool, key), no, tool);
-    });
   });
 }
 
@@ -228,7 +212,7 @@ describe('what the allowed lines print', POSIX, () => {
       assert.strictEqual(fs.existsSync(path.join(at.project, 'dist/app.env.js')), !/\brm\b/.test(command));
     });
     it(`${shell[0]}: the same check catches a refused line that prints it`, () => {
-      for (const command of ['cat notes.txt && node -e "console.log(process.env.HOME)"', 'cat src/link.key.ts', 'cat src/hard.key.ts', 'cat ~/.ssh/id_rsa.pub', 'cat ~/.ssh/id_dsa.pub', 'cat keys/id_rsa.pub']) {
+      for (const command of ['cat notes.txt && node -e "console.log(process.env.HOME)"', 'cat src/link.key.ts', 'cat src/hard.key.ts']) {
         assert.match(run(shell, command, world()).stdout, /SYNTHETIC/, command);
       }
     });

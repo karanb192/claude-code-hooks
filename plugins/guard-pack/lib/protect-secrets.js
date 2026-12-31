@@ -1272,41 +1272,29 @@ function partPasses({ text, stages: [first, ...rest] }, cwd) {
     && rest.every(filtersPipe) && !judgeBashCommand(text, 'strict').blocked;
 }
 
-// Where a file really is, links followed, and its stat, when it is a regular file with no second hard link
-// and has this kind of name there too. Else null, also when the folder is not known.
-function onlyNameOf(file, cwd, kind) {
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(file)) return null;
+const KEY_SOURCE = /^[A-Za-z0-9][\w-]*\.key\.[cm]?[jt]sx?$/;
+// A regular file with no second hard link that is called name.key.ts where it really is too, links
+// followed, and not in a folder of keys. False when the folder is not known.
+function isKeySource(file, cwd) {
+  if (!KEY_SOURCE.test(base(file)) || /(?:^|\/)\.\.(?:\/|$)/.test(file)) return false;
   const typed = file.startsWith('~/') ? (process.env.HOME || '') + file.slice(1)
     : path.isAbsolute(file) ? file : path.isAbsolute(cwd || '') ? cwd + '/' + file : '';
-  if (!path.isAbsolute(typed)) return null;
+  if (!path.isAbsolute(typed)) return false;
   try {
     const real = toPosixPath(fs.realpathSync.native(typed));
     const stat = fs.statSync(real);
-    return kind.test(base(real)) && stat.isFile() && stat.nlink === 1 ? { real, stat } : null;
-  } catch { return null; }
+    return stat.isFile() && stat.nlink === 1 && KEY_SOURCE.test(base(real)) && !LIST_SECRET_DIR.test(real);
+  } catch { return false; }
 }
-
-// The public half of a key pair, by the name ssh-keygen gives it. ssh refuses a private key that others
-// may read, so a file with an owner-only mode could be a private key under another name. Windows shows no
-// such mode.
-const PUBLIC_KEY = /^id_[A-Za-z0-9_-]+\.pub$/;
-function isPublicKey(file, cwd) {
-  if (process.platform === 'win32' || !PUBLIC_KEY.test(base(file))) return false;
-  const found = onlyNameOf(file, cwd, PUBLIC_KEY);
-  return !!found && (found.stat.mode & 0o077) !== 0 && !checkFilePath(path.dirname(found.real) + '/public', 'strict').blocked;
-}
-const KEY_SOURCE = /^[A-Za-z0-9][\w-]*\.key\.[cm]?[jt]sx?$/;
 const ENV_SOURCE = /^[A-Za-z0-9][\w-]*\.env\.[cm]?[jt]sx?$/;
 const OPERAND_PATH = /^(?:~\/|\.?\/)?(?:[\w.@+-]+\/)*[\w.-]+$/;
 
-// The operand under a name the rules have no quarrel with, or null when it is none of the three kinds.
+// The operand under a name the rules have no quarrel with, or null when it is neither of the two kinds.
 function ordinaryName(program, file, cwd) {
   const dir = file.slice(0, file.lastIndexOf('/') + 1);
   const name = base(file);
   if (program === 'rm') return ENV_SOURCE.test(name) ? dir + name.replace('.env.', '-env.') : null;
-  if (isPublicKey(file, cwd)) return dir + 'public';
-  const found = KEY_SOURCE.test(name) ? onlyNameOf(file, cwd, KEY_SOURCE) : null;
-  return found && !LIST_SECRET_DIR.test(found.real) ? dir + name.replace('.key.', '-key.') : null;
+  return isKeySource(file, cwd) ? dir + name.replace('.key.', '-key.') : null;
 }
 
 function hasOrdinaryOperands(line, [first, ...rest], cwd) {
@@ -1340,8 +1328,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
   if (!verdict.blocked) return verdict;
   const { id, unseen } = verdict.pattern;
-  // read-secret-file is the id a public key gets when its name is not one cat-ssh-key spells out.
-  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : (NAME_RULES.has(id) || id === 'read-secret-file') && namesNoSecret(cmd, cwd);
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && namesNoSecret(cmd, cwd);
   return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
@@ -2252,9 +2239,7 @@ function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL, cwd = undefined)
     return matches[0] || { blocked: false, pattern: null };
   }
   if (['Read', 'Edit', 'Write'].includes(toolName)) {
-    const verdict = checkFilePath(toolInput?.file_path, safetyLevel);
-    const isPublic = toolName === 'Read' && verdict.pattern?.id === 'ssh-private-key' && isPublicKey(toolInput.file_path, cwd);
-    return isPublic ? { blocked: false, pattern: null } : verdict;
+    return checkFilePath(toolInput?.file_path, safetyLevel);
   }
   if (toolName === 'Bash') {
     return checkBashCommand(toolInput?.command, safetyLevel, cwd);
