@@ -271,61 +271,6 @@ function addedMarker(oldStr, newStr) {
   return false;
 }
 
-// Files whose extension fixes what a comment line is. In Rust, #[ignore] opens
-// with the # that starts a comment elsewhere, so no other file is read this way.
-const LINE_COMMENT = { js: '//', jsx: '//', ts: '//', tsx: '//', mjs: '//', cjs: '//', py: '#' };
-const lineComment = (file) => {
-  const ext = path.extname(file).slice(1).toLowerCase();
-  return Object.hasOwn(LINE_COMMENT, ext) ? LINE_COMMENT[ext] : null;
-};
-
-// xit, xtest, it.skip and test.skip each skip the one test they name. The two
-// texts must match everywhere else, so every form stands where another form
-// stood, in the same code, string or comment. The title is part of the form:
-// without one, some runners skip the whole file. Any other mention of xit or
-// xtest could give the name a meaning of its own.
-const ONE_TEST_SKIP = /(?<![\w$.])(?:xit|xtest|it\.skip|test\.skip)(?=\(['"`])/g;
-function onlySwapsSkips(before, after, file) {
-  if (lineComment(file) !== '//') return false;
-  const [from, to] = [before, after].map(t => t.replace(ONE_TEST_SKIP, 'xit'));
-  return from === to && !/\bx(?:it|test)\b/.test(before.replace(ONE_TEST_SKIP, ''));
-}
-
-// True when every marker the new text gains stands in a whole-line comment, and
-// every other line that says skip in any way was there before, in the same order.
-// Such a line can also stand inside a string, a template, a block comment or
-// JSX text that ends on it, with code after it. So it counts as a comment only
-// when it holds none of the characters that can end one of those, and the line
-// before does not continue onto it.
-const COMMENT_TEXT = `[\\w \\t.,:;!?'"()\\[\\]@=&%#/-]*`;
-const COMMENT_LINE = {
-  '//': new RegExp(`^[ \\t]*//${COMMENT_TEXT}\\r?$`),
-  '#': new RegExp(`^[ \\t]*#(?!.*(?:"{3}|'{3}))${COMMENT_TEXT}\\r?$`),
-};
-const SKIP_WORD = /skip|todo|xfail|ignore|disabled|pending|expectedFailure|\bx(?:it|test|describe|context|specify)\b/i;
-const ANY_COMMENT = { '//': /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, '#': /#[^\n]*/g };
-function onlyInComments(before, after, file) {
-  const syntax = lineComment(file);
-  if (!syntax) return false;
-  const isComment = (line, i, all) => COMMENT_LINE[syntax].test(line) && !/\\\r?$/.test(all[i - 1] || '');
-  const lines = after.split('\n');
-  const old = before.split('\n').filter(l => SKIP_WORD.test(l)).map(l => l.trim());
-  let from = 0;
-  if (!lines.every((l, i) => !SKIP_WORD.test(l) || isComment(l, i, lines) || (from = old.indexOf(l.trim(), from) + 1))) return false;
-  // The joint ends every marker pattern, so none is matched across two lines.
-  const comments = lines.filter(isComment).join('\n;)]\n');
-  const [bareBefore, bareAfter] = [before, after].map(t => t.replace(ANY_COMMENT[syntax], ''));
-  // Counted high in the new text and low in the old one: a comment can also
-  // stand between the two halves of a marker.
-  return SKIP_MARKERS.every(m => {
-    const outside = Math.max(countMarker(m, after) - countMarker(m, comments), countMarker(m, bareAfter));
-    return !outside || outside <= Math.min(countMarker(m, before), countMarker(m, bareBefore));
-  });
-}
-
-const addsSkip = (before, after, file) =>
-  addedMarker(before, after) && !onlySwapsSkips(before, after, file) && !onlyInComments(before, after, file);
-
 // Large files are left to the other checks rather than read on every call.
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 
@@ -770,7 +715,7 @@ function applyEdits(content, edits) {
 function editAddsMarker(edits, filePath, cwd) {
   const before = readExisting(filePath, cwd);
   const after = before === null ? null : applyEdits(before, edits);
-  if (after !== null) return addsSkip(before, after, filePath);
+  if (after !== null) return addedMarker(before, after);
   if (edits.some(e => addedMarker(e && e.old_string, e && e.new_string))) return true;
   return edits.some(e => EDIT_CONTEXT.some(pre =>
     addedMarker(pre + ((e && e.old_string) || ''), pre + ((e && e.new_string) || ''))));
@@ -948,9 +893,9 @@ function checkAsText(toolName, toolInput, safetyLevel, cwd) {
     const file = toolInput.file_path || '';
     if (!addedMarker('', toolInput.content) || !isTestFile(file, cwd, toolInput.content)) return allow();
     const existing = readExisting(file, cwd);
-    if (existing !== null && addsSkip(existing, toolInput.content, file))
+    if (existing !== null && addedMarker(existing, toolInput.content))
       return deny('high', 'skip-test', 'rewriting an existing test file with a new skip/xfail/ignore marker');
-    if (addsSkip('', toolInput.content, file))
+    if (addedMarker('', toolInput.content))
       return deny('strict', 'write-skipped-test', 'writing a test file that is already skipped/ignored');
     return allow();
   }
