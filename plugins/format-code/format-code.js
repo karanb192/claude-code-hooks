@@ -119,6 +119,60 @@ function locate(given) {
   }
 }
 
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// Where a plugin install keeps this script, and auto-stage beside it:
+// <host folder>/plugins/cache/<marketplace>/<plugin>/<version>. Null for a script
+// that was copied or that runs from any other folder.
+function pluginInstall(dir = __dirname) {
+  const [, home, marketplace] = /^(.+)[\\/]plugins[\\/]cache[\\/]([^\\/]+)[\\/]format-code[\\/][^\\/]+$/.exec(dir) || [];
+  return home ? { home, id: `auto-stage@${marketplace}` } : null;
+}
+
+// The folder that has the project's settings.local.json: the top of the
+// repository, and for a linked worktree the top of its main checkout.
+function localSettingsFolder(project) {
+  for (let dir = project; ; dir = path.dirname(dir)) {
+    const git = path.join(dir, '.git');
+    const stat = fs.lstatSync(git, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) return dir;
+    if (stat) return /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/][^\\/]+\s*$/.exec(fs.readFileSync(git, 'utf8'))?.[1] || dir;
+    if (path.dirname(dir) === dir) return project;
+  }
+}
+
+// Whether Claude Code has auto-stage installed and switched on for this project,
+// from the files where it keeps that. Only read, and anything unclear is a no.
+// The plugin folder alone says nothing: it stays after a plugin is removed.
+function autoStageInClaude(install = pluginInstall(), project = process.env.CLAUDE_PROJECT_DIR) {
+  try {
+    if (!install || !project) return false;
+    const folders = [project, localSettingsFolder(project)];
+    const installed = readJson(path.join(install.home, 'plugins', 'installed_plugins.json'))?.plugins?.[install.id];
+    if (!installed?.some((at) => at.scope === 'user' || folders.includes(at.projectPath))) return false;
+    const enabled = (dir, name) => readJson(path.join(dir, name))?.enabledPlugins?.[install.id];
+    const local = folders.map((dir) => enabled(path.join(dir, '.claude'), 'settings.local.json'));
+    if (local.includes(false)) return false;
+    return (local.find((value) => value !== undefined)
+      ?? enabled(path.join(project, '.claude'), 'settings.json')
+      ?? enabled(install.home, 'settings.json')) === true;
+  } catch {
+    return false;
+  }
+}
+
+// FORMAT_CODE_STAGE: `on` and `off` decide. Anything else is `auto`: only beside auto-stage.
+function mayStage(autoStageInUse) {
+  const setting = (process.env.FORMAT_CODE_STAGE || '').trim().toLowerCase();
+  return setting === 'on' || (setting !== 'off' && autoStageInUse());
+}
+
 const LOCK_WAIT_MS = 2000;
 
 // Whether a folder of the file is itself an entry in the index: a tracked file
@@ -176,7 +230,9 @@ function decideRestage(git, file, before, after) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
   // Exactly one entry, of exactly this file: a path that was a folder finds the files in it.
-  const entry = /^(100\d+) (\S+) 0\t([^\0]*)\0$/.exec(git(['ls-files', '--stage', '-z', '--', file]));
+  const inIndex = () => git(['ls-files', '--stage', '-z', '--', file]);
+  const listed = inIndex();
+  const entry = /^(100\d+) (\S+) 0\t([^\0]*)\0$/.exec(listed);
   if (!entry || entry[3].normalize() !== path.basename(file).normalize()) return null;
   // Before anything that converts content. A filter can turn different texts into
   // one, so the index does not show what the file held; it is not run here at all.
@@ -184,14 +240,16 @@ function decideRestage(git, file, before, after) {
   if (git(['hash-object', `--path=${entry[3]}`, '--stdin'], before).trim() !== entry[2]) return null;
   if (hasParentEntry(git, file)) return 'the index has a file where this file has a folder';
   const fileMode = git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim();
-  // Last, right before `git add`, which walks into a folder: still the file that was formatted.
+  // Last, right before `git add`: still the entry all of this was decided on, and
+  // still the file that was formatted, not a folder that `git add` would walk into.
+  if (inIndex() !== listed) return 'the index has changed since it was checked';
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat?.isFile() || !fs.readFileSync(file).equals(after)) return 'the file has changed since it was formatted';
   if (((stat.mode & 0o100) !== 0) !== (entry[1] === '100755') && fileMode !== 'false') return 'the executable bit is not the one in the index';
   return STAGE;
 }
 
-// Returns what to log, or undefined. `git` is for the Codex adapter.
+// Only after mayStage. Returns what to log, or undefined. `git` is for the Codex adapter.
 function restage(file, before, after, git = (args, input) => execFileSync('git', ['--literal-pathspecs', ...args], {
   cwd: path.dirname(file), input, encoding: 'utf8', stdio: 'pipe', maxBuffer: Infinity,
 })) {
@@ -242,7 +300,7 @@ function formatFile(filePath, cwd, sessionId) {
       }
       const after = fs.readFileSync(absPath);
       changed = !before.equals(after);
-      if (changed) staging = restage(absPath, before, after);
+      if (changed && mayStage(autoStageInClaude)) staging = restage(absPath, before, after);
     } catch (e) {
       const error = `the file could not be formatted${codeOf(e)}`;
       log({ level: 'ERROR', formatter: formatterName, file: absPath, error, session_id: sessionId });
@@ -281,5 +339,5 @@ async function main() {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { getFormatter, codeOf, failure, formatFile, hasFilter, log, restage, FORMATTERS };
+  module.exports = { getFormatter, autoStageInClaude, codeOf, failure, formatFile, hasFilter, log, mayStage, pluginInstall, restage, FORMATTERS };
 }

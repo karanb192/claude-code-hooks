@@ -550,7 +550,6 @@ describe('Integration: which ruff runs', STAND_INS, () => {
     fs.accessSync(path.join(p.root, 'checkout/.venv/bin/ruff'), fs.constants.X_OK);
     for (const name of ['checkout/a.py', 'checkout/src/a.py']) {
       const empty = path.join(p.root, 'checkout/.git');
-      fs.writeFileSync(path.join(p.root, name), 'x=2\n'); // the edit
       assert.strictEqual((await p.format(name, undefined, { PATH: empty })).error, 'Could not start ruff: not found on PATH');
       await p.format(name, `# installed: format --no-cache ${path.join(p.root, name)}\n`);
     }
@@ -570,7 +569,7 @@ describe('Integration: which ruff runs', STAND_INS, () => {
 
   it('nothing else is started, such as a tool that could download', async () => {
     const p = project({ ...INSTALLED, 'pyproject.toml': '[project]\nname = "demo"\nversion = "0"\ndependencies = ["requests"]\n', 'a.py': 'x=1\n' });
-    for (const name of ['uv', 'uvx', 'pip', 'pip3', 'pipx', 'python', 'python3', 'npx', 'npm', 'curl']) {
+    for (const name of ['uv', 'uvx', 'pip', 'pip3', 'pipx', 'python', 'python3', 'npx', 'npm', 'curl', 'git']) {
       fs.writeFileSync(path.join(p.bin, name), FORBIDDEN, { mode: 0o755 });
     }
     await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`);

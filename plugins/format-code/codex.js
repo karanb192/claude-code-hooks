@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
 const { changes, record, run } = require('./lib/codex-workflow');
-const { codeOf, failure, hasFilter, restage } = require('./format-code');
+const { codeOf, failure, hasFilter, mayStage, pluginInstall, restage } = require('./format-code');
 
 const prettier = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
@@ -23,6 +23,37 @@ function projectSettings(file, python) {
       if (pkg && Object.hasOwn(pkg, 'prettier')) return candidate;
     }
     if (names.includes('.git') || path.dirname(dir) === dir) return null;
+  }
+}
+
+// The lines of one table of a config.toml that Codex wrote, or null. A table that
+// is there twice, or that is written in any other way, is not found.
+function tomlTable(text, name) {
+  const lines = text.split(/\r?\n/);
+  const at = lines.indexOf(`[${name}]`);
+  if (at < 0 || lines.indexOf(`[${name}]`, at + 1) >= 0) return null;
+  const rest = lines.slice(at + 1);
+  const end = rest.findIndex((line) => /^\s*\[/.test(line));
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+// Whether Codex has auto-stage switched on and its hook approved, from the
+// config.toml where it keeps that. Only read, and anything unclear is a no.
+function autoStageInCodex(cwd, install = pluginInstall()) {
+  try {
+    if (!install) return false;
+    const config = fs.readFileSync(path.join(install.home, 'config.toml'), 'utf8');
+    if (!tomlTable(config, `plugins."${install.id}"`)?.includes('enabled = true')) return false;
+    const hook = tomlTable(config, `hooks.state."${install.id}:hooks/codex-hooks.json:post_tool_use:0:0"`);
+    if (!hook?.some((line) => line.startsWith('trusted_hash = "')) || hook.includes('enabled = false')) return false;
+    // The settings of a project come before those of the user.
+    for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+      const file = path.join(dir, '.codex', 'config.toml');
+      if (fs.existsSync(file) && fs.realpathSync(path.dirname(file)) !== install.home && fs.readFileSync(file, 'utf8').includes(install.id)) return false;
+      if (path.dirname(dir) === dir) return true;
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -48,7 +79,7 @@ function gitFor(cwd, file) {
 // An error whose text was chosen here, so that it may go into the log.
 const known = (text) => Object.assign(new Error(text), { known: true });
 
-run('format-code', (data) => {
+const main = () => run('format-code', (data) => {
   const files = new Set(changes(data).filter((c) => c.kind !== 'delete').map((c) => path.resolve(data.cwd, c.path)));
   let prettierVersion;
   for (const file of files) {
@@ -76,7 +107,7 @@ run('format-code', (data) => {
         const failed = failure(command, result);
         if (failed) throw known(failed);
         const after = fs.readFileSync(file);
-        if (!before.equals(after)) {
+        if (!before.equals(after) && mayStage(() => autoStageInCodex(data.cwd))) {
           let git;
           try { git = gitFor(data.cwd, file); } catch {}
           staging = git && restage(file, before, after, git);
@@ -89,3 +120,6 @@ run('format-code', (data) => {
     }
   }
 });
+
+if (require.main === module) main();
+else module.exports = { autoStageInCodex };
