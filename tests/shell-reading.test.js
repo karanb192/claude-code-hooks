@@ -14,9 +14,12 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const { assertInStep } = require('./growth.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const GUARDS = ['block-dangerous-commands', 'git-safety', 'protect-secrets'];
+// Decides only when a reader counts as hung. None comes near it, however busy the machine is.
+const HUNG_AFTER_MS = 60000;
 const file = (g) => path.join(ROOT, 'plugins', g, `${g}.js`);
 const block = (g) => {
   const s = fs.readFileSync(file(g), 'utf8');
@@ -45,7 +48,7 @@ describe('the copies agree', () => {
 });
 
 describe('reading words as bash splits them', () => {
-  it('preserves international filenames within the reader deadline', () => {
+  it('preserves international filenames and does not hang on them', () => {
     const { spawnSync } = require('node:child_process');
     const program = `
       const { shellViews } = require(process.argv[1]);
@@ -55,7 +58,7 @@ describe('reading words as bash splits them', () => {
     `;
     for (const filename of ['résumé', 'release\u00a0notes', 'नोट्स']) {
       const child = spawnSync(process.execPath, ['-e', program, file(GUARDS[0]), filename], {
-        encoding: 'utf8', timeout: 3000,
+        encoding: 'utf8', timeout: HUNG_AFTER_MS,
       });
       assert.ifError(child.error);
       assert.strictEqual(child.status, 0, child.stderr);
@@ -143,33 +146,30 @@ describe('dropping text that only mentions a command', () => {
   });
 });
 
-// About 10k characters each: linear reading takes a few ms, a quadratic step
-// would take seconds, and the bound leaves room for a loaded machine.
-describe('reading stays linear and never throws', () => {
+describe('reading stays in step with the input and never throws', () => {
+  // An input with a third value gets that many ms of CPU time instead of the comparison.
   const inputs = [
-    '$('.repeat(1000) + 'x' + ')'.repeat(1000),
-    '"$('.repeat(600),
-    '`'.repeat(2000),
-    "echo 'a'; ".repeat(1000),
-    'a | '.repeat(1000) + 'sh',
-    "cat <<'EOF'\n".repeat(400),
-    'x=1; $x '.repeat(600),
-    '( '.repeat(1000) + 'echo x',
-    '{ '.repeat(1000) + 'echo x',
-    'sh -c '.repeat(600) + "'x'",
-    'eval '.repeat(600) + 'x',
-    "$'".repeat(1000),
-    '\\'.repeat(2001),
-    '${'.repeat(1000),
-    '$(('.repeat(1000),
-    "cat <<'EOF'\nEOF\n".repeat(600) + 'echo "x"',
+    [1000, (size) => '$('.repeat(size) + 'x' + ')'.repeat(size)],
+    [600, (size) => '"$('.repeat(size)],
+    [1000, (size) => '`'.repeat(size * 2)],
+    [1000, (size) => "echo 'a'; ".repeat(size), 500],
+    [1000, (size) => 'a | '.repeat(size) + 'sh'],
+    [400, (size) => "cat <<'EOF'\n".repeat(size)],
+    [600, (size) => 'x=1; $x '.repeat(size)],
+    [1000, (size) => '( '.repeat(size) + 'echo x'],
+    [1000, (size) => '{ '.repeat(size) + 'echo x'],
+    [600, (size) => 'sh -c '.repeat(size) + "'x'"],
+    [600, (size) => 'eval '.repeat(size) + 'x'],
+    [1000, (size) => "$'".repeat(size)],
+    [1000, (size) => '\\'.repeat(size * 2 + 1)],
+    [1000, (size) => '${'.repeat(size)],
+    [1000, (size) => '$(('.repeat(size)],
+    [600, (size) => "cat <<'EOF'\nEOF\n".repeat(size) + 'echo "x"', 500],
   ];
-  for (const [n, input] of inputs.entries()) {
-    it(`hostile input ${n + 1} (${JSON.stringify(input.slice(0, 16))}...) in under 500ms`, () => {
-      const start = process.hrtime.bigint();
-      for (const m of mods) m.shellViews(input);
-      const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      assert.ok(ms < 500, `${ms}ms`);
+  for (const g of GUARDS) {
+    it(`${g} reads hostile input in time that grows in step with it`, () => {
+      assertInStep(file(g), (guard, command) => { guard.shellViews(command); },
+        inputs.map(([size, input, limitMs], n) => ({ id: `input ${n + 1}, ${JSON.stringify(input(4))}`, size, input, limitMs })));
     });
   }
 });

@@ -34,9 +34,17 @@ module.exports = ({ deadline, stuckLookup, failedLookup, replaced, names, record
     AbortSignal.timeout = () => signalAfter(deadline);
   }
 
+  // Holds the hook until the lookup process is in the record. On a busy machine a short
+  // deadline could otherwise end the hook before that process had started.
   const { spawn } = childProcess;
-  childProcess.spawn = (file, args, options) =>
-    spawn(file, args.includes('--lookup') ? ['--require', preload, ...args] : args, options);
+  childProcess.spawn = (file, args, options) => {
+    if (!args.includes('--lookup')) return spawn(file, args, options);
+    const before = fs.statSync(record).size;
+    const child = spawn(file, ['--require', preload, ...args], options);
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 4000 && fs.statSync(record).size === before; i++) Atomics.wait(pause, 0, 0, 5);
+    return child;
+  };
 
   const lookup = dns.lookup;
   if (replaced || process.argv.includes('--lookup')) {

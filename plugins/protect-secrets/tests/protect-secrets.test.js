@@ -9,10 +9,11 @@
 require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const {
   SENSITIVE_FILES,
@@ -903,24 +904,13 @@ describe('grep-env bash pattern (demo-take bypass 1)', () => {
   it('does not treat .env after a separator as grep\'s target', () => bashAllowed('grep foo && echo .env'));
   it('allows a quoted grep that never names .env', () => bashAllowed('grep -c "some text" notes/diagram.svg'));
   it('allows awk over an ordinary file', () => bashAllowed('awk "{print $1}" notes.txt'));
-  it('allows a quote-heavy command that never names .env, quickly', () => {
+  it('allows a quote-heavy command that never names .env, in time that grows in step with it', () => {
     // Same shell segment as grep. A `&&` before the quotes hides them from this rule.
-    const cmd = 'grep -c ' + Array.from({ length: 40 }, (_, i) => `'a${i}' "b${i}"`).join(' ');
-    const rule = BASH_PATTERNS.find((p) => p.id === 'grep-env');
-    const script = `
-      const re = new RegExp(${JSON.stringify(rule.regex.source)}, ${JSON.stringify(rule.regex.flags)});
-      const start = process.hrtime.bigint();
-      const matched = re.test(${JSON.stringify(cmd)});
-      const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      process.stdout.write(JSON.stringify({ matched, ms }));
-    `;
-    const child = spawnSync(process.execPath, ['-e', script], { timeout: 1000, encoding: 'utf8' });
-    assert.ok(!(child.error && child.error.code === 'ETIMEDOUT'), 'grep-env hung');
-    assert.strictEqual(child.status, 0, child.stderr);
-    const out = JSON.parse(child.stdout);
-    assert.strictEqual(out.matched, false);
-    assert.ok(out.ms < 50, `grep-env took ${out.ms.toFixed(1)}ms on a non-matching quote-heavy command`);
-    bashAllowed(cmd);
+    const command = (size) => 'grep -c ' + Array.from({ length: size }, (_, i) => `'a${i}' "b${i}"`).join(' ');
+    assertInStep(SCRIPT_PATH, (guard, input) => guard.BASH_PATTERNS.find((p) => p.id === 'grep-env').regex.test(input), [
+      { id: 'grep-env', size: 48, input: command, verdict: false },
+    ]);
+    bashAllowed(command(48));
   });
 });
 

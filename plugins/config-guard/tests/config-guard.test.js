@@ -13,6 +13,7 @@ const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const { assertInStep } = require('../../../tests/growth.js');
 
 // The module reads HOOK_SAFETY_LEVEL at load time; clear it before requiring
 // so a runner shell's env cannot shift the default the unit tests assume.
@@ -27,6 +28,7 @@ const {
   checkTool,
   checkFilePath,
   checkBashCommand,
+  registeredHookScripts,
 } = require('../config-guard.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../config-guard.js');
@@ -546,18 +548,14 @@ describe('Unit: heredoc text is not a command', () => {
     ]) it(`blocks: ${JSON.stringify(c.slice(0, 60))}`, () => bashBlocked(c));
   });
 
-  it('long near-miss heredoc openers are judged in linear time', () => {
-    for (const cmd of [
-      'cat ' + 'a '.repeat(20000) + "<<'EOF' !",
-      'cat ' + 'a"b"\'c\''.repeat(5000) + ' !',
-      'git ' + '"x" '.repeat(20000) + '-m "$(cat <<EOF !',
-      'git a && '.repeat(5000) + "git commit -m \"$(cat <<'EOF' !",
-      "cat > r.md <<'EOF'\n" + 'rm ~/.claude/plugins\n'.repeat(20000) + 'EOF',
-    ]) {
-      const start = process.hrtime.bigint();
-      checkBashCommand(cmd);
-      assert.ok(Number(process.hrtime.bigint() - start) / 1e6 < 200, cmd.slice(0, 40));
-    }
+  it('judges long near-miss heredoc openers in time that grows in step with them', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => { guard.checkBashCommand(command); }, [
+      { id: 'words', size: 20000, input: (size) => 'cat ' + 'a '.repeat(size) + "<<'EOF' !" },
+      { id: 'joined quotes', size: 5000, input: (size) => 'cat ' + 'a"b"\'c\''.repeat(size) + ' !' },
+      { id: 'quoted words', size: 20000, input: (size) => 'git ' + '"x" '.repeat(size) + '-m "$(cat <<EOF !' },
+      { id: 'commands', size: 5000, input: (size) => 'git a && '.repeat(size) + "git commit -m \"$(cat <<'EOF' !" },
+      { id: 'heredoc lines', size: 20000, input: (size) => "cat > r.md <<'EOF'\n" + 'rm ~/.claude/plugins\n'.repeat(size) + 'EOF' },
+    ]);
   });
 
   it('a heredoc mention of a CLI write in a commit body passes; the real CLI call does not', () => {
@@ -628,20 +626,15 @@ describe('Unit: a move or copy verb that is not a program on the line', () => {
     '\u00a0cat .claude/hooks/pre-install.sh',
   ]) it(`blocks: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashBlocked(c, null, level); });
 
-  it('long lines are judged in linear time', () => {
-    for (const cmd of [
-      'cat .claude/hooks/a install' + ' '.repeat(100000) + '!',
-      'cat .claude/hooks/a install' + ' x'.repeat(50000) + ' !',
-      'cat .claude/hooks/a install' + ' "x"'.repeat(20000) + ' "',
-      'cat .claude/hooks/a ;' + 'cat install;'.repeat(5000) + '!',
-      'npm install' + ' --silent'.repeat(10000) + ' x ; cat .claude/hooks/a',
-      'npm install ' + 'a-'.repeat(50000) + '/ ; cat .claude/hooks/a',
-    ]) {
-      const start = process.hrtime.bigint();
-      checkBashCommand(cmd);
-      const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      assert.ok(ms < 1000, `${cmd.slice(0, 40)}: ${ms} ms`);
-    }
+  it('judges long lines in time that grows in step with them', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => { guard.checkBashCommand(command); }, [
+      { id: 'spaces', size: 100000, input: (size) => 'cat .claude/hooks/a install' + ' '.repeat(size) + '!' },
+      { id: 'words', size: 50000, input: (size) => 'cat .claude/hooks/a install' + ' x'.repeat(size) + ' !' },
+      { id: 'quoted words', size: 20000, input: (size) => 'cat .claude/hooks/a install' + ' "x"'.repeat(size) + ' "' },
+      { id: 'commands', size: 5000, input: (size) => 'cat .claude/hooks/a ;' + 'cat install;'.repeat(size) + '!' },
+      { id: 'options', size: 10000, input: (size) => 'npm install' + ' --silent'.repeat(size) + ' x ; cat .claude/hooks/a' },
+      { id: 'dashes', size: 50000, input: (size) => 'npm install ' + 'a-'.repeat(size) + '/ ; cat .claude/hooks/a' },
+    ]);
   });
 });
 
@@ -734,10 +727,10 @@ describe('Regression: guard self-protection inputs', () => {
     for (const cmd of ['claude plugin list', 'claude plugins list', 'claude plugin details x', 'claude plugin marketplace list', 'claude --debug mcp list', 'claude --version']) bashAllowed(cmd);
   });
 
-  it('answers a long option run without backtracking', () => {
-    const start = Date.now();
-    bashAllowed(`claude ${'-a b '.repeat(2000)}x`);
-    assert.ok(Date.now() - start < 1000);
+  it('answers a long option run in time that grows in step with it', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => guard.checkBashCommand(command).blocked, [
+      { id: 'options', size: 2000, input: (size) => `claude ${'-a b '.repeat(size)}x`, verdict: false },
+    ]);
   });
 });
 
@@ -806,15 +799,16 @@ describe('Regression: registered hook commands are read as commands', () => {
     }
   });
 
-  it('skips a settings file too large to be real settings', async () => {
+  it('skips a settings file too large to be real settings', async (t) => {
     const big = fs.mkdtempSync(path.join(os.tmpdir(), 'config-guard-bigsettings-'));
     after(() => fs.rmSync(big, { recursive: true, force: true }));
     fs.mkdirSync(path.join(big, '.claude'));
     fs.writeFileSync(path.join(big, '.claude', 'settings.json'), JSON.stringify({ pad: 'x'.repeat(2 * 1024 * 1024) }));
-    const start = Date.now();
+    const read = t.mock.method(fs, 'readFileSync');
+    registeredHookScripts(big);
+    assert.deepStrictEqual(read.mock.calls.map((call) => call.arguments[0]).filter((file) => String(file).startsWith(big)), []);
     const out = (await runHook({ ...toolPayload('Write', { file_path: path.join(big, 'notes.md'), content: 'x' }), cwd: big }, { HOME: home, CLAUDE_PROJECT_DIR: big })).output;
     assert.deepStrictEqual(out, {});
-    assert.ok(Date.now() - start < 3000);
   });
 });
 

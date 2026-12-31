@@ -13,6 +13,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const { checkTool } = require('../protect-tests.js');
 
@@ -315,10 +316,10 @@ describe('Bash: disabling a test from the shell', () => {
     allow("perl -pe 's/test\\.skip\\(/test(/' one-skip.test.js > fixed.test.js");
     block("sed 's/test(/test.skip(/' math.test.js > fixed.test.js");
   });
-  it('a run of backslashes with no closing delimiter stays fast', () => {
-    const start = Date.now();
-    allow("printf '%s\\n' 'sed -i s/" + '\\'.repeat(2000) + " math.test.js'");
-    assert.ok(Date.now() - start < 500, `took ${Date.now() - start} ms`);
+  it('reads a run of backslashes with no closing delimiter in time that grows in step with it', () => {
+    assertInStep(SCRIPT_PATH, (guard, command, dir) => guard.checkTool('Bash', { command }, undefined, dir).blocked, [
+      { id: 'backslashes', given: dir, size: 2000, input: (size) => "printf '%s\\n' 'sed -i s/" + '\\'.repeat(size) + " math.test.js'", verdict: false },
+    ]);
   });
 });
 
