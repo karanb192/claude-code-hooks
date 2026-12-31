@@ -37,7 +37,7 @@ Only rules written in CLAUDE.md itself are judged. Rules in files that it import
 └────────────────────────────────────────────────────────────────────
 ```
 
-`rel` says how many edits had to do with the rule. There is no violation, no compliance and no `promote→hook` flag for an imported rule. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md. Imports change nothing about how the rules of CLAUDE.md are judged or counted: that work is done and saved first, and what goes wrong with imports afterwards costs only their list. The second card then says "The list could not be updated", and counting starts again with the next edit that works.
+`rel` says how many edits had to do with the rule. There is no violation, no compliance and no `promote→hook` flag for an imported rule. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md. Imports change nothing about how the rules of CLAUDE.md are judged or counted: that work is done and saved first, and what goes wrong with imports afterwards costs only their list. The second card then says "The list could not be updated", and counting starts again with the next edit that works. Something else at the place of its files, such as a link or damaged counts, is left alone: remove it to get the list back.
 
 The work on imports has limits, for each edit and each card: it stops after 500 ms, looks at the first 2,000 characters of a line and the first 256 KB of an edit, and leaves out keywords of more than 100 characters and more than 50 of a kind in one rule.
 
@@ -125,7 +125,7 @@ Versions up to 1.0.5 could count a rule as violated when its replacement was add
 
 ## Configuration
 
-No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards (as many again for imported rules). Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project, and how often imported rules came up in `~/.claude/dead-rules-audit/imported/` (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
+No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards (as many again for imported rules). Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project, and how often imported rules came up in `~/.claude/dead-rules-audit/imports-*.counts` (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
 
 ## Data & privacy
 

@@ -188,10 +188,12 @@ describe('through the hook', () => {
   const card = (cwd) => node(['--render'], undefined, cwd);
   const listed = (out) => out.split('\n').filter(l => l.startsWith('│ @ ')).map(l => l.slice(6).replace(/ {2,}/g, ' '));
   const own = (out) => out.split('└')[0].split('\n').filter(l => /^│ (?:\d|- |  #|⚠)/.test(l));
-  const ledger = (kind = 'projects') => {
-    const dir = path.join(home, '.claude', 'dead-rules-audit', kind);
-    return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf-8'));
+  const data = () => path.join(home, '.claude', 'dead-rules-audit');
+  const ledger = () => {
+    const dir = path.join(data(), 'projects');
+    return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.json'))), 'utf-8'));
   };
+  const countsPath = () => path.join(data(), fs.readdirSync(data()).find(f => f.endsWith('.counts')));
   const forget = () => fs.rmSync(path.join(home, '.claude'), { recursive: true, force: true });
   const MORE = /edit some files/;
 
@@ -212,7 +214,8 @@ describe('through the hook', () => {
     assert.match(card(), /overall compliance on judgeable rules: n\/a/);
     assert.doesNotMatch(card(), /promot|violated|\d%/);
     assert.throws(() => ledger(), /ENOENT/);
-    assert.deepStrictEqual([ledger('imported').diffs, ...Object.values(ledger('imported').rules)], [4, 4, 4]);
+    const counts = JSON.parse(fs.readFileSync(countsPath(), 'utf-8'));
+    assert.deepStrictEqual([counts.diffs, ...Object.values(counts.rules)], [4, 4, 4]);
   });
   it('an edit counts for them only when it has to do with them, and once', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n', 'a.md': '- Never use `eval`\n- Never use `eval`\n', 'b.md': '* Never use **`eval`**\n- Always test the `parser`\n' });
@@ -308,7 +311,6 @@ describe('through the hook', () => {
   describe('a failure with imports costs only their list', () => {
     const CLAUDE = '# Rules\n\n- Never use `var`, use `const` instead\n\n## Reference\n\n@style.md\n';
     const FAILED = /The list could not be updated, so it is not shown/;
-    const folder = () => path.join(home, '.claude', 'dead-rules-audit', 'imported');
     const noRoot = { skip: process.platform === 'win32' || process.getuid() === 0 };
     // Three edits that break the rule, the fault, four edits that follow it.
     const run = (fault, undo = () => {}) => {
@@ -333,8 +335,8 @@ describe('through the hook', () => {
       check(result);
       assert.match(listed(out)[0], /^Use this icon: .* 0 - - · imported$/);
     });
-    it('a folder of counts that cannot be written to', noRoot, () => {
-      const { out, ...result } = run(() => fs.chmodSync(folder(), 0o500), () => fs.chmodSync(folder(), 0o700));
+    it('a folder that cannot be written to', noRoot, () => {
+      const { out, ...result } = run(() => fs.chmodSync(data(), 0o500), () => fs.chmodSync(data(), 0o700));
       check(result);
       assert.match(out, FAILED);
       assert.deepStrictEqual(listed(out), []);
@@ -344,21 +346,60 @@ describe('through the hook', () => {
       assert.match(card(), /1 rules, listed and not judged · 1 diffs observed/);
       assert.strictEqual(listed(card()).length, 1);
     });
-    it('a file in the place of that folder', () => {
-      const { out, ...result } = run(() => { fs.rmSync(folder(), { recursive: true }); fs.writeFileSync(folder(), 'x'); });
-      check(result);
-      assert.match(out, FAILED);
-    });
-    it('damaged counts are not shown, and begin again with the next edit', () => {
-      for (const text of ['{', '', '[]', 'null', '{"diffs":-1,"rules":{}}', '{"diffs":1,"rules":{"a":"b"}}', '{"diffs":1}']) {
-        const damage = () => fs.writeFileSync(path.join(folder(), fs.readdirSync(folder())[0]), text);
-        const { out, ...result } = run(damage);
+    it('something else in the place of the counts is left alone', () => {
+      const texts = ['{', '', '[]', 'null', '{"diffs":1,"rules":{}}', '{"format":"dead-rules-audit imports 1","diffs":-1,"rules":{}}', '{"format":"dead-rules-audit imports 1","diffs":1}'];
+      for (const text of [...texts, null]) {
+        let file;
+        const { out, ...result } = run(() => {
+          file = countsPath();
+          fs.rmSync(file);
+          if (text === null) fs.mkdirSync(file); else fs.writeFileSync(file, text);
+        });
         check(result);
-        assert.match(out, /1 rules, listed and not judged · 4 diffs observed/, text);
-        damage();
-        assert.match(card(), FAILED, text);
-        assert.deepStrictEqual(own(card()), result.own);
+        assert.match(out, FAILED, String(text));
+        if (text === null) assert.ok(fs.statSync(file).isDirectory()); else assert.strictEqual(fs.readFileSync(file, 'utf-8'), text);
+        fs.rmSync(file, { recursive: true });
+        write('c.js', 'const y = 1;\n');
+        assert.match(card(), /1 rules, listed and not judged · 1 diffs observed/);
         forget();
+      }
+    });
+
+    describe('the ledger is safe from it in every layout of the data folder', POSIX_ONLY, () => {
+      const inData = (...parts) => path.join(data(), ...parts);
+      const link = (target, name) => { fs.rmSync(inData(name), { recursive: true, force: true }); fs.symlinkSync(target, inData(name)); };
+      const LAYOUTS = {
+        'imported is a link to projects': () => link('projects', 'imported'),
+        'imported is a link to the data folder': () => link('.', 'imported'),
+        'imported is a link to its parent': () => link('..', 'imported'),
+        'projects is a link to imported': () => { fs.renameSync(inData('projects'), inData('imported')); link('imported', 'projects'); },
+        'projects is a link to the data folder': () => {
+          for (const f of fs.readdirSync(inData('projects'))) fs.renameSync(inData('projects', f), inData(f));
+          link('.', 'projects');
+        },
+      };
+      const main = () => { const dir = inData('projects'); return path.join(dir, fs.readdirSync(dir).find(f => /-[0-9a-f]{16}\.json$/.test(f))); };
+      const ownPaths = () => { const name = path.basename(main(), '.json'); return ['imports-NAME.counts', 'imports-NAME.failed', 'projects/imports-NAME.failed'].map(f => inData(f.replace('NAME', name))); };
+      for (const how of ['linkSync', 'symlinkSync']) {
+        [0, 1, 2].forEach((n) => { LAYOUTS[`${how} from its own path ${n + 1} to the ledger`] = () => { fs.rmSync(ownPaths()[n], { force: true }); fs[how](main(), ownPaths()[n]); }; });
+      }
+      for (const [name, layout] of Object.entries(LAYOUTS)) {
+        it(name, () => {
+          // The history is from a time without imports, as one of an older version is.
+          put({ 'CLAUDE.md': '# Rules\n\n- Never use `var`, use `const` instead\n' });
+          for (let i = 0; i < 3; i += 1) write(`a${i}.js`, 'var x = 1;\n');
+          layout();
+          put({ 'CLAUDE.md': '# Rules\n\n- Never use `var`, use `const` instead\n\n## Reference\n\n@style.md\n', 'style.md': '- Always use `logger`\n' });
+          write('b.js', 'const x = 1;\n');
+          const saved = JSON.parse(fs.readFileSync(main(), 'utf-8'));
+          assert.deepStrictEqual([saved.diffs, saved.judgement, ...Object.values(saved.rules).map(e => [e.relevant, e.violated])], [4, 2, [4, 3]]);
+          const out = card();
+          assert.match(own(out).join('\n'), /1 rules tracked · 4 diffs observed.*\n.*4 +3 +25% +⚠ promote/);
+          const linked = /its own path/.test(name);
+          assert.strictEqual(FAILED.test(out), linked, out);
+          assert.strictEqual(listed(out).length, linked ? 0 : 1);
+          if (name.startsWith('linkSync')) assert.ok(ownPaths().some(f => fs.existsSync(f)), 'what is not its own stays');
+        });
       }
     });
   });

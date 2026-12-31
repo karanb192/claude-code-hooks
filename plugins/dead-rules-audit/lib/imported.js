@@ -83,38 +83,76 @@ function comesUp({ words, codey }, file, added, check) {
   return words.some(w => has(w) && (hits += 1) === 2);
 }
 
-const countsFile = ({ stateDir, name }) => path.join(stateDir, 'imported', name);
-// Stands beside the folder of the counts, for when that folder is what is broken.
-const failedFile = ({ stateDir, name }) => path.join(stateDir, `imported-failed-${name}`);
+// The files of this module. Those of the ledger end in .json, .jsonl or .json.<pid>.tmp,
+// so none of these is one of them, also when folders are links to each other or a volume
+// takes capitals and small letters for the same. No folder but the plugin's own is made.
+const countsFile = ({ stateDir, name }) => path.join(stateDir, `imports-${name}.counts`);
+const newFile = (context) => `${countsFile(context)}-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+// Says that an edit was not counted. The second place is for when the first is closed.
+const failedFiles = ({ stateDir, name }) => [stateDir, path.join(stateDir, 'projects')].map(dir => path.join(dir, `imports-${name}.failed`));
 
-// The counts of a project, or null when there are none yet. Throws when they are damaged.
-function readCounts(context) {
-  let raw;
-  try {
-    const st = fs.statSync(countsFile(context));
-    if (!st.isFile() || st.size > MAX_COUNTS_BYTES) throw new Error('damaged');
-    raw = fs.readFileSync(countsFile(context), 'utf-8');
-  } catch (e) {
+// What is at a path of this module is only replaced or removed when this module wrote it.
+const FORMAT = 'dead-rules-audit imports 1';
+
+// The text of a file of this module, or null when nothing is there. Throws for a link or
+// anything else that is no ordinary small file.
+function readOwn(file) {
+  let st;
+  try { st = fs.lstatSync(file); } catch (e) {
     if (e.code === 'ENOENT') return null;
     throw e;
   }
-  const { rules, diffs } = JSON.parse(raw);
+  if (!st.isFile() || st.size > MAX_COUNTS_BYTES) throw new Error('not a file of this module');
+  return fs.readFileSync(file, 'utf-8');
+}
+
+// The counts of a project, or null when there are none yet. Throws when something else is there.
+function readCounts(context) {
+  const text = readOwn(countsFile(context));
+  if (text === null) return null;
+  const { format, rules, diffs } = JSON.parse(text);
   const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
-  if (!isCount(diffs) || !rules || typeof rules !== 'object' || !Object.values(rules).every(isCount)) throw new Error('damaged');
+  if (format !== FORMAT || !isCount(diffs) || !rules || typeof rules !== 'object' || !Object.values(rules).every(isCount)) throw new Error('not counts');
   return { rules, diffs };
 }
 
 function saveCounts(context, counts) {
-  const target = countsFile(context);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.tmp`;
+  fs.mkdirSync(context.stateDir, { recursive: true });
+  const file = newFile(context);
+  // "wx": never through a link, never into a file that is there.
+  fs.closeSync(fs.openSync(file, 'wx'));
   try {
-    fs.writeFileSync(tmp, JSON.stringify(counts));
-    fs.renameSync(tmp, target);
+    fs.writeFileSync(file, JSON.stringify({ format: FORMAT, ...counts }));
+    fs.renameSync(file, countsFile(context));
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch {}
+    try { fs.unlinkSync(file); } catch {}
     throw e;
   }
+}
+
+// The marks of a failure that are there. Throws when one is not of this module.
+function failures(context) {
+  return failedFiles(context).filter((file) => {
+    let text;
+    try { text = readOwn(file); } catch (e) {
+      if (e.code === 'ENOTDIR') return false; // no such folder
+      throw e;
+    }
+    // On a full disk only a part of it may have been written.
+    if (text !== null && !FORMAT.startsWith(text)) throw new Error('not a mark');
+    return text !== null;
+  });
+}
+
+function markFailure(context) {
+  try { fs.mkdirSync(context.stateDir, { recursive: true }); } catch {}
+  for (const file of failedFiles(context)) {
+    try { fs.writeFileSync(file, FORMAT, { flag: 'wx' }); return; } catch (e) {
+      if (e.code === 'EEXIST') return;
+    }
+  }
+  // No counts are better than counts that miss an edit.
+  try { if (readCounts(context)) fs.unlinkSync(countsFile(context)); } catch {}
 }
 
 // Counts for which imported rules an edit came up.
@@ -124,9 +162,9 @@ function countEdit(context, filePath, addedText) {
     const { found } = findRules(context, check);
     if (!found.length) return;
     // After a failure the old numbers miss an edit, so counting starts again.
-    const failed = fs.existsSync(failedFile(context));
-    let old = null;
-    if (!failed) try { old = readCounts(context); } catch {}
+    const failed = failures(context);
+    const last = readCounts(context);
+    const old = failed.length ? null : last;
     const file = (filePath || '').toLowerCase();
     const added = (addedText || '').slice(0, MAX_EDIT).toLowerCase();
     const counts = { diffs: (old ? old.diffs : 0) + 1, rules: {} };
@@ -136,21 +174,15 @@ function countEdit(context, filePath, addedText) {
       if (now) counts.rules[rule.key] = now;
     }
     saveCounts(context, counts);
-    if (failed) fs.unlinkSync(failedFile(context));
+    for (const file of failed) fs.unlinkSync(file);
   } catch {
-    try {
-      fs.mkdirSync(context.stateDir, { recursive: true });
-      fs.writeFileSync(failedFile(context), '');
-    } catch {
-      // No counts are better than counts that miss an edit.
-      try { fs.unlinkSync(countsFile(context)); } catch {}
-    }
+    markFailure(context);
   }
 }
 
 // Throws when an edit could not be counted now: then earlier ones may be missing too.
 function checkFolder(context) {
-  let folder = path.dirname(countsFile(context));
+  let folder = context.stateDir;
   while (!fs.existsSync(folder) && path.dirname(folder) !== folder) folder = path.dirname(folder);
   if (!fs.statSync(folder).isDirectory()) throw new Error('not a folder');
   fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
@@ -162,7 +194,7 @@ function importedCard(context) {
   try {
     const { found, unread } = findRules(context, timer());
     if (found.length) {
-      if (fs.existsSync(failedFile(context))) throw new Error('an edit was not counted');
+      if (failures(context).length) throw new Error('an edit was not counted');
       checkFolder(context);
       const { rules, diffs } = readCounts(context) || { rules: {}, diffs: 0 };
       const count = (rule) => rules[rule.key] || 0;

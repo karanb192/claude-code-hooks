@@ -718,7 +718,7 @@ function listOfImports(session) {
 function importsOf({ project, source, rules, text }) {
   return {
     source, text, rules, home, root: () => importRoot(source), ruleLine, ruleKeywords,
-    stateDir: STATE_DIR(), name: path.basename(ledgerPath(project)), maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
+    stateDir: STATE_DIR(), name: path.basename(ledgerPath(project), '.json'), maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
   };
 }
 
