@@ -126,11 +126,11 @@ describe('Integration: verdicts through the pack', () => {
     }
   });
 
-  it('config-guard wins on a settings.json write and names its escape hatch', async () => {
+  it('config-guard wins on a settings.json write and says what the user can do', async () => {
     const { output } = await runHook(payload('Write', { file_path: '.claude/settings.json', content: '{}' }));
     assert.strictEqual(decisionOf(output), 'deny');
     assert.match(reasonOf(output), /^🔒 \[settings-file\]/);
-    assert.match(reasonOf(output), /CONFIG_GUARD_ALLOW=true/);
+    assert.match(reasonOf(output), /The user can make this change in their own terminal or editor, or choose a config-guard setting that allows it\. \(via guard-pack\)$/);
   });
 
   it('protect-secrets: .env read denied with the Cannot-read phrasing', async () => {

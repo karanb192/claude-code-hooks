@@ -33,12 +33,13 @@
  *   strict   - + instruction files: CLAUDE.md, CLAUDE.local.md,
  *              .claude/rules/, .claude/agents/, .claude/commands/
  *
- * Escape hatch: set CONFIG_GUARD_ALLOW to the literal string "true" for an
- * intentional, human-approved config change (e.g. prefix a single hook
- * command with it in settings.json, or export it for one shell call).
+ * Escape hatch: the user starts the session with CONFIG_GUARD_ALLOW set to the
+ * literal string "true", and every call in that session passes. A command
+ * cannot set it: this process gets its environment from Claude Code or Codex.
  * Ask mode (opt-in, per level): set HOOK_ASK_CRITICAL / HOOK_ASK_HIGH /
  * HOOK_ASK_STRICT to "true" to prompt the user instead of denying outright,
- * so intentional edits degrade to a question instead of a hard wall.
+ * so intentional edits degrade to a question instead of a hard wall. Codex
+ * hooks cannot ask, so there the call is still blocked.
  *
  * Known limits (deliberately NOT a full shell parser, same trade as
  * protect-tests): a mutation verb and a protected path in the same Bash
@@ -1419,6 +1420,12 @@ function guardError(e) {
   });
 }
 
+// The model reads this, so it says what the user can do and names no variable.
+// In ask mode the user reads it, in the prompt.
+function formatReason({ id, reason }) {
+  return `[${id}] ${reason}. Guardrail config is protected by config-guard. The user can make this change in their own terminal or editor, or choose a config-guard setting that allows it.`;
+}
+
 async function main() {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
@@ -1444,7 +1451,7 @@ async function main() {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: decision,
-          permissionDecisionReason: `${EMOJIS[result.level]} [${result.id}] ${result.reason}. Guardrail config is protected; if this change is intentional and human-approved, set CONFIG_GUARD_ALLOW=true for this call or edit the file yourself.`
+          permissionDecisionReason: `${EMOJIS[result.level]} ${formatReason(result)}`
         }
       }));
     }
@@ -1462,6 +1469,6 @@ if (require.main === module) {
 } else {
   module.exports = {
     PROTECTED_PATHS, BASH_TOKENS, LEVELS, SAFETY_LEVEL, ASK,
-    checkTool, checkFilePath, checkBashCommand, stripTextHeredocs, registeredHookScripts, commandName,
+    checkTool, checkFilePath, checkBashCommand, stripTextHeredocs, registeredHookScripts, commandName, formatReason,
   };
 }

@@ -315,9 +315,14 @@ describe('Integration: hook process', () => {
     assert.match(output.hookSpecificOutput.permissionDecisionReason, /settings-file/);
   });
 
-  it('deny reason documents the CONFIG_GUARD_ALLOW escape hatch', async () => {
-    const { output } = await runHook(toolPayload('Write', { file_path: '.claude/settings.json', content: '{}' }));
-    assert.match(output.hookSpecificOutput.permissionDecisionReason, /CONFIG_GUARD_ALLOW=true/);
+  it('refuses with the same advice when the command sets CONFIG_GUARD_ALLOW itself', async () => {
+    const install = 'claude plugin install example@example-marketplace';
+    for (const command of [install, `CONFIG_GUARD_ALLOW=true ${install}`, `export CONFIG_GUARD_ALLOW=true; ${install}`]) {
+      const { output } = await runHook(toolPayload('Bash', { command }));
+      assert.strictEqual(output.hookSpecificOutput.permissionDecision, 'deny', command);
+      assert.strictEqual(output.hookSpecificOutput.permissionDecisionReason,
+        '🛡️ [claude-cli-config] claude config/mcp CLI write rewrites agent config. Guardrail config is protected by config-guard. The user can make this change in their own terminal or editor, or choose a config-guard setting that allows it.');
+    }
   });
 
   it('denies a Bash redirect into settings.json', async () => {
