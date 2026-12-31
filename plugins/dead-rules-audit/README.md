@@ -27,16 +27,20 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 Rules in files that CLAUDE.md imports with `@path` are scored like its own. A change to an imported file counts from the next edit. The same rule in several files is one rule, and one edit breaks it once.
 
-Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments.
+Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. The path of an import never makes a rule.
 
 | Not read | Why | On the card |
 |----------|-----|-------------|
 | A file outside the project: outside the git repository, or outside the folder of the CLAUDE.md when there is none. `@~/...` in a project's CLAUDE.md is one. | Claude Code loads it only after you approve it, and does not document how a hook could know that. Your personal `~/.claude/CLAUDE.md` needs no approval, so its imports are read from anywhere. | named |
 | What goes over 256 KB for CLAUDE.md and its imports together, or over 100 imports | keeps every edit fast | named |
-| A file that cannot be opened | | named |
+| A path that leads to no file, or to one that cannot be opened, is not text, or is more than four hops away | Claude Code cannot load it either, or it holds no rules | named |
 | A file that is not text or Markdown, such as `@package.json` | Claude Code loads it, but it holds no rules | not named |
 
-A card also says when there is no CLAUDE.md, or no rule in it and its imports. More edits do not help then.
+A name without a file ending, such as `@someone` or `@/components`, may be no path. It is named only when it is written as one (`@../NOTES`, `@~/NOTES`, `@./NOTES`), or when that file exists outside the project.
+
+A card also says when there is no CLAUDE.md, when the nearest one is empty, larger than 256 KB or cannot be read, or when there is no rule in it and its imports. More edits do not help then. The nearest CLAUDE.md always decides: the rules of one further up do not take its place.
+
+**Comments and code blocks hold no rules.** A comment that stands on its own is removed by Claude Code before Claude reads the file, so it does not count at all. Claude does read a comment inside a list or a sentence, and text that is indented as code: these can still limit a rule, so an exception written there is respected.
 
 `AGENTS.md` is read only when a CLAUDE.md imports it, and `CLAUDE.local.md` and `.claude/rules/` are not read.
 
@@ -64,7 +68,8 @@ The rule may add a replacement ("use `const` instead"), a short reason ("it is u
 - with any other words in it, on the next lines, or in the items under it: "unless", "directly", "in tests", "in production";
 - under a title or lead-in that may be a place or a topic, such as `Backend` or `Logging`. Titles such as `Code style` or `TypeScript conventions` are fine, and so is the project's own name as the title of the file;
 - in a section, or under a title, with other text than rules. The sentence that Claude Code writes at the top of a new CLAUDE.md is fine;
-- when another line allows the code, or speaks of exceptions or of "these rules";
+- when another line names the code and is not plainly against it, with or without backticks: "The ban on eval does not apply to tests". A name that is also a word, such as `any`, counts only where the line may be about the code;
+- when another line speaks of exceptions, a ban or "these rules";
 - beside an import of a file that is there but was not read.
 
 **The edit** must leave no doubt. Nothing is judged

@@ -62,6 +62,7 @@ const crypto = require('crypto');
 const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
 const { loadInstructions } = require('./lib/imports.js');
+const { readMarkdown } = require('./lib/markdown.js');
 
 function home() {
   return process.env.HOME || os.homedir();
@@ -151,14 +152,11 @@ function isProhibition(text) {
 function parseRules(source, projectName = '') {
   const rules = [];
   if (!source || (typeof source !== 'string' && !Array.isArray(source))) return rules;
-  const files = Array.isArray(source) ? source : [{ text: source }];
+  const files = Array.isArray(source) ? source : [{ ...readMarkdown(source), imports: [] }];
   const project = path.basename(projectName).toLowerCase().replace(/[^a-z0-9]+/g, '');
   // All are read before any rule is: an exception to it may be in another file.
-  const parsed = files.map(({ text, imports, under }) => {
-    const lines = text.split(/\r?\n/);
-    // An import that is in no entry stands in a code block, or something like one.
-    return { lines, read: readLines(lines, { imports, under: under && (under.entry || {}) }) };
-  });
+  const parsed = files.map(({ lines, imports, under }) => (
+    { lines, read: readLines(lines, { imports, under: under && (under.entry || {}) }) }));
   const entries = parsed.flatMap(({ read }) => [...read.values()]);
   for (const { lines, read } of parsed) {
     if (rules.length < MAX_RULES) addRules(rules, lines, read, entries, project);
@@ -167,11 +165,8 @@ function parseRules(source, projectName = '') {
 }
 
 function addRules(rules, lines, read, entries, project) {
-  let inFence = false;
-  for (const [index, rawLine] of lines.entries()) {
-    const fence = /^\s*(?:```|~~~)/.test(rawLine);
-    if (fence) { inFence = !inFence; continue; }
-    if (inFence) continue;
+  for (const [index, { text: rawLine, own }] of lines.entries()) {
+    if (!own.trim()) continue;
     // A line is a candidate rule only if it is structurally instruction-shaped:
     // a list item (bullet/numbered) or blockquote. Free-flowing prose sentences
     // that merely mention "never"/"use" mid-sentence are NOT rules.
@@ -179,23 +174,24 @@ function addRules(rules, lines, read, entries, project) {
     const cleaned = stripMarkdown(rawLine);      // still has `backticks`
     const display = displayText(cleaned);        // human-readable, no ticks
     if (display.length < 6) continue;
-    // Not for a word in the path of an import: "- @docs/never.md".
-    if (!DIRECTIVE_RE.test(display.replace(/(^|\s)@\S+/g, ' '))) continue;
+    // Only its own words make it a rule, not those of a path: "- @docs/never.md".
+    const words = displayText(stripMarkdown(own)).replace(/(^|[\s([<"'])@\S+/g, '$1');
+    if (!DIRECTIVE_RE.test(words)) continue;
     // Non-list lines qualify only if the imperative leads the sentence AND the
     // line is short/checklist-y: otherwise it is almost certainly prose.
-    const startsImperative = /^(always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i.test(display);
+    const startsImperative = /^(always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i.test(words);
     if (!isListItem && !startsImperative) continue;
     // Skip long prose sentences even if they lead with a directive-ish word.
     if (!isListItem && display.split(/\s+/).length > 18) continue;
     if (rules.length >= MAX_RULES) break;
     const entry = read.get(index);            // none for a line that goes on with another rule
-    const ban = isProhibition(display) ? banOf(entry, entries, project) : null;
+    const ban = isProhibition(words) ? banOf(entry, entries, project) : null;
     rules.push({
       id: rules.length + 1,
       // The whole rule with what limits it: another exception or section is another rule.
       key: ruleKey({ text: JSON.stringify([entry ? entry.text : cleaned, ban]) }),
       text: display.length > 240 ? display.slice(0, 237) + '...' : display,
-      prohibition: isProhibition(display),
+      prohibition: isProhibition(words),
       keywords: ruleKeywords(cleaned),          // parse tokens from ticked text
       ban,
     });
@@ -203,7 +199,8 @@ function addRules(rules, lines, read, entries, project) {
 }
 
 // Find the nearest CLAUDE.md walking up from a folder, then fall back to ~/.claude.
-// The folder itself may be gone by now: its parents still count.
+// The folder itself may be gone by now: its parents still count. The nearest one decides,
+// also when there is nothing to read in it: the rules of another would be the wrong ones.
 function findClaudeMd(cwd) {
   const candidates = [];
   let dir = cwd ? path.resolve(cwd) : null;
@@ -220,7 +217,7 @@ function findClaudeMd(cwd) {
   for (const c of candidates) {
     try {
       const st = fs.statSync(c);
-      if (st.isFile() && st.size > 0 && st.size <= MAX_CLAUDE_MD_BYTES) return c;
+      if (st.isFile()) return c;
     } catch {}
   }
   return null;
@@ -613,9 +610,10 @@ function renderScorecard(ledger, opts = {}) {
 
 // What keeps a card short of rules, when it is not that nothing has been edited yet:
 // more edits do not help then. Old rows must not hide it, so it goes in the header.
-function ruleNotices({ source, rules, unread = [] }) {
+function ruleNotices({ source, problem, rules, unread = [] }) {
   const notices = [];
-  if (!rules.length) {
+  if (problem) notices.push(`The nearest CLAUDE.md ${problem}, so edits are not scored.`);
+  else if (!rules.length) {
     notices.push(source ? 'No rules found in CLAUDE.md or its imports, so edits are not scored. A rule is a list item such as "- Never use eval".'
       : 'No CLAUDE.md found for this folder, so edits are not scored.');
   }
@@ -662,10 +660,10 @@ function loadSessionState(sessionId) {
   return null;
 }
 
-function saveSession(sessionId, { cwd, project, source, rules, unread }) {
+function saveSession(sessionId, { cwd, project, source, problem, rules, unread }) {
   if (!sessionId) return;
   fs.mkdirSync(STATE_DIR(), { recursive: true });
-  fs.writeFileSync(sessionStatePath(sessionId), JSON.stringify({ cwd, project, ts: new Date().toISOString(), source, rules, unread }));
+  fs.writeFileSync(sessionStatePath(sessionId), JSON.stringify({ cwd, project, ts: new Date().toISOString(), source, problem, rules, unread }));
 }
 
 // Remove session files abandoned by crashed sessions (SessionEnd never fired),
@@ -692,14 +690,27 @@ function readProject(folder) {
   const project = resolveProject(cwd, source);
   let rules = [];
   let unread = [];
+  let problem = source && problemWith(source);
   try {
-    if (source) {
+    if (source && !problem) {
       const loaded = loadInstructions(source, { root: importRoot(source), home: home(), maxBytes: MAX_CLAUDE_MD_BYTES });
       rules = parseRules(loaded.files, project.path ? project.name : '');
       unread = loaded.unread;
     }
-  } catch {}
-  return { cwd, project, source, rules, unread };
+  } catch {
+    problem = 'cannot be read';
+  }
+  return { cwd, project, source, problem, rules, unread };
+}
+
+// Why nothing can be read from a CLAUDE.md that is there, or null.
+function problemWith(source) {
+  try {
+    if (fs.statSync(source).size > MAX_CLAUDE_MD_BYTES) return `is larger than ${MAX_CLAUDE_MD_BYTES / 1024} KB and is not read`;
+    return fs.readFileSync(source, 'utf-8').trim() ? null : 'is empty';
+  } catch {
+    return 'cannot be read';
+  }
 }
 
 // The folder that a CLAUDE.md may import from. Claude Code loads what is outside the

@@ -23,5 +23,5 @@ Briefly call out the 1-3 worst offenders and, for any rule flagged
 `promote→hook`, suggest making it deterministic (a PreToolUse/PostToolUse hook or
 a lint rule) instead of relying on Claude to remember it. Keep it short; do not
 re-run any commands. If the card says that older records are not counted, that no
-rules or no CLAUDE.md were found, or that imports were not read, mention it in one
-line. Do not suggest more edits when it found no rules.
+rules or no CLAUDE.md were found, that CLAUDE.md or imports were not read, mention it
+in one line. Do not suggest more edits when it found no rules.
