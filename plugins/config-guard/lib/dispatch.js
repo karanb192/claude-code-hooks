@@ -100,7 +100,7 @@ const GUARDS = [
       const hit = r.hit;
       return {
         id: 'case-collision', level: hit.level, ask: mod.ASK[hit.level] === true,
-        reason: `[case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit`,
+        reason: mod.formatReason(hit),
       };
     },
   },
