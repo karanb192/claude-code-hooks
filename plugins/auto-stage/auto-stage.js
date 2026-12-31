@@ -145,6 +145,7 @@ const SKIPPED = {
   endings: 'the file mixes line endings, or is not UTF-8 text',
   large: 'the patch is too large to undo exactly',
   filter: 'the file has a Git filter, so the hook cannot compare it',
+  driver: 'the repository has a Git filter whose name this hook cannot switch off',
   ignored: 'Git ignores the file, or reaches it only through a link',
   repository: 'the file is not in the repository of the session',
   twice: 'the patch names this file more than once',
@@ -175,7 +176,7 @@ function indexEntry(git, file) {
 // Whether a folder of the file is itself an entry in the index: a tracked file
 // that became a folder. `git add` of a file in it would drop that entry.
 function hasParentEntry(git, file) {
-  const folders = git(file, ['rev-parse', '--show-prefix']).replace(/\r?\n$/, '').split('/').slice(0, -1);
+  const folders = git(file, ['rev-parse', '--show-prefix']).replace(/\n$/, '').split('/').slice(0, -1);
   if (!folders.length) return false;
   const names = folders.map((_, i) => folders.slice(0, i + 1).join('/').normalize());
   const paths = folders.map((_, i) => path.resolve(folderOf(file), '../'.repeat(i)));
@@ -185,9 +186,22 @@ function hasParentEntry(git, file) {
 
 // Whether Git runs a program on the content of this file. Such a program can turn
 // different texts into one, so the index does not show what the file held.
+//
+// `check-attr filter` prints the same word for no filter and for a filter that
+// is called `unspecified` or `unset`. With `-a` a file without a value is not
+// listed at all, so only `unset` stays open: `-filter`, or a filter of that name.
 function hasFilter(git, file) {
-  const value = git(file, ['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
-  return value !== 'unspecified' && value !== 'unset';
+  const fields = git(file, ['check-attr', '-a', '-z', '--', file]).split('\0');
+  const at = fields.findIndex((field, i) => i % 3 === 1 && field === 'filter');
+  if (at < 0) return false;
+  if (fields[at + 1] !== 'unset') return true;
+  try {
+    git(file, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.unset\\.']);
+    return true;
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    return false; // Git found no such filter
+  }
 }
 
 const isRegularFile = (file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true;

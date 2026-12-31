@@ -12,7 +12,8 @@ function git(dir, args, input) {
   return execFileSync('git', [...gitArgs, ...args], { cwd: dir, input, maxBuffer: Infinity, encoding: 'utf8', stdio: 'pipe', timeout: 10000, env: gitEnv() });
 }
 
-// Options that switch off every configured filter driver.
+// Options that switch off every configured filter driver, or null. `-c` ends the
+// name at the first `=`, so a driver with one in its name cannot be switched off.
 function filterOverrides(root) {
   let keys;
   try {
@@ -21,22 +22,27 @@ function filterOverrides(root) {
     if (error.status !== 1) throw error;
     keys = '';
   }
-  return keys.split('\0').filter(Boolean).flatMap((key) => ['-c', `${key}=`]);
+  const drivers = keys.split('\0').filter(Boolean);
+  return drivers.some((key) => key.includes('=')) ? null : drivers.flatMap((key) => ['-c', `${key}=`]);
 }
 
 const isGone = (file) => fs.lstatSync(file, { throwIfNoEntry: false }) === undefined;
+
+// Not trimmed: a folder can have a space at the end of its name, next to one without.
+const topFolder = (dir) => fs.realpathSync(git(dir, ['rev-parse', '--show-toplevel']).replace(/\n$/, ''));
 
 // Stages the files with one command, after every check of each of them has
 // passed. `check` says STAGE, or why not. `gone` are the files whose deletion is staged.
 function stage(cwd, { files, gone, check }, options) {
   return retryWhileLocked((beforeAdd) => {
-    const root = fs.realpathSync(git(cwd, ['rev-parse', '--show-toplevel']).trim());
+    const root = topFolder(cwd);
     for (const file of files) {
-      if (fs.realpathSync(git(folderOf(file), ['rev-parse', '--show-toplevel']).trim()) !== root) return { success: false, skipped: SKIPPED.repository };
+      if (topFolder(folderOf(file)) !== root) return { success: false, skipped: SKIPPED.repository };
       if (hasFilter((f, args) => git(folderOf(f), args), file)) return { success: false, skipped: SKIPPED.filter };
     }
     // Disable configured drivers too: attributes can change between inspection and add.
     const filters = filterOverrides(root);
+    if (!filters) return { success: false, skipped: SKIPPED.driver };
     const decision = check((file, args, input) => git(folderOf(file), [...filters, ...args], input));
     if (decision !== STAGE) return { success: false, skipped: decision || SKIPPED.unknown };
     // Again, because the checks take time and `git add` walks into a folder.
