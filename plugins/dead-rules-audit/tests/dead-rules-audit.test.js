@@ -23,12 +23,16 @@ const {
   parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition,
   isRelevant, judge, scoreDiff, ruleKey, extractAddedText, extractFilePath,
   findClaudeMd, emptyLedger, compliancePct, shouldPromote, rankRules,
-  renderScorecard, stripComments, containsToken, renderCli, resolveProject,
+  renderScorecard, containsToken, renderCli, resolveProject,
 } = mod;
 
 const SCRIPT_PATH = path.join(__dirname, '../dead-rules-audit.js');
+// What Claude Code sends with a Write that made a new file.
+const CREATED = { type: 'create', originalFile: null };
 
 const SAMPLE_MD = `# Project Rules
+
+## About
 
 Some intro prose that should never be parsed as a rule even though it mentions never.
 
@@ -36,7 +40,7 @@ Some intro prose that should never be parsed as a rule even though it mentions n
 
 - Never use the \`any\` type in TypeScript.
 - Always run \`npm test\` before committing changes.
-- Do not use \`console.log\` in production code.
+- Do not use \`console.log\` in this project.
 - Prefer functional components over class components.
 - Use \`const\` instead of \`var\`.
 
@@ -175,7 +179,7 @@ describe('Unit: ruleKeywords()', () => {
 
 describe('Unit: isRelevant() + judge()', () => {
   const [rAny] = parseRules('- Never use the `any` type in TypeScript');
-  const [rConsole] = parseRules('- Do not use `console.log` in production');
+  const [rConsole] = parseRules('- Do not use `console.log` anywhere');
   const [rPositive] = parseRules('- Prefer functional components over classes');
 
   it('a prohibition is relevant when its code token appears in the diff', () => {
@@ -215,36 +219,14 @@ describe('Unit: isRelevant() + judge()', () => {
   });
   it('extension prohibition triggers on file path match', () => {
     const [rule] = parseRules('- Never edit generated `.min.js` bundles');
-    const v = judge(rule, 'dist/app.min.js', 'anything at all');
+    const v = judge(rule, 'dist/app.min.js', 'anything at all', { added: 'anything at all', kind: 'edit' });
     assert.strictEqual(v.violated, true);
   });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Unit: stripComments / containsToken (narrowed violation matching)
+// Unit: containsToken (relevance matching)
 // ─────────────────────────────────────────────────────────────────────────────
-
-describe('Unit: stripComments()', () => {
-  it('strips // line comments', () => {
-    assert.ok(!stripComments('logger.info(); // replaced console.log').includes('console.log'));
-  });
-  it('strips # line comments', () => {
-    assert.ok(!stripComments('logger.info()  # no more console here').includes('console'));
-  });
-  it('strips /* block */ comments', () => {
-    assert.ok(!stripComments('x = 1; /* never use var here */ y = 2;').includes('var'));
-  });
-  it('preserves live code', () => {
-    assert.ok(stripComments('const x: any = 1;').includes('any'));
-  });
-  it('does not eat :// inside a URL', () => {
-    assert.ok(stripComments('const u = "https://example.com/x";').includes('example.com'));
-  });
-  it('returns empty for falsy input', () => {
-    assert.strictEqual(stripComments(''), '');
-    assert.strictEqual(stripComments(null), '');
-  });
-});
 
 describe('Unit: containsToken()', () => {
   it('matches a whole word', () => {
@@ -266,15 +248,14 @@ describe('Unit: containsToken()', () => {
 
 describe('Unit: judge() narrowed matching', () => {
   it('does NOT flag a violation when the token only appears in a comment', () => {
-    const [rConsole] = parseRules('- Do not use `console.log` in production');
-    // Relevance still triggers (rule mentioned), but the live code is clean.
+    const [rConsole] = parseRules('- Do not use `console.log` anywhere');
     const v = judge(rConsole, 'app.js', 'logger.info("hi"); // migrated off console.log');
     assert.strictEqual(v.relevant, true);
-    assert.strictEqual(v.judged, true);
+    assert.strictEqual(v.judged, false);
     assert.strictEqual(v.violated, false);
   });
   it('still flags a real live-code violation', () => {
-    const [rConsole] = parseRules('- Do not use `console.log` in production');
+    const [rConsole] = parseRules('- Do not use `console.log` anywhere');
     const v = judge(rConsole, 'app.js', 'console.log("debug")');
     assert.strictEqual(v.violated, true);
   });
@@ -397,8 +378,8 @@ describe('Unit: a rule written more than once in CLAUDE.md', () => {
 });
 
 describe('Unit: long rules that start the same', () => {
-  const start = 'Never let this happen in any module of the code base ' + 'whatever the reason may be '.repeat(8);
-  const rules = parseRules(`- ${start} so no \`eval\`\n- ${start} so no \`alert\``);
+  const start = 'Never use ' + Array.from({ length: 20 }, (_, i) => `\`console.legacy${i}\`, `).join('');
+  const rules = parseRules(`- ${start}or \`eval\`\n- ${start}or \`alert\``);
 
   it('are shortened to the same text for display', () => {
     assert.strictEqual(rules[0].text, rules[1].text);
@@ -408,7 +389,7 @@ describe('Unit: long rules that start the same', () => {
     const led = emptyLedger();
     for (const f of ['a.js', 'b.js', 'c.js']) scoreDiff(led, rules, f, 'alert(x)');
     assert.deepStrictEqual(Object.keys(led.rules), [ruleKey(rules[1])]);
-    assert.match(renderScorecard(led, { rules }), /#2 "Never let this happen[^\n]*violated 3\/3/);
+    assert.match(renderScorecard(led, { rules }), /#2 "Never use console.legacy0[^\n]*violated 3\/3/);
     const card = renderScorecard(led, { rules: [rules[0]] });
     assert.match(card, /│ - .*not in CLAUDE\.md now/);
     assert.doesNotMatch(card, /promot/);
@@ -583,7 +564,8 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
   it('PostToolUse Edit records a violation into the ledger', async () => {
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'sess-1', cwd: repo,
-      tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
+      tool_input: { file_path: path.join(repo, 'src/a.ts'), old_string: 'x', new_string: 'const x: any = 1;' },
+      tool_response: { originalFile: 'x' },
     }, home);
     const ledger = readLedgerOf(home, repo);
     const anyEntry = Object.values(ledger.rules).find(r => /any type/i.test(r.text));
@@ -597,6 +579,7 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
       await runHook({
         hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'sess-1', cwd: repo,
         tool_input: { file_path: path.join(repo, `logs${i}.js`), content: `console.log("x${i}")` },
+        tool_response: CREATED,
       }, home);
     }
     const { code, output } = await runHook({
@@ -737,7 +720,7 @@ describe('Integration: CLAUDE.md edited mid-session is re-parsed (staleness)', (
   before(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'dra-stale-home-'));
     repo = fs.mkdtempSync(path.join(os.tmpdir(), 'dra-stale-repo-'));
-    fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '- Never use `alert` in UI code\n');
+    fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '- Never use `alert` in our code\n');
   });
   after(() => {
     try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
@@ -750,12 +733,14 @@ describe('Integration: CLAUDE.md edited mid-session is re-parsed (staleness)', (
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'stale-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'a.js'), content: 'eval("x")' },
+      tool_response: CREATED,
     }, home);
     // CLAUDE.md grows a new rule mid-session (size/mtime change on disk).
     fs.appendFileSync(path.join(repo, 'CLAUDE.md'), '- Never use `eval` anywhere\n');
     await runHook({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'stale-1', cwd: repo,
       tool_input: { file_path: path.join(repo, 'b.js'), content: 'eval("y")' },
+      tool_response: CREATED,
     }, home);
     const ledger = readLedgerOf(home, repo);
     const evalEntry = Object.values(ledger.rules).find(r => /eval/i.test(r.text));
@@ -795,7 +780,8 @@ describe('Integration: --render CLI (renderCli)', () => {
       await runHook({ hook_event_name: 'SessionStart', session_id: 'r-1', cwd: repo }, home);
       await runHook({
         hook_event_name: 'PostToolUse', tool_name: 'Edit', session_id: 'r-1', cwd: repo,
-        tool_input: { file_path: path.join(repo, 'src/a.ts'), new_string: 'const x: any = 1;' },
+        tool_input: { file_path: path.join(repo, 'src/a.ts'), old_string: 'x', new_string: 'const x: any = 1;' },
+      tool_response: { originalFile: 'x' },
       }, home);
       const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false, cwd: repo });
       assert.strictEqual(code, 0);
@@ -824,8 +810,8 @@ describe('Integration: --render CLI (renderCli)', () => {
 // Projects: every card, total and promotion comes from one project
 // ─────────────────────────────────────────────────────────────────────────────
 
-const EVAL_RULE = '- Never use `eval` in handlers\n';
-const PRINT_RULE = '- Never use `print` in library code\n';
+const EVAL_RULE = '- Never use `eval` in our code\n';
+const PRINT_RULE = '- Never use `print` in this project\n';
 
 describe('Projects', () => {
   let tmp; let home; let web; let py;
@@ -853,6 +839,7 @@ describe('Projects', () => {
     (await runHook({ hook_event_name: 'SessionEnd', session_id: id, cwd }, home)).output.systemMessage;
   const write = (id, cwd, file, content) => runHook({
     hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: id, cwd, tool_input: { file_path: file, content },
+    tool_response: CREATED,
   }, home);
   const render = async (cwd, ...args) =>
     (await runHook(undefined, home, { args: ['--render', ...args], expectJson: false, cwd })).raw;
@@ -884,10 +871,10 @@ describe('Projects', () => {
     await write('w', web, path.join(web, 'b.js'), 'eval(x)');
     await write('p', py, path.join(py, 'a.py'), 'eval(x)');
     const webCard = await end('w', web);
-    assert.match(webCard, /│ 1 {3}Never use eval in handlers +2 +2 /);
+    assert.match(webCard, /│ 1 {3}Never use eval in our code +2 +2 /);
     assert.doesNotMatch(webCard, /promote/);
     const pyCard = await end('p', py);
-    assert.match(pyCard, /│ 2 {3}Never use eval in handlers +1 +1 /);
+    assert.match(pyCard, /│ 2 {3}Never use eval in our code +1 +1 /);
     assert.doesNotMatch(pyCard, /promote/);
     await write('w2', web, path.join(web, 'c.js'), 'eval(x)');
     assert.match(await render(web), /violated 3\/3/);
@@ -1056,7 +1043,7 @@ describe('Projects', () => {
       await start('w', web);
       await write('w', py, path.join(py, 'a.py'), 'print(x)');
       await write('w', py, path.join(web, 'a.js'), 'eval(x)');
-      assert.deepStrictEqual(Object.values(readLedgerOf(home, py).rules).map(r => r.text), ['Never use print in library code']);
+      assert.deepStrictEqual(Object.values(readLedgerOf(home, py).rules).map(r => r.text), ['Never use print in this project']);
       assert.strictEqual(readLedgerOf(home, web).diffs, 1);
     });
 
@@ -1265,11 +1252,11 @@ describe('Projects', () => {
       rules(web, EVAL_RULE);
       for (const f of ['a.js', 'b.js', 'c.js']) await write('w', web, path.join(web, f), 'eval(x)');
       assert.match(await render(web), /promote→hook/);
-      rules(web, '- Never use `alert` in handlers\n');
+      rules(web, '- Never use `alert` in our code\n');
       await write('w', web, path.join(web, 'd.js'), 'alert(x)');
       for (const card of [await render(web), await manual(web), await end('w', web)]) {
-        assert.match(card, /│ - {3}Never use eval in handlers +3 +3 +0% +· not in CLAUDE\.md now/);
-        assert.match(card, /│ 1 {3}Never use alert in handlers +1 +1 /);
+        assert.match(card, /│ - {3}Never use eval in our code +3 +3 +0% +· not in CLAUDE\.md now/);
+        assert.match(card, /│ 1 {3}Never use alert in our code +1 +1 /);
         assert.doesNotMatch(card, /promot/);
       }
     });
@@ -1278,15 +1265,15 @@ describe('Projects', () => {
       rules(web, EVAL_RULE);
       await write('w', web, path.join(web, 'a.js'), 'eval(x)');
       rules(web, '- Always run the linter first\n' + EVAL_RULE);
-      assert.match(await render(web), /│ 2 {3}Never use eval in handlers/);
+      assert.match(await render(web), /│ 2 {3}Never use eval in our code/);
     });
   });
 
   describe('records from before 1.0.5', () => {
     const OLD = {
       rules: {
-        aaa: { id: 1, text: 'Never use eval in handlers', prohibition: true, relevant: 9, violated: 9, judged: 9 },
-        bbb: { id: 1, text: 'Never use print in library code', prohibition: true, relevant: 2, violated: 1, judged: 2 },
+        aaa: { id: 1, text: 'Never use eval in our code', prohibition: true, relevant: 9, violated: 9, judged: 9 },
+        bbb: { id: 1, text: 'Never use print in this project', prohibition: true, relevant: 2, violated: 1, judged: 2 },
       },
       diffs: 11, sessions: 4, updated: '2026-01-01T00:00:00.000Z',
     };
@@ -1322,8 +1309,8 @@ describe('Projects', () => {
       const card = await render(web, '--unattributed');
       assert.match(card, /recorded before 1\.0\.5: all projects together/);
       assert.match(card, /2 rules tracked · 11 diffs observed · 4 sessions/);
-      assert.match(card, /│ - {3}Never use eval in handlers +9 +9 +0% /);
-      assert.match(card, /│ - {3}Never use print in library code/);
+      assert.match(card, /│ - {3}Never use eval in our code +9 +9 +0% /);
+      assert.match(card, /│ - {3}Never use print in this project/);
       assert.doesNotMatch(card, /promot|not in CLAUDE\.md|Not counted here/);
     });
 
@@ -1499,6 +1486,7 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
     fs.rmSync(ledgers(), { recursive: true, force: true });
     mod.handlePostToolUse({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: session, cwd: from.dir, tool_input: { file_path: file, content: 'x' },
+      tool_response: CREATED,
     });
     const files = fs.existsSync(ledgers()) ? fs.readdirSync(ledgers()) : [];
     assert.ok(files.length <= 1, `one edit wrote ${files.length} ledgers`);
