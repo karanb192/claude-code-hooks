@@ -2411,6 +2411,7 @@ function guardError(e) {
 
 async function main() {
   let input = '';
+  process.stdin.setEncoding('utf8'); // a character split across two reads stays whole
   for await (const chunk of process.stdin) input += chunk;
 
   let data;

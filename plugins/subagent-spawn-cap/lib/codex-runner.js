@@ -5,6 +5,7 @@ const { GUARDS, failOpen, guardErrorReason } = require('./dispatch');
 
 async function run(name, mod) {
   let input = '';
+  process.stdin.setEncoding('utf8'); // a character split across two reads stays whole
   for await (const chunk of process.stdin) input += chunk;
   let reason = '';
   let record;
