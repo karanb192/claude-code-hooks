@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { registryFileFor, extractDeadEnds } = require('../dead-end-registry.js');
+const { registryFileFor, repoTop, extractDeadEnds } = require('../dead-end-registry.js');
 
 const SCRIPT = path.join(__dirname, '../dead-end-registry.js');
 
@@ -50,8 +50,12 @@ const CACHE = 'We abandoned the redis session cache because eviction lost carts'
 const CODE = 'const pool = new WorkerPool(4);\npool.onMessage(handleParsed);\nawait pool.parse(queueFile);\nreturn pool.results();';
 const message = (content) => ({ type: 'user', message: { role: 'user', content } });
 // the messages in between keep one dead end out of the context of the next
-const mine = (cwd, texts, event = 'Stop') => hook(cwd, {
-  hook_event_name: event, transcript_path: put('t.jsonl', texts.flatMap((t) => [t, 'next', 'next', 'next']).map((t) => JSON.stringify(message(t)) + '\n').join('')),
+const mine = (cwd, texts, { event = 'Stop', code } = {}) => hook(cwd, {
+  hook_event_name: event,
+  transcript_path: put('t.jsonl', [
+    ...(code ? [{ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { new_string: code } }] } }] : []),
+    ...texts.flatMap((t) => [t, 'next', 'next', 'next']).map(message),
+  ].map((m) => JSON.stringify(m) + '\n').join('')),
 });
 const warning = (cwd) => {
   const out = hook(cwd, { hook_event_name: 'UserPromptSubmit', prompt: 'Speed up the queue parser with a worker pool' });
@@ -79,8 +83,8 @@ const older = (at, text, { daysAgo = 3, ...more } = {}) => {
 describe('new records', () => {
   it('a dead end mined in a subfolder warns and is listed in the whole repo', () => {
     mine(src, [QUEUE]);
-    mine(mono, [QUEUE, CACHE], 'PreCompact');
-    mine(src, [QUEUE, CACHE], 'SubagentStop');
+    mine(mono, [QUEUE, CACHE], { event: 'PreCompact' });
+    mine(src, [QUEUE, CACHE], { event: 'SubagentStop' });
     assert.deepStrictEqual(kept(), names(mono));
     for (const at of [mono, src]) {
       assert.match(warning(at), /DEAD END.*worker pool/);
@@ -102,6 +106,58 @@ describe('new records', () => {
     assert.strictEqual(warning(mono), '');
     assert.match(warning(folder('tree/deep')), /DEAD END/);
     assert.strictEqual(warning(folder('plain/sub')), '', 'outside git each folder is its own, as before');
+  });
+});
+
+describe('one dead end from two folders of a repo', () => {
+  const OTHER = 'const a = one();\nconst b = two();\nconst c = three();';
+  for (const [name, first, second] of [['only the later has', undefined, CODE], ['only the earlier has', CODE, undefined], ['each has its own', OTHER, CODE]]) {
+    it(`the code that ${name} asks everywhere, and the dead end counts once`, () => {
+      for (const [one, two] of [[mono, src], [src, mono]]) {
+        fs.rmSync(store(), { recursive: true, force: true });
+        mine(one, [QUEUE], { code: first });
+        mine(two, [QUEUE], { code: second });
+        for (const at of [mono, src, folder('mono/docs')]) {
+          for (const code of [first, second].filter(Boolean)) assert.strictEqual(edit(at, code), 'ask', at);
+          assert.strictEqual(count(at), 1);
+          assert.strictEqual(warning(at).match(/DEAD END \[/g).length, 1);
+        }
+        const before = fs.readFileSync(fileOf(mono), 'utf8');
+        for (const at of [one, two, folder('mono/docs')]) mine(at, [QUEUE], { code: second });
+        assert.strictEqual(fs.readFileSync(fileOf(mono), 'utf8'), before, 'nothing new, nothing stored');
+      }
+    });
+  }
+
+  it('from one folder the first is kept, as before', () => {
+    mine(mono, [QUEUE]);
+    mine(mono, [QUEUE], { code: CODE });
+    assert.strictEqual(edit(mono), 'none');
+  });
+});
+
+describe('which folder a registry is for', () => {
+  it('slashes that change nothing make no other registry', () => {
+    mine(`${mono}${path.sep}`, [QUEUE]);
+    mine(`${mono}${path.sep}${path.sep}src${path.sep}`, [QUEUE, CACHE]);
+    assert.deepStrictEqual(kept(), names(mono));
+    assert.strictEqual(count(mono), 2);
+    const plain = folder('plain');
+    assert.strictEqual(repoTop(`${plain}${path.sep}`), plain);
+  });
+
+  it('a folder whose name ends in a space is another folder', { skip: process.platform === 'win32' }, () => {
+    put('mono /.git/HEAD');
+    const spaced = folder('mono /lib');
+    mine(spaced, [QUEUE]);
+    assert.match(warning(spaced), /DEAD END/);
+    assert.match(warning(`${mono} `), /DEAD END/);
+    assert.deepStrictEqual([warning(mono), warning(folder('mono/lib'))], ['', '']);
+    // 1.0.3 had one registry for both names: it is that of the folder without the space
+    older(mono, CACHE);
+    assert.deepStrictEqual([count(mono), count(`${mono} `)], [1, 1]);
+    fs.rmSync(mono, { recursive: true });
+    assert.strictEqual(count(`${mono} `), 2);
   });
 });
 

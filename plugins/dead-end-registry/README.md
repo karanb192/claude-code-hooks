@@ -39,7 +39,7 @@ No environment variables. Behavior is governed by in-source constants with these
 
 State is stored per-project (keyed by a hash of the repo path) under `~/.claude/dead-end-registry/<repo>.jsonl`, outside the repo so nothing is accidentally committed. The repo is the nearest folder with a `.git` entry, at or above the folder Claude is in. A linked worktree, a submodule and a repo inside another one each have their own registry. Outside git, every folder has its own.
 
-**Upgrading from 1.0.3 or earlier.** Those versions kept a registry for every folder Claude was in. In a subfolder the repo's registry is used together with the older one of that subfolder, and a dead end in both counts once. At the top only the repo's is used. Older registries are read and never changed.
+**Upgrading from 1.0.3 or earlier.** Those versions kept a registry for every folder Claude was in. In a subfolder the repo's registry is used together with the older one of that subfolder, and a dead end in both counts once. When the same dead end is recorded from two folders with different code, both pieces of code are kept and checked. At the top only the repo's is used. Older registries are read and never changed.
 
 ## Data & privacy
 

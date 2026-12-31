@@ -157,21 +157,24 @@ function log(data) {
 /**
  * The folder that the records of an event in cwd are kept for: the nearest folder at or
  * above it with a .git entry, which is the top of its repo, and cwd itself without one.
+ * Slashes that change nothing (/repo/, /a//b) and "." are dropped. All else is kept as it
+ * is: a space at the end is part of a name, and after a link ".." can lead elsewhere.
  */
 function repoTop(cwd) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
-  for (let dir = cwd; ; dir = path.dirname(dir)) {
+  const folder = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  for (let dir = folder; ; dir = path.dirname(dir)) {
     try {
       const entry = fs.statSync(path.join(dir, '.git'));
       if (entry.isDirectory() || entry.isFile()) return dir;
     } catch {} // no .git here
-    if (path.dirname(dir) === dir) return cwd;
+    if (path.dirname(dir) === dir) return folder;
   }
 }
 
 /** Stable, filesystem-safe registry file name for a folder. */
-function registryFileFor(cwd) {
-  const key = cwd && String(cwd).trim() ? String(cwd).trim() : 'global';
+function registryFileFor(folder) {
+  const key = folder && String(folder).trim() ? String(folder) : 'global';
   const slug = key.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(-40) || 'root';
   const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 8);
   return path.join(REGISTRY_DIR, `${slug}-${hash}.jsonl`);
@@ -542,13 +545,21 @@ function readRegistry(file) {
 /**
  * What applies in cwd: the repo's own dead ends, then the ones that 1.0.3 and earlier,
  * which took every folder for a repo, kept for cwd. That older registry is only read.
- * One dead end can be in both, with other keywords or code in each copy, so matching
- * goes over all of them and once() then counts it once.
+ * Those versions left out spaces around the path, so /repo and "/repo " had one registry.
+ * It is taken for that of /repo when there is such a folder.
+ *
+ * One dead end can be there more than once, with other code or words in each copy:
+ * matching goes over all of them, and once() then counts it once. copies is false when
+ * all is from one folder, which adds no second copy, and nothing has to be left out.
  */
 function readRepo(cwd) {
-  const top = repoTop(cwd);
-  const own = readRegistry(registryFileFor(top));
-  return top === cwd ? own : [...own, ...readRegistry(registryFileFor(cwd))];
+  const file = registryFileFor(repoTop(cwd));
+  const bare = String(cwd || '').trim();
+  const older = registryFileFor(bare);
+  const own = readRegistry(file);
+  const copies = own.some((e) => e && e.folder);
+  if (older === file || (bare !== cwd && fs.existsSync(bare))) return { entries: own, copies };
+  return { entries: [...own, ...readRegistry(older)], copies: true };
 }
 
 /** The first of the items that are about one dead end. */
@@ -602,14 +613,20 @@ function appendRegistry(file, entry) {
  */
 function persistDeadEnds(file, candidates, meta) {
   const existing = readRegistry(file);
-  const known = new Set(existing.map((e) => e.fingerprint));
+  // The same dead end from another folder of the repo is stored too when it has code or
+  // words that no copy has. From one folder the first is kept, as before.
+  const isKnown = (c) => {
+    const copies = existing.filter((e) => e.fingerprint === c.fingerprint);
+    const has = (key) => copies.some((e) => JSON.stringify(e[key]) === JSON.stringify(c[key]));
+    return copies.some((e) => e.folder === meta.folder) || (copies.length > 0 && has('keywords') && (!c.code || has('code')));
+  };
   const added = [];
   const totalTokens = meta.tokens || 0;
   // Fallback share when a candidate carries no windowed estimate (rough, honest).
   const perTokens = candidates.length > 0 ? Math.round(totalTokens / candidates.length) : 0;
 
   for (const c of candidates) {
-    if (known.has(c.fingerprint)) continue;
+    if (isKnown(c)) continue;
     // Prefer the per-detour windowed estimate mined with the candidate.
     const entryTokens = Number.isFinite(c.tokens) && c.tokens > 0 ? c.tokens : perTokens;
     const entry = {
@@ -629,10 +646,11 @@ function persistDeadEnds(file, candidates, meta) {
       usd: usdFor(entryTokens),
       session_id: meta.session_id || null,
       source_event: meta.event || null,
+      folder: meta.folder, // the subfolder it was recorded in, none at the top
     };
     if (appendRegistry(file, entry)) {
       added.push(entry);
-      known.add(c.fingerprint);
+      existing.push(entry);
     }
   }
   return added;
@@ -783,7 +801,8 @@ function renderEditReason(entry, score) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function handleMine(data) {
-  const file = registryFileFor(repoTop(data.cwd));
+  const top = repoTop(data.cwd);
+  const file = registryFileFor(top);
   const messages = readTranscript(data.transcript_path);
   if (messages.length === 0) {
     log({ level: 'MINE_SKIP', reason: 'empty transcript', event: data.hook_event_name, session_id: data.session_id });
@@ -799,6 +818,7 @@ function handleMine(data) {
     tokens,
     session_id: data.session_id,
     event: data.hook_event_name,
+    folder: top === data.cwd ? undefined : path.relative(top, data.cwd) || undefined,
   });
   // Bound file growth here (mining path), keeping prompt-submit read-only.
   compactRegistry(file);
@@ -814,13 +834,13 @@ function handleMine(data) {
 }
 
 function handlePrompt(data) {
-  const registry = readRepo(data.cwd);
+  const { entries: registry, copies } = readRepo(data.cwd);
   if (registry.length === 0) return {};
   const prompt = typeof data.prompt === 'string' ? data.prompt : '';
   if (!prompt.trim()) return {};
 
   const found = matchPrompt(prompt, registry);
-  const matches = repoTop(data.cwd) === data.cwd ? found : once(found, (m) => m.entry);
+  const matches = copies ? once(found, (m) => m.entry) : found;
   if (matches.length === 0) return {};
 
   log({
@@ -842,7 +862,7 @@ function handlePrompt(data) {
 function handleEdit(data) {
   const toolName = data.tool_name;
   if (toolName !== 'Edit' && toolName !== 'Write') return {};
-  const registry = readRepo(data.cwd);
+  const registry = readRepo(data.cwd).entries;
   if (registry.length === 0) return {};
 
   const code = editCode(toolName, data.tool_input);
@@ -930,11 +950,10 @@ function renderRegistry(entries) {
  */
 function renderCli() {
   try {
-    const cwd = process.cwd();
-    const found = readRepo(cwd);
+    const { entries: found, copies } = readRepo(process.cwd());
     const at = (e) => Date.parse((e && (e.ts || e.date)) || '') || 0;
     // of two copies the older one is listed: it has the day the approach was tried
-    const entries = repoTop(cwd) === cwd ? found : once(found.sort((a, b) => at(a) - at(b)));
+    const entries = copies ? once(found.sort((a, b) => at(a) - at(b))) : found;
     process.stdout.write(renderRegistry(entries) + '\n');
   } catch (e) {
     process.stdout.write('dead-end-registry: could not render registry (' + (e && e.message) + ')\n');
