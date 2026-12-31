@@ -24,9 +24,10 @@
  * required and never contacted in tests.
  *
  * Scope + hygiene:
- *   - Registries are keyed per-project (hash of cwd) and live under
- *     ~/.claude/dead-end-registry/: OUTSIDE the repo, so nothing here can be
- *     accidentally committed. A dead end mined in repo A never warns in repo B.
+ *   - Registries are keyed per-repo (hash of the repo's folder, wherever in it Claude
+ *     is working) and live under ~/.claude/dead-end-registry/: OUTSIDE the repo, so
+ *     nothing here can be accidentally committed. A dead end mined in repo A never
+ *     warns in repo B.
  *   - Entries expire after MAX_AGE_DAYS and the file is compacted at mine time,
  *     so the registry stays bounded and stale nags die off on their own.
  *   - Mined code snapshots are truncated (MAX_CODE_LINES/MAX_CODE_CHARS): they
@@ -154,12 +155,211 @@ function log(data) {
   } catch {}
 }
 
-/** Stable, filesystem-safe registry file name for a repo/cwd. */
-function registryFileFor(cwd) {
-  const key = cwd && String(cwd).trim() ? String(cwd).trim() : 'global';
+/** Stable, filesystem-safe registry file name for a folder. */
+function registryFileFor(folder) {
+  const key = folder && String(folder).trim() ? String(folder).trim() : 'global';
   const slug = key.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(-40) || 'root';
   const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 8);
   return path.join(REGISTRY_DIR, `${slug}-${hash}.jsonl`);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Which repo a folder is in. This block is the same in context-hogs, dead-end-registry
+// and standup-autopilot, so that each script still works as one copied file.
+//
+// It reads git's own files and never runs git: a repository's settings can make git
+// start a program, and a hook has a time limit.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// .git, commondir and gitdir files hold one path, and a config is small.
+const MAX_GIT_FILE_BYTES = 64 * 1024;
+
+/** The one spelling of a path, also when its last parts do not exist any more. */
+function realPath(p) {
+  const full = path.resolve(p);
+  let tail = '';
+  for (let dir = full; ; dir = path.dirname(dir)) {
+    try { return path.join(fs.realpathSync.native(dir), tail); } catch {}
+    if (path.dirname(dir) === dir) return full;
+    tail = path.join(path.basename(dir), tail);
+  }
+}
+
+/** Only an ordinary file is read: opening a named pipe would wait forever. */
+function readGitFile(file) {
+  const st = fs.statSync(file);
+  if (!st.isFile() || st.size > MAX_GIT_FILE_BYTES) throw new Error('not a git file');
+  return fs.readFileSync(file, 'utf8').trim();
+}
+
+/**
+ * The git directory a .git entry leads to, or null. All worktrees of a repo share it.
+ * linked: the entry is that of a linked worktree.
+ */
+function gitDirOf(dotGit) {
+  try {
+    let git = dotGit;
+    let linked = false;
+    if (!fs.statSync(dotGit).isDirectory()) {
+      git = path.resolve(path.dirname(dotGit), /^gitdir:\s*(.+)$/m.exec(readGitFile(dotGit))[1]);
+      linked = fs.existsSync(path.join(git, 'commondir'));
+      if (linked) git = path.resolve(git, readGitFile(path.join(git, 'commondir')));
+    }
+    fs.lstatSync(path.join(git, 'HEAD')); // git does not accept one without it either
+    return { git: realPath(git), linked };
+  } catch {
+    return null;
+  }
+}
+
+/** The main checkout of a git directory: the folder around it, or for a submodule the one its config names. */
+function mainCheckout(git) {
+  const uses = (folder) => (gitDirOf(path.join(folder, '.git')) || {}).git === git;
+  if (uses(path.dirname(git))) return path.dirname(git);
+  try {
+    const folder = realPath(path.resolve(git, /^\s*worktree\s*=\s*"?([^"\n]+)/m.exec(readGitFile(path.join(git, 'config')))[1].trim()));
+    if (uses(folder)) return folder;
+  } catch {}
+  return null;
+}
+
+const userHome = () => realPath(process.env.HOME || process.env.USERPROFILE || require('os').homedir());
+
+/**
+ * The repo a folder is in, or null. A home folder kept in git is a repo for itself only:
+ * the folders in it are projects of their own.
+ *   git:  its git directory
+ *   root: the folder that stands for the repo, the same from all its folders and worktrees
+ *   top:  the checkout this folder is in
+ */
+function repoAt(folder) {
+  const real = realPath(folder);
+  for (let top = real; ; top = path.dirname(top)) {
+    const found = gitDirOf(path.join(top, '.git'));
+    if (found) {
+      if (top !== real && top === userHome()) return null;
+      const root = mainCheckout(found.git) || (found.linked ? found.git : top);
+      return { git: found.git, root, top, folder, name: nameOf(root) };
+    }
+    if (path.dirname(top) === top) return null;
+  }
+}
+
+/** A folder name for display. It is shown to the model too, so it cannot add lines. */
+function nameOf(root) {
+  return path.basename(root).replace(/(?<=.)\.git$/, '').replace(/[\x00-\x1f\x7f]/g, '');
+}
+
+/**
+ * What a session's records belong to: the repo of the folder Claude is in. A folder in no
+ * repo counts for the folder the session started in, and without that for itself.
+ */
+function projectOf(cwd, start) {
+  const own = (folder) => ({ git: null, root: folder, top: realPath(folder), folder, name: nameOf(folder) });
+  if (!cwd || typeof cwd !== 'string') return { git: null, root: cwd, top: cwd, folder: cwd, name: '' };
+  return repoAt(cwd) || (start ? repoAt(start) || own(start) : own(cwd));
+}
+
+/**
+ * The folder this session started in, for a slash command: it gets no CLAUDE_PROJECT_DIR,
+ * but the session's transcript begins with that folder. '' when it cannot be told.
+ */
+function startFolder(env = process.env) {
+  const id = env.CLAUDE_CODE_SESSION_ID || '';
+  if (env.CLAUDE_PROJECT_DIR || !/^[\w-]+$/.test(id)) return env.CLAUDE_PROJECT_DIR || '';
+  try {
+    const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
+    const file = fs.readdirSync(projects).map((dir) => path.join(projects, dir, id + '.jsonl')).find((f) => fs.existsSync(f));
+    const buf = Buffer.alloc(256 * 1024);
+    const fd = fs.openSync(file, 'r');
+    let size;
+    try { size = fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
+    for (const line of buf.toString('utf8', 0, size).split('\n')) {
+      try {
+        const { cwd } = JSON.parse(line);
+        if (cwd && typeof cwd === 'string') return cwd;
+      } catch {} // the last line is cut
+    }
+  } catch {}
+  return '';
+}
+
+// Limits of the search below. It runs while a session waits.
+const MAX_SEARCHED_FOLDERS = 5000;
+const MAX_SEARCH_MS = 200;
+
+/**
+ * The records that earlier versions kept under other folders of this repo: they took
+ * every folder Claude was in for a project of its own. Those names hold a hash of the
+ * folder's path and not the path, so the repo's folders are tried one by one.
+ *
+ * names:   record name to the folder it is for, '' where that is not known
+ * keyOf:   the name a folder's records have
+ * spelled: the project's folders as Claude Code wrote them, links unresolved
+ *
+ * Returns found, record name to { folder, top }, and cut, true when the search stopped
+ * early with names left. Outside git nothing says that two folders belong together.
+ */
+function olderRecords(project, names, keyOf, spelled, limit = MAX_SEARCHED_FOLDERS) {
+  const found = new Map();
+  const left = new Map(names);
+  left.delete(keyOf(project.root));
+  if (!project.git || !left.size) return { found, cut: false };
+  const claim = (folder, top) => {
+    const key = keyOf(folder);
+    if (left.delete(key)) found.set(key, { folder, top });
+  };
+
+  for (const [key, folder] of names) {
+    if (!folder || !left.delete(key)) continue;
+    const repo = repoAt(folder);
+    if (repo && repo.root === project.root) found.set(key, { folder, top: repo.top });
+  }
+  for (const start of spelled.filter(Boolean)) {
+    for (let folder = start; ; folder = path.dirname(folder)) {
+      const repo = repoAt(folder);
+      if (!repo || repo.root !== project.root) break;
+      claim(folder, repo.top);
+      if (path.dirname(folder) === folder) break;
+    }
+  }
+
+  const queue = [project.root, project.top].map((folder) => ({ folder, top: folder }));
+  try {
+    const worktrees = path.join(project.git, 'worktrees');
+    for (const name of fs.readdirSync(worktrees)) {
+      try {
+        const folder = realPath(path.dirname(path.resolve(worktrees, name, readGitFile(path.join(worktrees, name, 'gitdir')))));
+        queue.push({ folder, top: folder });
+      } catch {}
+    }
+  } catch {} // no linked worktrees
+
+  const seen = new Set([project.git]); // its folders are git's own
+  const home = userHome();
+  const until = Date.now() + MAX_SEARCH_MS;
+  for (let i = 0; i < queue.length && left.size; i++) {
+    if (seen.size > limit || (i % 50 === 49 && Date.now() > until)) return { found, cut: true };
+    const { folder } = queue[i];
+    let { top } = queue[i];
+    if (seen.has(folder)) continue;
+    seen.add(folder);
+    let entries = [];
+    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch {}
+    if (entries.some((e) => e.name === '.git')) {
+      const inner = gitDirOf(path.join(folder, '.git'));
+      if (inner && inner.git !== project.git) continue; // another repo inside this one
+      if (inner) top = folder;
+    }
+    claim(folder, top);
+    // The home folder is not searched: it holds everything else too.
+    const toHome = path.relative(folder, home);
+    if (toHome.split(path.sep)[0] !== '..' && !path.isAbsolute(toHome)) continue;
+    for (const e of entries) {
+      if (e.isDirectory() && e.name !== '.git' && e.name !== 'node_modules') queue.push({ folder: path.join(folder, e.name), top });
+    }
+  }
+  return { found, cut: false };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -518,6 +718,50 @@ function readRegistry(file) {
   }
 }
 
+/** The last line of a registry, or null. */
+function lastEntry(file) {
+  try {
+    const { size } = fs.statSync(file);
+    const buf = Buffer.alloc(Math.min(size, 64 * 1024));
+    const fd = fs.openSync(file, 'r');
+    try { fs.readSync(fd, buf, 0, buf.length, size - buf.length); } finally { fs.closeSync(fd); }
+    return JSON.parse(buf.toString('utf8').trim().split('\n').pop());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The dead ends of a project, oldest first: its own registry and the ones earlier
+ * versions kept for other folders of the repo. Those stay where they are and are only
+ * read. The same session was mined into each folder it ended a turn in, so one dead end
+ * can be in several files: it counts once, as it was first recorded.
+ */
+function readProject(project, spelled = []) {
+  const file = registryFileFor(project.root);
+  const own = readRegistry(file);
+  const names = new Map();
+  let files = [];
+  try { files = fs.readdirSync(REGISTRY_DIR).filter((name) => name.endsWith('.jsonl')); } catch {} // nothing recorded yet
+  for (const name of files) {
+    const full = path.join(REGISTRY_DIR, name);
+    try {
+      // no write for so long means that every entry in it has expired
+      if (isFresh({ ts: fs.statSync(full).mtime.toISOString() })) names.set(name, (lastEntry(full) || {}).folder || '');
+    } catch {} // deleted since
+  }
+  const { found, cut } = olderRecords(project, names, (folder) => path.basename(registryFileFor(folder)), spelled);
+  if (!found.size) return { file, entries: own, cut };
+
+  const at = (e) => Date.parse((e && (e.ts || e.date)) || '') || 0;
+  const seen = new Set();
+  const entries = [own, ...[...found.keys()].map((name) => readRegistry(path.join(REGISTRY_DIR, name)))].flat()
+    .sort((a, b) => at(a) - at(b))
+    .filter((e) => !(e && e.fingerprint) || (!seen.has(e.fingerprint) && seen.add(e.fingerprint)))
+    .slice(-MAX_REGISTRY_ENTRIES);
+  return { file, entries, cut };
+}
+
 /**
  * Bound registry file growth. The append path is O(1); when the file exceeds
  * the scan cap we rewrite it with only the fresh, most recent entries. Called
@@ -557,7 +801,7 @@ function appendRegistry(file, entry) {
  * already exist. Returns the entries actually added.
  */
 function persistDeadEnds(file, candidates, meta) {
-  const existing = readRegistry(file);
+  const existing = meta.existing || readRegistry(file);
   const known = new Set(existing.map((e) => e.fingerprint));
   const added = [];
   const totalTokens = meta.tokens || 0;
@@ -585,6 +829,8 @@ function persistDeadEnds(file, candidates, meta) {
       usd: usdFor(entryTokens),
       session_id: meta.session_id || null,
       source_event: meta.event || null,
+      // Which folder this registry is for: its name does not say. See olderRecords().
+      folder: meta.folder || undefined,
     };
     if (appendRegistry(file, entry)) {
       added.push(entry);
@@ -738,8 +984,13 @@ function renderEditReason(entry, score) {
 // Event handlers
 // ─────────────────────────────────────────────────────────────────────────────
 
+function readFor(data) {
+  const start = process.env.CLAUDE_PROJECT_DIR;
+  const project = projectOf(data.cwd, start);
+  return { project, ...readProject(project, [data.cwd, start]) };
+}
+
 function handleMine(data) {
-  const file = registryFileFor(data.cwd);
   const messages = readTranscript(data.transcript_path);
   if (messages.length === 0) {
     log({ level: 'MINE_SKIP', reason: 'empty transcript', event: data.hook_event_name, session_id: data.session_id });
@@ -751,7 +1002,10 @@ function handleMine(data) {
     return {};
   }
   const tokens = estimateTokens(messages);
+  const { project, file, entries } = readFor(data);
   const added = persistDeadEnds(file, candidates, {
+    existing: entries,
+    folder: project.root,
     tokens,
     session_id: data.session_id,
     event: data.hook_event_name,
@@ -770,8 +1024,7 @@ function handleMine(data) {
 }
 
 function handlePrompt(data) {
-  const file = registryFileFor(data.cwd);
-  const registry = readRegistry(file);
+  const registry = readFor(data).entries;
   if (registry.length === 0) return {};
   const prompt = typeof data.prompt === 'string' ? data.prompt : '';
   if (!prompt.trim()) return {};
@@ -798,8 +1051,7 @@ function handlePrompt(data) {
 function handleEdit(data) {
   const toolName = data.tool_name;
   if (toolName !== 'Edit' && toolName !== 'Write') return {};
-  const file = registryFileFor(data.cwd);
-  const registry = readRegistry(file);
+  const registry = readFor(data).entries;
   if (registry.length === 0) return {};
 
   const code = editCode(toolName, data.tool_input);
@@ -883,14 +1135,15 @@ function renderRegistry(entries) {
 /**
  * CLI entry for `node dead-end-registry.js --render`. Prints the current repo's
  * registry straight to stdout (plain text, NOT a hook JSON envelope). Honors the
- * per-cwd registry file and degrades to a friendly empty-state; never throws.
+ * per-repo registry file and degrades to a friendly empty-state; never throws.
  */
 function renderCli() {
   try {
     const cwd = process.cwd();
-    const file = registryFileFor(cwd);
-    const entries = readRegistry(file);
+    const start = startFolder();
+    const { entries, cut } = readProject(projectOf(cwd, start), [cwd, start]);
     process.stdout.write(renderRegistry(entries) + '\n');
+    if (cut) process.stdout.write('\nOlder records of some subfolders may be missing: the search for them was cut short.\n');
   } catch (e) {
     process.stdout.write('dead-end-registry: could not render registry (' + (e && e.message) + ')\n');
   }
@@ -958,6 +1211,11 @@ if (require.main === module) {
     renderCli,
     registryFileFor,
     readRegistry,
+    readProject,
+    repoAt,
+    projectOf,
+    startFolder,
+    olderRecords,
     appendRegistry,
     persistDeadEnds,
     compactRegistry,

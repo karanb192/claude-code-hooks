@@ -39,6 +39,14 @@ No environment variables. Behavior is governed by in-source constants with these
 
 State is stored per-project (keyed by a hash of the repo path) under `~/.claude/dead-end-registry/<repo>.jsonl`, outside the repo so nothing is accidentally committed.
 
+### What counts as one project
+
+- A git repo is one project: its subfolders and its linked worktrees share one registry, wherever a session starts or moves. A submodule, or another repo inside this one, has its own.
+- A folder in no git repo counts for the folder the session started in. If your home folder is itself kept in git, the folders in it do not count for it.
+- The repo is found by reading git's files. The plugin never runs git.
+
+**Upgrading from 1.0.3 or earlier.** Those versions kept a registry for every folder Claude was in. The registries of a repo's folders and worktrees are now read together, and a dead end that is in several of them counts once. Nothing on disk is moved or changed, so to clear a repo's dead ends delete the files of its subfolders too. A file's name does not fully tell which folder it was for, so the repo's folders are tried against it. That search leaves out `node_modules`, and it stops after 5,000 folders or 0.2 seconds; `/dead-end-registry:dead-ends` then says that older records may be missing. The registry of a subfolder that no longer exists is not found. Outside git, older registries stay with their own folder.
+
 ## Data & privacy
 
 Recorded: short summaries and truncated code snapshots of reverted approaches, plus reason, date, and an estimated token cost, all mined from your local transcripts. Everything stays on your machine: the hook makes no network calls.
