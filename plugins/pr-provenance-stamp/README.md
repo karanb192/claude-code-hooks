@@ -6,6 +6,8 @@ A PostToolUse hook keeps a per-session ledger: tool-call count, agent-authored l
 
 ## Install
 
+Claude Code only. It reads the transcript Claude Code writes and counts lines from Claude Code's edit events. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install pr-provenance-stamp@claude-code-hooks
