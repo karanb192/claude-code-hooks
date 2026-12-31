@@ -119,7 +119,7 @@ describe('new records', () => {
     assert.deepStrictEqual(paths('Glob', { pattern: '*' }), ['src']);
     assert.deepStrictEqual(paths('Glob', { path: '..' }), ['.']);
     assert.deepStrictEqual(paths('Grep', { glob: '*.js' }), [inSrc('*.js')]);
-    assert.deepStrictEqual(paths('Bash', { command: 'cat ../../other/x.js ~/n.md' }), [path.join('..', 'other', 'x.js'), '~/n.md']);
+    assert.deepStrictEqual(paths('Bash', { command: 'cat ../../other/x.js ~/n.md' }), [path.join(dir, 'other', 'x.js'), '~/n.md']);
   });
 
   it('a folder name cannot add a line to the card or the suggestion', { skip: process.platform === 'win32' }, () => {
@@ -219,7 +219,58 @@ it('a repo that the written path only passes through does not get the records', 
   read(path.join(mono, 'link'), path.join(app, 'b.js'));
   assert.deepStrictEqual(kept(), [repoKey(written), repoKey(path.join(mono, 'link'))].sort(), 'each as before, none in mono');
   bash(src, 'cat ../link/../a.js'); // the folder above app, not mono
-  assert.deepStrictEqual(rows(mono).map((r) => r.path), ['../other/a.js']);
+  read(src, `${mono}/link/../a.js`);
+  assert.deepStrictEqual(rows(mono).map((r) => r.path), [`${dir}/other/a.js`, `${dir}/other/a.js`]);
+});
+
+describe('from a subfolder a relative and a full path of one file are one', { skip: process.platform === 'win32' }, () => {
+  const paths = (written) => ['Read', 'Grep'].map((tool) => attributePaths(tool, tool === 'Read' ? { file_path: written } : { path: written }, src, locate(src)));
+  for (const [name, relative, expected] of [
+    ['a file next to it', 'a.js', 'src/a.js'],
+    ['a file at the top', '../a.js', 'a.js'],
+    ['the top', '..', '.'],
+    ['a folder that is gone', '../gone/a.js', 'gone/a.js'],
+    ['".." after a link to another folder of the repo', '../inner/../a.js', 'docs/a.js'],
+    ['a file behind such a link', '../inner/a.js', 'docs/deep/a.js'],
+    ['".." after a link out of the repo', '../link/../a.js', '{dir}/other/a.js'],
+    ['a file behind a link out of the repo', './out/a.js', '{dir}/mono/src/out/a.js'],
+  ]) {
+    it(name, () => {
+      const app = folder('other/app');
+      fs.symlinkSync(app, path.join(mono, 'link'));
+      fs.symlinkSync(app, path.join(src, 'out'));
+      fs.symlinkSync(folder('mono/docs/deep'), path.join(mono, 'inner'));
+      const want = [expected.replace('{dir}', dir)];
+      assert.deepStrictEqual(paths(relative), [want, want]);
+      assert.deepStrictEqual(paths(relative.startsWith('./') ? path.join(src, relative) : `${src}/${relative}`), [want, want]);
+      older(src, [relative, `${src}/${relative}`]);
+      assert.deepStrictEqual(listed(card(src)).length, 1, 'older rows go the same way');
+    });
+  }
+
+  it('".." after something that is gone is not guessed', () => {
+    for (const written of ['../gone/../a.js', `${src}/../gone/../a.js`]) {
+      assert.deepStrictEqual(paths(written), [[`${src}/../gone/../a.js`], [`${src}/../gone/../a.js`]]);
+    }
+  });
+});
+
+it('a file outside the repo is not added to one in it, nor suggested in its place', { skip: process.platform === 'win32' }, () => {
+  fs.symlinkSync(folder('other/app'), path.join(mono, 'link'));
+  const passes = `${mono}/link/../a.js`;
+  older(src, [passes, path.join(mono, 'a.js')]);
+  read(src, passes);
+  read(src, path.join(mono, 'a.js'));
+  end(src);
+  assert.match(card(src), /2 files · 4 reads/);
+  assert.deepStrictEqual(rows(mono).map((r) => r.path), [`${dir}/other/a.js`, 'a.js']);
+  const block = fs.readFileSync(path.join(store(), repoKey(mono), 'suggested-claude-md.txt'), 'utf8');
+  assert.ok(block.includes('"Read(a.js)"') && block.includes(`"Read(${dir}/other/a.js)"`), block);
+});
+
+it('at the top paths are as they were, links and ".." included', { skip: process.platform === 'win32' }, () => {
+  const paths = (written) => attributePaths('Read', { file_path: written }, mono, locate(mono))[0];
+  assert.deepStrictEqual(['./a.js', 'src/../a.js', `${mono}/src/a.js`, '/etc/hosts', mono].map(paths), ['./a.js', 'src/../a.js', 'src/a.js', '/etc/hosts', mono]);
 });
 
 it('a folder that is gone keeps its own records', () => {

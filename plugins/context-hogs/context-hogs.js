@@ -144,14 +144,29 @@ function repoKey(cwd) {
   return `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}-${h.toString(16)}`;
 }
 
-/** A path with links and ".." in its folder followed. The file's own name stays. */
+const UP = /(?:^|[\\/])\.\.(?:[\\/]|$)/; // a ".." part
+
+/**
+ * A path with the links and ".." of its folder followed. The file's own name stays, and
+ * so do folders at the end that do not exist. null when a ".." comes after one of those:
+ * it may have been a link, so where it led is not known.
+ */
 function realFile(file) {
-  try { return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)); } catch { return path.normalize(file); }
+  let rest = path.basename(file);
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    try { return path.join(fs.realpathSync.native(dir), rest); } catch {}
+    if (UP.test(rest) || path.basename(dir) === '..' || path.dirname(dir) === dir) return null;
+    rest = path.join(path.basename(dir), rest);
+  }
 }
 
 /**
- * Normalize a path for readable, groupable leaderboard rows: relative to the top that
- * locate() found for cwd. A relative path starts from the folder.
+ * The one way from a path in an event or an older row to what is stored and shown, for
+ * readable, groupable leaderboard rows. place is what locate() found for cwd.
+ *
+ * With Claude at the top, or in no repo, it is the path as written, relative when it is
+ * written as inside that folder. From a subfolder it is settled which file it is first:
+ * then a file in the repo is relative to the top, and any other a full path.
  */
 function normalizePath(p, cwd, { top, folder } = { top: cwd, folder: cwd }) {
   if (!p) return null;
@@ -165,18 +180,21 @@ function normalizePath(p, cwd, { top, folder } = { top: cwd, folder: cwd }) {
   const clean = (text) => text.replace(/[\x00-\x1f\x7f]/g, '');
   s = clean(s);
   if (!s) return null;
-  if (top && path.isAbsolute(s)) {
-    let rel = path.relative(top, s);
-    // when Claude's folder is written another way than the top, so are its files
-    if (rel.startsWith('..') && folder !== cwd) rel = path.relative(top, realFile(s));
-    // only relativize if it stays inside the repo (no leading ..)
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return clean(rel);
-  } else if (top !== folder && !s.startsWith('~')) {
-    // from a subfolder; its name can have control chars too
-    const full = s.includes('..') ? realFile(`${folder}/${s}`) : path.join(folder, s);
-    return clean(path.relative(top, full)) || '.';
+  // null when it leaves the folder (a leading ..)
+  const fromTop = (full) => {
+    const rel = path.relative(top, full);
+    return rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
+  };
+  if (top === folder && (cwd === top || path.resolve(cwd) === top)) {
+    return (top && path.isAbsolute(s) && fromTop(s)) || s;
   }
-  return s;
+  if (s.startsWith('~')) return s;
+  const written = path.isAbsolute(s) ? s : UP.test(s) ? `${folder}/${s}` : path.join(folder, s);
+  const real = realFile(written);
+  const rel = real && fromTop(real);
+  // the names of folders can have control chars too, so clean what they were added to
+  if (rel !== null) return clean(rel) || '.';
+  return clean(UP.test(written) ? real || written : path.normalize(written));
 }
 
 // The model ids from Claude 3 to 4.6. Only these get the lower image limits: an id
