@@ -58,7 +58,7 @@ Anything at or below the active safety level is denied with a reason Claude sees
 
 ## Configuration
 
-One optional environment variable:
+Optional environment variables:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
