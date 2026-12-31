@@ -10,13 +10,13 @@ node bench/run.mjs --n=50     # more samples
 node bench/run.mjs --write    # also update bench/RESULTS.md
 ```
 
-No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook logs never touch your real `~/.claude`. `auto-stage` gets a temp git repo so it exercises its real `git rev-parse` + `git add` path.
+No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook logs never touch your real `~/.claude`. `auto-stage` gets a temp git repo with a tracked file, so it exercises its real staging path.
 
 ## Reading the results
 
 - Median is the headline number; min/max show spread.
 - Numbers are dominated by Node interpreter startup (~30 ms on an M3 Pro), not hook logic. They are an upper bound on per-call overhead on that machine, not a cross-machine latency ladder.
-- `auto-stage` is slower because it spawns two git subprocesses per call. That is its real cost, not harness overhead.
+- `auto-stage` is slower because it starts several git subprocesses per call. That is its real cost, not harness overhead. Its number in `RESULTS.md` is from when it made two git calls; it now makes about seven.
 - `format-code` runs `ruff format` on the touched file, one more subprocess on top of Node startup. Its number in `RESULTS.md` is from when the hook ran ruff twice through `uv run`, which made it the most expensive. The harness verifies ruff really reformatted the sample file and aborts if it did not, so a machine without the formatters can never report a meaningless fast number.
 
 ## Scope
