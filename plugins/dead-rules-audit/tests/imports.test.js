@@ -628,6 +628,10 @@ describe('through the hook', () => {
           for (const source of ['startup', 'compact']) node([], say('SessionStart', cwd, { source }), cwd);
           return [[], say('SessionEnd', cwd)];
         },
+        'at the next start': (cwd) => {
+          node([], say('SessionEnd', cwd), cwd);
+          return [[], say('SessionStart', cwd, { source: 'startup' })];
+        },
         'with --render': () => [['--render'], undefined],
         'with a manual payload': cwd => [[], say('Manual', cwd)],
       };

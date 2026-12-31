@@ -1,7 +1,7 @@
 {
   "name": "dead-rules-audit",
-  "description": "A CLAUDE.md compliance flight-recorder for Claude Code. At SessionStart it parses CLAUDE.md into numbered atomic rules; on every Edit/MultiEdit/Write a PostToolUse hook (async, zero added latency) passively tallies how often each rule was relevant and, where the edit shows it, whether it was followed or violated; at SessionEnd (or on demand via /dead-rules-audit:scorecard) it renders a worst-first compliance scorecard with a promote-to-hook hint for chronically-ignored rules. Rules of files that CLAUDE.md imports are listed, not judged. Zero deps, zero network, fully deterministic.",
-  "version": "1.0.7",
+  "description": "A CLAUDE.md compliance flight-recorder for Claude Code. At SessionStart it parses CLAUDE.md into numbered atomic rules; on every Edit/MultiEdit/Write a PostToolUse hook (async, zero added latency) passively tallies how often each rule was relevant and, where the edit shows it, whether it was followed or violated; when you start your next session (or on demand via /dead-rules-audit:scorecard) you see a worst-first compliance scorecard with a promote-to-hook hint for chronically-ignored rules. Rules of files that CLAUDE.md imports are listed, not judged. Zero deps, zero network, fully deterministic.",
+  "version": "1.0.8",
   "author": {
     "name": "Karan Bansal",
     "url": "https://github.com/karanb192"
