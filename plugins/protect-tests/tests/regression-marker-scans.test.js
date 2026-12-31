@@ -58,7 +58,11 @@ describe('Regression: text that opens many annotations', () => {
   it('gives the right verdict on 50,000 characters of unclosed annotations, in time that grows in step with them', () => {
     const cases = ['high', 'strict'].flatMap(level => PIECES.flatMap(([piece, file]) => FRAMES.map(([name, call, high, strict]) =>
       ({ id: `${JSON.stringify(piece)}, ${name} at ${level}`, given: { level, cwd }, size: 50000, input: size => call(piece.repeat(Math.ceil(size / piece.length)), file), verdict: { high, strict }[level] }))));
-    assertInStep(SCRIPT, (guard, [tool, input], { level, cwd }) => guard.checkTool(tool, input, level, cwd).id ?? 'allow', cases);
+    const judge = (guard, [tool, input], { level, cwd }) => {
+      const result = guard.checkTool(tool, input, level, cwd);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts on a few unclosed annotations', () => {

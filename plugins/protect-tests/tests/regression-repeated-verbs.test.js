@@ -47,7 +47,11 @@ describe('Regression: a command that repeats one verb', () => {
   it('gives the right verdict on 100,000 characters of one verb, in time that grows in step with them', () => {
     const cases = ['high', 'strict'].flatMap(level => VERBS.flatMap(verb => FRAMES.map(([frame, verdict], index) =>
       ({ id: `${verb.trim()}, form ${index} at ${level}`, given: level, size: 100000, input: size => frame(repeated(verb, size)), verdict: verdict(verb) }))));
-    assertInStep(SCRIPT, (guard, command, level) => guard.checkTool('Bash', { command }, level).id ?? 'allow', cases);
+    const judge = (guard, command, level) => {
+      const result = guard.checkTool('Bash', { command }, level);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts when the verb is repeated a few times', () => {

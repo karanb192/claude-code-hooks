@@ -53,7 +53,11 @@ describe('Regression: long runs of spaces and newlines', () => {
   it('gives the right verdict around a 50,000-character run, in time that grows in step with it', () => {
     const cases = ['high', 'strict'].flatMap(level => Object.entries(RUNS).flatMap(([name, piece]) => FRAMES.map(([frame, verdict], index) =>
       ({ id: `${name}, form ${index} at ${level}`, given: level, size: 50000, input: size => frame(runOf(piece, size)), verdict: verdictFor(verdict, name) }))));
-    assertInStep(SCRIPT, (guard, command, level) => guard.checkTool('Bash', { command }, level).id ?? 'allow', cases);
+    const judge = (guard, command, level) => {
+      const result = guard.checkTool('Bash', { command }, level);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts around short runs', () => {

@@ -51,7 +51,11 @@ describe('Regression: long words in a command', () => {
   it('gives the right verdict on 50,000-character words, in time that grows in step with them', () => {
     const cases = ['high', 'strict'].flatMap(level => PIECES.flatMap(piece => FRAMES.map(([frame, verdict], index) =>
       ({ id: `${JSON.stringify(piece)}, form ${index} at ${level}`, given: level, size: 50000, input: size => frame(wordOf(piece, size)), verdict: verdict(piece) }))));
-    assertInStep(SCRIPT, (guard, command, level) => guard.checkTool('Bash', { command }, level).id ?? 'allow', cases);
+    const judge = (guard, command, level) => {
+      const result = guard.checkTool('Bash', { command }, level);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('still reads a test name that is itself a long word', () => {

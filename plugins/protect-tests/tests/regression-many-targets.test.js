@@ -74,7 +74,11 @@ describe('Regression: a command that writes to many files', () => {
     const sizeOf = (name) => (name.startsWith('numbered') ? 20000 : 100000);
     const cases = ['high', 'strict'].flatMap(level => Object.entries(TARGETS).flatMap(([name, make]) => FRAMES.map(([frame, verdict], index) =>
       ({ id: `${name}, form ${index} at ${level}`, given: { level, cwd }, size: sizeOf(name), input: size => frame(make(size)), verdict: verdict(name) }))));
-    assertInStep(SCRIPT, (guard, command, { level, cwd }) => guard.checkTool('Bash', { command }, level, cwd).id ?? 'allow', cases);
+    const judge = (guard, command, { level, cwd }) => {
+      const result = guard.checkTool('Bash', { command }, level, cwd);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts on a few targets', () => {

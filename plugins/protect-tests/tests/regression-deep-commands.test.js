@@ -44,7 +44,11 @@ describe('Regression: commands too deep to follow', () => {
       ['groups side by side', (size) => '(cd a && ls); '.repeat(size / 14), 'allow'],
       ['cd up and down, then a test delete', (size) => 'cd a; cd ..; '.repeat(size / 13) + 'cd tests && rm -r unit', 'delete-test'],
     ];
-    assertInStep(SCRIPT, (guard, command, level) => guard.checkTool('Bash', { command }, level, '/work/repo').id ?? 'allow',
+    const judge = (guard, command, level) => {
+      const result = guard.checkTool('Bash', { command }, level, '/work/repo');
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge,
       ['critical', 'high', 'strict'].flatMap(level => cases.map(([id, input, verdict]) => ({ id: `${id} at ${level}`, given: level, size: 100000, input, verdict }))));
   });
 

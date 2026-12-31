@@ -67,6 +67,7 @@ for (const [name, script] of [['protect-secrets', '../protect-secrets.js'], ['gu
       assertInStep(require.resolve(script), (guard, command) => guard.check('Bash', { command }, 'strict').blocked, [
         { id: label, size, input: (words) => 'grep ' + word.repeat(words), verdict: false },
       ]);
+      for (const words of [size / 16, size]) assert.strictEqual(mod.check('Bash', { command: 'grep ' + word.repeat(words) }, 'strict').blocked, false, `${words} words`);
     });
   }
 

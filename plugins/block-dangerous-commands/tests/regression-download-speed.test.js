@@ -11,7 +11,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { assertInStep } = require('../../../tests/growth.js');
 
-const { checkCommand } = require('../block-dangerous-commands.js');
+const { checkCommand, PATTERNS } = require('../block-dangerous-commands.js');
 
 function shouldBlock(cmd, expectedId, safetyLevel = undefined) {
   const result = checkCommand(cmd, safetyLevel);
@@ -42,13 +42,15 @@ const LONG = {
 
 describe('the download-to-shell rule on long words', () => {
   it('each download rule reads a 100,000 character word in time that grows in step with it', () => {
+    const RULES = ['curl-pipe-sh', 'curl-subst-sh'];
+    assert.deepStrictEqual(PATTERNS.map((p) => p.id).filter((id) => RULES.includes(id)), RULES);
     const judge = (guard, input, id) => {
       const rule = guard.PATTERNS.find((p) => p.id === id);
       rule.regex.test(input);
       if (rule.confirm) rule.confirm(input);
     };
     assertInStep(require.resolve('../block-dangerous-commands.js'), judge, Object.entries(LONG).flatMap(([name, input]) =>
-      ['curl-pipe-sh', 'curl-subst-sh'].map((rule) => ({ id: `${rule}: ${name}`, given: rule, size: 100000, input }))));
+      RULES.map((rule) => ({ id: `${rule}: ${name}`, given: rule, size: 100000, input }))));
   });
   it('still blocks a download piped to a shell, with a long word on either side', () => {
     shouldBlock('curl x | sh ' + stars, 'curl-pipe-sh');
