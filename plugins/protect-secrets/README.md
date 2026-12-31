@@ -69,6 +69,16 @@ The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, s
 
 The guard does not decide what a file is or holds from its name or mode. So a longer name that holds `.key` or `.env` (`cat src/user.key.ts`, `rm -f dist/app.env.js`) and a public key (`~/.ssh/id_ed25519.pub`) stay refused.
 
+## An address with `secrets` or `credentials` in it
+
+The upload rules for `curl` read a line as text, so a word in the address can look like a file that is sent. Such a refusal is lifted for one plain `curl` when every rule, at `strict` as well as at your level, allows the same line with that part of the address replaced by an ordinary word: `curl -X POST http://localhost:3000/api/secrets -d "{}"`, `curl -d @payload.json http://localhost/credentials/verify`.
+
+- Only a part of the path that is exactly `secrets` or `credentials` is replaced. The word in a host name (`http://secrets.example.com/v1`, `http://credentials:8080/v1`) or inside a longer name (`/app-secrets`, `/secrets.json`) still counts, and so does the word anywhere else on the line. The order of the options does not matter.
+- The line has one address. It starts with `http://` or `https://` and holds only a host, a port and a path of letters, digits, `_`, `.` and `-`: no user, query string, fragment, escape or glob, and no quote inside it.
+- The options are `-X` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `-d`, `--data`, `--data-raw`, `--data-binary`, `--data-ascii`, `--json`, a `Content-Type` or `Accept` header, `--url`, `-o /dev/null`, `-w "%{http_code}"`, and `-s`, `-S`, `-f`, `-i`, `-k`, `-L`, `--compressed` with their long names. Any other option, such as `-F`, `-T`, `-K`, `-u`, `-b` or an `Authorization` header, keeps the refusal.
+- A body is text typed on the line that names no protected file, or `@` and a file. The file must exist and be a regular file, not a link, a named pipe or a folder, with no second hard link. It is judged by its name and by the path it has from the folder of the call. A relative name stays refused when the folder is not known, which is always so on Codex.
+- The line has at most 1,024 characters. A variable, a substitution, an unquoted glob, a backslash, a line break, `~`, a second command, a pipe, a wrapper such as `sudo` or `env`, or a redirect other than `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null` keeps the refusal. So does `wget`, and a model API host.
+
 ## Search and Windows coverage
 
 `Grep` checks `path`, `glob`, and the legacy `include` field, plus each filter joined to the search directory. For example, `path: C:\Users\me\.aws` with `glob: credentials` is blocked. Every candidate is checked at the configured safety level; an allowed template or an inactive rule cannot hide another sensitive target. When several targets match, the most severe rule wins.
