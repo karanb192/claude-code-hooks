@@ -34,7 +34,7 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 
 Blocked at the default `high` level:
 
-- `git push` naming `main` or `master` as a ref (`origin main`, `HEAD:main`, `+main`, `refs/heads/main`, `heads/main`; any flags; also inside a subshell, as in `(cd repo && git push origin main)`, or right before a redirect). A branch that only contains the word, such as `my-main-feature`, is not blocked
+- `git push` naming `main` or `master` as a ref (`origin main`, `HEAD:main`, `+main`, `refs/heads/main`, `heads/main`; any flags; also inside a subshell, as in `(cd repo && git push origin main)`, or right before a redirect). A branch that only contains the word, such as `my-main-feature`, is not blocked. A commit id read from `main` and pushed to another branch is allowed as one exact line; see [Pushing a commit read from main](#pushing-a-commit-read-from-main)
 - `git branch -d` / `-D` / `--delete` on `main` or `master`, with any other flags or branch names in the same call (`-d -f main`, `-Dq main`, `-D old main`)
 - `git commit`, `git merge`, `git rebase`, `git reset`, `git push`, `git cherry-pick`, `git revert`, `git am`, and a `git pull` that merges or rebases (`--rebase`, `-r`, `--no-ff`, or another branch such as `git pull origin feature`) while the current branch **is** `main` or `master`. A pull of another source includes `git pull origin master` or `origin HEAD` on `main`, and a branch from an expansion. A plain `git pull`, `git pull origin main`, `--ff-only` or `--dry-run` stays allowed, and so do `cherry-pick -n`/`--no-commit`, `revert -n`, `am --show-current-patch`, `rebase --quit`, and `--abort`/`--quit` for `merge`, `cherry-pick`, `revert` and `am`, which write no commit. That is the branch the call reaches: after `git checkout main` or `git switch main` earlier in the same command, and in another repository named by `cd`, `pushd`, `git -C`, `--git-dir` or `--work-tree`. A checkout that only restores files (`git checkout -- file`) keeps the branch, and a `cd` inside `{ }` or an `if` body stays in effect after it. From a session on `main`, a call joined by `&&` to an earlier switch to another branch (`git checkout -b`, `git switch -c`, or an existing local branch) is allowed when nothing else in the line can run git or move `HEAD`. A commit message in a quoted heredoc (`-m "$(cat <<'EOF' ...)"` or `-F - <<'EOF'`) is allowed there too when the line creates the branch; see [Heredoc commit messages](#heredoc-commit-messages). `git rebase --abort` is allowed while a rebase of `main` is stopped, because `HEAD` is detached then, and refused when `main` is checked out, because it can return `main` to where the rebase began. `git merge-base`, `git merge-tree` and `git commit-graph` are different commands and are allowed. These three commands, `merge --abort`, `merge --quit` and `rebase --quit` are allowed only when the call is the whole line: `git`, optionally `-C <dir>`, `-P` or `--no-pager`, the command and its arguments, written without quotes, variables, substitutions, pipes or a second command (the redirects `2>&1`, `>/dev/null`, `2>/dev/null` and `>&2` may follow). Inside a longer line, such as `git diff $(git merge-base main HEAD)` or `git merge --abort && git status`, they are refused as before, because the guard does not judge what the rest of the line does with them; run the call on its own
 - `gh pr merge`, `gh pr close`, `gh issue close`, `gh release delete`, `gh repo delete`, also with flags such as `-R owner/repo` between the two words
@@ -66,6 +66,21 @@ EOF
 - In both forms, no line of the message may start with the delimiter. Leading whitespace is ignored, so an indented `EOF` counts too.
 
 Any other line with a heredoc commit is refused on `main`, including one with a `git push` after the commit. Create the branch in one call, then commit in the next.
+
+### Pushing a commit read from main
+
+This line is allowed on a feature branch, although the first command names `main`:
+
+```sh
+S=$(git rev-parse main) && git push origin ${S}:refs/heads/rel
+```
+
+- The two commands are the whole line, joined by `&&`. With `;` or a line break it is refused: a failed lookup can leave the source empty, and a push with an empty source deletes the branch. An option on the push, a redirect, a pipe or a third command keeps the refusal too.
+- The first is `git rev-parse` with `main` or `master` and nothing else. `git log main --format=%h -1` stays refused, because it can succeed and print nothing. Other commands that name `main` stay refused as well.
+- The variable is a single letter or has a name that ends in `sha`, `commit`, `hash`, `rev`, `oid`, `tip`, `head`, `base` or `ref`, such as `MAIN_SHA`. Names that start with `GIT` stay refused.
+- The branch is typed out after `refs/heads/`, and no part of it is `main` or `master`.
+
+Write `${S}:refs/...` with the braces in zsh. Without them zsh reads the `:r` as a modifier, and git refuses the ref it gets.
 
 ### What it does not catch
 
