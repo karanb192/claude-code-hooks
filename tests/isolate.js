@@ -15,7 +15,7 @@ const path = require('node:path');
 
 // Which variables are cleared:
 // 1. every setting of the shipped scripts;
-// 2. every setting of a tool the tests start: git, gh, uv, ruff, Prettier and npm
+// 2. every setting of a tool the tests start: git, uv, ruff, Prettier and npm
 //    (for npx). Each can name a folder, file or repository of the caller, and
 //    that name still holds after HOME has moved. npm's prefix stays, because it
 //    says where Prettier is installed;
@@ -24,7 +24,7 @@ const path = require('node:path');
 // NODE_OPTIONS and NODE_V8_COVERAGE stay: they are requests about this run.
 const AMBIENT = new RegExp('^(?:'
   + '(?:HOOK|CONFIG_GUARD|CONFIG_WATCH|SPAWN_CAP|CACHE_TAX|CONTEXT_HOGS|CC_SESSION|CCH|CLAUDE|CODEX)_.*'
-  + '|(?:GIT|UV|RUFF|PRETTIER)_.*|GH_REPO|npm_config_(?!(?:(?:global|local)_)?prefix$).*'
+  + '|(?:GIT|UV|RUFF|PRETTIER)_.*|npm_config_(?!(?:(?:global|local)_)?prefix$).*'
   + '|.*_(?:CACHE|LOGS?|CONFIG|STATE)_(?:DIR|HOME)|XDG_DATA_HOME|NODE_COMPILE_CACHE'
   + ')$', 'i');
 

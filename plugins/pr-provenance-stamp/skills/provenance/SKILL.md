@@ -9,15 +9,13 @@ allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/pr-provenance-stamp.js" --render
 
 !`node "${CLAUDE_PLUGIN_ROOT}/pr-provenance-stamp.js" --render`
 
-The block above previews the provenance receipt that a plain `gh pr create` in this
-folder would add to the PR body, built from the ledger the `pr-provenance-stamp` hook
-records (test/typecheck commands with their results, and the lines in Edit and Write
-calls). Prompt, spend and model figures come from the transcript at PR-create time, so
-they are not in this preview. If a line above the receipt says it is the newest ledger
-and not known to be the current session, tell the user so first, with its session id.
+The output above previews the provenance receipt that `gh pr create` would add to the PR
+body, built from the ledger the `pr-provenance-stamp` hook records (test/typecheck
+commands with their results, and the lines in Edit and Write calls). The lines before the
+receipt say what the preview cannot show. If they say it is the newest ledger and not
+known to be the current session, tell the user so first, with its session id.
 
 Briefly summarize the receipt for the user: how many tests ran and whether they are
-green, how many lines were tracked as agent edits, and how many committed lines the
-branch adds, or that this is not known. These counts measure different things: do not
-turn them into a percentage or say who wrote the other lines. Keep it to a sentence or
-two and do not re-run any commands.
+green, and how many lines were tracked as agent edits. Do not turn that count into a
+percentage or say who wrote any other lines. Keep it to a sentence or two and do not
+re-run any commands.

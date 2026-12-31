@@ -8,11 +8,11 @@
  * counter, the lines in Edit and Write calls, and every test/typecheck command with its
  * result (PostToolUseFailure supplies the exit code of a failed one; a
  * PostToolUse means the command line exited 0). When `gh pr create` fires, the PreToolUse branch reads the
- * transcript for the real prompt count / token+dollar spend / models, asks git
- * how many lines the proposed commits add, then rewrites the `--body` argument via
- * hookSpecificOutput.updatedInput, appending a stamp like:
+ * transcript for the real prompt count / token+dollar spend / models, then
+ * rewrites the `--body` argument via hookSpecificOutput.updatedInput, appending
+ * a stamp like:
  *
- *   Built with Claude Code: 23 prompts · $3.84 · tests 4/4 green · 92 lines tracked as agent edits this session, committed or not · branch adds 100 committed lines
+ *   Built with Claude Code: 23 prompts · $3.84 · tests 4/4 green · 92 lines tracked as agent edits this session
  *
  * SAFE-OUTPUT GUARANTEE: if the command uses a heredoc, `$(...)` command
  * substitution, backticks, or process substitution to build the body (the
@@ -21,15 +21,12 @@
  * corrupt the real description. A missed stamp is acceptable; a mangled PR body
  * is not.
  *
- * NO AGENT/HUMAN SPLIT: the hook sees the text of Edit and Write calls in this
- * session. It does not see who wrote a line that came from a Bash command, an
- * earlier session or a person, and an edited line can be counted twice or be gone
- * by now. So the tracked lines and the lines the branch adds are shown as two
- * separate counts: no percentage, no "x of y", and nothing is called human.
- *
- * BRANCH COUNT: only what the pull request will contain, and only when the hook
- * can tell which commits and which base the command proposes (see
- * countProposedLines). Otherwise "not known", never a number from another place.
+ * ONLY WHAT WAS RECORDED: the line count is the text of this session's Edit and
+ * Write calls. The hook does not see who wrote a line that came from a Bash
+ * command, an earlier session or a person, so it gives no percentage and calls
+ * nothing human. It gives no size for the pull request either: the hook runs
+ * before the command, and what the command will propose cannot be told reliably
+ * from its text and the state of the checkout. The pull request page shows it.
  *
  * Logs to: ~/.claude/hooks-logs/   State: ~/.claude/pr-provenance-stamp/
  *
@@ -94,7 +91,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
 
 const HOME = process.env.HOME || require('os').homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
@@ -593,175 +589,6 @@ function readTranscript(transcriptPath) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Lines the pull request adds. gh's rules for the head and the base, read from
-// its source: `gh pr create` proposes HEAD (it stops when HEAD is not pushed and
-// it cannot prompt), --head proposes what the remote holds, and the base is
-// --base, then branch.<name>.gh-merge-base, then the repository's default branch.
-// ─────────────────────────────────────────────────────────────────────────────
-
-function defaultRunGit(args, cwd) {
-  return execFileSync('git', args, {
-    cwd: cwd || process.cwd(),
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 3000, // latency guard
-    maxBuffer: 8 * 1024 * 1024,
-  });
-}
-
-/** Sum added lines across a `git diff --numstat` blob (binary rows → skipped). */
-function sumNumstatAdditions(numstat) {
-  if (typeof numstat !== 'string') return 0;
-  let total = 0;
-  for (const line of numstat.split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
-    const cols = t.split('\t');
-    // format: <added>\t<removed>\t<path>. Binary files show '-'.
-    const added = parseInt(cols[0], 10);
-    if (Number.isFinite(added)) total += added;
-  }
-  return total;
-}
-
-const GH_VALUE_FLAGS = new Set(['--title', '-t', '--body', '-b', '--body-file', '-F', '--base', '-B', '--head', '-H', '--reviewer', '-r',
-  '--assignee', '-a', '--label', '-l', '--project', '-p', '--milestone', '-m', '--template', '-T', '--attach', '--recover', '--repo', '-R']);
-const GH_BOOL_FLAGS = new Set(['--draft', '-d', '--editor', '-e', '--web', '-w', '--fill', '-f', '--fill-verbose', '--fill-first',
-  '--no-maintainer-edit', '--dry-run']);
-const COMPLETE_REDIRECT = /^(?:\d*>&\d+|(?:\d*|&)>>?[\w.\/-]+)$/;
-
-/** A token's source with each quoted part replaced by `Q`. */
-function bareSource(raw) {
-  return raw.replace(/'[^']*'|"(?:\\[^]|[^"\\])*"/g, 'Q');
-}
-
-/** A value that is the same text to the shell as in the source, or null. */
-function literalValue(raw) {
-  const m = /^(["']?)([\w.\/@#+=,%-]+)\1$/.exec(raw);
-  return m ? m[2] : null;
-}
-
-/**
- * Which head and base a command names, or { reason } when that cannot be told.
- * Only `gh pr create`, alone or straight after one `git push ... &&`, is read: a
- * cd, commit, checkout or variable before it can change what it proposes, and
- * the hook runs before any of them. An argument the shell may expand, or a flag
- * not listed above, is not read either.
- */
-function readProposal(command) {
-  if (findUnsafeConstruct(command)) return { reason: 'shell-construct' };
-  const tokens = tokenizeShell(command);
-  const raw = (k) => command.slice(tokens[k].start, tokens[k].end);
-  const onSameLine = (k) => k < tokens.length && !/\n/.test(command.slice(tokens[k - 1].end, tokens[k].start));
-  const create = findCreateCommand(tokens, command);
-  if (create === -1 || raw(create - 2) !== 'gh') return { reason: 'not-gh' };
-
-  let first = 0;
-  if (create > 2 && raw(0) === 'git' && raw(1) === 'push') {
-    first = 2;
-    while (onSameLine(first) && /^[\w.\/:=@-]+$/.test(raw(first))) first++;
-    if (!onSameLine(first) || raw(first) !== '&&') return { reason: 'commands-before' };
-    first++;
-  }
-  if (first !== create - 2) return { reason: 'commands-before' };
-
-  const values = {};
-  for (let k = create + 1; onSameLine(k); k++) {
-    const bare = bareSource(raw(k));
-    if (/^(?:&&|\|\||[;|&])$/.test(bare)) break;
-    if (COMPLETE_REDIRECT.test(bare)) continue;
-    const name = /^(?:--[a-z-]+(?==|$)|-[a-zA-Z]$)/.exec(bare);
-    if (!name) return { reason: 'unread-argument' };
-    if (GH_BOOL_FLAGS.has(name[0])) continue;
-    if (!GH_VALUE_FLAGS.has(name[0])) return { reason: 'unread-argument' };
-    let value = raw(k).slice(name[0].length + 1);
-    if (bare === name[0]) {
-      if (!onSameLine(++k)) return { reason: 'unread-argument' };
-      value = raw(k);
-    }
-    if (/[\\$*?[\]{}<>()|&;#]/.test(bareSource(value))) return { reason: 'unread-argument' };
-    values[name[0]] = value;
-  }
-  if (values['--repo'] || values['-R']) return { reason: 'other-repository' };
-  const read = {};
-  for (const [key, long, short] of [['head', '--head', '-H'], ['base', '--base', '-B']]) {
-    if (values[long] != null && values[short] != null) return { reason: 'unread-argument' };
-    const value = values[long] != null ? values[long] : values[short];
-    if (value == null) continue;
-    read[key] = literalValue(value);
-    if (!read[key]) return { reason: 'unread-argument' };
-  }
-  return read;
-}
-
-/** `git config --list -z` as a Map; the last value of a key wins, as in git. */
-function parseGitConfig(text) {
-  return new Map(text.split('\0').filter(Boolean).map((entry) => {
-    const at = entry.indexOf('\n');
-    return at === -1 ? [entry, ''] : [entry.slice(0, at), entry.slice(at + 1)];
-  }));
-}
-
-/**
- * The remote gh takes as the base repository, or null. With several remotes gh
- * uses the one `gh repo set-default` marked; without a mark its pick depends on
- * which hosts it is logged in to, which the hook does not know.
- */
-function baseRemote(config) {
-  const names = [];
-  const marked = [];
-  for (const [key, value] of config) {
-    const url = /^remote\.([^]+)\.url$/.exec(key);
-    const mark = /^remote\.([^]+)\.gh-resolved$/.exec(key);
-    if (url) names.push(url[1]);
-    if (mark && value) marked.push([mark[1], value]);
-  }
-  if (marked.length > 1 || (marked.length === 1 && marked[0][1] !== 'base')) return null;
-  if (marked.length === 1) return names.includes(marked[0][0]) ? marked[0][0] : null;
-  return names.length === 1 ? names[0] : null;
-}
-
-/**
- * Lines added between the merge base with the base branch, as last fetched, and
- * the commit `command` proposes: { lines, base }. When either is not certain, or
- * any git call fails, { lines: null, reason }. There is no second choice of base
- * and the working tree is never read. `runGit(args, cwd)` is injectable.
- */
-function countProposedLines(command, cwd, runGit = defaultRunGit) {
-  const unknown = (reason) => ({ lines: null, base: null, reason });
-  if (!cwd) return unknown('no-folder');
-  if (process.env.GH_REPO) return unknown('other-repository');
-  const named = readProposal(command);
-  if (named.reason) return unknown(named.reason);
-  const git = (...args) => runGit(args, cwd).trim();
-  try {
-    const config = parseGitConfig(runGit(['config', '--list', '-z'], cwd));
-    const branch = git('symbolic-ref', 'HEAD').replace(/^refs\/heads\//, ''); // fails when detached
-    if (named.head && named.head !== branch) return unknown('other-head');
-    const remote = baseRemote(config);
-    if (!remote) return unknown('base-repository');
-    // A cut-off history can hide the real merge base and still offer an older one.
-    if (git('rev-parse', '--is-shallow-repository') !== 'false') return unknown('shallow');
-
-    const tracking = `refs/remotes/${remote}/`;
-    const base = named.base || config.get(`branch.${branch}.gh-merge-base`)
-      || git('symbolic-ref', `${tracking}HEAD`).slice(tracking.length);
-    // Printed in the receipt, so only characters that mean nothing to Markdown.
-    if (!/^[\w.\/-]+$/.test(base)) return unknown('base-name');
-
-    const head = git('rev-parse', '--verify', 'HEAD');
-    if (named.head && git('rev-parse', '--verify', tracking + branch) !== head) return unknown('head-not-pushed');
-    const mergeBases = git('merge-base', '--all', tracking + base, head).split('\n');
-    if (mergeBases.length !== 1 || !mergeBases[0]) return unknown('merge-base');
-    // The options undo settings (diff.relative, diff.renames) that would change the count.
-    const numstat = runGit(['diff', '--numstat', '--no-relative', '--no-ext-diff', '-M', mergeBases[0], head], cwd);
-    return { lines: sumNumstatAdditions(numstat), base };
-  } catch {
-    return unknown('git-failed');
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Stamp rendering
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -779,13 +606,8 @@ function fmtTokens(n) {
   return String(n);
 }
 
-/**
- * Build the provenance summary object from a ledger + parsed transcript.
- *
- * `branch` (optional): what countProposedLines returned. It is kept beside the
- * agent's lines and never divided by them (see NO AGENT/HUMAN SPLIT).
- */
-function buildProvenance(ledger, transcript, branch = {}) {
+/** Build the provenance summary object from a ledger + parsed transcript. */
+function buildProvenance(ledger, transcript) {
   const tests = Array.isArray(ledger.tests) ? ledger.tests : [];
   // A run with no captured result (backgrounded, or cut off by a pipe) is
   // neither green nor failing.
@@ -809,8 +631,6 @@ function buildProvenance(ledger, transcript, branch = {}) {
     testsNotCaptured: tests.length - total,
     tests,
     agentLines: Math.max(0, ledger.agent_lines || 0),
-    branchLines: Number.isFinite(branch.lines) ? branch.lines : null,
-    branchBase: branch.base,
     models: [...new Set(models)],
   };
 }
@@ -832,10 +652,7 @@ function renderSummaryLine(p) {
   } else if (missing) {
     parts.push(`tests ${missing}`);
   }
-  if (p.agentLines > 0 || p.branchLines > 0) {
-    parts.push(`${fmtLines(p.agentLines)} tracked as agent edits this session, committed or not`);
-    if (p.branchLines != null) parts.push(`branch adds ${fmtLines(p.branchLines, 'committed ')}`);
-  }
+  if (p.agentLines > 0) parts.push(`${fmtLines(p.agentLines)} tracked as agent edits this session`);
   return `Built with Claude Code: ${parts.length ? parts.join(' · ') : 'session receipt'}`;
 }
 
@@ -864,8 +681,9 @@ function renderStamp(p) {
   } else if (missing) {
     lines.push(`| Tests | ${missing} |`);
   }
-  lines.push(`| Tracked as agent edits | ${fmtLines(p.agentLines, 'non-blank ')} in the Edit and Write calls of this session, committed or not |`);
-  lines.push(`| Added by the branch | ${p.branchLines == null ? 'not known' : `${fmtLines(p.branchLines, 'committed ')} compared with ${p.branchBase}, whoever wrote them`} |`);
+  if (p.agentLines > 0) {
+    lines.push(`| Tracked as agent edits | ${fmtLines(p.agentLines, 'non-blank ')} in the Edit and Write calls of this session, whether or not they are in this pull request |`);
+  }
   if (p.tests.length > 0) {
     lines.push('');
     lines.push('<details><summary>Test commands & exit codes</summary>');
@@ -1217,16 +1035,15 @@ function handlePostToolUseFailure(data, dir = STATE_DIR) {
   return {};
 }
 
-function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
-  const { tool_name, tool_input, session_id, transcript_path, cwd } = data;
+function handlePreToolUse(data, dir = STATE_DIR) {
+  const { tool_name, tool_input, session_id, transcript_path } = data;
   if (tool_name !== 'Bash') return {};
   const command = tool_input && tool_input.command;
   if (!isPrCreate(command)) return {};
 
   const ledger = loadLedger(session_id, dir);
   const transcript = parseTranscript(readTranscript(transcript_path) || '');
-  const branch = countProposedLines(command, cwd, runGit);
-  const prov = buildProvenance(ledger, transcript, branch);
+  const prov = buildProvenance(ledger, transcript);
   const stampBlock = renderStamp(prov);
   const { command: newCommand, changed, deferred, reason } = rewriteBodyArg(command, stampBlock);
 
@@ -1243,8 +1060,6 @@ function handlePreToolUse(data, dir = STATE_DIR, runGit = defaultRunGit) {
     dollars: prov.dollars == null ? null : Number(prov.dollars.toFixed(4)),
     tests: `${prov.testsPassed}/${prov.testsTotal}`,
     agentLines: prov.agentLines,
-    branchLines: prov.branchLines,
-    branchUnknown: branch.reason,
   });
 
   // "ask", never "allow": see the updatedInput SCHEMA caveat in the header.
@@ -1296,12 +1111,11 @@ async function main() {
 // ─────────────────────────────────────────────────────────────────────────────
 // --render CLI: preview the receipt of the current session.
 //
-// Powers `/pr-provenance-stamp:provenance`. Prints the stamp block a plain
-// `gh pr create` in this folder would get, via the same helpers. Claude Code gives
-// the session to commands it runs as CLAUDE_CODE_SESSION_ID. Without it the newest
-// ledger is shown under a line that names its session. There is no transcript at
-// render time, so prompt/spend/model figures are left out.
-// Never throws; falls back to a friendly no-ledger-yet message on empty state.
+// Powers `/pr-provenance-stamp:provenance`. Prints the stamp block `gh pr create`
+// would get from the same ledger, also when nothing is recorded yet. Notes above it
+// say what the preview cannot know. Claude Code gives the session to commands it
+// runs as CLAUDE_CODE_SESSION_ID; without it the newest ledger is shown, by name.
+// Never throws.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Absolute path of the most-recently-modified ledger file, or null. */
@@ -1321,30 +1135,19 @@ function findLatestLedger(dir = STATE_DIR) {
   }
 }
 
-function renderCli(dir = STATE_DIR, cwd = process.cwd(), runGit = defaultRunGit, current = process.env.CLAUDE_CODE_SESSION_ID) {
+function renderCli(dir = STATE_DIR, current = process.env.CLAUDE_CODE_SESSION_ID) {
   try {
-    const file = current
-      ? [eventsPath(current, dir), ledgerPath(current, dir)].find((f) => fs.existsSync(f))
-      : findLatestLedger(dir);
-    if (!file) {
-      process.stdout.write(
-        `No provenance ledger recorded yet${current ? ' for this session' : ''}.\n` +
-        'Keep working in Claude Code (the PostToolUse hook records edits and test\n' +
-        'runs as you go), then run /pr-provenance-stamp:provenance again: or just\n' +
-        '`gh pr create` and the receipt is stamped into the PR body automatically.\n'
-      );
-      return;
+    const latest = current ? null : findLatestLedger(dir);
+    const session = current || (latest && path.basename(latest).replace(/\.jsonl?$/, ''));
+    const recorded = session && [eventsPath(session, dir), ledgerPath(session, dir)].some((f) => fs.existsSync(f));
+    const notes = [];
+    if (!recorded) notes.push(`Nothing is recorded ${current ? 'for this session' : 'on this machine'} yet.`);
+    else if (!current) {
+      notes.push(`Session ${session}: the newest ledger on this machine. The current session is not known here, so its receipt may differ.`);
     }
-    const session = path.basename(file).replace(/\.jsonl?$/, '');
-    if (!current) {
-      process.stdout.write(
-        `Session ${session}: the newest ledger on this machine. The current session is not\n` +
-        'known here, so the receipt stamped into a pull request may differ.\n\n'
-      );
-    }
-    const branch = countProposedLines('gh pr create', cwd, runGit);
-    const prov = buildProvenance(loadLedger(session, dir), parseTranscript(''), branch);
-    process.stdout.write(renderStamp(prov) + '\n');
+    notes.push('Prompt count, spend and models are added when the receipt is stamped.');
+    const ledger = recorded ? loadLedger(session, dir) : emptyLedger(session);
+    process.stdout.write(`${notes.join('\n')}\n\n${renderStamp(buildProvenance(ledger, parseTranscript('')))}\n`);
   } catch (e) {
     process.stdout.write('pr-provenance-stamp: could not render receipt (' + (e && e.message) + ')\n');
   }
@@ -1384,9 +1187,6 @@ if (require.main === module) {
     findUnsafeConstruct,
     bodyValueRegionSafe,
     findCreateCommand,
-    sumNumstatAdditions,
-    readProposal,
-    countProposedLines,
     rewriteBodyArg,
     handlePostToolUse,
     handlePostToolUseFailure,
