@@ -71,9 +71,22 @@ function runScript(input, env = {}, args = [SCRIPT_PATH]) {
       resolve({ code, hung, elapsed: Date.now() - startedAt, stdout: stdout.trim(), stderr, logText, log: logText.split('\n').filter(Boolean).map((l) => JSON.parse(l)) });
     });
 
+    // A process can end before it has read its input, for one when Node refuses an option.
+    // Writing to it then fails here; the exit code in the result says what happened.
+    child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
 }
+
+describe('Test helper: runScript()', () => {
+  it('returns the exit code of a process that ends without reading its input', async () => {
+    // More than a pipe holds, so the write is still going on when the process ends.
+    const run = await runScript('x'.repeat(4 * 1024 * 1024), {}, ['--no-such-option']);
+    assert.strictEqual(run.code, 9);
+    assert.match(run.stderr, /bad option/);
+    assert.deepStrictEqual(run.log, []);
+  });
+});
 
 async function runHook(hookData) {
   const run = await runScript(JSON.stringify(hookData));
@@ -346,7 +359,9 @@ async function notify(webhook, deadline, { env, fields, args, onCommandLine, ...
       ...(onCommandLine ? {} : { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }),
       ...env,
     }, onCommandLine ? ['--require', preload, SCRIPT_PATH] : args);
-    const processes = fs.readFileSync(record, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    // Missing when the process ended before it loaded the conditions.
+    const recorded = fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '';
+    const processes = recorded.split('\n').filter(Boolean).map((l) => JSON.parse(l));
     return { ...run, processes, lookups: processes.filter((p) => p.argv.includes('--lookup')) };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -649,7 +664,11 @@ describe('Webhook: the address stays out of output, log and process descriptions
 describe('Webhook: the alert takes the route of a plain fetch', () => {
   const ON = '--use-env-proxy';
   const OFF = '--no-use-env-proxy';
-  const knowsProxyOption = process.allowedNodeEnvironmentFlags.has(ON);
+  const ENV_FILE = '--env-file';
+  const CONFIG_FILE = '--experimental-config-file';
+  const help = execFileSync(process.execPath, ['--help'], { encoding: 'utf8' });
+  const isKnown = (option) => new RegExp(`^ +${option}\\b`, 'm').test(help);
+  const knowsProxyOption = isKnown(ON);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-routes-'));
   after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -678,10 +697,13 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
   }
 
   const HTTP_PROXY = 'PROXY_ADDRESS';
-  const options = (NODE_OPTIONS) => ({ env: { NODE_OPTIONS, HTTP_PROXY } });
-  const commandLine = (...args) => ({ env: { HTTP_PROXY }, args });
+  const options = (NODE_OPTIONS) => ({ env: { NODE_OPTIONS, HTTP_PROXY }, uses: [ON] });
+  const commandLine = (...args) => ({ env: { HTTP_PROXY }, args, uses: [ON] });
+  const preloaded = (NODE_OPTIONS) => ({ env: { NODE_OPTIONS, HTTP_PROXY } });
 
-  // expected: where a Node that knows the option sends it. Every Node is compared with
+  // uses: the options that a Node has to know. One that does not know them all refuses to
+  // start, so no hook runs.
+  // expected: where a Node that knows the proxy option sends it. Every Node is compared with
   // plain fetch; this makes sure that both routes occur in that comparison.
   const CASES = [
     ['no proxy setting', {}, 'direct'],
@@ -706,12 +728,12 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
     ['command line off, then on', commandLine(OFF, ON), 'proxied'],
     ['command line off, NODE_OPTIONS on', { ...options(ON), args: [OFF] }, 'direct'],
     ['command line on, NODE_OPTIONS off', { ...options(OFF), args: [ON] }, 'proxied'],
-    ['command line off, NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY }, args: [OFF] }],
-    ['NODE_OPTIONS off, NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', NODE_OPTIONS: OFF, HTTP_PROXY } }],
-    ['an env file', { env: { HTTP_PROXY }, args: [`--env-file=${file('proxy.env', `NODE_OPTIONS=${ON}\n`)}`] }],
-    ['an env file with NODE_USE_ENV_PROXY', { env: { HTTP_PROXY }, args: [`--env-file=${file('use.env', 'NODE_USE_ENV_PROXY=1\n')}`] }],
-    ['a configuration file', commandLine(`--experimental-config-file=${file('node.config.json', '{"nodeOptions":{"use-env-proxy":true}}')}`)],
-    ['preloaded code that sets the variables too late', options(preload('late.js', "process.env.NODE_USE_ENV_PROXY = '1';")), 'direct'],
+    ['command line off, NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY }, args: [OFF], uses: [ON] }],
+    ['NODE_OPTIONS off, NODE_USE_ENV_PROXY=1', { env: { NODE_USE_ENV_PROXY: '1', NODE_OPTIONS: OFF, HTTP_PROXY }, uses: [ON] }],
+    ['an env file', { env: { HTTP_PROXY }, args: [`${ENV_FILE}=${file('proxy.env', `NODE_OPTIONS=${ON}\n`)}`], uses: [ENV_FILE, ON] }],
+    ['an env file with NODE_USE_ENV_PROXY', { env: { HTTP_PROXY }, args: [`${ENV_FILE}=${file('use.env', 'NODE_USE_ENV_PROXY=1\n')}`], uses: [ENV_FILE] }],
+    ['a configuration file', { ...commandLine(`${CONFIG_FILE}=${file('node.config.json', '{"nodeOptions":{"use-env-proxy":true}}')}`), uses: [CONFIG_FILE, ON] }],
+    ['preloaded code that sets the variables too late', preloaded(preload('late.js', "process.env.NODE_USE_ENV_PROXY = '1';")), 'direct'],
     ['preloaded code that removes the variables too late', {
       env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY, NODE_OPTIONS: preload('remove.js', 'delete process.env.NODE_USE_ENV_PROXY; delete process.env.HTTP_PROXY;') },
     }],
@@ -729,12 +751,17 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
         const plain = await routeOf(PLAIN_FETCH_PATH, settings, login);
         const hook = await routeOf(SCRIPT_PATH, settings, login);
         assert.deepStrictEqual(hook.route, plain.route);
+
+        if ((settings.uses || []).some((option) => !isKnown(option))) {
+          assert.deepStrictEqual(hook.route, { code: 9, direct: 0, proxied: [] });
+          assert.match(hook.run.stderr, /bad option|is not allowed in NODE_OPTIONS/);
+          return;
+        }
+        assert.strictEqual(hook.run.code, 0);
+        assert.strictEqual(hook.run.stdout, '{}');
+        assertNothingLeaked(hook.run);
         if (expected && knowsProxyOption) {
           assert.deepStrictEqual([hook.route.direct, hook.route.proxied.length], expected === 'direct' ? [1, 0] : [0, 1]);
-        }
-        if (hook.run.code === 0) {
-          assert.strictEqual(hook.run.stdout, '{}');
-          assertNothingLeaked(hook.run);
         }
       });
     }
