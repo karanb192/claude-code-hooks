@@ -13,6 +13,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+require('../../../tests/isolate.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
 const { parseRules, judge, changeOf } = require(SCRIPT);
 
