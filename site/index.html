@@ -826,10 +826,10 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="kicker">The manual path</div>
         <h2>Copy. Register. Restart.</h2>
         <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.7rem">Every plugin installs with <a href="#marketplace" style="color:var(--pass);border-bottom:1px solid var(--pass-dim)">/plugin ↑</a>. Prefer to own the file? Most hooks are one plain script you can copy.</p>
-        <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.35rem">guard-pack and dead-rules-audit also need their lib/ folder, and cache-tax its prices.json.</p>
+        <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.35rem">guard-pack and dead-rules-audit also need their lib/ folder, and cache-tax needs its prices.json to show dollars.</p>
         <p style="font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-top:.35rem">The agent needs Node 18 or later on its PATH.</p>
       </div>
-      <div class="aside">~60 seconds<br>no build step</div>
+      <div class="aside">plain scripts<br>no build step</div>
     </div>
     <div class="steps">
       <div class="step obs">
@@ -851,7 +851,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <div class="step-head">
           <div class="step-n">STEP ii</div>
           <h4>Register it</h4>
-          <p>In <code>.claude/settings.json</code>, bind the hook to an event and matcher. <code>onFailure</code> refuses the call if the hook cannot run (Claude Code 2.1.295 or later).</p>
+          <p>Go to your own project, not the clone. In its <code>.claude/settings.json</code> (or <code>~/.claude/settings.json</code> for every project), bind the hook to an event and matcher. <code>onFailure</code> refuses the call if the hook cannot run (Claude Code 2.1.295 or later).</p>
         </div>
         <div class="code">
           <button class="copy">copy</button>
@@ -873,8 +873,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="step obs">
         <div class="step-head">
           <div class="step-n">STEP iii</div>
-          <h4>Restart, then test it</h4>
-          <p>Restart Claude Code and the hook is live. To see it refuse, hand the script a sample call. Nothing in it is run.</p>
+          <h4>Restart, then check it</h4>
+          <p>Restart Claude Code in your project and open <code>/hooks</code>. The command must be listed under PreToolUse: that shows it is registered. The sample call below shows only that the script refuses. It runs nothing.</p>
         </div>
         <div class="code">
           <button class="copy" aria-label="Copy the test command">copy</button>

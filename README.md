@@ -285,7 +285,7 @@ cp -R plugins/guard-pack/guard-pack.js plugins/guard-pack/lib ~/.claude/hooks/gu
 
 Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its hooks.json](plugins/guard-pack/hooks/hooks.json). dead-rules-audit loads two files from its own `lib/`, so copy it the same way, into a directory of its own.
 
-**2. Add to `.claude/settings.json`:**
+**2. Go to your own project, not the clone, and add this to its `.claude/settings.json`** (or to `~/.claude/settings.json`, for every project):
 
 ```json
 {
@@ -307,7 +307,15 @@ Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its h
 }
 ```
 
-**3. Restart Claude Code**: the hook is now active.
+**3. Restart Claude Code in that project and open `/hooks`**: the command must be listed under `PreToolUse`. That shows it is registered.
+
+To see the script refuse, hand it a sample call. This runs nothing, and it does not show that the hook is registered:
+
+```bash
+echo '{"tool_name":"Bash","tool_input":{"command":"git reset --hard"}}' | node ~/.claude/hooks/block-dangerous-commands.js
+```
+
+It prints a JSON answer with `"permissionDecision":"deny"` and exits 0.
 
 `"onFailure": "block"` makes Claude Code (v2.1.295 or later) refuse the call when the guard times out or cannot start. Leave it out to let the call through instead; see [When a guard fails](#-when-a-guard-fails).
 
