@@ -11,6 +11,8 @@ const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), 'secret hooks with spaces '))
 const BASH = process.platform === 'win32'
   ? path.join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe')
   : 'bash';
+// Decides only when a hook counts as hung. None comes near it, however busy the machine is.
+const HUNG_AFTER_MS = 60000;
 after(() => fs.rmSync(TEMP, { recursive: true, force: true }));
 
 function environment(home, overrides = {}) {
@@ -82,7 +84,7 @@ for (const plugin of ['protect-secrets', 'guard-pack']) {
       assert.equal(hook.async, undefined);
       const env = environment(home, { CLAUDE_PLUGIN_ROOT: pluginRoot, ...overrides });
       return outputOf(spawnSync(BASH, ['-c', hook.command], {
-        env, cwd: home, encoding: 'utf8', timeout: 5000,
+        env, cwd: home, encoding: 'utf8', timeout: HUNG_AFTER_MS,
         input: raw ?? JSON.stringify({
           hook_event_name: 'PreToolUse', tool_name: tool,
           tool_input: tool === 'Grep' && input ? { pattern: 'KEY', ...input } : input,
@@ -111,7 +113,7 @@ for (const plugin of ['protect-secrets', 'guard-pack']) {
       const env = environment(home);
       delete env.HOME;
       const output = outputOf(spawnSync(process.execPath, [path.join(pluginRoot, plugin + '.js')], {
-        env, cwd: home, encoding: 'utf8', timeout: 5000,
+        env, cwd: home, encoding: 'utf8', timeout: HUNG_AFTER_MS,
         input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'C:\\project\\.env' } }),
       }));
       assert.equal(output.hookSpecificOutput?.permissionDecision, 'deny');

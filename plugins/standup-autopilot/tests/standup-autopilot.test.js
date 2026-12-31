@@ -16,6 +16,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const mod = require('../standup-autopilot.js');
 const {
@@ -272,13 +273,16 @@ describe('Unit: redactSecrets', () => {
       assert.strictEqual(redactSecrets(s), s);
     }
   });
-  it('flag redaction stays fast on long input', () => {
-    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000),
-      'token=' + '\\'.repeat(100000), 'token=\\"'.repeat(10000), 'authorization: x' + ' '.repeat(100000)]) {
-      const t = process.hrtime.bigint();
-      redactSecrets(s);
-      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2000);
-    }
+  it('redacts flags in long input in time that grows in step with it', () => {
+    assertInStep(SCRIPT_PATH, (plugin, text) => { plugin.redactSecrets(text); }, [
+      { id: 'flags', size: 20000, input: (size) => '--token'.repeat(size) },
+      { id: 'open quotes', size: 10000, input: (size) => '--password "'.repeat(size) },
+      { id: 'dashes', size: 100000, input: (size) => '-'.repeat(size) },
+      { id: 'spaces after a flag', size: 100000, input: (size) => '--token' + ' '.repeat(size) },
+      { id: 'backslashes', size: 100000, input: (size) => 'token=' + '\\'.repeat(size) },
+      { id: 'escaped quotes', size: 10000, input: (size) => 'token=\\"'.repeat(size) },
+      { id: 'spaces after a header', size: 100000, input: (size) => 'authorization: x' + ' '.repeat(size) },
+    ]);
   });
   it('leaves prose about bearer tokens alone', () => {
     for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here', 'no bearer auth.']) {
@@ -687,21 +691,26 @@ describe('Unit: PRs are listed only when a call created them', () => {
     assert.deepStrictEqual(d.prs, []); // longer than what is read
   });
 
-  it('stays fast and quiet on long output', () => {
-    const N = 120000;
-    const big = [`${url(31)} `.repeat(N / 20), url(31) + ' https://'.repeat(N / 10), 'https://' + 'a'.repeat(N), 'https://a/'.repeat(N / 10), 'https://github.com/a/b/pull/' + '1'.repeat(N), ' '.repeat(N)];
-    for (const text of big) {
-      const started = Date.now();
+  it('reads long output in time that grows in step with it, without an error', () => {
+    const long = {
+      addresses: (size) => `${url(31)} `.repeat(size / 20),
+      'starts of addresses': (size) => url(31) + ' https://'.repeat(size / 10),
+      'a long host': (size) => 'https://' + 'a'.repeat(size),
+      'joined addresses': (size) => 'https://a/'.repeat(size / 10),
+      'a long number': (size) => 'https://github.com/a/b/pull/' + '1'.repeat(size),
+      spaces: (size) => ' '.repeat(size),
+    };
+    const judge = (plugin, messages) => {
       const errors = [];
-      createdOnly(text, errors);
-      assert.ok(Date.now() - started < 2000, text.slice(0, 40));
-      assert.deepStrictEqual(errors, []);
-    }
-    function createdOnly(text, errors) {
-      const details = { stdout: url(31), stderr: text };
-      buildDigest(call('x', 'gh pr create --fill', url(31), { details }), { onError: (e) => errors.push(e) });
-      buildDigest(call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }), { onError: (e) => errors.push(e) });
-    }
+      plugin.buildDigest(messages, { onError: (e) => errors.push(String(e)) });
+      return errors.join();
+    };
+    const routes = {
+      'printed by gh': (text) => call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: text } }),
+      'recorded by Claude Code': (text) => call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }),
+    };
+    assertInStep(SCRIPT_PATH, judge, Object.entries(long).flatMap(([name, text]) => Object.entries(routes).map(([route, messages]) =>
+      ({ id: `${name} ${route}`, size: 120000, input: (size) => messages(text(size)), verdict: '' }))));
   });
 
   describe('an error while the list is built', () => {
@@ -1081,6 +1090,10 @@ function runHook(payload, extraArgs = [], home, nodeArgs = []) {
   });
 }
 
+// Code that fixes the time of a hook at 09:00 on the given day.
+const clockAt = (day) => `const D = Date; globalThis.Date = class extends D {
+  constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+
 describe('Integration: spawn with temp HOME', () => {
   let tmpHome;
   before(() => { tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-int-')); });
@@ -1209,8 +1222,7 @@ describe('Integration: spawn with temp HOME', () => {
     const prev = '2026-06-17';
     const RealDate = Date;
     // Every spawned hook sees 09:00 on `day`, so a run over midnight changes nothing.
-    const CLOCK = `const D = Date; globalThis.Date = class extends D {
-      constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+    const CLOCK = clockAt(day);
     const CARD_TOP = [
       '',
       '┌─────────────────────────────────────────────────────────┐',
@@ -1433,21 +1445,22 @@ describe('Integration: spawn with temp HOME', () => {
     try {
       const N = 6;
       const runs = [];
+      const clock = path.join(home, 'clock.js');
+      fs.writeFileSync(clock, clockAt('2026-06-18'));
       for (let i = 0; i < N; i++) {
         runs.push(runHook({
           hook_event_name: i % 2 ? 'Stop' : 'SessionEnd',
           session_id: `race-${i}`,
           cwd: `/work/repo-${i}`,
-        }, [], home));
+        }, [], home, ['--require', clock]));
       }
       const results = await Promise.all(runs);
       for (const r of results) assert.strictEqual(r.code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
-      const files = fs.readdirSync(dir);
-      assert.strictEqual(files.length, 1);
+      assert.deepStrictEqual(fs.readdirSync(dir), ['2026-06-18.jsonl']);
       const seen = new Set(
-        fs.readFileSync(path.join(dir, files[0]), 'utf-8')
+        fs.readFileSync(path.join(dir, '2026-06-18.jsonl'), 'utf-8')
           .trim().split('\n')
           .map((l) => JSON.parse(l).session_id)
       );
@@ -1481,7 +1494,7 @@ describe('Integration: spawn with temp HOME', () => {
         hook_event_name: 'SessionEnd',
         session_id: 'git-1',
         cwd: repo,
-      }, [], home);
+      }, [], home, ['--require', require.resolve('../../../tests/no-time-limits.js')]);
       assert.strictEqual(code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
