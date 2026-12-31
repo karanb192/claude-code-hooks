@@ -49,11 +49,22 @@ Understood means that the list comes from `ls`, `git ls-files`, `git diff --name
 
 The later `cat` is judged as if it were sent alone, and by the path it reaches from the folder of the call with links followed, so `cat config` inside `~/.aws` is refused. When the folder is not known, a later `cat` of a relative name stays refused. That is always so on Codex, which reports the folder of the session and not the folder of the command.
 
+## `.env` and key names beside `cat` and `rm`
+
+The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, so a name in a later command can look like a file they were given. Such a refusal is lifted, at every level, for a plain line of several commands that each pass on their own, at `strict` whatever your level is: `cat package.json && jq ".key" data.json`, `rm -rf dist && node -e "console.log(process.env.HOME)"`.
+
+- Every command is `cat`, `head`, `tail`, `wc`, `ls`, `mkdir`, `rm`, `echo`, `pwd`, `true`, `jq` with a path as its filter (`.a.key`, `.list[0]`), or `node -e` or `-p` with code that only prints one variable (`console.log(process.env.HOME)`). These act on the files the line names and start no other program. A line with any other program, such as `find`, `git`, `cp`, `grep` or `npm`, is judged as a whole.
+- Only `;`, `&&` and `||` stand between commands, or a pipe into `head`, `tail`, `wc`, `sort`, `uniq` or `cat` that names no file. A line with any other pipe is judged as a whole.
+- A file that is printed, given to `jq` or counted is also judged by the path it reaches from the folder of the call, links followed, and may have no second hard link. As above, a relative name stays refused when the folder is not known, which is always so on Codex.
+- A plain line has at most 4,096 characters and no variable, substitution, glob, group, backslash, line break, `&`, `=` or redirect other than `2>&1` or one to `/dev/null`.
+
+The guard does not decide what a file is or holds from its name or mode. So a longer name that holds `.key` or `.env` (`cat src/user.key.ts`, `rm -f dist/app.env.js`) and a public key (`~/.ssh/id_ed25519.pub`) stay refused.
+
 ## Search and Windows coverage
 
 `Grep` checks `path`, `glob`, and the legacy `include` field, plus each filter joined to the search directory. For example, `path: C:\Users\me\.aws` with `glob: credentials` is blocked. Every candidate is checked at the configured safety level; an allowed template or an inactive rule cannot hide another sensitive target. When several targets match, the most severe rule wins.
 
-The guard normalizes backslashes in file and search targets, including relative paths, UNC paths, and mixed separators. It does not resolve symlinks, expand globs, or change filename case rules. Bash command strings keep their existing checks because backslashes there can be shell escapes. `PowerShell` calls are outside this plugin's matcher.
+The guard normalizes backslashes in file and search targets, including relative paths, UNC paths, and mixed separators. Except where the sections above say so, it does not resolve symlinks, expand globs, or change filename case rules. Bash command strings keep their existing checks because backslashes there can be shell escapes. `PowerShell` calls are outside this plugin's matcher.
 
 **Broad searches can still expose secrets.** A directory-only search, a pattern-only search, or a glob such as `*` need not name a sensitive file. This hook does not enumerate the files a search will read or filter its output. Use the [native permissions and sandbox controls](#native-pairing) alongside it.
 
