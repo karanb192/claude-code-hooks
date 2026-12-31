@@ -168,6 +168,7 @@ try {
     for (let i = 0; i < N; i++) {
       hook.prepare?.();
       samples.push(invoke(hook));
+      hook.verify?.();
     }
     rows.push({ name: path.basename(hook.script), ...stats(samples) });
   }
