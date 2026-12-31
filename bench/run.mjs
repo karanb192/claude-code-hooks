@@ -25,8 +25,9 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-bench-'));
 const repoDir = path.join(sandbox, 'repo');
 fs.mkdirSync(repoDir);
 // Every command of the run gets this environment. A GIT_ variable of the caller,
-// such as GIT_INDEX_FILE, would point it at another repository.
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+// such as GIT_INDEX_FILE, would point it at another repository, and a guard's own
+// setting, such as CONFIG_GUARD_ALLOW, would have it skip the work that is timed.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT_|HOOK_|CONFIG_GUARD_|SPAWN_CAP_)/i.test(name)));
 Object.assign(env, { HOME: sandbox, USERPROFILE: sandbox, GIT_CONFIG_NOSYSTEM: '1' });
 execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir, env });
 const stagedFile = path.join(repoDir, 'file.js');
@@ -80,8 +81,9 @@ const HOOKS = [
   },
   {
     // All seven guards in one process. A Bash payload exercises the six pattern
-    // guards (the spawn cap returns on its tool-name compare); compare against
-    // the sum of the six rows above.
+    // guards (the spawn cap returns on its tool-name compare). The rows above
+    // have payloads of their own and each ran alone, so they do not add up to
+    // what the separate plugins cost on this call.
     script: 'plugins/guard-pack/guard-pack.js',
     payload: { ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash',
       tool_input: { command: 'git status && ls -la src/' } },
@@ -129,6 +131,18 @@ const HOOKS = [
   },
 ];
 
+// Node starting, reading the same kind of input and ending, with no hook in it.
+// What a hook's row is above this is the hook's own share.
+const emptyScript = path.join(sandbox, 'empty.js');
+fs.writeFileSync(emptyScript, '');
+function invokeNodeAlone() {
+  const t0 = process.hrtime.bigint();
+  const res = spawnSync(process.execPath, [emptyScript], { input: JSON.stringify(HOOKS[0].payload), encoding: 'utf8', env });
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  if (res.status !== 0) throw new Error(`node exited ${res.status}: ${res.stderr}`);
+  return ms;
+}
+
 function invoke(hook) {
   const t0 = process.hrtime.bigint();
   const res = spawnSync(process.execPath, [path.join(ROOT, hook.script)], {
@@ -159,28 +173,38 @@ function stats(samples) {
 }
 
 const rows = [];
+const alone = [];
 try {
+  invokeNodeAlone(); // warm-up, discarded
   for (const hook of HOOKS) {
     hook.prepare?.();
     invoke(hook); // warm-up, discarded
     hook.verify?.();
     const samples = [];
+    // Node alone is timed next to every sample: a machine's speed drifts by
+    // more over a run than some hooks add.
+    const beside = [];
     for (let i = 0; i < N; i++) {
+      beside.push(invokeNodeAlone());
       hook.prepare?.();
       samples.push(invoke(hook));
       hook.verify?.();
     }
-    rows.push({ name: path.basename(hook.script), ...stats(samples) });
+    alone.push(...beside);
+    const row = stats(samples);
+    rows.push({ name: path.basename(hook.script), ...row, above: row.median - stats(beside).median });
   }
 } finally {
   fs.rmSync(sandbox, { recursive: true, force: true });
 }
 
+const nodeAlone = stats(alone);
 const fmt = v => v.toFixed(1);
 const table = [
-  '| Hook | Median (ms) | Min | Max | Mean |',
-  '|------|------------:|----:|----:|-----:|',
-  ...rows.map(r => `| ${r.name} | ${fmt(r.median)} | ${fmt(r.min)} | ${fmt(r.max)} | ${fmt(r.mean)} |`),
+  '| Hook | Median (ms) | Above Node alone | Min | Max | Mean |',
+  '|------|------------:|-----------------:|----:|----:|-----:|',
+  `| Node alone (an empty script) | ${fmt(nodeAlone.median)} | | ${fmt(nodeAlone.min)} | ${fmt(nodeAlone.max)} | ${fmt(nodeAlone.mean)} |`,
+  ...rows.map(r => `| ${r.name} | ${fmt(r.median)} | ${fmt(r.above)} | ${fmt(r.min)} | ${fmt(r.max)} | ${fmt(r.mean)} |`),
 ].join('\n');
 
 console.log(table);
@@ -191,13 +215,15 @@ if (WRITE) {
 - Machine: ${os.cpus()[0].model} (${os.platform()} ${os.arch()})
 - Node: ${process.version}
 - Date: ${new Date().toISOString().slice(0, 10)}
-- Samples: 1 warm-up (discarded) + N=${N} per hook, fresh process per invocation
+- Samples: 1 warm-up (discarded) + N=${N} per hook, fresh process per invocation; Node alone is timed once beside every sample
 
 ${table}
 
-Single-machine spot measurement. Numbers are dominated by Node interpreter
-startup, not hook logic; treat them as an upper bound on per-call overhead,
-not a cross-machine latency ladder.
+Single-machine spot measurement. The first row is Node starting and ending with
+no hook in it, which differs a lot between machines and Node builds. "Above Node
+alone" is a hook's median less the median of the Node-alone samples timed beside
+it: the hook's own share. Treat the medians as what a call typically cost on
+this machine, not as a limit and not as a cross-machine latency ladder.
 
 Reproduce: \`node bench/run.mjs --n=${N} --write\`
 `;
