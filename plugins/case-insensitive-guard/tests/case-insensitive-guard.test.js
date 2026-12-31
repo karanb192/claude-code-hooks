@@ -408,9 +408,21 @@ describe('Unit: the refusal for a miscased parent folder', () => {
     const lockedContent = makeFsx(DIRS, DIR_PATHS, { unreadable: ['/repo/Content'] });
     assert.strictEqual(reasonAt('rm -rf content', 'high', lockedContent), target('rm -r', 'content', 'Content'));
   });
-  it('control characters in the names are left out', () => {
-    const odd = makeFsx({ '/repo': ['Con\n\x1btent'], '/repo/Con\n\x1btent': ['sub'] }, ['/repo', '/repo/Con\n\x1btent', '/repo/Con\n\x1btent/sub']);
-    assert.strictEqual(reasonAt("rm -rf 'con\n\x1btent/sub'", 'high', odd), underFolder('rm -r', 'content', 'Content'));
+  it('a character that does not show is written as an escape, so no two folders read the same', () => {
+    const shown = {
+      'Build': 'Build', 'Bu\tild': 'Bu\\tild', 'Bu\\tild': 'Bu\\\\tild', 'Bu\\\tild': 'Bu\\\\\\tild', 'Bu\nild': 'Bu\\nild', 'Bu\rild': 'Bu\\rild',
+      'Bu\x1bild': 'Bu\\x1bild', 'Bu\\x1bild': 'Bu\\\\x1bild', 'Bu\x07ild': 'Bu\\x07ild', 'Bu\x7fild': 'Bu\\x7fild', 'Bu\x85ild': 'Bu\\x85ild',
+      'Bu\u2028ild': 'Bu\\u{2028}ild', 'Bu\u2029ild': 'Bu\\u{2029}ild', 'Bu\u202eild': 'Bu\\u{202e}ild', 'Bu\u200bild': 'Bu\\u{200b}ild',
+      'Bu ild': 'Bu ild', 'B\u00fcild': 'B\u00fcild',
+    };
+    const names = Object.keys(shown), folders = names.map(n => `/repo/${n}`);
+    const disk = makeFsx({ '/repo': names, ...Object.fromEntries(folders.map(f => [f, ['sub']])) }, ['/repo', ...folders, ...folders.map(f => `${f}/sub`)]);
+    const lower = (name) => `b${name.slice(1)}`;
+    const texts = names.map(name => reasonAt(`rm -rf '${lower(name)}/sub'`, 'high', disk));
+    names.forEach((name, i) => assert.strictEqual(texts[i], underFolder('rm -r', lower(shown[name]), shown[name])));
+    assert.strictEqual(new Set(texts).size, names.length);
+    // a miscased target keeps the name as it is
+    assert.strictEqual(reasonAt("rm -rf 'bu\tild'", 'high', disk), target('rm -r', 'bu\tild', 'Bu\tild'));
   });
 });
 

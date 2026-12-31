@@ -42,6 +42,8 @@ A miscased parent folder is refused at the same level as a miscased target, but 
 [case-collision] rm -r acts on a path under the folder 'content', which is spelled 'Content' on disk: this directory is case-insensitive, so both names are the same folder
 ```
 
+In this text a character that does not show, such as a tab, is written as an escape (`\t`), and a backslash in a name is doubled, so different names give different text.
+
 A case-only rename in two steps passes when every name is in single quotes:
 
 ```sh
