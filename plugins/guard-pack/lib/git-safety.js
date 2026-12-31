@@ -656,6 +656,103 @@ function oneGitCall(read) {
   return !!words[j] && GIT_ALONE.test(words[j].value) && !words.slice(j + 1).some(x => GIT_RUNS.test(x.value));
 }
 
+// One more line is allowed on a protected branch: a commit on a branch the line itself creates, with
+// its message in a quoted heredoc.
+//
+//   git checkout -b new && git commit -m "$(cat <<'EOF' ... EOF
+//   )"
+//   git switch -c new && git commit -F - <<'EOF' ... EOF
+//
+// Outside the message the line is plain words joined by &&, and every command is one of: cd as the
+// first, git add, git status, git log, the one switch and, after it, the one commit. A line with
+// anything else on it is judged without this.
+const NAME = /^\w[\w.\/-]*$/;
+const FILE = /^[\w.\/][\w.\/@+,-]*$/;
+const CALL_WORDS = {
+  add: (w) => /^(?:-A|--all|-u|--update|-v|--verbose|--)$/.test(w) || FILE.test(w),
+  status: (w) => /^(?:-s|-b|-sb|--short|--branch|--porcelain)$/.test(w),
+  log: (w) => /^(?:--oneline|--stat|-\d+)$/.test(w),
+};
+const COMMIT_FLAG = /^(?:-[aqs]+|--all|--quiet|--signoff|--allow-empty)$/;
+
+// With cat, the message sits inside "$( )", and every shell must take all of it as text. Without " ` and
+// $ it can only be text. $ is refused. With " or `, each ) must have its ( and both must read the same
+// way, inside or outside quotes: between the two there is no backslash and at most one kind of quote,
+// an even number of times. A # may start a comment, which hides quotes and brackets up to the end of
+// its line.
+function messageIsText(message) {
+  if (!/["`$]/.test(message)) return true;
+  if (message.includes('$')) return false;
+  const seen = { "'": 0, '"': 0, '`': 0, '#': 0, '\\': 0, '\n': 0 };
+  const opened = [];
+  let comment = false;
+  for (let i = 0; i < message.length; i++) {
+    const c = message[i];
+    if (c in seen) {
+      seen[c]++;
+      if (c === '#' || c === '\n') comment = c === '#';
+    } else if (c === '(') {
+      if (message[i - 1] === '\\') return false;
+      opened.push({ ...seen, comment });
+    } else if (c === ')') {
+      if (!opened.length) return false;
+      const from = opened.pop();
+      const between = (x) => seen[x] - from[x];
+      const quotes = ["'", '"', '`'].map(between).filter(Boolean);
+      if (between('\\') || (from.comment && between('\n'))) return false;
+      if (quotes.length > 1 || (quotes.length && (quotes[0] % 2 || between('#')))) return false;
+    }
+  }
+  return true;
+}
+
+function commitsOnNewBranch(typed) {
+  const open = /^([\w \t\n\\.\/@+,&-]+)("\$\(cat[ \t]+)?<<[ \t]*(['"])([A-Za-z_]\w*)\3([^\n]*)\n/.exec(typed);
+  if (!open || /[\x00-\x08\x0b-\x1f\x7f]/.test(typed)) return false;
+  const [all, before, cat, , delim, rest] = open;
+  const lines = typed.slice(all.length).split('\n');
+  // A line that only starts with the delimiter is refused too: it leaves the end of the message in doubt.
+  const end = lines.findIndex((l) => l.trimStart().startsWith(delim));
+  if (end < 0 || lines[end] !== delim) return false;
+  const after = lines.slice(end + 1).join('\n');
+  // The line with " or < where the message was: neither can be typed in the rest of it.
+  let line;
+  if (cat) {
+    const close = /^[ \t]*\)"([\w \t\n\\.\/@+,&-]*)$/.exec(after);
+    if (!close || /[^ \t]/.test(rest) || !messageIsText(lines.slice(0, end).join('\n'))) return false;
+    line = before + '"' + close[1];
+  } else {
+    if (/[^ \t\n]/.test(after) || !/^(?:[ \t&]|$)/.test(rest) || !/^[\w \t.\/&-]*$/.test(rest)) return false;
+    line = before + ' <' + rest;
+  }
+  const value = cat ? [/^-[aqs]*m$/, '"'] : [/^-[aqs]*F$/, '-', '<'];
+  let created = false;
+  let committed = false;
+  // A line may break after &&, with or without a backslash. Any other line break stays in its word,
+  // which then is none of the words known here.
+  const calls = line.trim().split('&&').map((c, i) => (i ? c.replace(/^[ \t]*\\?\n/, '') : c).split(/[ \t]+/).filter(Boolean));
+  for (const [i, [program, sub, ...args]] of calls.entries()) {
+    if (program === 'cd' && i === 0) {
+      if (args.length || !FILE.test(sub || '')) return false;
+    } else if (program !== 'git') {
+      return false;
+    } else if (sub === 'checkout' || sub === 'switch') {
+      const [flag, name, start] = args;
+      if (created || args.length > 3 || !(sub === 'checkout' ? /^-b$/ : /^(?:-c|--create)$/).test(flag || '')) return false;
+      if (!NAME.test(name || '') || PROTECTED_BRANCHES.includes(name.toLowerCase()) || (start !== undefined && !NAME.test(start))) return false;
+      created = true;
+    } else if (sub === 'commit') {
+      const message = args.splice(-value.length);
+      if (!created || committed || message.length !== value.length || !message.every((w, k) => (k ? w === value[k] : value[0].test(w)))) return false;
+      if (!args.every((w) => COMMIT_FLAG.test(w))) return false;
+      committed = true;
+    } else if (!Object.hasOwn(CALL_WORDS, sub || '') || !args.every(CALL_WORDS[sub])) {
+      return false;
+    }
+  }
+  return committed;
+}
+
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
 
 // cherry-pick or revert with -n/--no-commit only stages the change, and
@@ -1068,6 +1165,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
   const typed = String(cmd).replace(QUIET, '$1');
   plain = isPlain(cmd) && oneGitCall(readShell(typed));
+  const asTyped = String(cmd);
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
@@ -1084,6 +1182,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
       if (!branch) branch = getCurrentBranch(cwd);
       if (!isProtectedBranch(branch)) continue;
       if (!writesCommit(p, views, branch)) continue;
+      if (p.sub === 'commit' && commitsOnNewBranch(asTyped)) continue;
       // The session is on a protected branch, but every such call in the line
       // runs only after a switch to a branch that is not protected.
       const r = resolve();
