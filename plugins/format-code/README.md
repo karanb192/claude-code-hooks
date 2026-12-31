@@ -21,7 +21,11 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 
 If a formatter is missing, the hook logs which one, leaves the file as it is and moves on without blocking.
 
-If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged, whichever of the two hooks is first. After it has changed a file, this hook runs `git add` on it when the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. That is also the case when you had staged that same version yourself. Any other version in the index stays as it is, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. The log has a `STAGED` line for it.
+If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged, whichever of the two hooks is first. After it has changed a file, this hook runs `git add` on it when the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. Any other version in the index stays as it is, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. The log has a `STAGED` line for it.
+
+There is one case in which this hook stages something on its own, also without `auto-stage`: when a file is exactly what you had staged once the edit is done. For example, you staged `x=1`, changed the file to `x=2` without staging that, and Claude's edit puts `x=1` back. The hook then stages the formatted version of that same text, `x = 1`. It cannot tell this from a version that `auto-stage` staged.
+
+Before it looks at the index the hook waits, for up to 2 seconds, until no other git command holds `index.lock`. If the lock stays, the index is left alone and the log has a `SKIP` line. The lock is never removed.
 
 ### Python
 

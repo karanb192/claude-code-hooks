@@ -238,6 +238,26 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       ]);
     });
 
+    it('leaves a file alone that took the place of a tracked folder', async () => {
+      const r = repository({ 'x.js/a': 'let q;\n', 'x.js/b': 'let q;\n' });
+      r.write('x.js/b', 'staged\n');
+      r.git('add', 'x.js/b');
+      fs.rmSync(r.full('x.js'), { recursive: true });
+      r.write('x.js', 'let q;\n');
+      const index = r.index();
+      await tool.edit(r, 'x.js', 'let q;', 'let   q;', { order: ['auto-stage', 'format-code'] });
+      assert.equal(r.read('x.js'), 'let q;\n');
+      assert.equal(r.index(), index);
+      // The formatter starts from the very text that x.js/a has in the index.
+      const raw = repository({ 'x.js/a': 'let   q;\n', 'x.js/b': 'let q;\n' });
+      fs.rmSync(raw.full('x.js'), { recursive: true });
+      raw.write('x.js', 'let r;\n');
+      const before = raw.index();
+      await tool.edit(raw, 'x.js', 'let r;', 'let   q;', { order: ['auto-stage', 'format-code'] });
+      assert.equal(raw.index(), before);
+      assert.deepEqual([...levels(r), ...levels(raw)], ['SKIP', 'SKIP']);
+    });
+
     it('stages a new file', async () => {
       const r = repository();
       await tool.create(r, 'new.txt', 'agent\n');
@@ -292,6 +312,65 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         assert.deepEqual([levels(r), levels(r, 'format-code')], [['SKIP'], ['FORMATTED']]);
       });
     }
+
+    // A git add that has read the unformatted file and not yet written the index:
+    // index.lock is there and holds the new index. The stand-in for git reports when
+    // format-code comes to the index, and only then the lock becomes the index.
+    it('waits for a git add that read the file before it was formatted', async () => {
+      const r = repository({ 'x.js': 'let q = 1;\n' });
+      const index = r.full('.git/index'), lock = `${index}.lock`, arrived = path.join(r.dir, 'arrived'), shim = path.join(r.dir, 'shim');
+      const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { env: r.env, encoding: 'utf8' }).trim();
+      fs.mkdirSync(shim);
+      fs.writeFileSync(path.join(shim, 'git'), `#!/bin/sh\n'${real}' "$@"; status=$?\ncase " $* " in *" --git-path "*|*" ls-files "*) : > '${arrived}';; esac\nexit $status\n`, { mode: 0o755 });
+      r.write('x.js', 'let   q = 2;\n');
+      fs.copyFileSync(index, `${index}.new`);
+      execFileSync('git', ['add', 'x.js'], { cwd: r.repo, env: { ...r.env, GIT_INDEX_FILE: `${index}.new` } });
+      fs.renameSync(`${index}.new`, lock);
+      const publish = setInterval(() => {
+        if (!fs.existsSync(arrived)) return;
+        clearInterval(publish);
+        fs.renameSync(lock, index);
+      }, 5);
+      r.env.PATH = shim + path.delimiter + r.env.PATH;
+      const event = host === 'Codex CLI'
+        ? { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Update File: x.js\n@@\n-let q = 1;\n+let   q = 2;\n*** End Patch' } }
+        : { tool_name: 'Edit', tool_input: { file_path: r.full('x.js') }, tool_response: { originalFile: 'let q = 1;\n' } };
+      await fire(r, host === 'Codex CLI', event, ['format-code']);
+      clearInterval(publish);
+      assert.deepEqual([r.staged('x.js'), r.read('x.js')], ['let q = 2;\n', 'let q = 2;\n']);
+    });
+
+    it('leaves the index alone when it stays locked, and says so', async () => {
+      const r = repository({ 'x.js': 'let q = 1;\n' });
+      r.write('x.js', 'let   q = 1;\n');
+      r.git('add', 'x.js');
+      const index = r.index();
+      fs.writeFileSync(r.full('.git/index.lock'), 'held');
+      await tool.create(r, 'x.js', 'let   q = 1;\n', { order: ['format-code'] });
+      assert.equal(fs.readFileSync(r.full('.git/index.lock'), 'utf8'), 'held');
+      assert.equal(r.index(), index);
+      assert.deepEqual(r.log('format-code').map((l) => [l.level, l.reason]), [['FORMATTED', undefined], ['SKIP', 'the formatted version is not staged, because the index stayed locked']]);
+    });
+
+    // The one case in which format-code stages without auto-stage having staged:
+    // after the edit the file is what the index has.
+    it('stages the formatted version when an edit brings back the staged text, and only then', async () => {
+      for (const order of [['format-code'], ...Object.values(first)]) {
+        const r = repository({ 'x.js': 'let z;\n//\n' });
+        r.write('x.js', 'let   x = 1;\n//\n');
+        r.git('add', 'x.js');
+        r.write('x.js', 'let   x = 2;\n//\n');
+        await tool.edit(r, 'x.js', 'let   x = 2;', 'let   x = 1;', { order });
+        assert.equal(r.staged('x.js'), 'let x = 1;\n//\n');
+
+        const other = repository({ 'x.js': 'let z;\n//\n' });
+        other.write('x.js', 'let   x = 1;\n//\n');
+        other.git('add', 'x.js');
+        other.write('x.js', 'let   x = 2;\n// mine\n');
+        await tool.edit(other, 'x.js', 'let   x = 2;', 'let   x = 1;', { order });
+        assert.equal(other.staged('x.js'), 'let   x = 1;\n//\n');
+      }
+    });
 
     it('applies a clean filter to the formatted text', async () => {
       const config = { 'filter.mark.clean': "sed 's/a = 1/a = ONE/'" };
@@ -378,6 +457,25 @@ describe('Codex CLI: deletions, renames and patches', () => {
     assert.equal(r.git('diff', '--cached', '--name-only', '--no-renames'), 'clean.txt\nstaged.txt\nsub/new.txt\n');
     assert.equal(r.staged('sub/new.txt'), `clean\n${N.replace('9', 'agent')}`);
     assert.deepEqual(levels(r), ['STAGED', 'STAGED', ...Array(6).fill('SKIP')]);
+  });
+
+  it('stages neither side of a rename when one of them has a filter or is ignored', async () => {
+    const r = repository({ '.gitattributes': '*.up filter=up\n', '.gitignore': '*.ignored\n', 'a.up': `a\n${N}`, 'b.txt': `b\n${N}`, 'c.txt': `c\n${N}` });
+    const index = r.index();
+    await codex.move(r, 'a.up', 'a.txt');
+    await codex.move(r, 'b.txt', 'b.up');
+    await codex.move(r, 'c.txt', 'c.ignored');
+    assert.equal(r.index(), index);
+    assert.deepEqual(levels(r), ['ERROR', 'ERROR', 'ERROR', 'ERROR', 'SKIP', 'SKIP']);
+  });
+
+  it('undoes an edit near the end of a very long file', async () => {
+    const long = `${Array.from({ length: 200000 }, (_, i) => i).join('\n')}\n`;
+    const r = repository({ 'long.txt': long });
+    await codex.edit(r, 'long.txt', '199998', 'agent');
+    assert.equal(r.git('diff', '--cached', '--numstat'), '1\t1\tlong.txt\n');
+    const { undoHunks } = require('../codex.js');
+    assert.equal(undoHunks('new\n', [{ old: long.trimEnd().split('\n'), now: ['new'] }]), long);
   });
 
   it('leaves a file alone when the patch does not show where it was applied', async () => {

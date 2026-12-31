@@ -114,19 +114,32 @@ function locate(given) {
   }
 }
 
+const LOCK_WAIT_MS = 2000;
+
 // auto-stage reacts to the same edit. When it ran first, the index holds exactly
 // what was on disk before formatting, and the formatted file takes its place.
 // Any other version in the index is somebody's work and stays. Returns what to
-// log, or undefined. `runGit` is for the Codex adapter.
+// log, or undefined. `runGit` is for the Codex adapter; it runs in the file's folder.
+//
+// The index is read only when no git command is writing it. `git add` takes
+// index.lock before it reads the file, so one that read the unformatted file
+// still has the lock or has written the index, and one that starts later reads
+// the formatted file. The lock is never taken or removed here.
 function restage(file, before, runGit = (args, input) => execFileSync('git', ['--literal-pathspecs', ...args], {
   cwd: path.dirname(file), input, encoding: 'utf8', stdio: 'pipe', maxBuffer: Infinity,
 })) {
   let staged;
   try {
     const id = runGit(['hash-object', `--path=${path.basename(file)}`, '--stdin'], before).trim();
-    const [, mode, blob] = /^(100\d+) (\S+) 0\t/.exec(runGit(['ls-files', '--stage', '-z', '--', file])) || [];
+    const lock = `${path.resolve(path.dirname(file), runGit(['rev-parse', '--git-path', 'index']).replace(/\r?\n$/, ''))}.lock`;
+    for (const end = Date.now() + LOCK_WAIT_MS; fs.existsSync(lock);) {
+      if (Date.now() >= end) return { level: 'SKIP', reason: 'the formatted version is not staged, because the index stayed locked' };
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    // Exactly one entry, of exactly this file: a path that was a folder finds the files in it.
+    const [, mode, blob, name] = /^(100\d+) (\S+) 0\t([^\0]*)\0$/.exec(runGit(['ls-files', '--stage', '-z', '--', file])) || [];
     const executable = (fs.statSync(file).mode & 0o100) !== 0;
-    staged = blob === id && (executable === (mode === '100755')
+    staged = blob === id && name.normalize() === path.basename(file).normalize() && (executable === (mode === '100755')
       || runGit(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() === 'false');
   } catch {} // not in a repository
   if (!staged) return undefined;
