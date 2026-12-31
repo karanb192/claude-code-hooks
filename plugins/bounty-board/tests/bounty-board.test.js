@@ -534,8 +534,6 @@ describe('Unit: scan caps and skip paths', () => {
     const repo = mkTmp('cch-bounty-large-');
     try {
       initGitRepo(repo);
-      // Or git goes on writing into .git after the commit, while the folder is removed.
-      execFileSync('git', ['config', 'maintenance.auto', 'false'], { cwd: repo, stdio: 'ignore' });
       for (let d = 0; d < 20; d++) {
         const dir = path.join(repo, `src/m${d}`);
         fs.mkdirSync(dir, { recursive: true });
@@ -800,7 +798,7 @@ async function openSession(prepare = () => {}) {
     close: () => [home, repo].forEach((d) => fs.rmSync(d, { recursive: true, force: true })),
   };
   initGitRepo(repo);
-  s.sh('git config maintenance.auto false && git checkout -q -b main');
+  s.sh('git checkout -q -b main');
   s.write('sub/keep.js', 'let k;\n');
   s.add('old.js', 'let a = 1;\n');
   s.sh('git checkout -q -b feature');
@@ -863,7 +861,6 @@ describe('Integration: a plain switch or move pays nothing', { concurrency: 4 },
   }, (s) => s.add('sub/x y.js', '// BUG deep\n'));
 });
 
-// Without new.js no file goes away, and the hook's time limit for its search of a file that is gone plays no part.
 const oldOnly = (s) => s.sh('git rm -q new.js && git commit -qm less');
 
 describe('Integration: any other command pays for what went away', { concurrency: 4 }, () => {
@@ -960,7 +957,7 @@ describe('Integration: a fix that the rescan before did not reach', () => {
     for (const dir of [s.repo, s.other]) {
       fs.mkdirSync(dir);
       initGitRepo(dir);
-      s.sh('git config maintenance.auto false && git checkout -q -b main', dir);
+      s.sh('git checkout -q -b main', dir);
       for (const f of ['a.js', 'z.py']) fs.writeFileSync(path.join(dir, f), 'x = 1\n');
       commitAll(dir, 'base');
       s.sh('git branch clean && git checkout -q -b feature', dir);
@@ -1088,8 +1085,7 @@ describe('Integration: a marker that comes back', { concurrency: 4 }, () => {
   }, (s) => s.sh("git checkout -q -b fixed && sed -i.t '/FIXME/d' old.js && rm old.js.t && git commit -qam fix && git checkout -q feature"));
 });
 
-// One at a time: these delete files, and the hook gives its search for their text 300 ms.
-describe('Integration: a payout does not depend on where else the marker is', () => {
+describe('Integration: a payout does not depend on where else the marker is', { concurrency: 4 }, () => {
   for (const command of ['mv new.js renamed.js; true', 'command mv new.js renamed.js', 'rm new.js']) {
     session(`in an untracked file, or nowhere: ${command}`, async (s) => assert.strictEqual(await s.bash(command), 350));
   }
