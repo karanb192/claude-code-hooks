@@ -5,7 +5,7 @@ const os = require('os');
 const { execFileSync } = require('child_process');
 const { record, run } = require('./lib/codex-workflow');
 const { parsePatch } = require('./lib/host');
-const { LOCK_WAIT_MS, SKIPPED, folderOf, gitEnv, indexEntry, refuseDirectory, retryWhileLocked, whyNotStaged } = require('./auto-stage');
+const { LOCK_WAIT_MS, SKIPPED, STAGE, decide, folderOf, gitEnv, indexEntry, isRegularFile, refuseDirectory, retryWhileLocked } = require('./auto-stage');
 
 const gitArgs = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${os.devNull}`, '--literal-pathspecs'];
 function git(dir, args, input) {
@@ -24,9 +24,11 @@ function filterOverrides(root) {
   return keys.split('\0').filter(Boolean).flatMap((key) => ['-c', `${key}=`]);
 }
 
+const isGone = (file) => fs.lstatSync(file, { throwIfNoEntry: false }) === undefined;
+
 // Stages the files with one command, after every check of each of them has
-// passed. `check` gives the reason not to stage them, or null.
-function stage(cwd, files, check, options) {
+// passed. `check` says STAGE, or why not. `gone` are the files whose deletion is staged.
+function stage(cwd, { files, gone, check }, options) {
   return retryWhileLocked((beforeAdd) => {
     const root = fs.realpathSync(git(cwd, ['rev-parse', '--show-toplevel']).trim());
     for (const file of files) {
@@ -37,8 +39,10 @@ function stage(cwd, files, check, options) {
     }
     // Disable configured drivers too: attributes can change between inspection and add.
     const filters = filterOverrides(root);
-    const skipped = check((file, args, input) => git(folderOf(file), [...filters, ...args], input));
-    if (skipped) return { success: false, skipped };
+    const decision = check((file, args, input) => git(folderOf(file), [...filters, ...args], input));
+    if (decision !== STAGE) return { success: false, skipped: decision || SKIPPED.unknown };
+    // Again, because the checks take time and `git add` walks into a folder.
+    if (!files.every((file) => (gone.includes(file) ? isGone(file) : isRegularFile(file)))) return { success: false, skipped: SKIPPED.moved };
     beforeAdd();
     git(root, [...filters, 'add', '--', ...files]);
   }, options);
@@ -64,30 +68,56 @@ function updateHunks(text) {
   return updates;
 }
 
+// How much of a file one undo may compare: characters, and one more for each
+// line looked at. Far more than an ordinary patch needs, and still under a second.
+const UNDO_BUDGET = 200e6;
+
 // The text before the patch, from the text after it. The event does not carry
 // it, so this is an answer only where there is one: every hunk's new lines are
-// in the file exactly once, in order. Otherwise undefined.
-function undoHunks(text, hunks) {
+// in the file exactly once, in order. Otherwise undefined. Repeated lines can make
+// the search long, so it stops when `budget.left` is used up, also undefined.
+function undoHunks(text, hunks, budget = { left: UNDO_BUDGET }) {
   const lines = text.replaceAll('\r\n', '\n').split('\n');
+  const isAt = (i, wanted) => {
+    for (let k = 0; k < wanted.length; k++) {
+      const line = lines[i + k], sameLength = line.length === wanted[k].length;
+      budget.left -= sameLength ? 1 + line.length : 1;
+      if (budget.left < 0 || !sameLength || line !== wanted[k]) return false;
+    }
+    return true;
+  };
   const before = [];
   let done = 0;
   for (const { old, now } of hunks) {
     if (!now.length) return undefined;
-    const found = [];
-    for (let i = 0; i + now.length <= lines.length; i++) if (now.every((line, k) => lines[i + k] === line)) found.push(i);
-    if (found.length !== 1 || found[0] < done) return undefined;
+    let found = -1;
+    for (let i = 0; i + now.length <= lines.length; i++) {
+      const here = isAt(i, now);
+      if (budget.left < 0 || (here && found >= 0)) return undefined;
+      if (here) found = i;
+    }
+    if (found < done) return undefined;
     // One at a time: a long file has more lines than a call can take arguments.
-    for (let i = done; i < found[0]; i++) before.push(lines[i]);
+    for (let i = done; i < found; i++) before.push(lines[i]);
     for (const line of old) before.push(line);
-    done = found[0] + now.length;
+    done = found + now.length;
   }
   return before.concat(lines.slice(done)).join('\n');
 }
 
-// null when the index has nothing for this path but what the last commit has, so
+// STAGE for an updated file, or why not. `entryPath` is the old path of a moved file.
+function decideUpdate(run, file, hunks, entryPath) {
+  if (!isRegularFile(file)) return SKIPPED.notFile;
+  const budget = { left: UNDO_BUDGET };
+  const before = undoHunks(fs.readFileSync(file, 'utf8'), hunks, budget);
+  if (budget.left < 0) return SKIPPED.large;
+  return decide(run, file, before, entryPath);
+}
+
+// STAGE when the index has nothing for this path but what the last commit has, so
 // that staging the deletion drops no work. What was on disk is not known.
-function whyDeletionStays(run, file) {
-  if (fs.lstatSync(file, { throwIfNoEntry: false })) return 'the file is there again';
+function decideDeletion(run, file) {
+  if (!isGone(file)) return 'the file is there again';
   const entry = indexEntry(run, file);
   if (!entry) return 'Git does not track the file';
   if (entry.skipped) return entry.skipped;
@@ -98,10 +128,19 @@ function whyDeletionStays(run, file) {
   } catch {
     return 'there is no commit to compare the index with';
   }
-  return committed === `${mode} blob ${blob}\t${name}\0` ? null : 'the index has changes to this file that are not committed';
+  if (committed !== `${mode} blob ${blob}\t${name}\0`) return 'the index has changes to this file that are not committed';
+  return STAGE;
 }
 
-const isIgnored = (run, file) => !run(file, ['ls-files', '--others', '--exclude-standard', '-z', '--', file]);
+function decideMove(run, from, to, hunks) {
+  for (const check of [() => decide(run, to, null), () => decideDeletion(run, from), () => decideUpdate(run, to, hunks, from)]) {
+    const decision = check();
+    if (decision !== STAGE) return decision;
+  }
+  // `git add` would skip an ignored new path and still stage the deletion.
+  if (!run(to, ['ls-files', '--others', '--exclude-standard', '-z', '--', to])) return 'Git ignores the new path of this file';
+  return STAGE;
+}
 
 // The changes of the patch, each with its files and its check. The event does
 // not say what an added or a deleted file held before.
@@ -112,18 +151,12 @@ function plan(cwd, text) {
   return patch.ops.map((op) => {
     const file = path.resolve(cwd, op.path);
     // An added file is all Codex's text, also when it replaced a file of yours.
-    if (op.kind === 'add') return { files: [file], check: (run) => whyNotStaged(run, file, null) };
-    if (op.kind === 'delete') return { files: [file], check: (run) => whyDeletionStays(run, file) };
+    if (op.kind === 'add') return { files: [file], gone: [], check: (run) => decide(run, file, null) };
+    if (op.kind === 'delete') return { files: [file], gone: [file], check: (run) => decideDeletion(run, file) };
     const hunks = updates.shift();
-    const before = (now) => (fs.existsSync(now) ? undoHunks(fs.readFileSync(now, 'utf8'), hunks) : undefined);
-    if (op.moveTo === undefined) return { files: [file], check: (run) => whyNotStaged(run, file, before(file)) };
+    if (op.moveTo === undefined) return { files: [file], gone: [], check: (run) => decideUpdate(run, file, hunks) };
     const to = path.resolve(cwd, op.moveTo);
-    return {
-      files: [to, file],
-      check: (run) => whyNotStaged(run, to, null) || whyDeletionStays(run, file) || whyNotStaged(run, to, before(to), file)
-        // `git add` would skip the new path and still stage the deletion.
-        || (isIgnored(run, to) ? 'Git ignores the new path of this file' : null),
-    };
+    return { files: [to, file], gone: [file], check: (run) => decideMove(run, file, to, hunks) };
   });
 }
 
@@ -133,9 +166,10 @@ const main = (clock) => run('auto-stage', (data) => {
   const all = changes.flatMap((change) => change.files);
   // One allowance for the whole patch: the hook is stopped after 10 seconds.
   let waitMs = LOCK_WAIT_MS;
-  for (const { files, check } of changes) {
+  for (const change of changes) {
+    const { files } = change;
     const once = files.every((file) => all.indexOf(file) === all.lastIndexOf(file));
-    const { success, skipped, error, attempts, waitedMs } = stage(data.cwd, files, once ? check : () => SKIPPED.unknown, { waitMs, clock });
+    const { success, skipped, error, attempts, waitedMs } = stage(data.cwd, once ? change : { ...change, check: () => SKIPPED.twice }, { waitMs, clock });
     waitMs -= waitedMs;
     for (const file of files) {
       record('auto-stage', skipped
@@ -146,4 +180,4 @@ const main = (clock) => run('auto-stage', (data) => {
 });
 
 if (require.main === module) main();
-else module.exports = { main, undoHunks, updateHunks };
+else module.exports = { UNDO_BUDGET, main, undoHunks, updateHunks };

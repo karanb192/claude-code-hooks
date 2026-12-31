@@ -14,7 +14,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
-const { gitEnv, isInGitRepo, isLockHeld, stageFile } = require('../auto-stage.js');
+const { STAGE, gitEnv, isInGitRepo, isLockHeld, stageFile } = require('../auto-stage.js');
+const checked = { check: () => STAGE };
 
 const SCRIPT_PATH = path.join(__dirname, '../auto-stage.js');
 
@@ -110,14 +111,14 @@ describe('Unit: stageFile()', () => {
   });
 
   it('stages file successfully', () => {
-    const result = stageFile(testFile);
+    const result = stageFile(testFile, checked);
     assert.strictEqual(result.success, true);
     const status = execSync('git status --porcelain', { cwd: tempDir, encoding: 'utf8' });
     assert.ok(status.includes('A  test.txt') || status.includes('M  test.txt'));
   });
 
   it('handles nonexistent file', () => {
-    const result = stageFile(path.join(tempDir, 'nonexistent.txt'));
+    const result = stageFile(path.join(tempDir, 'nonexistent.txt'), checked);
     assert.ok('success' in result);
   });
 
@@ -130,7 +131,7 @@ describe('Unit: stageFile()', () => {
     const nasty = path.join(tempDir, 'a"b$(touch pwned).txt');
     fs.writeFileSync(nasty, 'x');
 
-    const result = stageFile(nasty);
+    const result = stageFile(nasty, checked);
 
     assert.strictEqual(fs.existsSync(sentinel), false, 'command substitution must not run');
     assert.strictEqual(result.success, true);
@@ -148,7 +149,7 @@ describe('Unit: stageFile()', () => {
     // `--` keeps git from reading the leading dash as an option.
     const dashed = path.join(tempDir, '-dashed.txt');
     fs.writeFileSync(dashed, 'x');
-    assert.strictEqual(stageFile(dashed).success, true);
+    assert.strictEqual(stageFile(dashed, checked).success, true);
   });
 });
 
@@ -172,7 +173,7 @@ describe('Integration: gitignore behavior', () => {
   });
 
   it('git add on ignored file fails gracefully', () => {
-    const result = stageFile(ignoredFile);
+    const result = stageFile(ignoredFile, checked);
     // git add returns error for ignored files (exit code 1)
     assert.strictEqual(result.success, false);
     assert.ok(result.error.includes('ignored'));
@@ -602,7 +603,7 @@ exit $rc
     const f = fixture(...files);
     fs.writeFileSync(f.lock, '');
     // No wait limit here, so a slow machine cannot fail the test.
-    const code = `const r = require(${JSON.stringify(SCRIPT_PATH)}).stageFile(process.argv[1], { waitMs: Infinity }); if (!r.success) throw new Error(r.error);`;
+    const code = `const r = require(${JSON.stringify(SCRIPT_PATH)}).stageFile(process.argv[1], { waitMs: Infinity, check: () => 'stage' }); if (!r.success) throw new Error(r.error);`;
     let running = files.length;
     const exits = files.map((file) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['-e', code, path.join(f.repo, file)], { env: f.env, stdio: 'ignore' });

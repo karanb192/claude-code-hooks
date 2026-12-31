@@ -125,6 +125,9 @@ function retryWhileLocked(tryOnce, { waitMs = LOCK_WAIT_MS, clock = CLOCK } = {}
   }
 }
 
+// The only answer of a check that leads to `git add`. Any other is a reason not to.
+const STAGE = 'stage';
+
 // Why a file is left alone, as the log gives it.
 const SKIPPED = {
   dirty: 'the file had unstaged changes before this edit',
@@ -136,6 +139,9 @@ const SKIPPED = {
   parent: 'the index has a file where this file has a folder',
   notFile: 'not a regular file',
   endings: 'the file mixes line endings, or is not UTF-8 text',
+  large: 'the patch is too large to undo exactly',
+  twice: 'the patch names this file more than once',
+  moved: 'the file has changed its kind since it was checked',
 };
 
 // The closest folder of the file that exists. Deleting a file can remove its folder too.
@@ -170,34 +176,42 @@ function hasParentEntry(git, file) {
     .some((entry) => names.includes(entry.slice(entry.indexOf('\t') + 1).normalize()));
 }
 
-// null when the version in the index is the file as it was before the edit, so
+const isRegularFile = (file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true;
+
+// STAGE when the version in the index is the file as it was before the edit, so
 // that `git add` stages the edit and nothing else. Otherwise the reason not to.
+// Every check has to pass before the one line that says STAGE; a check that
+// throws reaches the caller, which then does not stage either.
+//
 // `before` is the text the file held: null when the edit created the file,
 // undefined when that is not known. Its line endings do not count, because the
 // hosts report text with LF; the file on disk has kept them. A moved file is
 // compared with the entry of its old path.
-function whyNotStaged(git, file, before, entryPath = file) {
+function decide(git, file, before, entryPath = file) {
+  if (!isRegularFile(file)) return SKIPPED.notFile;
+  if (before === undefined) return SKIPPED.unknown;
   if (hasParentEntry(git, file)) return SKIPPED.parent;
   const entry = indexEntry(git, entryPath);
-  if (before === null) return entry ? SKIPPED.taken : null;
-  if (before === undefined) return SKIPPED.unknown;
-  // An empty file looks the same in the event as no file, and holds no work.
-  if (!entry) return before === '' ? null : SKIPPED.untracked;
-  if (entry.skipped) return entry.skipped;
-  const { mode, blob, name } = entry;
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!stat?.isFile() || !mode.startsWith('100')) return SKIPPED.notFile;
-
-  const bytes = fs.readFileSync(file);
-  const text = bytes.toString('utf8');
-  const crlf = text.includes('\r\n');
-  if (!Buffer.from(text).equals(bytes) || (crlf && /(^|[^\r])\n/.test(text))) return SKIPPED.endings;
-  const content = crlf ? before.replace(/\r?\n/g, '\r\n') : before;
-  // Git's own conversion, so that filters, attributes and line endings are its business.
-  if (git(entryPath, ['hash-object', `--path=${name}`, '--stdin'], content).trim() !== blob) return SKIPPED.dirty;
-  const executable = (stat.mode & 0o100) !== 0;
-  if (executable !== (mode === '100755') && git(entryPath, ['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() === 'true') return SKIPPED.dirty;
-  return null;
+  if (before === null) {
+    if (entry) return SKIPPED.taken;
+  } else if (!entry) {
+    // An empty file looks the same in the event as no file, and holds no work.
+    if (before !== '') return SKIPPED.untracked;
+  } else {
+    if (entry.skipped) return entry.skipped;
+    const { mode, blob, name } = entry;
+    if (!mode.startsWith('100')) return SKIPPED.notFile;
+    const bytes = fs.readFileSync(file);
+    const text = bytes.toString('utf8');
+    const crlf = text.includes('\r\n');
+    if (!Buffer.from(text).equals(bytes) || (crlf && /(^|[^\r])\n/.test(text))) return SKIPPED.endings;
+    const content = crlf ? before.replace(/\r?\n/g, '\r\n') : before;
+    // Git's own conversion, so that filters, attributes and line endings are its business.
+    if (git(entryPath, ['hash-object', `--path=${name}`, '--stdin'], content).trim() !== blob) return SKIPPED.dirty;
+    const executable = (fs.lstatSync(file).mode & 0o100) !== 0;
+    if (executable !== (mode === '100755') && git(entryPath, ['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() !== 'false') return SKIPPED.dirty;
+  }
+  return STAGE;
 }
 
 // The text a file held before an edit, as Claude Code reports it.
@@ -210,13 +224,15 @@ function runGit(cwd, args, input) {
   return execFileSync('git', ['--literal-pathspecs', ...args], { cwd, input, encoding: 'utf8', stdio: 'pipe', env: gitEnv(), maxBuffer: Infinity });
 }
 
-// `check` gives the reason not to stage the file, or null.
-function stageFile(filePath, { check = () => null, ...options } = {}) {
+// `check` says STAGE, or why not. Without one nothing is staged.
+function stageFile(filePath, { check = () => SKIPPED.unknown, ...options } = {}) {
   return retryWhileLocked((beforeAdd) => {
     if (!isInGitRepo(filePath)) return { success: false, skipped: 'not in git repo' };
     refuseDirectory(filePath);
-    const skipped = check((file, args, input) => runGit(folderOf(file), args, input));
-    if (skipped) return { success: false, skipped };
+    const decision = check((file, args, input) => runGit(folderOf(file), args, input));
+    if (decision !== STAGE) return { success: false, skipped: decision || SKIPPED.unknown };
+    // Again, because the checks take time and `git add` walks into a folder.
+    if (!isRegularFile(filePath)) return { success: false, skipped: SKIPPED.notFile };
     beforeAdd();
     // No shell: the path is passed as an argv element, so quotes, $(), and
     // backticks in a filename cannot break out. `--` stops a leading dash
@@ -247,7 +263,7 @@ async function main(clock) {
     const absPath = path.isAbsolute(filePath) ? filePath : path.join(cwd || process.cwd(), filePath);
 
     const { success, skipped, error, attempts } = stageFile(absPath, {
-      clock, check: (git) => whyNotStaged(git, absPath, textBefore(data)),
+      clock, check: (git) => decide(git, absPath, textBefore(data)),
     });
     if (skipped) {
       log({ level: 'SKIP', reason: skipped, file: absPath, session_id });
@@ -267,5 +283,8 @@ async function main(clock) {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { LOCK_WAIT_MS, SKIPPED, folderOf, gitEnv, indexEntry, isInGitRepo, isLockHeld, log, main, refuseDirectory, retryWhileLocked, stageFile, whyNotStaged };
+  module.exports = {
+    LOCK_WAIT_MS, SKIPPED, STAGE, decide, folderOf, gitEnv, indexEntry, isInGitRepo, isLockHeld, isRegularFile, log, main, refuseDirectory,
+    retryWhileLocked, stageFile,
+  };
 }
