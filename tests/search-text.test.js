@@ -148,6 +148,8 @@ describe('the text counts as before', () => {
     "git log --author='git reset --hard' --oneline",
     "ack 'git reset --hard'",
     'grep git reset --hard f',
+    "grep 'a'git reset --hard'b' f",
+    "rg x''gh pr merge 12 '.'",
     'git log --grep=git reset --hard',
     "echo 'git reset --hard' | grep 'x y'",
     "sed -n '/git reset --hard/p' f",

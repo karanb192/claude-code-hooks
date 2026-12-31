@@ -642,7 +642,7 @@ function shellViews(cmd) {
 // tests/search-text.test.js pins the two copies.
 
 // A search command only looks for the quoted text it gets. A line that a rule refuses is judged once
-// more with that text replaced by x, when the whole line is understood: every word is typed out,
+// more with '' in place of that text, when the whole line is understood: every word is typed out,
 // every command is one of those below, with only the options listed, and nothing but /dev/null is
 // written. No command on such a line runs text or starts a program that an option names.
 const SEARCH_MAX_LENGTH = 4096;
@@ -698,8 +698,8 @@ function searchPatterns(words) {
   return optionsIn(args, SEARCH_OPTION) ? args : null;
 }
 
-// The line with the quoted text of every search pattern replaced by x, or null when the line is not
-// understood to its end or holds no such text.
+// The line with '' in place of the quoted text of every search pattern, or null when the line is not
+// understood to its end or holds no such text. Text next to the quotes stays, and still counts.
 function withoutSearchText(line) {
   if (line.length > SEARCH_MAX_LENGTH) return null;
   const commands = [];
@@ -727,7 +727,7 @@ function withoutSearchText(line) {
     const patterns = searchPatterns(command);
     if (!patterns) return null;
     for (const { text, from } of patterns) {
-      out += line.slice(at, from) + text.replace(QUOTED_PART, 'x');
+      out += line.slice(at, from) + text.replace(QUOTED_PART, "''");
       at = from + text.length;
     }
   }
