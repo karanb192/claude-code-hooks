@@ -497,7 +497,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">01</span>block-dangerous-commands</h3>
-        <p>Refuses <em>rm -rf ~</em>, fork bombs, <em>curl | sh</em>, <em>dd</em> to a raw disk, and the long tail of catastrophes that look harmless in a one-liner. Three tunable safety levels decide where the line sits.</p>
+        <p>Refuses <em>rm -rf ~</em>, fork bombs, <em>curl | sh</em>, <em>dd</em> to a raw disk, and the other destructive commands on its pattern list. Three tunable safety levels decide where the line sits.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">block-dangerous-commands</div></div>
@@ -515,7 +515,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Read·Edit·Write·Bash·Grep</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">02</span>protect-secrets</h3>
-        <p>Stops Claude from reading, editing, or quietly exfiltrating <em>.env</em> files, SSH keys, AWS credentials, kubeconfig: anything load-bearing. Catches the obvious paths and the clever ones: a <em>cat</em> piped to <em>curl</em> is still exfiltration.</p>
+        <p>Refuses a read, edit or upload that names a <em>.env</em> file, an SSH key, AWS credentials, a kubeconfig or another secret file on its list. A <em>cat</em> of one piped to <em>curl</em> counts too.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">protect-secrets</div></div>
@@ -533,7 +533,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">03</span>git-safety</h3>
-        <p>Branch-aware guardrails: blocks commit, merge, rebase, reset and push while you're on <em>main</em>, plus destructive <em>gh</em> CLI calls like <em>gh repo delete</em>. Complements block-dangerous-commands rather than overlapping it.</p>
+        <p>Branch-aware guardrails: blocks commit, merge, rebase, reset and push while you're on <em>main</em> or <em>master</em>, plus destructive <em>gh</em> CLI calls like <em>gh repo delete</em>. Pairs with block-dangerous-commands, which refuses <em>git reset --hard</em> on any branch.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">git-safety</div></div>
@@ -605,7 +605,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash · Edit · Write</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">07</span>protect-tests</h3>
-        <p>Stops the "fake green" ending: an agent that can't make a test pass will sometimes delete it, rename it out of discovery, or slip in a <em>.skip</em>. This hook refuses all three: while still allowing you to re-enable tests freely.</p>
+        <p>Stops the "fake green" ending: an agent that can't make a test pass will sometimes delete it, rename it out of discovery, or slip in a <em>.skip</em>. This hook checks for all three and refuses them. Taking a skip out is allowed.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">protect-tests</div></div>
@@ -621,17 +621,17 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 08 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">SessionStart · SessionEnd</span><span class="tag">PostToolUse · async</span><span class="tag rt">Node · async</span></div>
+        <div class="entry-meta"><span class="tag evt">SessionStart · SessionEnd</span><span class="tag">PostToolUse · async</span><span class="tag rt">Node</span></div>
         <h3><span class="no">08</span>session-logger</h3>
-        <p>Records session activity in local Markdown notes with best-effort command redaction. Claude logging runs async; Codex logging runs synchronously and records lifecycle events, native patch paths and shell commands. <em>CC_SESSION_LOG_DIR</em> chooses the notes folder. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/session-logger#codex-cli">Codex setup and limits</a>.</p>
+        <p>Records session activity in local Markdown notes with best-effort command redaction. On Claude Code, tool activity is logged async, and the start and end of a session synchronously. Codex logging is synchronous and records lifecycle events, native patch paths and shell commands. <em>CC_SESSION_LOG_DIR</em> chooses the notes folder. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/session-logger#codex-cli">Codex setup and limits</a>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">session-logger</div></div>
         <div class="term-body">
           <span class="l"><span class="key">event</span> <span class="val">SessionEnd</span></span>
-          <span class="l"><span class="key">repo</span>  <span class="val">~/repo · 14 files · 31 cmds</span></span>
-          <span class="l verdict pass"><span class="badge">✎ logged</span><span class="code">sessions/2026-07-19.md</span></span>
-          <span class="l verdict-note">"every session, remembered"</span>
+          <span class="l"><span class="key">cwd</span>   <span class="val">~/repo</span></span>
+          <span class="l verdict pass"><span class="badge">✎ logged</span><span class="code">2026-07-19_0915_1a2b3c4d.md</span></span>
+          <span class="l verdict-note">end time and final git status added</span>
         </div>
       </div>
     </article>
@@ -641,7 +641,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">09</span>case-insensitive-guard</h3>
-        <p>On APFS, exFAT and NTFS, <em>Content</em> and <em>content</em> are the same path: an agent typing the wrong case deletes the real thing. Resolves every <em>rm</em>/<em>mv</em> target through <em>cd</em> chains and quotes, and blocks only provable case-collisions.</p>
+        <p>On a case-insensitive disk (the APFS default, exFAT, NTFS), <em>Content</em> and <em>content</em> are the same path: an agent typing the wrong case deletes the real thing. Resolves literal <em>rm</em>/<em>mv</em> targets through <em>cd</em> chains and quotes, and blocks only proven case collisions.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">case-insensitive-guard</div></div>
@@ -659,7 +659,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash·Edit·Write</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">10</span>config-guard</h3>
-        <p>Who guards the guards? Blocks the agent from rewriting its own guardrail config: <em>settings.json</em>, <em>.claude/hooks/</em>, the installed plugins in <em>~/.claude/plugins/</em>, <em>.mcp.json</em>, plugin manifests. Creating a protected file that doesn't exist yet counts as mutation (that exact gap was CVE-2026-25725). Reads always pass.</p>
+        <p>Who guards the guards? Refuses the agent's writes to its own guardrail config: <em>settings.json</em>, <em>.claude/hooks/</em>, the installed plugins in <em>~/.claude/plugins/</em>, <em>.mcp.json</em>, plugin manifests. Creating a protected file that doesn't exist yet counts as mutation (that exact gap was CVE-2026-25725). Plain reads pass.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">config-guard</div></div>
@@ -677,7 +677,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">ConfigChange</span><span class="tag">settings · skills</span><span class="tag rt">Node</span></div>
         <h3><span class="no">11</span>config-watch</h3>
-        <p>The out-of-band sibling of config-guard: fires when any config file changes mid-session, whoever changed it. By default it makes the change loudly visible; <em>CONFIG_WATCH_BLOCK=true</em> refuses it outright. Written for the era of the CHAINDROP worm, which hid its payload in <em>.claude/settings.json</em>.</p>
+        <p>The out-of-band sibling of config-guard: fires when a settings or skills file changes mid-session, whoever changed it. By default it makes the change loudly visible. <em>CONFIG_WATCH_BLOCK=true</em> refuses it, except for managed policy settings, which can only warn. Written for the era of the CHAINDROP worm, which hid its payload in <em>.claude/settings.json</em>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">config-watch</div></div>
@@ -685,7 +685,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
           <span class="l"><span class="key">event</span>  <span class="val">ConfigChange</span></span>
           <span class="l"><span class="key">source</span> <span class="val">user_settings</span></span>
           <span class="l verdict pass"><span class="badge">⚠ surfaced</span><span class="code">exit 0</span></span>
-          <span class="l verdict-note">"settings changed mid-session: verify it was you"</span>
+          <span class="l verdict-note">"Configuration changed mid-session: user_settings."</span>
         </div>
       </div>
     </article>
@@ -695,13 +695,13 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">InstructionsLoaded</span><span class="tag">UserPromptSubmit · PreToolUse</span><span class="tag rt">Node · ~35ms</span></div>
         <h3><span class="no">12</span>instructions-audit</h3>
-        <p>Scans every CLAUDE.md and rules file for hidden directives (the start-up files on the first prompt or tool call, later files as they load): invisible-Unicode smuggling, bidi overrides, secret exfiltration, decode-and-execute, hook tampering. The event can't block by itself, so the hook locks the session instead: every prompt and tool call is refused until a human fixes the file.</p>
+        <p>Scans CLAUDE.md, AGENTS.md and rules files for hidden directives (the start-up files on the first prompt or tool call, later files as they load): invisible-Unicode smuggling, bidi overrides, secret exfiltration, decode-and-execute, hook tampering. The event can't block by itself, so the hook locks the session instead: every prompt and tool call is refused. Fix or quarantine the file, then start a fresh session.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">instructions-audit</div></div>
         <div class="term-body">
           <span class="l"><span class="key">event</span> <span class="val">InstructionsLoaded</span></span>
-          <span class="l"><span class="key">file</span>  <span class="val">CLAUDE.md · zero-width run, line 41</span></span>
+          <span class="l"><span class="key">file</span>  <span class="val">src/CLAUDE.md · line 41</span></span>
           <span class="l verdict block"><span class="badge">⊘ locked</span><span class="code">prompts + tools refused</span></span>
           <span class="l verdict-note">"zero width character can hide directives in instruction text"</span>
         </div>
@@ -709,7 +709,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     </article>
 
     <p style="font-family:var(--mono);font-size:.8rem;color:var(--faint);margin-top:2rem;padding-top:1.5rem;border-top:1px solid var(--line)">
-      + <span style="color:var(--dim)">event-logger</span>: a Python diagnostic that dumps every event's JSON so you can see an event's shape before you write a hook against it. The thing you reach for first.
+      + <span style="color:var(--dim)">event-logger</span>: a Python diagnostic that logs the JSON of each event you register it for, so you can see an event's shape before you write a hook against it. The thing you reach for first.
     </p>
   </section>
 
@@ -745,14 +745,14 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <!-- 13 -->
       <article class="pcard obs">
         <h3><span class="no">13</span>context-hogs</h3>
-        <p>Per-file context-cost leaderboard: which files eat your tokens.</p>
+        <p>Per-file context-cost leaderboard: an estimate of which files eat your tokens.</p>
         <span class="cmd">/context-hogs:leaderboard</span>
         <div class="events"><span class="tag evt">PostToolUse</span><span class="tag evt">SessionEnd</span></div>
       </article>
       <!-- 14 -->
       <article class="pcard obs">
         <h3><span class="no">14</span>cache-tax</h3>
-        <p>The comeback price of a cold prompt cache, before you pay it: warns when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate. Also a <a href="https://github.com/karanb192/claude-code-mods/tree/main/plugins/cache-tax">Mod form</a> that refuses once and keeps the cache warm.</p>
+        <p>The comeback price of a cold prompt cache, before you pay it: warns when your next message re-writes a lapsed 1-hour cache at up to 80x the read rate. Also a <a href="https://github.com/karanb192/cache-tax">Mod form</a> that asks before a cold send and can keep the cache warm.</p>
         <span class="cmd">/cache-tax:status</span>
         <div class="events"><span class="tag evt">UserPromptSubmit</span><span class="tag evt">SessionStart</span></div>
       </article>
@@ -766,21 +766,21 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <!-- 16 -->
       <article class="pcard obs">
         <h3><span class="no">16</span>dead-rules-audit</h3>
-        <p>CLAUDE.md compliance scorecard: which rules Claude actually ignores.</p>
+        <p>CLAUDE.md compliance scorecard: which rules each edit touches, and which of the ones it can check were broken.</p>
         <span class="cmd">/dead-rules-audit:scorecard</span>
         <div class="events"><span class="tag evt">SessionStart</span><span class="tag evt">PostToolUse</span><span class="tag evt">SessionEnd</span></div>
       </article>
       <!-- 17 -->
       <article class="pcard obs">
         <h3><span class="no">17</span>pr-provenance-stamp</h3>
-        <p>Stamps a prompts / spend / tests / agent-authored receipt into PR bodies on <em style="font-style:normal;color:var(--text)">gh pr create</em>.</p>
+        <p>Stamps a prompts / spend / tests / agent-authored receipt into PR bodies on <em style="font-style:normal;color:var(--text)">gh pr create</em>, once you approve it.</p>
         <span class="cmd">/pr-provenance-stamp:provenance</span>
-        <div class="events"><span class="tag evt">PreToolUse</span><span class="tag evt">PostToolUse</span></div>
+        <div class="events"><span class="tag evt">PreToolUse</span><span class="tag evt">PostToolUse</span><span class="tag evt">PostToolUseFailure</span></div>
       </article>
       <!-- 18 -->
       <article class="pcard obs">
         <h3><span class="no">18</span>standup-autopilot</h3>
-        <p>Writes your standup from what your agents actually did; re-injects yesterday's blockers.</p>
+        <p>Writes your standup from what your agents actually did; re-injects the blockers still open from the last day you worked.</p>
         <span class="cmd">/standup-autopilot:standup</span>
         <div class="events"><span class="tag evt">SessionStart</span><span class="tag evt">Stop</span><span class="tag evt">SessionEnd</span></div>
       </article>
@@ -899,10 +899,10 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       </div>
       <div class="spec obs">
         <div class="lbl">Runtime</div>
-        <h4>Match language to event rate</h4>
-        <div class="row"><b>Bash</b><span class="d">tiny guards</span><span class="n">10-20ms</span></div>
-        <div class="row"><b>Node</b><span class="d">per-tool, JSON-heavy</span><span class="n">from 35ms</span></div>
-        <div class="row"><b>Python</b><span class="d">session events</span><span class="n">200-400ms</span></div>
+        <h4>Where the time goes</h4>
+        <div class="row"><b>guards</b><span class="d">mostly Node startup</span><span class="n">~35ms</span></div>
+        <div class="row"><b>auto-stage</b><span class="d">plus two git calls</span><span class="n">~65ms</span></div>
+        <div class="row"><b>recorders</b><span class="d">tool events in the background</span><span class="n">async</span></div>
       </div>
       <div class="spec obs">
         <div class="lbl">Answers</div>
