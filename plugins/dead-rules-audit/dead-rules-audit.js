@@ -713,7 +713,7 @@ function readProject(folder) {
 function listOfImports({ cwd, project, source, rules, text }) {
   if (!text || !text.includes('@')) return ''; // no text: a session whose folder is another project by now
   return importedCard({
-    source, text, rules, home, root: ownFolder(cwd, project), ruleLine, maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
+    source, text, rules, home, root: ownFolder(cwd, project), ruleLine, maxRules: MAX_RULES,
   });
 }
 

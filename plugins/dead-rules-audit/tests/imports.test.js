@@ -17,8 +17,8 @@ const path = require('node:path');
 require('../../../tests/isolate.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
 const { renderScorecard, emptyLedger, handleSessionStart, handlePostToolUse, handleSessionEnd } = require(SCRIPT);
-const { readImports } = require('../lib/imports.js');
-const { readMarkdown } = require('../lib/markdown.js');
+const { readImports, importsOf } = require('../lib/imports.js');
+const ORIGINAL = path.join(__dirname, '../../instructions-audit/instructions-audit.js');
 
 const POSIX_ONLY = { skip: process.platform === 'win32' };
 const MAX = 256 * 1024;
@@ -42,127 +42,119 @@ function put(files, folder = app) {
 }
 const load = (options) => {
   const source = path.join(app, 'CLAUDE.md');
-  return readImports(source, fs.readFileSync(source, 'utf-8'), { root: app, home, maxBytes: MAX, ...options });
+  return readImports(source, fs.readFileSync(source, 'utf-8'), { root: app, home, ...options });
 };
-const texts = (loaded) => loaded.files.map(lines => lines.map(l => l.text).join('\n').trim());
+const texts = (loaded) => loaded.files.map(text => text.trim());
+
+// What the work does to the disk: the paths it looks at, and the bytes it reads.
+function watch(work) {
+  const names = ['lstatSync', 'statSync', 'readlinkSync', 'openSync', 'readFileSync', 'accessSync', 'existsSync'];
+  const real = Object.fromEntries([...names, 'readSync'].map(k => [k, fs[k]]));
+  const seen = { looked: [], bytes: 0 };
+  for (const k of names) {
+    fs[k] = (file, ...args) => {
+      if (typeof file === 'string') seen.looked.push(file);
+      const out = real[k](file, ...args);
+      if (k === 'readFileSync') seen.bytes += Buffer.byteLength(out);
+      return out;
+    };
+  }
+  fs.readSync = (...args) => { const n = real.readSync(...args); seen.bytes += n; return n; };
+  try { seen.result = work(); } finally { Object.assign(fs, real); }
+  return seen;
+}
 
 describe('which "@" is an import', () => {
-  const targets = (text) => readMarkdown(text).imports;
-
-  it('a path anywhere in the text, with the spaces that a backslash keeps', () => {
+  it('a path at the start of a line or behind a space, without the punctuation after it', () => {
     for (const [text, want] of [
       ['@rules.md', ['rules.md']],
       ['See @README.md for an overview and @docs/a.md, or @./b.md.', ['README.md', 'docs/a.md', './b.md']],
-      ['- git workflow @docs/git-instructions.md', ['docs/git-instructions.md']],
       ['- @~/.claude/my-project-instructions.md', ['~/.claude/my-project-instructions.md']],
-      ['- API conventions @Design\\ Docs/api-conventions.md', ['Design Docs/api-conventions.md']],
-      ['@Design Docs/api.md', ['Design']],
-      ['**@AGENTS.md** and [@notes.md](notes.md)', ['AGENTS.md', 'notes.md']],
-      ['@guide.md#style', ['guide.md']],
       ['> @quoted.md\r\n\t@tab.md', ['quoted.md', 'tab.md']],
-      ['- a list\n\n  - deeper\n\n    @in-item.md', ['in-item.md']],
-    ]) assert.deepStrictEqual(targets(text), want, text);
+      ['"@a.md" me@example.md (@a.md) [@a.md](a.md) `@a.md` ``x``', []],
+      ['a `span` @a.md `@b.md`', ['a.md']],
+    ]) assert.deepStrictEqual(importsOf(text), want, text);
   });
-  it('not in quotes, in an address or behind another character', () => {
-    for (const text of ['"@a.md"', "'@a.md'", '"@My\\ Docs/a.md"', 'me@example.md', '(@a.md)', '\\@a.md', '[@a.md]', '@@a.md', '@', '@ a.md', '@...']) {
-      assert.deepStrictEqual(targets(text), [], text);
+  it('not in a code block, which only a fence like the first one ends', () => {
+    for (const [open, inside] of [['```', '~~~'], ['~~~', '```'], ['````', '```'], ['~~~', '> ~~~'], ['```', '    ```'], ['```', '\t```'], ['```js', '``` js'], ['   ~~~', '- ~~~'], ['```', '``` a']]) {
+      const close = /[`~]+/.exec(open)[0];
+      assert.deepStrictEqual(importsOf(`${open}\n${inside}\n@example.md\n${close}\n@b.md`), ['b.md'], JSON.stringify([open, inside]));
     }
+    assert.deepStrictEqual(importsOf('``` a`b\n@a.md'), ['a.md']);
+    assert.deepStrictEqual(importsOf('~~~\n@a.md'), []);
   });
-  it('not in code spans, code blocks and comments, and again after them', () => {
-    for (const hidden of [
-      '`@a.md`', '``see ` @a.md``', 'a span `over\n@a.md two` lines',
-      '```\n@a.md\n```', '~~~\n```\n@a.md\n~~~', '````\n```\n@a.md\n````', '- item\n  ```md\n  @a.md\n  ```',
-      'text\n\n    @a.md', 'text\n\n---\n    @a.md', '- item\n\n      @a.md',
-      '<div>\n@a.md\n</div>', '<rules>\n@a.md\n</rules>', 'text\n</details>\n@a.md',
-      '<!-- @a.md -->', '<!--\n@a.md\n\n@a.md\n-->', 'text <!-- @a.md --> text',
-    ]) assert.deepStrictEqual(targets(`${hidden}\n\n@b.md`), ['b.md'], hidden);
-    assert.deepStrictEqual(targets('- a lone ` here\n- @a.md and ` there'), ['a.md']);
-    assert.deepStrictEqual(targets('```\n@a.md'), []);
-    for (const text of ['<rules>\n\n@a.md\n\n</rules>', 'text\n<rules>\n@a.md', '<b>bold</b> and @a.md', '<https://example.com>\n@a.md']) {
-      assert.deepStrictEqual(targets(text), ['a.md'], text);
+  it('the same as in instructions-audit, which this is a copy of', () => {
+    const original = require(ORIGINAL);
+    const parts = ['```', '~~~', '````', '~~~~', '> ~~~', '    ```', '   ~~~', '```js', '``` a`b', '~~~\r', '~~~\rx', '~~~\u2028x', '@a.md', '`@b.md` @c.md,', '` @d.md!?', ''];
+    for (const a of parts) for (const b of parts) for (const c of parts) {
+      const text = [a, b, '@x.md', c, '@y.md.', a, '@z'].join('\n');
+      assert.deepStrictEqual(importsOf(text), original.importsOf(text), JSON.stringify(text));
     }
-  });
-  it('a comment goes on until it ends, across lists and titles', () => {
-    for (const hidden of ['Rules <!--\n- @a.md\n- b\n-->', '# Rules <!--\n\n@a.md\n\n# B\n@a.md\n-->', '- a <!--\n- @a.md\n-->', '> a <!--\n\n@a.md\n-->', '<!-- x --> text <!--\n@a.md\n-->', 'x <!--\n```\n-->\n```\n@a.md\n```']) {
-      assert.deepStrictEqual(targets(`${hidden}\n\n@b.md`), ['b.md'], hidden);
-    }
-    // Without an end it is a comment only where it begins the line.
-    assert.deepStrictEqual(targets('Write <!-- to open one\n@b.md'), ['b.md']);
-    assert.deepStrictEqual(targets('<!-- open\n@b.md'), []);
-  });
-});
-
-describe('a line of more than 2000 characters', () => {
-  const x = 'x'.repeat(2000);
-  const read = (text) => { const { imports, lines, cut } = readMarkdown(text); return { imports, cut, text: lines.map(l => l.text.trim()).filter(Boolean).map(t => t.slice(0, 12)) }; };
-  it('is read up to there, and what may be an import behind that is told', () => {
-    assert.deepStrictEqual(read(`@a.md ${x} @b.md\n@c.md`), { imports: ['a.md', 'c.md'], cut: true, text: [`@a.md ${x}`.slice(0, 12), '@c.md'] });
-    assert.strictEqual(read(`${x} me@example.com\n@c.md`).cut, false);
-    for (const path of ['docs/rules.md', 'My\\ Docs/rules.md']) {
-      const { imports, cut } = read(`${x.slice(9)} @${path}`);
-      assert.deepStrictEqual([imports, cut], [[], true], path);
-    }
-    assert.deepStrictEqual(read(`${x.slice(6)} @a.md`), { imports: ['a.md'], cut: false, text: ['xxxxxxxxxxxx'] });
-    put({ 'CLAUDE.md': `@a.md ${x} @b.md`, 'a.md': 'A', 'b.md': 'B' });
-    assert.deepStrictEqual(texts(load()), ['A']);
-    assert.deepStrictEqual(load().unread, [{ target: '', why: 'what follows the first 2000 characters of a line' }]);
-  });
-  it('a comment that ends or begins behind that is still one', () => {
-    for (const text of [`<!-- ${x} @a.md -->`, `<!--\n${x} -->`, `<!-- @a.md\n${x} --> @a.md <!--\n@a.md\n-->`, `<!-- a\n${x} --> <!-- \n\n@a.md -->`]) {
-      const { imports } = read(`${text}\n\n@b.md`);
-      assert.deepStrictEqual(imports, ['b.md'], text.slice(0, 20));
-    }
-    assert.deepStrictEqual(read(`text <!-- hidden ${x} -->\n@b.md`).text, ['text', '@b.md']);
-    assert.deepStrictEqual(read(`${x} <!--\n@a.md\n-->\n@b.md`).imports, ['b.md']);
-    assert.deepStrictEqual(read(`${x} <!--\n@b.md`).imports, ['b.md']);
-  });
-  it('a carriage return alone ends a line too', () => {
-    assert.deepStrictEqual(read('```\r@a.md\r```\r@b.md\r\n@c.md').imports, ['b.md', 'c.md']);
   });
 });
 
 describe('which files are read', () => {
-  it('in the order of Claude Code, each once, circles too', () => {
+  it('in the order in which they are named, each once, circles too', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n@./a.md\n@CLAUDE.md', 'a.md': 'A\n@c.md', 'b.md': 'B\n@a.md\n@b.md', 'c.md': 'C\n@a.md' });
-    const loaded = load();
-    assert.deepStrictEqual(texts(loaded).map(t => t[0]), ['A', 'C', 'B']);
-    assert.deepStrictEqual(loaded.unread, []);
+    assert.deepStrictEqual(texts(load()).map(t => t[0]), ['A', 'C', 'B']);
+    assert.deepStrictEqual(load().unread, []);
   });
   it('a path is relative to the file that has it', () => {
     put({ 'CLAUDE.md': '@docs/a.md', 'docs/a.md': '@b.md\n@../c.md', 'docs/b.md': 'right', 'b.md': 'wrong', 'c.md': 'up' });
     assert.deepStrictEqual(texts(load()).slice(1), ['right', 'up']);
   });
-  it('for a link, to the file it leads to', POSIX_ONLY, () => {
+  it('for a link, also to where the link is', POSIX_ONLY, () => {
     put({ 'conf/main.md': '@near.md\n@root.md', 'conf/near.md': 'near', 'root.md': 'root' });
     fs.symlinkSync(path.join('conf', 'main.md'), path.join(app, 'CLAUDE.md'));
-    assert.deepStrictEqual(texts(load()), ['near']);
+    assert.deepStrictEqual(texts(load()), ['near', 'root']);
   });
-  it('four hops, and no more', () => {
+  it('five imports deep', () => {
     put({ 'CLAUDE.md': '@1.md' });
-    for (let i = 1; i < 7; i += 1) put({ [`${i}.md`]: `@${i + 1}.md` });
-    const loaded = load();
-    assert.deepStrictEqual(texts(loaded), ['@2.md', '@3.md', '@4.md', '@5.md']);
-    assert.deepStrictEqual(loaded.unread, [{ target: '5.md', why: 'more than 4 imports deep' }]);
-    put({ 'CLAUDE.md': '@1.md\n@5.md', '7.md': 'end' });
-    assert.deepStrictEqual(load().unread, []);
+    for (let i = 1; i < 8; i += 1) put({ [`${i}.md`]: `@${i + 1}.md` });
+    assert.deepStrictEqual(texts(load()), ['@2.md', '@3.md', '@4.md', '@5.md', '@6.md']);
+  });
+  it('counted from the nearest place that names a file, also when that comes later', () => {
+    put({ 'CLAUDE.md': '@A.md\n@D.md', 'A.md': '@B.md', 'B.md': '@C.md', 'C.md': '@D.md', 'D.md': '@E.md', 'E.md': 'E' });
+    assert.deepStrictEqual(texts(load()).pop(), 'E');
+    put({ 'E.md': '@F.md', 'F.md': '@G.md', 'G.md': '@H.md', 'H.md': 'end' });
+    assert.deepStrictEqual(texts(load()).pop(), 'end');
+  });
+  it('a file under every name it has, whatever its ending', POSIX_ONLY, () => {
+    put({ 'CLAUDE.md': '@tool.py\n@tool.md\n@package.json\n@README', 'tool.py': 'T', 'package.json': '{}', README: 'R' });
+    fs.symlinkSync('tool.py', path.join(app, 'tool.md'));
+    assert.deepStrictEqual(texts(load()), ['T', '{}', 'R']);
+  });
+  it('a name that no file has is no import, and nothing is said of it', () => {
+    put({ 'CLAUDE.md': 'Ask @someone first, or @team/backend, see @gone.md and @docs', 'docs/a.md': 'A' });
+    assert.deepStrictEqual(load(), { files: [], unread: [] });
   });
   it('nothing outside the project, also through a link, and the caller is told', POSIX_ONLY, () => {
     put({ 'secret.md': 'S' }, tmp);
     put({ 'mine.md': 'M' }, home);
-    put({ 'CLAUDE.md': `@../secret.md\n@~/mine.md\n@${tmp}/secret.md\n@link.md\n@in.md\n@../app/also-in.md`, 'in.md': 'I', 'also-in.md': 'J' });
+    put({ 'CLAUDE.md': `@../secret.md\n@~/mine.md\n@${tmp}/secret.md\n@link.md\n@up/secret.md\n@in.md\n@../app/also-in.md\n@back.md`, 'in.md': 'I', 'also-in.md': 'J', 'back/x.md': 'K' });
     fs.symlinkSync(path.join(tmp, 'secret.md'), path.join(app, 'link.md'));
+    fs.symlinkSync('..', path.join(app, 'up'));
+    fs.symlinkSync('../app/back/x.md', path.join(app, 'back.md'));
     const loaded = load();
-    assert.deepStrictEqual(texts(loaded), ['I', 'J']);
-    assert.deepStrictEqual(loaded.unread, ['../secret.md', '~/mine.md', 'link.md'].map(target => ({ target, why: 'outside the project' })));
+    assert.deepStrictEqual(texts(loaded), ['I', 'J', 'K']);
+    assert.deepStrictEqual(loaded.unread, ['../secret.md', '~/mine.md', `${tmp}/secret.md`, 'link.md', 'up/secret.md'].map(target => ({ target, why: 'outside the project' })));
+  });
+  it('and whether something is there is not looked up', POSIX_ONLY, () => {
+    put({ NOTES: 'N', 'there.md': 'T' }, tmp);
+    for (const [i, name] of ['there.md', 'gone.md'].entries()) fs.symlinkSync(path.join(tmp, name), path.join(app, `link${i}.md`));
+    const paths = [`${tmp}/NOTES`, `${tmp}/GONE`, '../NOTES', '../GONE', '~/NOTES', '/net/host/NOTES', 'link0.md', 'link1.md'];
+    fs.mkdirSync(app, { recursive: true });
+    put({ 'CLAUDE.md': paths.map(p => `@${p}`).join('\n') });
+    const { looked, result } = watch(() => load());
+    assert.deepStrictEqual(result.unread, paths.map(target => ({ target, why: 'outside the project' })));
+    assert.deepStrictEqual(looked.filter(p => !p.startsWith(app)), []);
   });
   it('nothing for a CLAUDE.md that is not in the project, or when there is no project', () => {
     put({ 'CLAUDE.md': '@sub/in.md\n@out.md\n@~/mine.md\n@someone', 'sub/in.md': 'I', 'out.md': 'O' });
     put({ 'mine.md': 'M' }, home);
     const why = 'named by a CLAUDE.md outside the project';
     for (const root of [path.join(app, 'sub'), null]) {
-      const loaded = load({ root });
-      assert.deepStrictEqual(texts(loaded), []);
-      assert.deepStrictEqual(loaded.unread, ['sub/in.md', 'out.md', '~/mine.md'].map(target => ({ target, why })));
+      assert.deepStrictEqual(load({ root }), { files: [], unread: ['sub/in.md', 'out.md', '~/mine.md'].map(target => ({ target, why })) });
     }
   });
   it('a folder whose name begins like the project is outside it', () => {
@@ -170,48 +162,83 @@ describe('which files are read', () => {
     put({ 'CLAUDE.md': '@../app-two/x.md\n@..x/y.md', '..x/y.md': 'Y' });
     assert.deepStrictEqual(texts(load()), ['Y']);
   });
-  it('only text and Markdown', () => {
-    put({ 'CLAUDE.md': '@package.json @run.py @logo.png @NOTES @a.MD @b.txt', 'package.json': '{}', 'run.py': '# never call this', 'logo.png': 'x', NOTES: 'N', 'a.MD': 'A', 'b.txt': 'B' });
-    assert.deepStrictEqual(texts(load()), ['N', 'A', 'B']);
-    assert.deepStrictEqual(load().unread, []);
-  });
-  it('a path that names a file and leads to none is named', POSIX_ONLY, () => {
-    put({ 'CLAUDE.md': '@gone.md @dir.md @bin.md @pipe.md @loop.md @a.md/b.md ask @someone about @/components @a.md', 'dir.md/x': '', 'bin.md': '- Never use \0', 'a.md': 'A' });
+  it('a file that is not read in full stops the work, with the reason', POSIX_ONLY, () => {
+    put({ 'CLAUDE.md': '@a.md\n@pipe.md', 'a.md': 'A' });
     execFileSync('mkfifo', [path.join(app, 'pipe.md')]);
+    assert.throws(() => load(), /pipe\.md is not a regular file/);
+    put({ 'CLAUDE.md': '@big.md', 'big.md': 'x'.repeat(2 * 1024 * 1024 + 1) });
+    assert.throws(() => load(), /big\.md \(larger than 2097152 bytes\)/);
+    put({ 'CLAUDE.md': '@a.md\n'.repeat(65) });
+    assert.throws(() => load(), /more than 64 @ imports/);
     fs.symlinkSync('loop.md', path.join(app, 'loop.md'));
-    const loaded = load();
-    assert.deepStrictEqual(texts(loaded), ['A']);
-    assert.deepStrictEqual(loaded.unread.map(u => `${u.target}: ${u.why}`),
-      ['gone.md: not found', 'dir.md: not a file', 'bin.md: not text', 'pipe.md: not a file', 'loop.md: not found', 'a.md/b.md: not found']);
+    put({ 'CLAUDE.md': '@loop.md' });
+    assert.throws(() => load(), /loop\.md \(ELOOP\)/);
   });
-  it('also one without an ending, when it is written as a path', () => {
-    put({ NOTES: 'N' }, tmp);
-    const paths = ['../NOTES', '~/NOTES', './NOTES', '../app/GONE', `${tmp}/NOTES`, '/net/host/NOTES'];
-    put({ 'CLAUDE.md': `${paths.map(p => `@${p}`).join('\n')}\n@someone @/components/Button @team/backend` });
-    assert.deepStrictEqual(load().unread.map(u => `${u.target}: ${u.why}`),
-      ['../NOTES: outside the project', '~/NOTES: outside the project', './NOTES: not found', '../app/GONE: not found', '/net/host/NOTES: outside the project']);
-    put({ 'CLAUDE.md': `@${tmp}/NOTES` });
-    assert.deepStrictEqual(load().unread, [{ target: `${tmp}/NOTES`, why: 'outside the project' }]);
-  });
-  it('what cannot be opened is named', { skip: process.platform === 'win32' || process.getuid() === 0 }, () => {
-    put({ 'CLAUDE.md': '@shut.md\n@a.md', 'shut.md': 'S', 'a.md': 'A' });
+  it('what cannot be opened does too', { skip: process.platform === 'win32' || process.getuid() === 0 }, () => {
+    put({ 'CLAUDE.md': '@shut.md', 'shut.md': 'S' });
     fs.chmodSync(path.join(app, 'shut.md'), 0);
-    const loaded = load();
-    assert.deepStrictEqual(texts(loaded), ['A']);
-    assert.deepStrictEqual(loaded.unread, [{ target: 'shut.md', why: 'not readable' }]);
+    assert.throws(() => load(), /shut\.md \(EACCES\)/);
   });
-  it('one size limit holds for all files together', () => {
-    put({ 'CLAUDE.md': '@big.md\n@small.md\n@big2.md', 'big.md': 'b'.repeat(600), 'small.md': 'S', 'big2.md': 'c'.repeat(600) });
-    const loaded = load({ maxBytes: 1000 });
-    assert.deepStrictEqual(texts(loaded).map(t => t[0]), ['b', 'S']);
-    assert.deepStrictEqual(loaded.unread, [{ target: 'big2.md', why: 'too large' }]);
+  it('each file is read once and counted, also one that is no text', () => {
+    const size = 200 * 1024;
+    const reading = () => { const source = path.join(app, 'CLAUDE.md'); const text = fs.readFileSync(source, 'utf-8'); return () => readImports(source, text, { root: app, home }); };
+    put({ 'CLAUDE.md': '@bin.dat.md\n'.repeat(60), 'bin.dat.md': Buffer.alloc(size, 0) });
+    assert.strictEqual(watch(reading()).bytes, size);
+    const names = Array.from({ length: 12 }, (_, i) => `${i}.md`);
+    put({ 'CLAUDE.md': names.map(n => `@${n}`).join('\n'), ...Object.fromEntries(names.map(n => [n, Buffer.alloc(2 * 1024 * 1024 - 1, 0)])) });
+    const read = reading();
+    const { bytes } = watch(() => assert.throws(read, /exceed 16777216 bytes/));
+    assert.ok(bytes < 19e6, String(bytes));
   });
-  it('and so does the number of paths looked up', () => {
-    const names = Array.from({ length: 300 }, (_, i) => `n${i}.md`);
-    put({ 'CLAUDE.md': names.map(n => `@${n}`).join('\n'), ...Object.fromEntries(names.map(n => [n, `x\n@${n}`])) });
-    const loaded = load();
-    assert.ok(loaded.files.length <= 100, String(loaded.files.length));
-    assert.deepStrictEqual(loaded.unread, [{ target: '', why: 'more than 100 imports' }]);
+  describe('a file that is replaced between the look at it and the reading', POSIX_ONLY, () => {
+    // Puts something else in the place of `victim` as soon as anything opens or reads it.
+    const replaced = (victim, swap, back = () => {}) => {
+      const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
+      let done = false;
+      for (const k of Object.keys(real)) {
+        fs[k] = (file, ...args) => {
+          if (done || file !== victim) return real[k](file, ...args);
+          done = true;
+          swap();
+          try { return real[k](file, ...args); } finally { back(); }
+        };
+      }
+      let out;
+      try { out = JSON.stringify(readImports(path.join(app, 'CLAUDE.md'), '@docs/a.md\n', { root: app, home })); } catch (e) { out = e.message; } finally { Object.assign(fs, real); }
+      assert.ok(done);
+      return out;
+    };
+    const docs = () => path.join(app, 'docs');
+    beforeEach(() => {
+      put({ 'CLAUDE.md': '@docs/a.md\n', 'docs/a.md': 'mine' });
+      put({ 'a.md': 'SECRET' }, path.join(tmp, 'other'));
+    });
+    const toLink = (at, target) => () => { fs.renameSync(at, `${at}-was`); fs.symlinkSync(target, at); };
+    const undo = (at) => () => { fs.unlinkSync(at); fs.renameSync(`${at}-was`, at); };
+    it('by a link', () => {
+      const file = path.join(docs(), 'a.md');
+      assert.match(replaced(file, toLink(file, path.join(tmp, 'other', 'a.md'))), /cannot read .*a\.md/);
+    });
+    it('its folder by a link, for good or for a moment', () => {
+      const file = path.join(docs(), 'a.md');
+      const swap = toLink(docs(), path.join(tmp, 'other'));
+      assert.match(replaced(file, swap, undo(docs())), /a\.md \(it was replaced\)/);
+      assert.match(replaced(file, swap), /a\.md \(it was replaced\)/);
+    });
+    it('by another file of the project', () => {
+      const file = path.join(docs(), 'a.md');
+      put({ 'b.md': 'B' });
+      assert.match(replaced(file, () => fs.renameSync(path.join(app, 'b.md'), file)), /it was replaced/);
+    });
+  });
+  it('the same as instructions-audit reads', POSIX_ONLY, () => {
+    const { startupFiles } = require(ORIGINAL);
+    put({ 'CLAUDE.md': '@1.md\n~~~\n> ~~~\n@no.md\n~~~\n@sub/x.md, @link.md\n@README @someone\n@4.md', 'no.md': 'no', README: '@.env', '.env': 'E', 'sub/x.md': '@y.md @../z.txt', 'sub/y.md': 'Y', 'y.md': 'y', 'z.txt': 'Z', bin: Buffer.from([0, 255, 10, 64, 98]) });
+    for (let i = 1; i < 9; i += 1) put({ [`${i}.md`]: `${i}\n@${i + 1}.md @bin` });
+    fs.symlinkSync('sub/x.md', path.join(app, 'link.md'));
+    const theirs = startupFiles(app, home, 'none', path.join(home, '.claude')).filter(f => f.file.startsWith(app)).slice(1);
+    assert.ok(theirs.length > 12);
+    assert.deepStrictEqual(load().files, theirs.map(f => f.content));
   });
 });
 
@@ -291,17 +318,14 @@ describe('through the hook', () => {
       if (place === 'below') assert.deepStrictEqual(without, alone);
     }
   });
-  it('what is commented out, an example or a path is not listed', () => {
+  it('a rule in a code block, or a path alone, is not listed', () => {
     const rule = '- Never use `eval`';
-    for (const text of [`<!-- ${rule} -->`, `<!--\n${rule}\n\n-->`, `- item\n\n  <!--\n  ${rule}\n\n  -->`, '- <!-- Never use `eval` -->', `Rules <!--\n${rule}\n${rule}\n-->`, `# Rules <!--\n${rule}\n-->`, `text\n\n    ${rule}`,
-      `\`\`\`\n${rule}\n\`\`\``, `\`\`\`\`\n\`\`\`\n${rule}\n\`\`\`\n\`\`\`\``, `<example>\n\`\`\`\n${rule}\n\`\`\`\n</example>`, '- @docs/never.md', '- @Design\\ Docs/never.md', '- [@docs/run.md](docs/run.md)', '- See `@docs/run.md`']) {
+    for (const text of [`\`\`\`\n${rule}\n\`\`\``, `\`\`\`\`\n\`\`\`\n${rule}\n\`\`\`\n\`\`\`\``, `~~~\n> ~~~\n${rule}\n~~~`, '- @docs/never.md', '- [@docs/run.md](docs/run.md)', '- See `@docs/run.md`']) {
       put({ 'CLAUDE.md': '@a.md', 'a.md': text });
       assert.deepStrictEqual(listed(card()), [], text);
       put({ 'a.md': `${text}\n\n- Never use \`var\`` });
       assert.deepStrictEqual(listed(card()), ['Never use var'], text);
     }
-    put({ 'a.md': `<rules>\n${rule}\n</rules>` });
-    assert.strictEqual(listed(card()).length, 1);
   });
   it('a change to an imported file, or a new one, is on the next card', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n', 'a.md': '- Never use `eval`\n' });
@@ -338,7 +362,7 @@ describe('through the hook', () => {
       put({ 'CLAUDE.md': '@guide.md\n' });
       for (const out of cards()) {
         assert.deepStrictEqual(listed(out), ['Never use eval', 'Never use var']);
-        assert.match(out, /not listed: @\.\.\/other\/notes\.md \(outside the project\)\n/);
+        assert.match(out, /not listed: @\.\.\/other\/notes\.md \(outside the project\), @\.\.\/\.\.\/other\/notes\.md \(outside/);
         assert.doesNotMatch(out, /secret/);
       }
     });
@@ -415,7 +439,7 @@ describe('through the hook', () => {
       const calls = [];
       const note = (k, args) => calls.push(`${k} ${args.filter(a => typeof a === 'string' && a.startsWith(tmp)).map(a => path.relative(tmp, a).replace(/\d+\.tmp$/, 'tmp')).join(' ')}`);
       for (const k of names) fs[k] = (...args) => { note(k, args); return real[k](...args); };
-      for (const k of ['openSync', 'open']) fs[k] = (...args) => { if (![undefined, 'r', 0].includes(args[1])) note(k, args); return real[k](...args); };
+      for (const k of ['openSync', 'open']) fs[k] = (...args) => { if (typeof args[1] === 'number' ? args[1] & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT) : (args[1] || 'r') !== 'r') note(k, args); return real[k](...args); };
       try { work(); } finally { Object.assign(fs, real); }
       return calls;
     };
@@ -452,7 +476,7 @@ describe('through the hook', () => {
   });
 
   describe('a failure with imports costs only their list', () => {
-    const NOT_NOW = /┌─ Rules from imported files ─+\n│ The list is not available this time\.\n└─+\n$/;
+    const NOT_NOW = /┌─ Rules from imported files ─+\n│ The list is not available this time: (?:no|out of time)\n└─+\n$/;
     // Runs the plugin with a fault in reading imports.
     const faulty = (fault, args, input) => {
       const preload = path.join(tmp, 'fault.js');
@@ -539,7 +563,13 @@ describe('through the hook', () => {
     put({ 'CLAUDE.md': '- Never use `eval`\n\n# Notes\n\n@gone.md @~/b.md @~/c.md @~/d.md @~/e.md\n' });
     for (let i = 0; i < 3; i += 1) write(`a${i}.js`, 'eval("1");\n');
     assert.match(card(), /violated 3\/3/);
-    assert.match(card(), /Imports not read, their rules are not listed: @gone\.md \(not found\), @~\/b\.md \(outside the project\), @~\/c\.md \(outside the project\), 2 more\n/);
+    assert.match(card(), /Imports not read, their rules are not listed: @~\/b\.md \(outside the project\), @~\/c\.md \(outside the project\), @~\/d\.md \(outside the project\), 1 more\n/);
+  });
+  it('the card has the reason when the list cannot be made', () => {
+    put({ 'CLAUDE.md': '- Never use `eval`\n\n@docs/a.md\n', 'docs/a.md': '@b.md\n'.repeat(65) });
+    assert.match(card(), /0 rules tracked[^]*\n│ The list is not available this time: more than 64 @ imports in one instruction file\n/);
+    put({ 'docs/a.md': 'x'.repeat(2 * 1024 * 1024 + 1) });
+    assert.match(card(), /this time: cannot read docs\/a\.md \(larger than 2097152 bytes\)\n/);
   });
   it('a path cannot add lines to the card or fill it', () => {
     put({ 'CLAUDE.md': `@~/a\u2028b\u0007c.md @~/${'x'.repeat(500)}.md\n` });
@@ -571,6 +601,8 @@ describe('long input', () => {
     'paths of punctuation': rows(`@a${'!a'.repeat(500)}!`),
     'list marks': rows(`${'- '.repeat(900)}~~`),
     'numbers': rows(`${'1. '.repeat(600)}\`\``),
+    'a path of punctuation to its end': `@a${'!'.repeat(100000)}a`,
+    'steps up and down': `@${'a/../'.repeat(50000)}a.md`,
     'a line of dashes': rows(`${'- '.repeat(900)}x`),
     'a line of spaces': rows(`-${' '.repeat(900)}-${' '.repeat(900)}x`),
     'a tag that does not end': rows(`<a ${'b '.repeat(900)}<`),
@@ -583,9 +615,8 @@ describe('long input', () => {
   };
 
   it('takes processor time in line with its size, whatever is in it', () => {
-    readMarkdown('warm up');
     for (const [name, text] of Object.entries(HOSTILE)) {
-      const ms = cpu(() => readMarkdown(text));
+      const ms = cpu(() => { try { importsOf(text); } catch (e) { assert.match(e.message, /more than 64/); } });
       assert.ok(ms < 600, `${name}: ${ms} ms`);
     }
   });

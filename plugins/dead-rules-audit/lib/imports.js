@@ -1,121 +1,210 @@
 /**
- * The files that a CLAUDE.md brings in with `@path`, found the way Claude Code finds
- * them: https://code.claude.com/docs/en/memory#import-additional-files
+ * The files that a CLAUDE.md brings in with `@path`.
  *
- * A path is relative to the real location of the file that names it, or to the home
- * folder after `~/`, and an import is followed for four hops. Which "@" is an import is
- * decided in lib/markdown.js.
+ * A copy of the import reading in plugins/instructions-audit/instructions-audit.js
+ * (importsOf() and the add() of startupFiles(), with their limits), because each plugin is
+ * installed alone. A test compares the two. Added for a card that people and the model read:
  *
- * The files belong to whatever project is open, so every step has a limit, and only
- * an ordinary file is opened.
+ *   - only files that are really in the project's folder are read, and nothing outside it
+ *     is looked at, not even to tell whether it exists;
+ *   - `check` is called at every step and throws when the time is up.
  */
 
 const fs = require('fs');
 const path = require('path');
-const { readMarkdown, MAX_LINE } = require('./markdown.js');
 
-const MAX_HOPS = 4;
-// Paths looked up for one CLAUDE.md. "@someone" in a sentence is one of them.
-const MAX_LOOKUPS = 100;
+const MAX_FILES = 200;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_READS = 1000;
+const MAX_READ_BYTES = 64 * 1024 * 1024;
+const MAX_IMPORT_DEPTH = 5;
+const MAX_IMPORTS_PER_FILE = 64;
+const MAX_LINKS = 40;
+const ABSENT = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG']);
 const OUTSIDE = 'outside the project';
 const FROM_OUTSIDE = 'named by a CLAUDE.md outside the project';
-const CUT = `what follows the first ${MAX_LINE} characters of a line`;
-const TOO_MANY = `more than ${MAX_LOOKUPS} imports`;
-// Where a look at a path can reach another computer.
-const NETWORK_RE = /^(?:[\\/]{2}|\/net\/|\/Network\/)/;
+
+// The lines outside code fences. A fence closes only on the same character, at least as
+// long, with nothing after it, so a shorter fence inside a longer example stays inside it.
+function* proseLines(content, check = () => {}) {
+  let fence = null;
+  for (const raw of content.split('\n')) {
+    check();
+    const line = raw.replace(/\r$/, '');
+    // Matched in two steps, so that the time is in line with the length of the line.
+    let m = /^ {0,3}(`{3,}|~{3,})([^]*)$/.exec(line);
+    if (m && /[\r\u2028\u2029]/.test(m[2])) m = null;
+    if (fence) {
+      if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !m[2].trim()) fence = null;
+      continue;
+    }
+    if (m && !(m[1][0] === '`' && m[2].includes('`'))) { fence = m[1]; continue; }
+    yield line;
+  }
+}
+
+// @path imports outside code fences and inline code, the way Claude Code
+// expands them: relative to the importing file, or ~/ for the home directory.
+function importsOf(content, check) {
+  const out = [];
+  for (const line of proseLines(content, check)) {
+    const text = line.replace(/`[^`]*`/g, ' ');
+    for (const i of text.matchAll(/(?:^|\s)@((?:~\/|\.{1,2}\/|\/)?[^\s`'"()<>[\]]+)/g)) {
+      if (out.length >= MAX_IMPORTS_PER_FILE) throw new Error(`more than ${MAX_IMPORTS_PER_FILE} @ imports in one instruction file`);
+      out.push(withoutEnd(i[1]));
+    }
+  }
+  return out;
+}
+
+// The name without the punctuation behind it.
+function withoutEnd(name) {
+  let end = name.length;
+  while (end && '.,;:!?'.includes(name[end - 1])) end -= 1;
+  return name.slice(0, end);
+}
 
 function isInside(folder, file) {
   const rel = path.relative(folder, file);
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-// Rules are looked for in text and Markdown only. Claude Code also loads other files,
-// such as a package.json, but a "# never" there is a comment of a program.
-const isProse = (file) => ['', '.md', '.markdown', '.mdx', '.txt'].includes(path.extname(file).toLowerCase());
-
-/**
- * What a CLAUDE.md imports, in the order in which Claude Code loads it.
- *
- *   text              the CLAUDE.md, which was read from `source`
- *   options.root      the project's own folder, as a real path. Only what is really in it is
- *                     read, whatever file names it, and nothing for a CLAUDE.md that is not
- *                     in it. null when there is no project.
- *   options.home      what `~/` stands for
- *   options.maxBytes  for the CLAUDE.md and all imports together
- *   options.check     called before every step, throws when the time is up
- *
- * Returns { files, unread }: the lines of each file as in lib/markdown.js, and
- * { target, why } for every other import that names a text file.
- */
-function readImports(source, text, { root, home, maxBytes, check = () => {} }) {
-  const files = [];
-  const unread = new Map(); // by the whole path
-  const real = fs.realpathSync.native(source);
-  const inProject = root !== null && isInside(root, real);
-  const seen = new Set([real]);
-  let left = maxBytes - Buffer.byteLength(text);
-  let lookups = 0;
-
-  function follow(imports, folder, hops) {
-    for (const target of imports) {
-      check();
-      const file = path.resolve(folder, /^~(?=\/|$)/.test(target) ? path.join(home, target.slice(1)) : target);
-      if (!isProse(file)) continue;
-      const why = !inProject ? FROM_OUTSIDE : target ? read(file, hops) : 'path too long';
-      if (!why || !namesFile(target, file, why)) continue;
-      const key = why === TOO_MANY ? '' : file;
-      if (!unread.has(key) && unread.size < MAX_LOOKUPS) unread.set(key, { target: key && target, why });
+// The real path of a file in `root`, or null when it leads out of there. fs.realpathSync()
+// would follow a link to the end, so links are followed one by one: the folders above
+// `root` are known to be real, and nothing else outside it is touched.
+function realIn(root, file) {
+  const parts = (p) => p.slice(path.parse(p).root.length).split(path.sep === '\\' ? /[\\/]/ : '/').reverse();
+  let at = path.parse(root).root;
+  if (path.parse(file).root !== at) return null;
+  const rest = parts(file);
+  let links = 0;
+  while (rest.length) {
+    const name = rest.pop();
+    if (!name || name === '.') continue;
+    const next = path.join(at, name);
+    if (name === '..' || !isInside(root, next)) {
+      if (!isInside(next, root) && !isInside(root, next)) return null;
+      at = next;
+      continue;
     }
-  }
-
-  // Without an ending or a "./" it may be no path at all, but "@someone" or "@/components".
-  function namesFile(target, file, why) {
-    if (!target || path.extname(file) !== '' || /^(?:~|\.{1,2})\//.test(target)) return true;
-    if (['too large', 'not readable', 'not text'].includes(why)) return true;
-    if (!path.isAbsolute(target) || why !== OUTSIDE) return false;
-    try { return NETWORK_RE.test(target) || fs.statSync(file).isFile(); } catch { return false; }
-  }
-
-  // Reads one file and what it imports. Returns why not, or null.
-  function read(file, hops) {
-    if (seen.has(file)) return null;
-    if (hops > MAX_HOPS) return `more than ${MAX_HOPS} imports deep`;
-    if (lookups >= MAX_LOOKUPS) return TOO_MANY;
-    lookups += 1;
-    // Told by the path alone where possible: a look at it could already reach another computer.
-    if (!isInside(root, file)) return OUTSIDE;
-    let found;
-    let content;
-    try {
-      found = fs.realpathSync.native(file);
-      if (seen.has(found)) return null;
-      if (!isInside(root, found)) return OUTSIDE;
-      const st = fs.statSync(found);
-      if (!st.isFile()) return 'not a file';
-      if (st.size > left) return 'too large';
-      content = fs.readFileSync(found, 'utf-8');
-    } catch (e) {
-      return ['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG'].includes(e.code) ? 'not found' : 'not readable';
+    if (!fs.lstatSync(next).isSymbolicLink()) { at = next; continue; }
+    if (++links > MAX_LINKS) throw Object.assign(new Error('too many links'), { code: 'ELOOP' });
+    const target = fs.readlinkSync(next);
+    if (path.isAbsolute(target)) {
+      if (path.parse(target).root !== path.parse(root).root) return null;
+      at = path.parse(root).root;
     }
-    if (content.includes('\0')) return 'not text';
-    seen.add(found);
-    left -= Buffer.byteLength(content);
-    const { lines, imports } = parse(content);
-    files.push(lines);
-    follow(imports, path.dirname(found), hops + 1);
-    return null;
+    rest.push(...parts(target));
   }
-
-  function parse(content) {
-    const parsed = readMarkdown(content, check);
-    if (parsed.cut) unread.set(CUT, { target: '', why: CUT });
-    return parsed;
-  }
-
-  check();
-  follow(parse(text).imports, path.dirname(real), 1);
-  // Another import may have led to it since.
-  return { files, unread: [...unread].filter(([file]) => !seen.has(file)).map(([, skipped]) => skipped) };
+  return isInside(root, at) ? at : null;
 }
 
-module.exports = { readImports };
+const isSame = (a, b) => a.ino === b.ino && a.dev === b.dev;
+
+// Calls `use` with the descriptor of the file that was found at `real`. Something else can
+// be put in its place at any time, so what is open is compared with what is there after it.
+function withFile(root, file, real, found, use) {
+  const { O_RDONLY, O_NONBLOCK = 0, O_NOFOLLOW = 0 } = fs.constants;
+  const fd = fs.openSync(real, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || !isSame(st, found) || realIn(root, file) !== real || !isSame(st, fs.lstatSync(real))) {
+      throw new Error('it was replaced');
+    }
+    return use(fd, st);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// No more than the size that was charged for, also when the file has grown.
+function readText(fd, size) {
+  const buffer = Buffer.alloc(size);
+  let length = 0;
+  for (let n = -1; n !== 0 && length < size; length += n) n = fs.readSync(fd, buffer, length, size - length, length);
+  return buffer.toString('utf8', 0, length);
+}
+
+/**
+ * What a CLAUDE.md imports.
+ *
+ *   source         where the CLAUDE.md is, `text` what is in it
+ *   options.root   the project's own folder, as a real path, or null when there is none
+ *   options.home   what `~/` stands for
+ *   options.check  called at every step, throws when the time is up
+ *
+ * Returns { files, unread }: the text of each file, in the order in which they are reached,
+ * and { target, why } for each import that leads out of the project, as it is written.
+ * Every limit, and every error on a file that exists, throws.
+ */
+function readImports(source, text, { root, home, check = () => {} }) {
+  const entries = new Map();
+  const expanded = new Map();
+  const files = [];
+  const unread = new Map();
+  let reads = 1;
+  let readBytes = Buffer.byteLength(text);
+  let total = readBytes;
+  // A name without a "/" or "." is more likely a person than a file.
+  const reject = (target, why) => { if (/[./]/.test(target)) unread.set(target, { target, why }); };
+
+  // Returns whether the file is in the project, or null when there is none.
+  const add = (file, depth = 0) => {
+    check();
+    let real;
+    let st;
+    try {
+      real = realIn(root, file);
+      if (real === null) return false;
+      st = fs.lstatSync(real);
+    } catch (e) {
+      if (ABSENT.has(e.code)) return null;
+      throw new Error(`cannot read ${file} (${e.code || e.message})`);
+    }
+    if (st.isDirectory()) return true;
+    // A FIFO or device would hang the hook; Claude Code cannot load one as text either.
+    if (!st.isFile()) throw new Error(`${file} is not a regular file`);
+    let entry = entries.get(real);
+    if (!entry) {
+      if (files.length + 1 >= MAX_FILES) throw new Error(`more than ${MAX_FILES} imported files`);
+      if (++reads > MAX_READS) throw new Error(`more than ${MAX_READS} instruction files to classify`);
+      const charge = (fd, { size }) => {
+        if (size > MAX_FILE_BYTES) throw new Error(`larger than ${MAX_FILE_BYTES} bytes`);
+        readBytes += size;
+        if (readBytes > MAX_READ_BYTES) throw new Error(`instruction files to classify exceed ${MAX_READ_BYTES} bytes`);
+        return readText(fd, size);
+      };
+      let content;
+      try { content = withFile(root, file, real, st, charge); } catch (e) { throw new Error(`cannot read ${file} (${e.code || e.message})`); }
+      total += Buffer.byteLength(content);
+      if (total > MAX_TOTAL_BYTES) throw new Error(`imported files exceed ${MAX_TOTAL_BYTES} bytes`);
+      entry = { content };
+      entries.set(real, entry);
+      files.push(content);
+    }
+    const key = `${path.dirname(file)}\0${real}`;
+    if (expanded.has(key) && expanded.get(key) <= depth) return true;
+    expanded.set(key, depth);
+    if (depth >= MAX_IMPORT_DEPTH) return true;
+    for (const imp of importsOf(entry.content, check)) {
+      const target = imp.startsWith('~/') ? path.join(home, imp.slice(2)) : imp;
+      const found = [];
+      for (const dir of new Set([path.dirname(file), path.dirname(real)])) found.push(add(path.resolve(dir, target), depth + 1));
+      if (found.includes(false) && !found.includes(true)) reject(imp, OUTSIDE);
+    }
+    return true;
+  };
+
+  const real = fs.realpathSync.native(source);
+  if (root === null || !isInside(root, real)) {
+    for (const imp of importsOf(text, check)) reject(imp, FROM_OUTSIDE);
+  } else {
+    entries.set(real, { content: text });
+    const linked = path.join(fs.realpathSync.native(path.dirname(source)), path.basename(source));
+    add(isInside(root, linked) ? linked : real);
+  }
+  return { files, unread: [...unread.values()] };
+}
+
+module.exports = { readImports, importsOf, proseLines };

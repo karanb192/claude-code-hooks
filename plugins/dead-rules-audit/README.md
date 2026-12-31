@@ -39,21 +39,18 @@ Only rules written in CLAUDE.md itself are judged. Rules in files that it import
 
 An imported rule has no counts, no compliance and no `promote→hook` flag. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md.
 
-The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200. Reading imports stops after 500 ms for each card. When the imports cannot be read or the time is up, the card says "The list is not available this time".
+The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200.
 
-Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. In an imported file, comments, code blocks and the path of an import are no rules.
+An import is `@` and a path, at the start of a line or behind a space, outside inline code and fenced code blocks. The path is relative to the file that has the import, or begins with `~/` for the home folder. A name alone, such as `@README` or `@someone`, is an import when the project has a file with that name, and otherwise just text. Imported files can import others, five levels deep. Every line outside a fenced block that is written as a rule is listed, also in an HTML comment.
 
-These imports are not read, and the card names them:
+**Only files in the project's own folder are read:** the git checkout, or outside git the folder of the CLAUDE.md. It counts where a file really is, links followed, whichever file has the import. The card of one project must not show the text of another. These imports are named on the card as they are written, without looking whether the file exists:
 
-| Import | Why |
-|--------|-----|
-| A file outside the project's own folder: the git checkout, or outside git the folder of the CLAUDE.md. It counts where the file really is, links followed, and whichever file has the import. `@~/...` usually is outside. | The card of one project must not show the text of another. Claude Code itself loads such a file only after you approve it. |
-| All imports of a CLAUDE.md that is not in the project's folder: one above several repositories, or your personal `~/.claude/CLAUDE.md` | The same. The rules in that CLAUDE.md itself are judged as always. |
-| What follows the first 2,000 characters of a line | It keeps every card fast. |
-| What goes over 256 KB for CLAUDE.md and its imports together, over 100 imports, or over four hops | The first two keep every card fast too. Claude Code stops at four hops too. |
-| A file that is missing, cannot be opened or is not text | There is nothing to list. |
+- an import of a file outside that folder, which `@~/...` usually is;
+- all imports of a CLAUDE.md that is not in that folder: one above several repositories, or your personal `~/.claude/CLAUDE.md`. The rules in that CLAUDE.md itself are judged as always.
 
-A file with another ending than `.md`, `.markdown`, `.mdx` or `.txt`, such as `@package.json`, is not read and not named. Neither is a name without an ending, such as `@someone`, unless it is written as a path (`@../NOTES`).
+An import that leads to no file in the project is not named.
+
+**The list is complete or not there.** When something keeps the plugin from reading all imports, the card says "The list is not available this time" and why: a file that cannot be read or is no ordinary file, more than 500 ms of work, more than 64 imports in one file, a file of more than 2 MB, or more than 200 files or 16 MB together.
 
 **A card without rules says why:** there is no CLAUDE.md, the nearest one is empty, larger than 256 KB or cannot be read, or it has no rules of its own. `AGENTS.md` is read only when a CLAUDE.md imports it. `CLAUDE.local.md` and `.claude/rules/` are not read.
 
