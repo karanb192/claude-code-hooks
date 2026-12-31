@@ -691,21 +691,26 @@ describe('Unit: PRs are listed only when a call created them', () => {
     assert.deepStrictEqual(d.prs, []); // longer than what is read
   });
 
-  it('stays fast and quiet on long output', () => {
-    const N = 120000;
-    const big = [`${url(31)} `.repeat(N / 20), url(31) + ' https://'.repeat(N / 10), 'https://' + 'a'.repeat(N), 'https://a/'.repeat(N / 10), 'https://github.com/a/b/pull/' + '1'.repeat(N), ' '.repeat(N)];
-    for (const text of big) {
-      const started = Date.now();
+  it('reads long output in time that grows in step with it, without an error', () => {
+    const long = {
+      addresses: (size) => `${url(31)} `.repeat(size / 20),
+      'starts of addresses': (size) => url(31) + ' https://'.repeat(size / 10),
+      'a long host': (size) => 'https://' + 'a'.repeat(size),
+      'joined addresses': (size) => 'https://a/'.repeat(size / 10),
+      'a long number': (size) => 'https://github.com/a/b/pull/' + '1'.repeat(size),
+      spaces: (size) => ' '.repeat(size),
+    };
+    const judge = (plugin, messages) => {
       const errors = [];
-      createdOnly(text, errors);
-      assert.ok(Date.now() - started < 2000, text.slice(0, 40));
-      assert.deepStrictEqual(errors, []);
-    }
-    function createdOnly(text, errors) {
-      const details = { stdout: url(31), stderr: text };
-      buildDigest(call('x', 'gh pr create --fill', url(31), { details }), { onError: (e) => errors.push(e) });
-      buildDigest(call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }), { onError: (e) => errors.push(e) });
-    }
+      plugin.buildDigest(messages, { onError: (e) => errors.push(String(e)) });
+      return errors.join();
+    };
+    const routes = {
+      'printed by gh': (text) => call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: text } }),
+      'recorded by Claude Code': (text) => call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }),
+    };
+    assertInStep(SCRIPT_PATH, judge, Object.entries(long).flatMap(([name, text]) => Object.entries(routes).map(([route, messages]) =>
+      ({ id: `${name} ${route}`, size: 120000, input: (size) => messages(text(size)), verdict: '' }))));
   });
 
   describe('an error while the list is built', () => {
