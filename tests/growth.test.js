@@ -91,7 +91,8 @@ describe('the child process', () => {
   });
 
   it('stops a process that gets stuck before it can watch itself', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'growth-test-'));
+    // The real path: Node takes a relative path after --require for the name of a package.
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'growth-test-')));
     const stuck = path.join(dir, 'stuck.js');
     fs.writeFileSync(stuck, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);');
     // In a process of its own, so that a helper that waits forever fails this test instead of hanging it.
