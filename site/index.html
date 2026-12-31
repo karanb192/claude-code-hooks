@@ -587,15 +587,15 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">Notification</span><span class="tag">permission · idle</span><span class="tag rt">Node · webhook</span></div>
         <h3><span class="no">06</span>notify-permission</h3>
-        <p>Pings a Slack channel when Claude is stuck on a permission prompt or has gone idle waiting on you. Start a long agentic run, switch tabs, and trust you'll be pulled back when it actually needs a human.</p>
+        <p>Pings a Slack channel when Claude is stuck on a permission prompt or has gone idle waiting on you. The alert says that Claude needs you, not what it wants to run. Start a long agentic run, switch tabs, and trust you'll be pulled back when it actually needs a human.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">notify-permission</div></div>
         <div class="term-body">
           <span class="l"><span class="key">event</span> <span class="val">permission_prompt</span></span>
-          <span class="l"><span class="key">tool</span>  <span class="val">Bash (sudo)</span></span>
+          <span class="l"><span class="key">title</span> <span class="val">Claude needs your attention</span></span>
           <span class="l verdict pass"><span class="badge">↗ slack</span><span class="code">#claude-runs</span></span>
-          <span class="l verdict-note">"Claude needs you in repo X"</span>
+          <span class="l verdict-note">"Claude needs your permission"</span>
         </div>
       </div>
     </article>
