@@ -57,3 +57,22 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Verify secret guards and installed hook commands
         run: node --test plugins/protect-secrets/tests/protect-secrets.test.js tests/protect-secrets-dispatch.test.js
+
+  macos-case-insensitive:
+    # The Linux temp folder is case-sensitive, so the tests that need a folder
+    # that ignores case skip themselves in the jobs above.
+    runs-on: macos-latest
+    name: macOS case-insensitive folder
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Without this the tests would skip themselves again and the job would pass.
+      - name: Check that the temp folder ignores case
+        run: |
+          d="$(mktemp -d)"
+          touch "$d/casetest"
+          test -e "$d/CASETEST"
+      - name: Run the case-insensitive-guard tests
+        run: node tests/run.js plugins/case-insensitive-guard/tests/*.test.js
