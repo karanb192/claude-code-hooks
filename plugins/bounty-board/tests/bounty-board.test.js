@@ -748,6 +748,44 @@ describe('Integration: payout gaming', () => {
   });
 });
 
+// ── Integration: a marker that is gone is paid, whatever took it away ────────
+
+describe('Integration: what pays after a Bash command', () => {
+  for (const [command, xp] of [
+    ['git switch -q main', 950],
+    ['git stash -q', 500],
+    ['mv new.js renamed.js', 350],
+    ['git mv new.js renamed.js', 0],
+  ]) {
+    it(`${command}: ${xp} XP`, async () => {
+      const home = mkTmp('cch-bounty-pays-home-');
+      const repo = mkTmp('cch-bounty-pays-repo-');
+      const sh = (line) => execFileSync('sh', ['-c', line], { cwd: repo, stdio: 'ignore' });
+      const fire = (event, data) => runHook({ hook_event_name: event, session_id: 'pays', cwd: repo, ...data }, home);
+      try {
+        initGitRepo(repo);
+        sh('git checkout -q -b main');
+        fs.writeFileSync(path.join(repo, 'old.js'), 'let a = 1;\n');
+        commitAll(repo, 'base');
+        sh('git checkout -q -b feature');
+        fs.writeFileSync(path.join(repo, 'old.js'), '// FIXME fragile\n// TODO tidy\nlet a = 1;\n');
+        fs.writeFileSync(path.join(repo, 'new.js'), '// HACK shim\n');
+        commitAll(repo, 'debt');
+        if (command.startsWith('git stash')) fs.appendFileSync(path.join(repo, 'old.js'), '// FIXME uncommitted\n');
+        await fire('SessionStart', { source: 'startup' });
+        sh(command);
+        const { output } = await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
+        assert.strictEqual('hookSpecificOutput' in output, xp > 0);
+        const ledger = path.join(home, '.claude', 'bounty-board', 'pays.json');
+        assert.strictEqual(JSON.parse(fs.readFileSync(ledger, 'utf-8')).earnedXp, xp);
+      } finally {
+        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 // ── Integration: resume/compact must not reset session earnings ─────────────
 
 describe('Integration: SessionStart on resume', () => {
