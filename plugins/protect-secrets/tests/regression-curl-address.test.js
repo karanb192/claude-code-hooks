@@ -49,7 +49,7 @@ const ALLOWED = [
   [`curl ${VERIFY} -d@./payload.json -i --header "Accept: application/json"`, 'POST', '/credentials/verify', '{"plain":1}'],
   [`curl --request PUT --data-binary @src/data.json --url ${VERIFY}/ 2>&1`, 'PUT', '/credentials/verify/', '{"plain":1}'],
   [`curl -XPOST ${URL} --json '{"a":1}' -so /dev/null -w "%{http_code}"`, 'POST', '/api/secrets', '{"a":1}'],
-  [`curl --silent --fail -X POST -d 'a=1&b=2' -d "" http://credentials.example.com/v1 > /dev/null`, 'POST', '/v1', /^a=1&b=2&?$/],
+  [`curl --silent --fail -X POST -d 'a=1&b=2' -d "" http://api.example.com:8080/v1/credentials/7 > /dev/null`, 'POST', '/v1/credentials/7', /^a=1&b=2&?$/],
 ];
 
 const UPLOAD = 'curl-upload-env';
@@ -79,6 +79,19 @@ const REFUSED = [
   // a file that is not there, or is a folder
   [`curl -d @missing.json ${VERIFY}`, UPLOAD],
   [`curl -d @src ${VERIFY}`, UPLOAD],
+  // the word in a host name, or as a piece of a longer name
+  ...['secrets', 'credentials', 'secrets.example.com', 'credentials.example.com', 'credentials.json', 'secrets.json', 'credentials.yaml', 'secrets.toml', 'vault.secrets.svc'].flatMap(h => ['', ':8080', ':80'].flatMap(port => [
+    [`curl -X POST http://${h}${port}/verify`, POST],
+    [`curl -X POST http://${h}${port}/api/secrets -d "{}"`, POST],
+  ])),
+  ...['app-secrets', 'my_credentials', 'secrets2', 'secrets.d', 'SECRETS', 'Credentials', 'secrets.bak', 'x.secrets/secrets'].map(a => [`curl -X POST http://localhost/${a} -d "{}"`, POST]),
+  [`curl -X POST http://localhost/api/sec''rets`, POST],
+  // a redirect that is not one of the plain quiet ones
+  ...[' 1>&2', ' >&2', ' 2>&2', ' 1>&1', ' >&1', ' 2>&-', ' 3>&1', ' 02>&1', ' 2>& 1', ' &>/dev/null', ' >>/dev/null', ' >|/dev/null', ' 3>/dev/null', ' 2>/dev/stderr', ' >/dev/null 1>&2'].map(r => [`curl -X POST ${URL} -d "{}"${r}`, POST]),
+  [`curl -X POST ${URL} -d "a 2>&1 b"`, POST],
+  [`curl -X POST ${URL} -d "a 2>&1 b" >&2`, POST],
+  [`curl -X POST ${URL} -d x2>&1`, POST],
+  [`curl -X POST -d "${'x'.repeat(1024)}" ${URL}`, POST],
   // more on the line than one plain curl
   ...['A=1 ', 'CURL_HOME=. ', 'env ', 'command ', 'sudo ', '/usr/bin/', 'ls && ', 'cp a payload.json; ', 'cat payload.json | '].map(w => [`${w}curl -X POST -d "{}" ${URL}`, POST]),
   ...[' && ls', '; ls', ' | jq .', ' &', '\nls', ' < payload.json', ' <<< x', ' > out.json', ' \\\n -s', ' # x'].map(w => [`curl -X POST -d "{}" ${URL}${w}`, POST]),
@@ -100,10 +113,10 @@ const orders = (parts) => (parts.length < 2 ? [parts] : parts.flatMap((p, i) => 
 const MATCHES = GUARDS['protect-secrets'].BASH_PATTERNS.filter(p => p.id === UPLOAD || p.id === POST);
 const everyOrder = (...parts) => [parts, [...parts, '2>&1']].flatMap(orders).map(o => `curl ${o.join(' ')}`);
 const PLAIN_PARTS = ['-X POST', "-d 'a=1'", '-d @payload.json'];
-const BODIES = ['credentials=dummy', 'secrets', '{"kind":"secrets"}', 'see .env', 'id_rsa', 'x.pem', 'server.key', 'a=1&b=credentials', 'a; .env', 'A=CREDENTIALS'];
-const ADDRESSES = ['.env/status', 'secrets/.env/status', 'credentials/id_rsa', 'id_rsa/secrets', 'secrets/server.key/1', 'x.pem/credentials', '.env.local/secrets', '.aws/credentials/1', 'secrets.json/1'];
+const BODIES = ['credentials=dummy', 'secrets', '{"kind":"secrets"}', 'see .env', 'id_rsa', 'x.pem', 'server.key', 'a=1&b=credentials', 'a; .env', 'A=CREDENTIALS', 'service-account/a/b/c/file.json', 'service_account.json', '{"service-account":"a b.json"}', 'path=.npmrc', '~/.aws/config/x', 'a/b/c/d/.kube/config'];
+const ADDRESSES = ['.env/status', 'secrets/.env/status', 'credentials/id_rsa', 'id_rsa/secrets', 'secrets/server.key/1', 'x.pem/credentials', '.env.local/secrets', '.aws/credentials/1', 'secrets.json/1', 'secrets/service-account/a/b/c/file.json', 'secrets/service-account/a/b/c/d/file.json/x', 'a/b/.ssh/secrets', '.gem/credentials/1'];
 const IN_ANY_ORDER = [
-  ...BODIES.flatMap(b => ['-d', '--json', '--data-raw'].map(d => [`a body that holds ${b} after ${d}`, everyOrder('-X POST', `${d} "${b}"`, '-d @payload.json', VERIFY)])),
+  ...BODIES.flatMap(b => ['-d', '--json', '--data-raw'].map(d => [`a body that holds ${b} after ${d}`, everyOrder('-X POST', `${d} '${b}'`, '-d @payload.json', VERIFY)])),
   ...ADDRESSES.map(a => [`an address with ${a}`, everyOrder(...PLAIN_PARTS, `http://localhost/${a}`)]),
   ['a body with quotes inside the word', everyOrder('-X POST', "-d sec''rets", '-d @payload.json', VERIFY)],
   ['a host with .env', everyOrder(...PLAIN_PARTS, 'http://api.env.example.com/secrets')],

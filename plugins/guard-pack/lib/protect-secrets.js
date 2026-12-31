@@ -1319,13 +1319,13 @@ function printsNoSecret(line) {
 }
 
 // The two curl rules read a line as text, so secrets or credentials in the address is taken for a file that
-// is sent. Such a refusal is lifted only for one plain curl built from the parts below: one http address
-// that holds one of these two words and is neutral without them, options of a known form, and bodies that
-// are neutral text or a neutral regular file. Each part is judged on its own, so their order does not count.
+// is sent. Such a refusal is lifted only for a line that is one plain curl in the closed form below, and the
+// rules above decide it: they must allow the same line with each part of the address's path that is exactly
+// one of these two words replaced by an ordinary one. Nothing else on the line is set aside.
 const CURL_RULES = new Set(['curl-upload-env', 'curl-post-secrets']);
-const CURL_PATTERNS = BASH_PATTERNS.filter(p => CURL_RULES.has(p.id));
-const ADDRESS_WORDS = /secrets|credentials/gi;
-const PLAIN_CURL = /^[\w ./:@+,|&;>()[\]{}=%'"-]+$/;
+const MAX_CURL_LENGTH = 1024;
+const PLAIN_CURL = /^[\w ./:@+,|&;()[\]{}=%'"-]+$/;
+const QUIET_REDIRECT = /(?<= )(?:2>&1|[12]?> *\/dev\/null)(?= |$)/g;
 // The scheme is required: without one, a proto-default in a .curlrc can make the address a local file.
 const CURL_ADDRESS = /^https?:\/\/[A-Za-z0-9][\w.-]*(?::\d{1,5})?(?:\/[\w.-]+)*\/?$/;
 const CURL_SWITCH = new Set(['--silent', '--show-error', '--fail', '--include', '--insecure', '--location', '--compressed']);
@@ -1333,30 +1333,18 @@ const CURL_LONG = { '--request': 'X', '--data': 'd', '--data-raw': 'd', '--data-
 const CURL_SHORT = /^-(?=.)([sSfikL]*)(?:([XdHow])(.*))?$/;
 const CURL_VALUE = {
   X: /^(?:GET|POST|PUT|PATCH|DELETE)$/,
-  d: /^(?![-@<=])/,
+  d: /^(?![-<=])/,
   H: /^(?:content-type|accept): ?[\w.+-]+\/[\w.+-]+(?:; ?charset=[\w-]+)?$/i,
   o: /^\/dev\/null$/,
   w: /^%\{http_code\}$/,
+  url: CURL_ADDRESS,
 };
 const SECRET_FOLDER = /(?:^|\/)\.?(?:secrets?|credentials?)(?:\.\w+)?\//i;
 
-// The path is, or goes through, a file or folder the guard protects; such a path has at most four names.
-function namesProtected(text) {
-  const names = text.split('/');
-  return names.some((_, i) => secretPath(names.slice(Math.max(0, i - 3), i + 1).join('/'), null, { safetyLevel: 'strict' }, true));
-}
-
-// Neither curl rule finds a word in the text, wherever on a line it stands, and it names nothing protected.
-function isNeutral(text) {
-  const probe = `curl -X POST -d @a ${text.replace(/[;|&]/g, '_')}`;
-  if (CURL_PATTERNS.some(p => p.regex.test(probe))) return false;
-  return !text.split(/[^\w./-]+/).some(namesProtected);
-}
-
-// An existing regular file with one name, not a link, that passes as a file that is printed. Its path as
-// typed, and the place a linked folder leads to, may not look secret, and no folder on it is one of secrets.
-function isNeutralFile(file, cwd) {
-  if (LIST_SECRET.test(file) || !isNeutral(file) || !opensPlainFile(cwd)(file)) return false;
+// The rules read the name of a body file and never the disk. This looks at the file: an existing regular
+// file with one name, not a link, whose real path does not look secret.
+function isPlainBodyFile(file, cwd) {
+  if (LIST_SECRET.test(file) || !opensPlainFile(cwd)(file)) return false;
   try {
     const typed = path.resolve(fs.realpathSync.native(path.isAbsolute(file) ? '/' : cwd), file);
     const stat = fs.lstatSync(typed);
@@ -1366,22 +1354,13 @@ function isNeutralFile(file, cwd) {
   } catch { return false; }
 }
 
-// The address without the two words, or null when it does not hold one or is not neutral without them.
-// A .curlrc can save the reply under the address's last name, so that name may not be a protected file.
-function neutralAddress(value, cwd) {
-  if (!CURL_ADDRESS.test(value) || [value, `${cwd}/${remoteName(value)}`].some(p => checkFilePath(p, 'strict').blocked)) return null;
-  const neutral = value.replace(ADDRESS_WORDS, 'items');
-  // The two words may not be part of a protected name either (.aws/credentials, secrets.json).
-  return neutral !== value && !namesProtected(value) && isNeutral(neutral) ? neutral : null;
-}
-
-// The line with a neutral address, when it is one curl built only from the parts above, or null.
-function withNeutralAddress(line, words, cwd) {
-  let out = null;
+// The values a plain curl is given, each { kind, value, word }, or null when one is not of the closed form.
+function curlValues(words) {
+  const out = [];
   for (let j = 1; j < words.length; j++) {
-    let kind = 'url';
     let word = words[j];
     let { value } = word;
+    let kind = 'url';
     if (value.startsWith('-')) {
       if (CURL_SWITCH.has(value)) continue;
       const short = CURL_SHORT.exec(value);
@@ -1392,24 +1371,47 @@ function withNeutralAddress(line, words, cwd) {
       else if ((word = words[++j])) ({ value } = word);
       else return null;
     }
-    if (kind === 'url') {
-      const neutral = out === null ? neutralAddress(value, cwd) : null;
-      if (!neutral) return null;
-      out = line.slice(0, word.start) + neutral + line.slice(word.end);
-    } else if (kind === 'd' && value.startsWith('@')) {
-      if (!isNeutralFile(value.slice(1), cwd)) return null;
-    } else if (!CURL_VALUE[kind].test(value) || !isNeutral(value)) return null;
+    if (!CURL_VALUE[kind].test(value)) return null;
+    out.push({ kind, value, word });
   }
   return out;
 }
 
-function onlyAddressMatches(line, cwd) {
-  const parts = plainParts(line, PLAIN_CURL);
+// The file tools' own check, on every path that starts and ends at a name in the text.
+function namesProtectedFile(text) {
+  const names = text.replace(/[^\w.-]+/g, '/');
+  for (let i = 1; i <= names.length; i++) {
+    if ((i === names.length || names[i] === '/') && secretPath(names.slice(0, i), null, { safetyLevel: 'strict' }, true)) return true;
+  }
+  return false;
+}
+
+function onlyAddressMatches(line, safetyLevel, cwd) {
+  if (line.length > MAX_CURL_LENGTH) return false;
+  const bare = line.replace(QUIET_REDIRECT, m => ' '.repeat(m.length));
+  const parts = plainParts(bare, PLAIN_CURL);
   if (!parts || parts.length !== 1 || parts[0].stages.length !== 1) return false;
   const [words] = parts[0].stages;
-  const neutral = bareWord(words[0]) === 'curl' && withNeutralAddress(line, words, cwd);
-  // Another rule that wants the line, with or without the words, keeps it.
-  return !!neutral && !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !CURL_RULES.has(p.id))).blocked && !judgeBashCommand(neutral, 'strict').blocked;
+  // Inside quotes that text is no redirect.
+  if (words.some(w => line.slice(w.start, w.end) !== bare.slice(w.start, w.end))) return false;
+  const values = bareWord(words[0]) === 'curl' && curlValues(words);
+  const addresses = values && values.filter(v => v.kind === 'url');
+  if (!addresses || addresses.length !== 1) return false;
+  const [{ value: address, word: { start, end } }] = addresses;
+  const typed = line.slice(start, end);
+  if (![address, `"${address}"`, `'${address}'`].includes(typed)) return false;
+  const neutral = address.split('/').map((s, i) => (i > 2 && /^(?:secrets|credentials)$/.test(s) ? 'items' : s)).join('/');
+  const neutralLine = line.slice(0, start) + typed.replace(address, neutral) + line.slice(end);
+  if ([safetyLevel, 'strict'].some(l => judgeBashCommand(neutralLine, l).blocked)) return false;
+  // The curl rules see a word only behind an upload option or -X POST. Asked again with every value behind
+  // both, they give one answer for every order of the options.
+  const behind = values.map(v => ` '${(v.value === address ? neutral : v.value).replace(/'/g, '_')}'`).join('');
+  if (judgeBashCommand(`curl -X POST -d @body${behind}`, 'strict').blocked) return false;
+  // They do not read a typed body or an address for the names of protected files.
+  if (namesProtectedFile(values.map(v => v.value).join('/'))) return false;
+  // A .curlrc can save the reply under the address's last name.
+  if (checkFilePath(`${cwd}/${remoteName(address)}`, 'strict').blocked) return false;
+  return values.every(v => v.kind !== 'd' || !v.value.startsWith('@') || isPlainBodyFile(v.value.slice(1), cwd));
 }
 
 // cwd: the folder the command runs in, when the caller knows it.
@@ -1419,7 +1421,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const { id, unseen } = verdict.pattern;
   const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd)
     : PRINT_RULES.has(id) ? printsNoSecret(cmd)
-      : CURL_RULES.has(id) ? onlyAddressMatches(cmd, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
+      : CURL_RULES.has(id) ? onlyAddressMatches(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
   return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
