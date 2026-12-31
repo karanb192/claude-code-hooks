@@ -16,7 +16,7 @@ const path = require('node:path');
 
 require('../../../tests/isolate.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
-const { renderScorecard, emptyLedger, handlePostToolUse, handleSessionEnd } = require(SCRIPT);
+const { renderScorecard, emptyLedger, handlePostToolUse, handleSessionEnd, ledgerPath, resolveProject } = require(SCRIPT);
 const { readImports } = require('../lib/imports.js');
 const { readMarkdown } = require('../lib/markdown.js');
 
@@ -363,6 +363,92 @@ describe('through the hook', () => {
         assert.match(card(), /1 rules, listed and not judged · 1 diffs observed/);
         forget();
       }
+    });
+
+    describe('a file that the plugin did not write stays as it is', () => {
+      const MARK = 'dead-rules-audit imports 1';
+      const COUNTS = '{"format":"dead-rules-audit imports 1","diffs":1,"rules":{"0123456789ab":1}}';
+      const stem = () => path.basename(ledgerPath(resolveProject(app, path.join(app, 'CLAUDE.md'))), '.json');
+      const PLACES = {
+        mark: () => path.join(data(), `imports-${stem()}.failed`),
+        'second mark': () => path.join(data(), 'projects', `imports-${stem()}.failed`),
+        counts: () => path.join(data(), `imports-${stem()}.counts`),
+      };
+      const prefixes = (text) => Array.from({ length: text.length }, (_, n) => text.slice(0, n));
+      const others = (text) => [`${text}\n`, ` ${text}`, `${text}${text}`, text.toUpperCase(), `\ufeff${text}`, 'dead', '{}', '{"diffs":1,"rules":{}}'];
+      const FOREIGN = {
+        mark: [...prefixes(MARK), ...others(MARK), COUNTS],
+        counts: [...prefixes(COUNTS), ...others(COUNTS), MARK, COUNTS.replace('}}', '},"more":1}'), COUNTS.replace('ab"', 'xy"'), COUNTS.replace('"diffs"', '"diffs":1,"diffs"')],
+      };
+      FOREIGN['second mark'] = FOREIGN.mark;
+      let before;
+      beforeEach(() => {
+        before = process.env.HOME;
+        process.env.HOME = home;
+        put({ 'CLAUDE.md': '- Never use `var`, use `const` instead\n\n@style.md\n', 'style.md': '- Always use `logger`\n' });
+        fs.mkdirSync(path.join(data(), 'projects'), { recursive: true });
+      });
+      afterEach(() => { process.env.HOME = before; });
+      const edit = () => {
+        handlePostToolUse({ tool_name: 'Write', cwd: app, tool_input: { file_path: path.join(app, 'a.js'), content: 'const x = logger();\n' }, tool_response: { type: 'create', originalFile: null } });
+        return handleSessionEnd({ cwd: app, session_id: 'x' }).systemMessage;
+      };
+      const says = (out, file) => out.includes(`${path.basename(file)} is not a file of this plugin. Move it away to get the list back.`);
+
+      for (const [name, place] of Object.entries(PLACES)) {
+        it(`${name}: every other text, a prefix of its own too`, () => {
+          const wrong = [];
+          for (const text of FOREIGN[name]) {
+            const file = place();
+            fs.writeFileSync(file, text);
+            const { ino } = fs.statSync(file);
+            const out = edit();
+            const kept = fs.existsSync(file) && fs.readFileSync(file, 'utf-8') === text && fs.statSync(file).ino === ino;
+            if (!kept || !says(out, file) || listed(out).length) wrong.push(text);
+            fs.rmSync(file);
+          }
+          assert.deepStrictEqual(wrong, []);
+          for (const f of Object.values(PLACES)) fs.rmSync(f(), { force: true });
+          assert.deepStrictEqual(listed(edit()), ['Always use logger 1 - - · imported']);
+        });
+        it(`${name}: a folder, a link and a pipe`, POSIX_ONLY, () => {
+          const target = path.join(tmp, 'target');
+          for (const make of [f => fs.mkdirSync(f), f => fs.symlinkSync(target, f), f => execFileSync('mkfifo', [f])]) {
+            for (const text of [name === 'counts' ? COUNTS : MARK, 'x']) {
+              fs.writeFileSync(target, text);
+              const file = place();
+              make(file);
+              const { ino, mode } = fs.lstatSync(file);
+              const out = edit();
+              assert.deepStrictEqual([fs.lstatSync(file).ino, fs.lstatSync(file).mode, fs.readFileSync(target, 'utf-8')], [ino, mode, text]);
+              assert.ok(says(out, file), out);
+              fs.rmSync(file, { recursive: true });
+            }
+          }
+        });
+      }
+      it('its own complete files are used and removed', () => {
+        for (const place of [PLACES.mark, PLACES['second mark']]) {
+          edit();
+          fs.writeFileSync(place(), MARK);
+          assert.match(handleSessionEnd({ cwd: app, session_id: 'x' }).systemMessage, /not shown\.\n│ It begins again with the next edit that can be counted/);
+          assert.match(edit(), /1 rules, listed and not judged · 1 diffs observed/);
+          assert.ok(!fs.existsSync(place()));
+          assert.match(edit(), / · 2 diffs observed/);
+        }
+        assert.deepStrictEqual(fs.readdirSync(data()).filter(f => f.startsWith('imports-')), [path.basename(PLACES.counts())]);
+      });
+      it('through the hook, as it was found', () => {
+        for (const place of [PLACES.mark, PLACES['second mark']]) {
+          for (const text of ['dead', '']) {
+            fs.writeFileSync(place(), text);
+            write('a.js', 'const x = logger();\n');
+            assert.strictEqual(fs.readFileSync(place(), 'utf-8'), text);
+            assert.ok(says(card(), place()));
+            fs.rmSync(place());
+          }
+        }
+      });
     });
 
     describe('the ledger is safe from it in every layout of the data folder', POSIX_ONLY, () => {
