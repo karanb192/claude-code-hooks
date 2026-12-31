@@ -259,6 +259,17 @@ describe('Integration: case-insensitive-guard through the pack', () => {
       assert.deepStrictEqual(output, {});
     }
   });
+
+  it('passes a case-only rename through a temporary name in single quotes, and asks for the quotes', async () => {
+    fs.writeFileSync(path.join(probeDir, 'README.md'), 'x');
+    const at = async (command) => (await runHook(payload('Bash', { command }, { cwd: probeDir }))).output;
+    assert.deepStrictEqual(await at("mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'"), {});
+    const bare = await at('mv README.md tmp.md && mv tmp.md readme.md');
+    const other = await at("mv 'README.md' 'tmp.md'; mv 'tmp.md' 'readme.md'");
+    if (!folds) return assert.deepStrictEqual([bare, other], [{}, {}]);
+    assert.match(reasonOf(bare), /write the same two commands with each name in single quotes\. \(via guard-pack\)$/);
+    assert.match(reasonOf(other), /would be hit \(via guard-pack\)$/);
+  });
 });
 
 describe('Integration: subagent-spawn-cap through the pack', () => {
