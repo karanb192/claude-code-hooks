@@ -14,6 +14,8 @@
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 
 const PARTS = 16;
@@ -27,6 +29,9 @@ const MOST_CPU_MS = 5000;
 // An emergency stop for a process that waits for something that never comes, and so uses no CPU.
 // No measurement comes near it, however busy the machine is.
 const STALLED_MS = 120000;
+// The process watches its own measurements for that. This many times as long is the most that the
+// process may take in all, which also ends one that gets stuck before or after it can watch itself.
+const WHOLE_LIFE = 10;
 
 /**
  * Returns what was measured when run() is out of step, and nothing when it is
@@ -59,8 +64,8 @@ function cpuMs() {
   return (user + system) / 1000;
 }
 
-function child() {
-  const { script, judge, cases, limits } = JSON.parse(fs.readFileSync(0, 'utf8'));
+function child(request) {
+  const { script, judge, cases, limits } = JSON.parse(fs.readFileSync(request, 'utf8'));
   // One line in all, however many cases there are: a pipe that is full refuses more until it is read.
   const say = (line) => fs.writeSync(1, `${line}\n`);
 
@@ -91,11 +96,15 @@ function child() {
   const run = (0, eval)(`(${judge})`);
   const problem = ({ given, verdict, ...sizes }) => {
     try {
-      const slow = outOfStep((input) => run(guard, input, given), sizes, measure);
-      if (slow || verdict === undefined) return slow;
-      start();
-      const got = run(guard, sizes.long, given);
-      if (got !== verdict) return `gave ${got}, wanted ${verdict}`;
+      // Every run of the long input is judged, not one more at the end: a guard that is started
+      // for each call only ever gives its first verdict.
+      let wrong;
+      const judged = (input) => {
+        const got = run(guard, input, given);
+        if (input === sizes.long && verdict !== undefined && got !== verdict) wrong ??= `gave ${got}, wanted ${verdict}`;
+      };
+      const slow = outOfStep(judged, sizes, measure);
+      return wrong ?? slow;
     } catch (error) {
       return `threw ${String(error && error.stack).slice(0, 2000)}`;
     }
@@ -114,21 +123,31 @@ function child() {
  *
  * A case has an id, input(size) and size. It can also have
  *   given    a value for judge
- *   verdict  what judge must return for the long input
+ *   verdict  what judge must return for the long input, every time it runs
  *   limitMs  a limit on the CPU time of the long input, instead of the comparison
  */
 function assertInStep(script, judge, cases, limits = {}) {
   assert.ok(cases.length > 0, 'nothing to measure');
   const sent = cases.map(({ input, size, ...rest }) => ({ ...rest, long: input(size), short: input(Math.ceil(size / PARTS)) }));
-  // Over stdin: Linux caps a single argument at 128 KiB.
-  const { error, status, signal, stdout, stderr } = spawnSync(process.execPath, [__filename], {
-    input: JSON.stringify({ script, judge: String(judge), cases: sent, limits: { cpuMs: MOST_CPU_MS, stalledMs: STALLED_MS, ...limits } }),
-    encoding: 'utf8', maxBuffer: 1 << 26,
-  });
+  // In a file: Linux caps a single argument at 128 KiB, and on macOS a process that is sent
+  // this much over stdin now and then waits for it forever, before it can start its own stop.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'growth-'));
+  const request = path.join(dir, 'request.json');
+  const most = { cpuMs: MOST_CPU_MS, stalledMs: STALLED_MS, ...limits };
+  const timeout = most.stalledMs * WHOLE_LIFE;
+  let result;
+  try {
+    fs.writeFileSync(request, JSON.stringify({ script, judge: String(judge), cases: sent, limits: most }));
+    result = spawnSync(process.execPath, [__filename, request], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 26, timeout, killSignal: 'SIGKILL' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const { error, status, signal, stdout, stderr } = result;
+  if (error?.code === 'ETIMEDOUT') assert.fail(`stopped: the process did not end within ${timeout} ms, so it is stuck and not slow\n${stdout}${stderr}`);
   if (error) throw error;
   if (status === 0 && stdout === 'done\n') return;
   assert.fail(`${stdout.trim()}${signal ? ` (${signal})` : ''}\n${stderr}`);
 }
 
-if (require.main === module) child();
+if (require.main === module) child(process.argv[2]);
 else module.exports = { assertInStep, outOfStep, PARTS, ROUNDS };
