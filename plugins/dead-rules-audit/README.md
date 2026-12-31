@@ -2,7 +2,7 @@
 
 > A CLAUDE.md compliance scorecard that tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook.
 
-At SessionStart it finds the nearest CLAUDE.md, reads it with [the files it imports](#rules-in-imported-files), parses them into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand.
+At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand. Rules in files that CLAUDE.md imports are [listed, not judged](#rules-in-imported-files).
 
 ## Install
 
@@ -19,7 +19,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| SessionStart | sync | Parse CLAUDE.md and its imports into numbered atomic rules; remember which project the session started in. |
+| SessionStart | sync | Parse CLAUDE.md into numbered atomic rules; remember which project the session started in. |
 | PostToolUse (`Edit\|MultiEdit\|Write`) | async (zero added latency) | Score the change against each rule of the project that has the file; update per-rule relevant/followed/violated tallies in that project's ledger. |
 | SessionEnd | sync | Render the worst-first compliance scorecard and persist it. Claude Code discards a hook's output at SessionEnd, so it is not shown then: run `/dead-rules-audit:scorecard` to see it. |
 
@@ -27,28 +27,29 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 ## Rules in imported files
 
-Rules in files that CLAUDE.md imports with `@path` are scored like its own when the import stands alone on its line. A list mark before it is fine. With other words on the line, such as "Always follow @rules.md" or "see @rules.md for tests", the rules are on the card and not judged, because the words may limit them or take them back. A change to an imported file counts from the next edit. The same rule in several files is one rule, and one edit breaks it once.
+Only rules written in CLAUDE.md itself are judged. Rules in files that it imports with `@path` are listed below them on the card, marked `@` and `imported`:
 
-Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. The path of an import never makes a rule.
+```
+│ From imported files: 2 rules, listed and not judged · 1 diffs observed
+│ @   Never use eval in handlers         1    -     -     · imported
+│ @   Never use any in types             1    -     -     · imported
+```
 
-| Not read | Why | On the card |
-|----------|-----|-------------|
-| A file outside the project: outside the git repository, or outside the folder of the CLAUDE.md when there is none. `@~/...` in a project's CLAUDE.md is one. | Claude Code loads it only after you approve it, and does not document how a hook could know that. Your personal `~/.claude/CLAUDE.md` needs no approval, so its imports are read from anywhere. | named |
-| What goes over 256 KB for CLAUDE.md and its imports together, or over 100 imports | keeps every edit fast | named |
-| A path that leads to no file, or to one that cannot be opened, is not text, or is more than four hops away | Claude Code cannot load it either, or it holds no rules | named |
-| A picture, a PDF or another file that is not text | it holds no rules | not named |
+`rel` says how many edits had to do with the rule. There is no violation, no compliance and no `promote→hook` flag for an imported rule. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md. Imports change nothing about how the rules of CLAUDE.md are judged or counted.
 
-**When an import is there and not read, no rule is judged at all,** because Claude may know an exception from it. The card says so.
+Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. In an imported file, comments, code blocks and the path of an import are no rules.
 
-A text file that is not Markdown, such as `@package.json`, is read as a block of code: it gives no rules, but a name in it counts as named.
+These imports are not read, and the card names them:
 
-A name without a file ending, such as `@someone` or `@/components`, may be no path. It is named only when it is written as one (`@../NOTES`, `@~/NOTES`, `@./NOTES`), or when that file exists outside the project.
+| Import | Why |
+|--------|-----|
+| A file outside the project: outside the git repository, or outside the folder of the CLAUDE.md when there is none. `@~/...` in a project's CLAUDE.md is one. | Claude Code loads it only after you approve it, and does not document how a hook could know that. Your personal `~/.claude/CLAUDE.md` needs no approval, so its imports are read from anywhere. |
+| What goes over 256 KB for CLAUDE.md and its imports together, over 100 imports, or over four hops | The first two keep every edit fast. Claude Code stops at four hops too. |
+| A file that is missing, cannot be opened or is not text | There is nothing to list. |
 
-A card also says when there is no CLAUDE.md, when the nearest one is empty, larger than 256 KB or cannot be read, or when there is no rule in it and its imports. More edits do not help then. The nearest CLAUDE.md always decides: the rules of one further up do not take its place.
+A file with another ending than `.md`, `.markdown`, `.mdx` or `.txt`, such as `@package.json`, is not read and not named. Neither is a name without an ending, such as `@someone`, unless it is written as a path (`@../NOTES`).
 
-**Comments and code blocks hold no rules.** A comment that stands on its own is removed by Claude Code before Claude reads the file, so it does not count at all. Claude does read a comment inside a list or a sentence, and text that is indented as code: these can still limit a rule, so an exception written there is respected.
-
-`AGENTS.md` is read only when a CLAUDE.md imports it, and `CLAUDE.local.md` and `.claude/rules/` are not read.
+**A card without rules says why:** there is no CLAUDE.md, the nearest one is empty, larger than 256 KB or cannot be read, or there is no rule in it and its imports. `AGENTS.md` is read only when a CLAUDE.md imports it. `CLAUDE.local.md` and `.claude/rules/` are not read.
 
 ## Which rules it judges
 
@@ -69,14 +70,12 @@ It judges few rules, and only when the edit proves that the forbidden code itsel
 
 The rule may add a replacement ("use `const` instead"), a short reason ("it is unsafe"), and a place that the path proves: a language, `.ts` files, or a folder of the project such as `src/ui`, spelled exactly like the path.
 
-**The rest of CLAUDE.md**, with its imports, must not limit it. What stands around an import counts for all rules in that file. A rule is not judged
+**The rest of CLAUDE.md** must not limit it. A rule is not judged
 
 - with any other words in it, on the next lines, or in the items under it: "unless", "directly", "in tests", "in production";
 - under a title or lead-in that may be a place or a topic, such as `Backend` or `Logging`. Titles such as `Code style` or `TypeScript conventions` are fine, and so is the project's own name as the title of the file;
 - in a section, or under a title, with other text than rules. The sentence that Claude Code writes at the top of a new CLAUDE.md is fine;
-- when its name stands anywhere else, in any file, title, comment or code block, with or without backticks. Only another ban on the same name is fine, if that one could be judged where it stands. "Use `logger` instead of `console.log`" is no ban on `console.log`, and "never use `let`, use `var`" is none on `var`. For a longer name one word of it is enough, such as "console". A name that is also an ordinary word counts too: "before any commit" leaves a rule on `any` unjudged;
-- when another line speaks of exceptions, a ban or "these rules", or an instruction in its section points to other lines ("follow", "it", "above");
-- when an import was not read, or stands on a line with other words.
+- when another line allows the code, or speaks of exceptions or of "these rules".
 
 **The edit** must leave no doubt. Nothing is judged
 
@@ -85,7 +84,7 @@ The rule may add a replacement ("use `const` instead"), a short reason ("it is u
 - in a JavaScript or TypeScript file with two `/` on a line of code, because they may be a regular expression;
 - when the file may give the name another meaning, as a parameter, variable, import or property, or puts the name of an imported module together from parts.
 
-A change to a rule, or to what limits it, makes it a new rule with its own counts. One thing can still be missed, and then a permitted edit counts as a violation: a sentence elsewhere that permits something without its name and without any of these phrases, such as "Tests are a different matter".
+A change to a rule, or to what limits it, makes it a new rule with its own counts. A sentence elsewhere in CLAUDE.md that limits a rule in other words than these can still be missed.
 
 ## One scorecard per project
 
@@ -122,7 +121,7 @@ Versions up to 1.0.5 could count a rule as violated when its replacement was add
 
 ## Configuration
 
-No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` (CLAUDE.md and its imports together) and `MAX_RULES = 200` (those of CLAUDE.md first) guards. Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
+No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards (as many again for imported rules). Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project, and how often imported rules came up in `~/.claude/dead-rules-audit/imported/` (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
 
 ## Data & privacy
 

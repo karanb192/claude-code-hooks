@@ -2,18 +2,18 @@
 /**
  * Dead Rules Audit - CLAUDE.md compliance flight-recorder (observability)
  *
- * Parses CLAUDE.md and the files it imports into numbered atomic rules at
- * SessionStart, then on every Edit/Write passively tallies: per rule: how often
- * it was RELEVANT to the change and whether it was FOLLOWED or VIOLATED. Tallies
- * persist in one local ledger per project under
- * ~/.claude/dead-rules-audit/projects/. At SessionEnd
+ * Parses CLAUDE.md into numbered atomic rules at SessionStart, then on every
+ * Edit/Write passively tallies: per rule: how often it was RELEVANT to the
+ * change and whether it was FOLLOWED or VIOLATED. Tallies persist in one local
+ * ledger per project under ~/.claude/dead-rules-audit/projects/. At SessionEnd
  * (and on manual invocation) it renders that project's worst-first compliance
  * scorecard: rule text, times relevant, times violated, compliance %, plus a
- * "promote to hook?" suggestion for chronically-ignored rules. Zero deps, zero
- * network, fully deterministic.
+ * "promote to hook?" suggestion for chronically-ignored rules. Rules of files that
+ * CLAUDE.md imports with `@path` are listed on the scorecard and never judged. Zero
+ * deps, zero network, fully deterministic.
  *
  * Registers on THREE events (branch on hook_event_name):
- *   - SessionStart : parse the rules, remember which project's card the end shows
+ *   - SessionStart : parse CLAUDE.md, remember which project's card the end shows
  *   - PostToolUse (Edit|MultiEdit|Write) : score the diff against each rule of the
  *     project that has the file, update that project's ledger
  *   - SessionEnd   : render the compliance scorecard via `systemMessage`
@@ -59,10 +59,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { readLines, survey, banOf, stripMarkdown } = require('./lib/bans.js');
+const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
-const { loadInstructions } = require('./lib/imports.js');
-const { readMarkdown } = require('./lib/markdown.js');
+const { readImports } = require('./lib/imports.js');
 
 function home() {
   return process.env.HOME || os.homedir();
@@ -78,8 +77,8 @@ const PROMOTE_RATE = 0.5;
 // Which way of judging a ledger's verdicts come from. Raise it when lib/ judges
 // differently enough that old and new verdicts must not be added up.
 const JUDGEMENT = 2;
-// Cost/latency guard: never read a CLAUDE.md that is bigger than this many bytes, alone
-// or together with the files it imports, never keep more than this many rules.
+// Cost/latency guard: never read a CLAUDE.md bigger than this many bytes, alone or with
+// its imports, never keep more than this many rules, nor more than this many imported ones.
 const MAX_CLAUDE_MD_BYTES = 256 * 1024;
 const MAX_RULES = 200;
 // `.git` and `commondir` files hold one path: anything bigger is not git's.
@@ -147,64 +146,109 @@ function isProhibition(text) {
   return /\b(never|do not|don'?t|avoid|no longer|must not|cannot)\b/i.test(text);
 }
 
-// `source` is the text of a CLAUDE.md, or what lib/imports.js returns for it. `projectName` is what titles may call the project: "# Acme Web" in acme-web.
-function parseRules(source, projectName = '') {
+// `projectName` is what titles may call the project: "# Acme Web" in acme-web.
+function parseRules(mdText, projectName = '') {
   const rules = [];
-  if (!source || (typeof source !== 'string' && !source.files)) return rules;
-  const { files, unread } = source.files ? source : { files: [{ ...readMarkdown(source), imports: [] }], unread: [] };
+  if (!mdText || typeof mdText !== 'string') return rules;
+  const lines = mdText.split(/\r?\n/);
+  const read = readLines(lines);
   const project = path.basename(projectName).toLowerCase().replace(/[^a-z0-9]+/g, '');
-  // All are read before any rule is: an exception to it may be in another file.
-  const parsed = files.map(({ lines, imports, under }) => {
-    const read = readLines(lines, { imports, under: under && ((!under.quiet && under.entry) || {}) });
-    // What the rest of such a line means is in a file that is not here.
-    for (const i of imports) if (i.unknown) lines[i.line].own = '';
-    return { lines, read };
-  });
-  const all = survey(parsed.flatMap(({ read }) => [...read.values()]), project, unread.some(u => !u.known));
-  for (const { lines, read } of parsed) {
-    if (rules.length < MAX_RULES) addRules(rules, lines, read, all);
+  let inFence = false;
+  let n = 0;
+  for (const [index, rawLine] of lines.entries()) {
+    const fence = /^\s*(?:```|~~~)/.test(rawLine);
+    if (fence) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const line = ruleLine(rawLine);
+    if (!line) continue;
+    const { cleaned, display } = line;
+    n += 1;
+    if (n > MAX_RULES) break;
+    const entry = read.get(index);            // none for a line that goes on with another rule
+    const ban = isProhibition(display) ? banOf(entry, read, project) : null;
+    rules.push({
+      id: n,
+      // The whole rule with what limits it: another exception or section is another rule.
+      key: ruleKey({ text: JSON.stringify([entry ? entry.text : cleaned, ban]) }),
+      text: shorten(display),
+      prohibition: isProhibition(display),
+      keywords: ruleKeywords(cleaned),          // parse tokens from ticked text
+      ban,
+      ...(display.length > 240 ? { full: display } : {}),
+    });
   }
   return rules;
 }
 
-function addRules(rules, lines, read, all) {
-  for (const [index, { text: rawLine, own }] of lines.entries()) {
-    if (!own.trim()) continue;
-    // A line is a candidate rule only if it is structurally instruction-shaped:
-    // a list item (bullet/numbered) or blockquote. Free-flowing prose sentences
-    // that merely mention "never"/"use" mid-sentence are NOT rules.
-    const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine) || /^\s*>\s+/.test(rawLine);
-    const cleaned = stripMarkdown(rawLine);      // still has `backticks`
-    const display = displayText(cleaned);        // human-readable, no ticks
-    if (display.length < 6) continue;
-    // Only its own words make it a rule, not those of a path: "- @docs/never.md".
-    const words = displayText(stripMarkdown(own)).replace(/(^|[\s([<"'])@\S+/g, '$1');
-    if (!DIRECTIVE_RE.test(words)) continue;
-    // Non-list lines qualify only if the imperative leads the sentence AND the
-    // line is short/checklist-y: otherwise it is almost certainly prose.
-    const startsImperative = /^(always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i.test(words);
-    if (!isListItem && !startsImperative) continue;
-    // Skip long prose sentences even if they lead with a directive-ish word.
-    if (!isListItem && display.split(/\s+/).length > 18) continue;
-    if (rules.length >= MAX_RULES) break;
-    const entry = read.get(index);            // none for a line that goes on with another rule
-    const ban = isProhibition(words) ? banOf(entry, all) : null;
-    rules.push({
-      id: rules.length + 1,
-      // The whole rule with what limits it: another exception or section is another rule.
-      key: ruleKey({ text: JSON.stringify([entry ? entry.text : cleaned, ban]) }),
-      text: display.length > 240 ? display.slice(0, 237) + '...' : display,
-      prohibition: isProhibition(words),
-      keywords: ruleKeywords(cleaned),          // parse tokens from ticked text
-      ban,
-    });
+// The rule that a line holds: its text with and without `backticks`, or null.
+function ruleLine(rawLine) {
+  // A line is a candidate rule only if it is structurally instruction-shaped:
+  // a list item (bullet/numbered) or blockquote. Free-flowing prose sentences
+  // that merely mention "never"/"use" mid-sentence are NOT rules.
+  const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine) || /^\s*>\s+/.test(rawLine);
+  const cleaned = stripMarkdown(rawLine);      // still has `backticks`
+  const display = displayText(cleaned);        // human-readable, no ticks
+  if (display.length < 6) return null;
+  if (!DIRECTIVE_RE.test(display)) return null;
+  // Non-list lines qualify only if the imperative leads the sentence AND the
+  // line is short/checklist-y: otherwise it is almost certainly prose.
+  const startsImperative = /^(always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i.test(display);
+  if (!isListItem && !startsImperative) return null;
+  // Skip long prose sentences even if they lead with a directive-ish word.
+  if (!isListItem && display.split(/\s+/).length > 18) return null;
+  return { cleaned, display };
+}
+
+// The rules of imported files, each text once. They have no ban and no place among the
+// numbered rules, so nothing can judge them: what limits a rule may be in another file, or
+// in the words around its import. A rule that CLAUDE.md has too is a rule of CLAUDE.md.
+function importedRules(files, rules) {
+  const seen = new Set(rules.map(r => r.full || r.text));
+  const out = [];
+  for (const { text, own } of files.flat()) {
+    // Its own words have to make it a rule, not those of a path: "- @docs/never.md".
+    if (!ruleLine(own.replace(/(^|[\s([<"'`])@[^\s`]+/g, '$1'))) continue;
+    const cleaned = stripMarkdown(text);
+    const display = displayText(cleaned);
+    if (seen.has(display)) continue;
+    seen.add(display);
+    out.push({ key: ruleKey({ text: display }), text: shorten(display), keywords: ruleKeywords(cleaned) });
+    if (out.length === MAX_RULES) break;
+  }
+  return out;
+}
+
+const shorten = (text) => (text.length > 240 ? text.slice(0, 237) + '...' : text);
+
+// Find the nearest CLAUDE.md walking up from a folder, then fall back to ~/.claude.
+// The folder itself may be gone by now: its parents still count.
+function findClaudeMd(cwd) {
+  return claudeMdPaths(cwd).find(c => stateOf(c) === 'usable') || null;
+}
+
+// The first CLAUDE.md that is passed over on the way to `source`, and why, or null.
+function skippedClaudeMd(cwd, source) {
+  for (const c of claudeMdPaths(cwd)) {
+    if (c === source) return null;
+    const state = stateOf(c);
+    if (state) return state;
+  }
+  return null;
+}
+
+// 'usable', what keeps a CLAUDE.md from being used, or null when there is none.
+function stateOf(file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return null;
+    if (st.size === 0) return 'is empty';
+    return st.size <= MAX_CLAUDE_MD_BYTES ? 'usable' : `is larger than ${MAX_CLAUDE_MD_BYTES / 1024} KB and is not read`;
+  } catch {
+    return null;
   }
 }
 
-// Find the nearest CLAUDE.md walking up from a folder, then fall back to ~/.claude.
-// The folder itself may be gone by now: its parents still count. The nearest one decides,
-// also when there is nothing to read in it: the rules of another would be the wrong ones.
-function findClaudeMd(cwd) {
+function claudeMdPaths(cwd) {
   const candidates = [];
   let dir = cwd ? path.resolve(cwd) : null;
   let guard = 0;
@@ -217,13 +261,7 @@ function findClaudeMd(cwd) {
     guard += 1;
   }
   candidates.push(path.join(home(), '.claude', 'CLAUDE.md'));
-  for (const c of candidates) {
-    try {
-      const st = fs.statSync(c);
-      if (st.isFile()) return c;
-    } catch {}
-  }
-  return null;
+  return candidates;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -455,6 +493,16 @@ function scoreDiff(ledger, rules, filePath, addedText, change) {
   return touched;
 }
 
+// Count the imported rules that a diff has to do with. An entry has no field for a verdict.
+function countImported(ledger, imported, filePath, addedText) {
+  for (const rule of imported) {
+    if (!isRelevant(rule, filePath, addedText)) continue;
+    const entry = ledger.rules[rule.key] || (ledger.rules[rule.key] = { text: rule.text, relevant: 0 });
+    entry.relevant += 1;
+  }
+  ledger.diffs += 1;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Ledger persistence: one rolled-up state file per project.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -463,6 +511,12 @@ function ledgerPath(project) {
   const hash = crypto.createHash('sha1').update(JSON.stringify([project.repo, project.path])).digest('hex').slice(0, 16);
   const name = path.basename(project.name).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
   return path.join(STATE_DIR(), 'projects', `${name}-${hash}.json`);
+}
+
+// Imported rules are counted in a file of their own, so that they cannot change what is
+// recorded about the rules of CLAUDE.md itself.
+function importedPath(project) {
+  return path.join(STATE_DIR(), 'imported', path.basename(ledgerPath(project)));
 }
 
 // Versions up to 1.0.4 kept every project in this one file. Its entries do not
@@ -497,8 +551,7 @@ function loadLedger(project) {
 // does not serialize concurrent sessions (a simultaneous read-modify-write can
 // still lose one increment) but it guarantees the ledger stays parseable, and a
 // lost tally is self-healing noise in a heuristic counter.
-function saveLedger(project, ledger) {
-  const target = ledgerPath(project);
+function saveLedger(project, ledger, target = ledgerPath(project)) {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   ledger.project = projectId(project);
   ledger.updated = new Date().toISOString();
@@ -565,6 +618,8 @@ function pad(s, n) {
 // opts.project: name for the header. opts.rules: the rules in force now.
 // opts.unattributed: the pre-1.0.5 ledger, to mention under a project's card.
 // opts.note: a line for the header. opts.notices: lines about the rules in force now.
+// opts.imported: the rules of imported files, for a list of their own, with their counts
+// in opts.importedLedger.
 function renderScorecard(ledger, opts = {}) {
   const rows = scorecardRows(ledger, opts.rules);
   const lines = [];
@@ -579,7 +634,18 @@ function renderScorecard(ledger, opts = {}) {
   for (const notice of opts.notices || []) lines.push(`│ ${notice}`);
   lines.push('├' + '─'.repeat(68));
   const older = opts.unattributed;
+  const imported = opts.imported || [];
   const close = () => {
+    if (imported.length) {
+      const { rules: counts, diffs } = opts.importedLedger;
+      const count = (rule) => (counts[rule.key] || { relevant: 0 }).relevant;
+      lines.push('├' + '─'.repeat(68));
+      lines.push(`│ From imported files: ${imported.length} rules, listed and not judged · ${diffs} diffs observed`);
+      for (const rule of [...imported].sort((a, b) => count(b) - count(a)).slice(0, 20)) {
+        lines.push(`│ ${pad('@', 3)} ${pad(rule.text, 34)} ${pad(count(rule), 4)} ${pad('-', 5)} ${pad('-', 5)} · imported`);
+      }
+      if (imported.length > 20) lines.push(`│     and ${imported.length - 20} more`);
+    }
     if (older && hasHistory(older)) {
       lines.push('├' + '─'.repeat(68));
       lines.push(`│ Not counted here: ${Object.keys(older.rules).length} rules, ${older.diffs || 0} diffs, ${older.sessions || 0} sessions recorded before 1.0.5 without a project (see README).`);
@@ -587,6 +653,10 @@ function renderScorecard(ledger, opts = {}) {
     lines.push('└' + '─'.repeat(68));
     return lines.join('\n');
   };
+  if (rows.length === 0 && imported.length && !opts.rules.length) {
+    lines.push('│ CLAUDE.md has no rules of its own, so none is judged.');
+    return close();
+  }
   if (rows.length === 0) {
     lines.push(opts.note || (opts.rules && !opts.rules.length) ? (hasHistory(ledger) ? '│ No rules were exercised.' : '│ Nothing recorded.')
       : '│ No rules have been exercised in this project yet: edit some files, then run /dead-rules-audit:scorecard again.');
@@ -611,24 +681,23 @@ function renderScorecard(ledger, opts = {}) {
   return close();
 }
 
-// What keeps a card short of rules, when it is not that nothing has been edited yet:
-// more edits do not help then. Old rows must not hide it, so it goes in the header.
-function ruleNotices({ source, problem, rules, unread = [] }) {
+// What keeps a card short of rules when it is not that nothing has been edited yet: more
+// edits do not help then. Old rows must not hide it, so it goes in the header.
+function ruleNotices({ source, skipped, unreadable, rules, imported = [], unread = [] }) {
   const notices = [];
-  if (problem) notices.push(`The nearest CLAUDE.md ${problem}, so edits are not scored.`);
-  else if (!rules.length) {
-    notices.push(source ? 'No rules found in CLAUDE.md or its imports, so edits are not scored. A rule is a list item such as "- Never use eval".'
-      : 'No CLAUDE.md found for this folder, so edits are not scored.');
+  if (skipped) notices.push(`The nearest CLAUDE.md ${skipped}${source ? '. The rules are those of the next one found.' : ', so there are no rules to score.'}`);
+  if (unreadable) notices.push('CLAUDE.md cannot be read, so there are no rules to score.');
+  else if (!source && !skipped) notices.push('No CLAUDE.md found for this folder, so there are no rules to score.');
+  if (source && !unreadable && !rules.length && !imported.length) {
+    notices.push('No rules found in CLAUDE.md or its imports. A rule is a list item such as "- Never use eval".');
   }
-  const list = (imports) => {
+  if (imported.length === MAX_RULES) notices.push(`Only the first ${MAX_RULES} rules from imported files are listed.`);
+  if (unread.length) {
     // The paths are the project's own text, on a card that the model reads.
-    const shown = imports.slice(0, 3).map(({ target, why }) => (target ? `@${printable(target)} (${why})` : why));
-    if (imports.length > 3) shown.push(`${imports.length - 3} more`);
-    return shown.join(', ');
-  };
-  const [known, unknown] = [unread.filter(u => u.known), unread.filter(u => !u.known)];
-  if (unknown.length) notices.push(`Imports not read, so no rule is judged: Claude may know an exception from ${list(unknown)}`);
-  if (known.length) notices.push(`Imports that lead to no file Claude Code loads: ${list(known)}`);
+    const shown = unread.slice(0, 3).map(({ target, why }) => (target ? `@${printable(target)} (${why})` : why));
+    if (unread.length > 3) shown.push(`${unread.length - 3} more`);
+    notices.push(`Imports not read, their rules are not listed: ${shown.join(', ')}`);
+  }
   return notices;
 }
 
@@ -641,6 +710,8 @@ function renderProjectCard(session, ledger) {
   return renderScorecard(ledger, {
     project: session.project.name,
     rules: session.rules,
+    imported: session.imported,
+    importedLedger: readLedger(importedPath(session.project)),
     notices: ruleNotices(session),
     unattributed: readLedger(unattributedLedgerPath()),
   });
@@ -661,15 +732,15 @@ function loadSessionState(sessionId) {
     const raw = fs.readFileSync(sessionStatePath(sessionId), 'utf-8');
     const parsed = JSON.parse(raw);
     // A file written before 1.0.5 does not say where the session started.
-    if (parsed && Array.isArray(parsed.rules) && parsed.project && parsed.cwd) return parsed;
+    if (parsed && Array.isArray(parsed.rules) && parsed.project && parsed.cwd) return { source: true, imported: [], unread: [], ...parsed };
   } catch {}
   return null;
 }
 
-function saveSession(sessionId, { cwd, project, source, problem, rules, unread }) {
+function saveSession(sessionId, { cwd, project, ...rest }) {
   if (!sessionId) return;
   fs.mkdirSync(STATE_DIR(), { recursive: true });
-  fs.writeFileSync(sessionStatePath(sessionId), JSON.stringify({ cwd, project, ts: new Date().toISOString(), source, problem, rules, unread }));
+  fs.writeFileSync(sessionStatePath(sessionId), JSON.stringify({ cwd, project, ts: new Date().toISOString(), ...rest }));
 }
 
 // Remove session files abandoned by crashed sessions (SessionEnd never fired),
@@ -694,28 +765,27 @@ function readProject(folder) {
   const cwd = realPath(folder || process.cwd());
   const source = findClaudeMd(cwd);
   const project = resolveProject(cwd, source);
+  let unreadable = false;
   let rules = [];
-  let unread = [];
-  let problem = source && problemWith(source);
+  let text = '';
   try {
-    if (source && !problem) {
-      const loaded = loadInstructions(source, { root: importRoot(source), home: home(), maxBytes: MAX_CLAUDE_MD_BYTES });
-      rules = parseRules(loaded, project.path ? project.name : '');
-      unread = loaded.unread;
-    }
+    if (source) text = fs.readFileSync(source, 'utf-8');
+    rules = parseRules(text, project.path ? project.name : '');
   } catch {
-    problem = 'cannot be read';
+    unreadable = true;
   }
-  return { cwd, project, source, problem, rules, unread };
+  return { cwd, project, source, skipped: skippedClaudeMd(cwd, source), unreadable, rules, ...listImports(source, text, rules) };
 }
 
-// Why nothing can be read from a CLAUDE.md that is there, or null.
-function problemWith(source) {
+// The rules that a CLAUDE.md imports, and the imports that were not read.
+function listImports(source, text, rules) {
   try {
-    if (fs.statSync(source).size > MAX_CLAUDE_MD_BYTES) return `is larger than ${MAX_CLAUDE_MD_BYTES / 1024} KB and is not read`;
-    return fs.readFileSync(source, 'utf-8').trim() ? null : 'is empty';
-  } catch {
-    return 'cannot be read';
+    if (!text.includes('@')) return { imported: [], unread: [] };
+    const { files, unread } = readImports(source, text, { root: importRoot(source), home: home(), maxBytes: MAX_CLAUDE_MD_BYTES });
+    return { imported: importedRules(files, rules), unread };
+  } catch (e) {
+    log({ level: 'ERROR', error: e && e.message });
+    return { imported: [], unread: [] };
   }
 }
 
@@ -746,13 +816,13 @@ function handleSessionStart(data) {
   // A compaction fires this event again, maybe after a `cd`: keep the project.
   const session = data.source === 'compact' ? startedIn(data) : readProject(data.cwd);
   saveSession(data.session_id, session);
-  if (!session.rules.length) {
+  if (!session.rules.length && !session.imported.length) {
     log({ level: 'SESSION_START', rules: 0, reason: 'no rules found', session_id: data.session_id });
     return {};
   }
   log({
     level: 'SESSION_START', project: projectId(session.project), source: session.source,
-    rules: session.rules.length, session_id: data.session_id,
+    rules: session.rules.length, ...(session.imported.length ? { imported: session.imported.length } : {}), session_id: data.session_id,
   });
   return {};
 }
@@ -767,7 +837,12 @@ function handlePostToolUse(data) {
   // its target, for both.
   const cwd = data.cwd || process.cwd();
   const filePath = named && realPath(path.resolve(cwd, named));
-  const { project, source, rules } = readProject(filePath ? path.dirname(filePath) : cwd);
+  const { project, source, rules, imported } = readProject(filePath ? path.dirname(filePath) : cwd);
+  if (imported.length) {
+    const counts = readLedger(importedPath(project));
+    countImported(counts, imported, filePath, addedText);
+    saveLedger(project, counts, importedPath(project));
+  }
   if (!rules.length) return {};
   const ledger = loadLedger(project);
   const touched = scoreDiff(ledger, rules, filePath, addedText, changeOf(data, configFolder(source)));

@@ -74,13 +74,8 @@ const NEUTRAL = new Set(('a an and & of the our in on with for all code coding s
   + "convention conventions standard standards general important critical quality best practice practices project do don't dont "
   + "don'ts donts dos not never always must hard strict language syntax instructions instruction notes note formatting format lint "
   + 'linting avoid prohibited forbidden banned claude md following these follow things to what we you use using').split(' '));
-// "Never do" says what is under it. "Do not follow these rules" takes it back.
-const NEGATIONS = new Set("not never don't dont don'ts donts avoid prohibited forbidden banned".split(' '));
-const SUBJECTS = new Set(('follow following these it rule rules guideline guidelines convention conventions standard standards practice practices '
-  + 'instruction instructions note notes style styles styling use using').split(' '));
 // What Claude Code writes at the top of a new CLAUDE.md.
 const INTRO_RE = /^This file provides guidance to Claude Code \(claude\.ai\/code\) when working with code in this repository\.$/;
-const AGENTS_TITLE_RE = /^AGENTS\.md$/i;
 
 function containsWord(text, word) {
   const esc = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -174,12 +169,6 @@ function parseTail(tail, partial = false) {
 }
 
 function parseBan(text) {
-  const read = readBan(text);
-  return read && read.ban;
-}
-
-// The ban of one line, and the rest of the line: all of it but the forbidden code.
-function readBan(text) {
   const encoded = encode(text);
   if (!encoded || !encoded.spans.length) return null;
   const { spans } = encoded;
@@ -187,7 +176,6 @@ function readBan(text) {
   let scope = null;
   let led = false;
   let partial = false;
-  let before = '';
 
   let m = BAN_RE.exec(sentence);
   if (!m) {
@@ -202,7 +190,6 @@ function readBan(text) {
       partial = replacement.negated;
       led = true;
     }
-    before = lead[1];
     sentence = lead[2];
     m = BAN_RE.exec(sentence);
     if (!m) return null;
@@ -228,8 +215,6 @@ function readBan(text) {
   const tail = parseTail(rest, partial);
   if (!tail) return null;
 
-  const found = (ban) => ({ ban, rest: `${before} ${after}`.replace(/\x01(\d+)\x02/g, (mark, n) => spans[n]) });
-
   const action = VERBS[GERUNDS[verb] || verb] || 'code';
   // "Never use `fs`, use `fs/promises`": adding the replacement adds the banned text too.
   const names = banned.map(n => spans[n]);
@@ -249,14 +234,14 @@ function readBan(text) {
     if (action === 'edit') {
       // Only some extensions say by themselves that a file is generated.
       if (how.length && !ext.every(e => /^\.(?:min|pb|g|gen|generated|bundle)\.[a-z0-9]+$|^\.map$/.test(e))) return null;
-      return found({ action: 'edit', ext, whole: role !== 'file', scope, partial: tail.partial });
+      return { action: 'edit', ext, whole: role !== 'file', scope, partial: tail.partial };
     }
     if (role !== 'file' || (action !== 'create' && !/^(?:add|writ|creat)/.test(verb || '')) || how.some(h => h !== 'new')) return null;
-    return found({ action: 'create', ext, scope, partial: tail.partial });
+    return { action: 'create', ext, scope, partial: tail.partial };
   }
   if (how.length) return null;
   const codes = names.map(n => evidenceFor(n, role, action));
-  return codes.every(Boolean) ? found({ action, codes, scope, partial: tail.partial }) : null;
+  return codes.every(Boolean) ? { action, codes, scope, partial: tail.partial } : null;
 }
 
 // Packages whose name is hardly used for anything else, so that "never use" needs no
@@ -296,11 +281,10 @@ function evidenceFor(text, role, action) {
 // Whether a title, a lead-in or a paragraph leaves the rules around it as they are. A
 // language name limits them. The title of the file may also begin with the project's name.
 function readContext(text, project) {
-  if (INTRO_RE.test(text) || AGENTS_TITLE_RE.test(text)) return { ext: null };
+  if (INTRO_RE.test(text)) return { ext: null };
   const all = text.toLowerCase().replace(/\u2019/g, "'").split(/[^a-z0-9'&]+/).filter(Boolean);
   let named = 0;
   if (project) for (let n = 1, name = ''; n <= all.length && name.length < project.length; n += 1) if ((name += all[n - 1]) === project) named = n;
-  if (all.some(w => NEGATIONS.has(w)) && all.some(w => SUBJECTS.has(w))) return null;
   let ext = null;
   for (const [i, w] of all.entries()) {
     if (Object.prototype.hasOwnProperty.call(LANGUAGES, w)) {
@@ -317,27 +301,17 @@ const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*)$/;
 const DIRECTIVE_START_RE = /^(?:always|never|do not|don'?t|must|should|prefer|avoid|use|ensure|require|no |only |keep|make sure|write|run)\b/i;
 
 // List marks and emphasis go, code spans stay as written: `snake_case`, `import *`.
-function stripMarkdown(line, kept = /(`[^`]*`)|[*_]/g) {
+function stripMarkdown(line) {
   return line.replace(/^\s*[-*+]\s+/, '').replace(/^\s*\d+[.)]\s+/, '').replace(/^#{1,6}\s+/, '').replace(/^\s*>\s?/, '')
-    .replace(kept, (m, code) => code || '').trim();
+    .replace(/(`[^`]*`)|[*_]/g, (m, code) => code || '').trim();
 }
-// The same with os.path_sep and import * left whole outside code spans too.
-const plainText = (line) => stripMarkdown(line, /(`[^`]*`|(?<=\w)_(?=\w)|(?<=\s)\*(?=[\s.,;:!?)"'|]|\*\*|$))|[*_]/g);
 
-// A line that may take back rules elsewhere without naming what they forbid. No list of
-// such phrases is complete: a permission that names the code is found by the name.
+// A line that may take back rules elsewhere in the file.
 const LIMITS_RE = new RegExp([
-  '\\bexempt', '^except\\b', '^exceptions?\\b', '\\ban exception\\b', '\\bexceptions? (?:to|for|are|is)\\b', '\\b(?:above|below)\\b', '\\b(?:only|just|solely|exclusively) (?:for|in|to|on|during|when|if)\\b', '\\bout of scope\\b', '\\bunrestricted\\b',
+  '\\bexempt', '^exceptions?\\b', '\\bexceptions? (?:to|for|are|is)\\b', '\\bthe above\\b',
   '\\b(?:the|these|those|this|all|any|other|above|style|following) (?:\\w+ )?(?:rules?|conventions?|guidelines?|standards?)\\b',
-  '\\b(?:judge?ment|common sense|whatever|however|(?:any|every)thing goes|freely|free|fine|ok|okay|allowed|permitted|permissible|acceptable|tolerated)\\b', '\\byou (?:like|want|please)\\b',
-  '\\bnot (?:covered|affected|subject|bound|binding|enforced)\\b', '\\b(?:bans?|prohibitions?|restrictions?|waived?|lifted)\\b',
-  "(?:\\bnot|n't|\\bnever|\\bno longer|\\bonly) appl(?:y|ies)\\b", '\\bappl(?:y|ies) only\\b',
-  '\\b(?:may|can|could|might) (?:\\w+ )?(?:use|call|import|add|keep|ignore|skip|break|do) (?:it|them|this|these|those|that)\\b',
-  '\\b(?:ignore|disregard|skip|forget|enforce|relax|suspend|disable|drop|follow|obey|apply) (?:\\w+ ){0,3}(?:it|them|this|these|those|that|above|everything|anything|rest)\\b',
+  '\\b(?:judge?ment|common sense|whatever|however|anything goes|freely|free|fine|okay|allowed|permitted)\\b', '\\byou (?:like|want|please)\\b',
 ].join('|'), 'i');
-// In the section of a rule, an instruction that looks back or ahead may be about it.
-const POINTS_RE = new RegExp('\\b(?:(?:this|these|those)(?! (?:project|repo|repository|codebase|code base|package|monorepo)\\b)|it|them|above|below|next|previous|preceding|earlier|rest|opposite|contrary'
-  + '|follow\\w*|obey\\w*|appl(?:y|ies|ied)|respect\\w*|heed|honou?r\\w*|rules?|allow\\w*|permit\\w*|enforce\\w*|relax\\w*)\\b', 'i');
 
 const indentOf = (line) => /^\s*/.exec(line)[0].replace(/\t/g, '    ').length;
 
@@ -345,64 +319,39 @@ const indentOf = (line) => /^\s*/.exec(line)[0].replace(/\t/g, '    ').length;
 // to, what stands above it, the list items under it, and the other text of its section.
 // All of these can change what the rule says: "- Never use `x`" may go on with "unless"
 // on the next line, or after an empty one.
-//
-// `imports` has the "@path" marks of lib/imports.js. Each gets the entry it stands in. A
-// file is read `under` that entry, in the sections open there.
-//
-// `lines` is what lib/markdown.js returns. A code block that is only indented and a
-// comment that Claude reads are text here: they give no rule, but may limit one.
-function readLines(lines, { imports = [], under = null } = {}) {
+function readLines(lines) {
   const out = new Map();
-  const headings = under && under.sections ? [...under.sections] : [{ level: 0, text: '', prose: [] }];
-  const outer = headings.length;
-  const marks = new Map();
-  for (const i of imports) {
-    if (marks.has(i.line)) marks.get(i.line).push(i);
-    else marks.set(i.line, [i]);
-  }
+  const headings = [{ level: 0, text: '', prose: [] }];
   const parents = [];
   let leadIn = null;
   let open = null;    // the entry that an unmarked line would continue
   let gap = false;    // an empty line since then: only an indented line continues it
   let paragraph = ''; // the last line of the paragraph above, '' after a break
-  lines.forEach(({ text: line, own, fenced }, n) => {
-    if (fenced) {
-      gap = true; paragraph = '';
-      out.set(n, { text: line.trim(), plain: line.trim(), quiet: true });
-      return;
-    }
+  let inFence = false;
+  lines.forEach((line, n) => {
+    if (/^\s*(?:```|~~~)/.test(line)) { inFence = !inFence; gap = true; paragraph = ''; return; }
+    if (inFence) return;
     if (!line.trim()) { gap = true; paragraph = ''; return; }
     const heading = HEADING_RE.exec(line);
     if (heading) {
       const level = heading[1].length;
-      while (headings.length > outer && headings[headings.length - 1].level >= level) headings.pop();
+      while (headings[headings.length - 1].level >= level) headings.pop();
       headings.push({ level, text: heading[2], prose: [] });
-      const entry = { text: heading[2], plain: plainText(heading[2]), quiet: true };
-      out.set(n, entry);
-      for (const i of marks.get(n) || []) i.entry = entry;
+      out.set(n, { text: heading[2], heading: true });
       parents.length = 0; leadIn = null; open = null; paragraph = '';
       return;
     }
     const item = ITEM_RE.exec(line);
     const quoted = !item && QUOTE_RE.test(line);
     const text = stripMarkdown(line);
-    const here = marks.get(n) || [];
-    const plain = here.length ? withoutImports(line, here) : plainText(line);
-    // A line with nothing but imports goes on with an item only when it is indented like it.
-    const alone = here.length > 0 && !plain && !(open && open.item && indentOf(line) > open.indent);
     const starts = DIRECTIVE_START_RE.test(text.replace(/`/g, ''));
     if (!item && open && gap && !(open.item && indentOf(line) > open.indent)) open = null;
-    if (!item && open && !alone && !(starts && (quoted || !open.item))) {
+    if (!item && open && !(starts && (quoted || !open.item))) {
       open.text += (gap ? '; ' : ' ') + text;
-      open.plain += (gap ? '; ' : ' ') + plain;
-      if (open.item) {
-        for (const i of here) i.entry = open;
-        open.imports = open.imports || here.length > 0;
-        return;
-      }
+      if (open.item) return;
     }
     gap = false;
-    const entry = { text, plain, under, quiet: !own.trim(), imports: here.length > 0, item: !!item, indent: indentOf(line), sections: [...headings], above: [], below: [], parents: [], within: '' };
+    const entry = { text, item: !!item, indent: indentOf(line), sections: [...headings], above: [], below: [], parents: [], within: '' };
     if (item) {
       while (parents.length && parents[parents.length - 1].indent >= entry.indent) parents.pop();
       for (const p of parents) p.below.push(entry);
@@ -412,12 +361,11 @@ function readLines(lines, { imports = [], under = null } = {}) {
     } else {
       parents.length = 0;
       // A line inside a paragraph may be the end of a sentence that began above it.
-      if (paragraph && !/[.!:]$/.test(paragraph) && (alone || !DIRECTIVE_START_RE.test(paragraph))) entry.within = paragraph;
-      paragraph = plain;
+      if (paragraph && !/[.!:]$/.test(paragraph) && !DIRECTIVE_START_RE.test(paragraph)) entry.within = paragraph;
+      paragraph = text;
     }
     if (leadIn) entry.above.push(leadIn);
-    if (!item && !alone) leadIn = /[:,]$/.test(text) || /^\s*(?:\*\*|__).*(?:\*\*|__)\s*$/.test(line) ? plain : null;
-    for (const i of here) i.entry = entry;
+    if (!item) leadIn = /[:,]$/.test(text) || /^\s*(?:\*\*|__).*(?:\*\*|__)\s*$/.test(line) ? text : null;
     open = entry;
     headings[headings.length - 1].prose.push(entry);
     out.set(n, entry);
@@ -425,38 +373,28 @@ function readLines(lines, { imports = [], under = null } = {}) {
   return out;
 }
 
-// The words around imports, '' when a line has none.
-function withoutImports(line, imports) {
-  let out = '';
-  let from = 0;
-  for (const { start, end } of imports) { out += line.slice(from, start); from = end; }
-  const words = plainText(out + line.slice(from));
-  return /[\p{L}\p{N}]/u.test(words) ? words : '';
-}
-
-/**
- * What banOf() has to know of all files that are read together.
- *
- *   entries   the entries of all files
- *   project   what titles may call the project
- *   unknown   Claude may have read something that is not in `entries`
- */
-function survey(entries, project, unknown) {
-  const open = unknown || entries.some(e => LIMITS_RE.test(e.text) && !readContext(e.plain, project));
-  return { entries, project, open };
-}
-
-// The ban of one line, or null when the line, or anything else that Claude reads, leaves
-// a doubt about it.
-function banOf(entry, { entries, project, open }) {
-  if (open || !entry || entry.quiet) return null;
+// The ban of one line, or null when the line, or what surrounds it, is not clear.
+function banOf(entry, entries, project) {
+  if (!entry || entry.heading || entry.within) return null;
   let ban = parseBan(entry.text);
-  const around = ban && surroundings(entry, project);
-  if (!around) return null;
-  for (const context of around) limit(ban, context);
-  const names = (ban.codes || ban.ext.map(text => ({ kind: 'file', text }))).map(mentionOf);
-  for (const other of entries) {
-    if (other !== entry && names.some(name => name.test(other.plain) && !alsoBans(other, name, project))) return null;
+  if (!ban) return null;
+  for (const parent of entry.parents) {
+    // A parent that is a full rule of its own does not limit this one.
+    if (!parseBan(parent.text) && !limit(ban, readContext(parent.text))) return null;
+  }
+  for (const title of entry.above) if (!limit(ban, readContext(title))) return null;
+  for (const section of entry.sections) {
+    if (!limit(ban, readContext(section.text, section.level === 1 && project))) return null;
+    // Other text of the section has to be rules, or nothing that could be about them.
+    if (!section.prose.every(e => DIRECTIVE_START_RE.test(e.text.replace(/`/g, '')) || parseBan(e.text) || limit(ban, readContext(e.text)))) return null;
+  }
+  for (const other of entries.values()) {
+    if (other.text !== entry.text && LIMITS_RE.test(other.text) && !readContext(other.text, project)) return null;
+  }
+  for (const { text } of ban.codes || []) {
+    for (const other of entries.values()) {
+      if (other.text !== entry.text && other.text.includes(text) && speaksFor(other.text, text)) return null;
+    }
   }
   for (const child of entry.below) {
     if (parseBan(child.text)) continue;
@@ -467,73 +405,12 @@ function banOf(entry, { entries, project, open }) {
   return ban;
 }
 
-// Whether a line that has a forbidden name is a ban itself, stands where it can be judged,
-// and has the name only among what it forbids: "Never use `let`, use `var`" bans no `var`.
-function alsoBans(entry, name, project) {
-  if (entry.quiet || !surroundings(entry, project)) return false;
-  if (entry.read === undefined) entry.read = readBan(entry.text);
-  // The same ban may be written without code marks.
-  const read = entry.read || (!entry.text.includes('`') && readBan(entry.text.replace(name.exact, '`$&`')));
-  return !!read && !name.test(read.rest);
-}
-
-// The contexts that limit what stands at an entry, or null when one of them is not clear.
-function surroundings(entry, project) {
-  if (entry.around !== undefined) return entry.around;
-  const contexts = entry.above.map(title => readContext(title));
-  // A parent that is a full rule of its own does not limit this one.
-  for (const parent of entry.parents) if (!parseBan(parent.text)) contexts.push(readContext(parent.plain));
-  for (const section of entry.sections) contexts.push(...sectionContexts(section, project));
-  const { under } = entry;
-  if (under) {
-    // Rules come with an import as they are only when its line has nothing else.
-    if (!under.sections || under.plain) contexts.push(null);
-    else {
-      contexts.push(...(surroundings(under, project) || [null]));
-      for (const e of under.below) if (!parseBan(e.text)) contexts.push(readContext(e.plain));
-    }
-  }
-  entry.around = entry.within || contexts.includes(null) ? null : contexts.filter(c => c.ext);
-  return entry.around;
-}
-
-// The title of a section and its text. Text other than rules has to be nothing that could
-// be about them.
-function sectionContexts(section, project) {
-  if (!section.contexts) {
-    section.contexts = [readContext(section.text, section.level === 1 && project)];
-    for (const e of section.prose) {
-      const instruction = DIRECTIVE_START_RE.test(e.text.replace(/`/g, '')) && !e.imports && !POINTS_RE.test(e.text);
-      if (!instruction && !parseBan(e.text)) section.contexts.push(readContext(e.plain));
-    }
-    section.contexts = section.contexts.includes(null) ? [null] : section.contexts.filter(c => c.ext);
-  }
-  return section.contexts;
-}
-
-// Finds the name of forbidden code in a text, in code marks or not: the name itself, or
-// for a longer one the word of it that people use, such as "console" for `console.log`.
-// It may be an ordinary word there ("any change"). That is not told apart: a rule that is
-// not judged costs less than one that is called broken where it was not.
-function mentionOf({ kind, text, name, parts }) {
-  const words = [text];
-  if (kind === 'operator') words.push(/equal\w*/, /compar\w*/);
-  else if (kind === 'default') words.push(/exports?/);
-  else if (kind === 'star') words.push(/imports?/, /importing/);
-  else if (kind === 'path') words.push(parts[0]);
-  else if (kind === 'file') words.push(/^\W*(\w+)/.exec(text)[1], /(?:generated|minified|compiled|bundled?|vendor\w*)/);
-  else if (kind === 'module') words.push(...name.split('/').slice(0, 1).map(w => w.replace(/^@/, '')));
-  else if (name) words.push(name);
-  const pattern = new RegExp(words.map(w => asPattern(w)).join('|'), 'i');
-  return { test: t => pattern.test(t), exact: new RegExp(asPattern(text), 'gi') };
-}
-
-// A name on its own: not the "==" in "===", nor the "var" in "variable".
-function asPattern(name) {
-  if (name instanceof RegExp) return `(?<![\\w$])(?:${name.source})(?![\\w$])`;
-  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+').replace(/-/g, '[- ]');
-  if (/^[=!]=$/.test(name)) return `(?<![=!<>])${esc}(?!=)`;
-  return `${/^[\w$]/.test(name) ? '(?<![\\w$])' : ''}${esc}${/[\w$]$/.test(name) ? "(?:'?s)?(?![\\w$])" : ''}`;
+// Whether another line of the file names the code without being against it: "In
+// scripts, `console.log` is fine". "Use `x` instead of `y`" is against `y`.
+function speaksFor(line, code) {
+  const spans = [...line.matchAll(/`([^`]+)`/g)].filter(m => containsWord(m[1], code));
+  if (!spans.length || parseBan(line)) return false;
+  return !spans.every(m => /\b(?:instead of|rather than|over|not|never|no|avoid) $/i.test(line.slice(0, m.index)));
 }
 
 function limit(ban, context) {
@@ -544,4 +421,4 @@ function limit(ban, context) {
   return true;
 }
 
-module.exports = { parseBan, readLines, survey, banOf, stripMarkdown, readContext };
+module.exports = { parseBan, readLines, banOf, stripMarkdown, readContext };

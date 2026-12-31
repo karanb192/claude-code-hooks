@@ -575,8 +575,6 @@ describe('Integration: full session lifecycle (hermetic HOME)', () => {
   });
 
   it('repeated violations accumulate and trigger promote suggestion at SessionEnd', async () => {
-    // Without the example that has the forbidden call in it.
-    fs.writeFileSync(path.join(repo, 'CLAUDE.md'), SAMPLE_MD.slice(0, SAMPLE_MD.indexOf('```')));
     for (let i = 0; i < 3; i++) {
       await runHook({
         hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: 'sess-1', cwd: repo,

@@ -318,7 +318,7 @@ describe('where a rule applies', () => {
       ['## Rules\n\n- Never use `console.log`\n\n## Scripts\n\n- `console.log` is fine here', 'a.js', 'console.log(1);', N, 0],
       ['## Rules\n\n- Never use `eval`\n\n## Exceptions\n\n- Tests', 'a.js', 'eval(1);', N, 0],
       ['## Rules\n\n- Never use `eval`\n\n## Scripts\n\nThe style rules do not count here.', 'a.js', 'eval(1);', N, 0],
-      ['- Never use `console.log`\n- Use `logger` instead of `console.log`', 'a.js', 'console.log(1);', N, 0],
+      ['- Never use `console.log`\n- Use `logger` instead of `console.log`', 'a.js', 'console.log(1);', V, 0],
       ['- When parsing input,\n  never use `eval`', 'a.js', 'eval(s);', N, 0],
       ['- Never use `eval`,\n  use `parse` instead', 'a.js', 'eval(s);', V, 0],
       ['- Never use `eval`\n\n  Use `parse` instead.', 'a.js', 'eval(s);', V, 0],
