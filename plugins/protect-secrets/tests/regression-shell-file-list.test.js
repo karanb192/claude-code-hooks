@@ -7,6 +7,7 @@
  * Run: node --test plugins/protect-secrets/tests/regression-shell-file-list.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const path = require('node:path');

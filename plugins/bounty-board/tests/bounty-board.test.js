@@ -11,6 +11,7 @@
  * `git add` would write to the caller's repository.
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');

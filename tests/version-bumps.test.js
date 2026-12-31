@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { spawnSync } = require('node:child_process');
+require('./isolate.js');
 
 const SCRIPT = path.join(__dirname, 'version-bumps.js');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'version-bumps-')));
