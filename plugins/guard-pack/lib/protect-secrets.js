@@ -1278,12 +1278,55 @@ function passesInParts(line, cwd) {
   return !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !NAME_RULES.has(p.id))).blocked && parts.every(p => partPasses(p, cwd));
 }
 
+// echo-secret-var and printf-secret-var look for a secret word anywhere in a variable's name, so AUTHOR and
+// monkey count. Such a refusal is lifted only when the whole line is one echo or printf, or one for loop
+// around it, in the closed form below, and every expansion on it is one of these:
+// - ${NAME:+word}, which prints the typed word and never the value;
+// - a name made only of the ordinary words below;
+// - the variable of the loop, which only ever holds the words typed after in.
+// One character this cannot place, and the refusal stands.
+const PRINT_RULES = new Set(['echo-secret-var', 'printf-secret-var']);
+const TYPED_WORD = '[\\w .,-]+';
+// zsh reads [ and most : after a bare $NAME as part of the expansion.
+const PRINTED_EXPANSION = '\\$(?:[A-Za-z_]\\w*(?![\\w[]|:[^ $"])|\\{[A-Za-z_]\\w*(?::?[+-]' + TYPED_WORD + ')?\\})';
+const PRINTED_WORD = '(?:[\\w.,:/@%+-]|' + PRINTED_EXPANSION + '|"(?:[\\w .,:/@%+=()#?\'-]|' + PRINTED_EXPANSION + ')*"|\'[\\w .,:/@%+=()#?-]*\')+';
+// %s only: zsh reads the argument of a number format as arithmetic, which can name another variable.
+const PRINTF_TEXT = '(?!-)(?:[\\w .,:/@+=()#?-]|%[s%]|\\\\[nt])*';
+const PRINT_COMMAND = '(?:echo|printf +(?:"' + PRINTF_TEXT + '"|\'' + PRINTF_TEXT + '\'))(?: +' + PRINTED_WORD + ')+';
+const PRINT_LINE = new RegExp('^ *(?:' + PRINT_COMMAND + '|for +(?<loop>[a-z][a-z0-9_]*) +in(?: +[\\w.,:/@%+-]+)+ *; *do +' + PRINT_COMMAND + ' *; *done) *$');
+const EXPANSIONS = new RegExp(PRINTED_EXPANSION, 'g');
+const ORDINARY_WORDS = new Set(['AUTHOR', 'AUTHORS', 'MONKEY', 'MONKEYS', 'DONKEY', 'TURKEY', 'KEYBOARD', 'KEYWORD', 'KEYWORDS', 'GIT', 'NAME', 'NAMES', 'EMAIL', 'DATE', 'COUNT', 'TOTAL']);
+// TOKENS alone, or after the name of a service, can be a list of secrets. Beside only these it is a number.
+const COUNT_WORDS = new Set(['USED', 'LEFT', 'REMAINING', 'COUNT', 'TOTAL', 'MAX', 'LIMIT']);
+
+function isOrdinaryName(name) {
+  const parts = name.split('_');
+  // One case per part, so a camel case name is not taken for one word.
+  if (!parts.every(s => /^(?:[A-Z]+|[A-Z]?[a-z]+)$/.test(s))) return false;
+  const words = parts.map(s => s.toUpperCase());
+  const rest = words.filter(w => w !== 'TOKENS');
+  return rest.length > 0 && rest.every(w => (rest.length < words.length ? COUNT_WORDS : ORDINARY_WORDS).has(w));
+}
+
+function printsNoSecret(line) {
+  if (line.length > MAX_PLAIN_LENGTH) return false;
+  const form = PRINT_LINE.exec(line);
+  if (!form) return false;
+  // Another rule that wants the line keeps it.
+  if (judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !PRINT_RULES.has(p.id))).blocked) return false;
+  return line.match(EXPANSIONS).every(e => {
+    const [, name, op] = /^\$\{?(\w+)(?::?([+-]))?/.exec(e);
+    return op === '+' || name === form.groups.loop || isOrdinaryName(name);
+  });
+}
+
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
   if (!verdict.blocked) return verdict;
   const { id, unseen } = verdict.pattern;
-  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd)
+    : PRINT_RULES.has(id) ? printsNoSecret(cmd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
   return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
