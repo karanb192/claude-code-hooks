@@ -1,6 +1,6 @@
 {
   "name": "pr-provenance-stamp",
-  "description": "Embeds a reviewer-facing provenance receipt into your PR body when Claude runs `gh pr create` (or `glab mr create`). A PostToolUse hook (async, zero added latency) records a per-session ledger: tool calls, lines in Edit and Write calls, and every test/typecheck command with its result; a PreToolUse (Bash) hook then rewrites the --body on `gh pr create` with the real prompt count, estimated spend, test tally, the lines tracked as agent edits, and the committed lines the branch adds when that is known. Preview it anytime via /pr-provenance-stamp:provenance.",
+  "description": "Embeds a reviewer-facing provenance receipt into your PR body when Claude runs `gh pr create` (or `glab mr create`). A PostToolUse hook (async, zero added latency) records a per-session ledger: tool calls, lines in Edit and Write calls, and every test/typecheck command with its result; a PreToolUse (Bash) hook then rewrites the --body on `gh pr create` with the real prompt count, estimated spend, test tally, and the lines tracked as agent edits. Preview it anytime via /pr-provenance-stamp:provenance.",
   "version": "1.1.4",
   "author": {
     "name": "Karan Bansal",
