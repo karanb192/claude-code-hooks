@@ -38,6 +38,17 @@ It shares its command reader with [block-dangerous-commands](../block-dangerous-
 
 A word whose quotes hold a space keeps its quotes for the patterns, but the file check reads each operand as bash passes it, so `cat "my dir/.e"nv` is refused as a read of `.env`.
 
+## `xargs` and `find -exec`
+
+The guard does not see which files `git ls-files | xargs cat` or `find src -name '*.ts' -exec cat {} +` will print, and one may be a secret file, so both are refused at `high`, and the reason says so. The same rules refuse any line with `cat` after `xargs` or `find -exec` (or `less` after `find -exec`), unless the guard understands the whole line and no listed file can reach that `cat`:
+
+- `cat` is part of another word: `git ls-files | xargs grep -l category`.
+- `cat` is a later command that reads a file the line names: `git diff --name-only | xargs wc -l && cat README.md`.
+
+Understood means that the list comes from `ls`, `git ls-files`, `git diff --name-only` or `find`, and that `xargs` or `find -exec` runs `wc`, `ls`, `rm` or `grep` with plain options. `grep` must print only names or counts (`-l`, `-L`, `-c`, `-q`): a search that prints lines, such as `xargs grep -n category`, may print a secret file's lines and is refused. A variable, a substitution, `cd`, a redirect to a file, a subshell, another program or a name that may be a secret anywhere on the line keeps the refusal.
+
+The later `cat` is judged as if it were sent alone, and by the path it reaches from the folder of the call with links followed, so `cat config` inside `~/.aws` is refused. When the folder is not known, a later `cat` of a relative name stays refused. That is always so on Codex, which reports the folder of the session and not the folder of the command.
+
 ## Search and Windows coverage
 
 `Grep` checks `path`, `glob`, and the legacy `include` field, plus each filter joined to the search directory. For example, `path: C:\Users\me\.aws` with `glob: credentials` is blocked. Every candidate is checked at the configured safety level; an allowed template or an inactive rule cannot hide another sensitive target. When several targets match, the most severe rule wins.

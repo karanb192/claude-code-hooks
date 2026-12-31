@@ -291,8 +291,8 @@ const BASH_PATTERNS = [
   // A relative environ read after cd or pushd into /proc is judged by procEnvironRead, which tracks the
   // directory per shell scope.
   { level: 'high', id: 'proc-environ',           regex: /\/proc\/+(?:[^/\s]+\/+)*environ\b/, also: procEnvironRead, reason: 'Reading process environment' },
-  { level: 'high', id: 'xargs-cat-env',          regex: /xargs.*cat|\.env.*xargs/i,                                         reason: 'Reading .env via xargs' },
-  { level: 'high', id: 'find-exec-cat-env',      regex: /find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)/i,                 reason: 'Finding and reading .env files' },
+  { level: 'high', id: 'xargs-cat-env',          regex: /xargs.*cat|\.env.*xargs/i,                                         reason: 'Reading .env via xargs', unseen: 'xargs with cat on the same line. The guard cannot see which files the list holds, and one may be a secret file, so name the files instead' },
+  { level: 'high', id: 'find-exec-cat-env',      regex: /find\b.*\.env.*-exec|find\b.*-exec.*(cat|less)/i,                 reason: 'Finding and reading .env files', unseen: 'find -exec with cat or less on the same line. The guard cannot see which files find will match, and one may be a secret file, so name the files instead' },
 
   // STRICT
   // The recursive flag may come after the pattern or the path, or sit in a cluster (-rn, -iR).
@@ -1016,7 +1016,166 @@ function spacedMatch(p, cmd) {
   return shellViews(spaced).some(v => p.regex.test(maskTemplates(v.text)) || p.regex.test(maskTemplates(maskSeparatorsApart(v.text))));
 }
 
-function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL) {
+// The xargs and find -exec rules refuse any line with cat after them, whatever the cat is. That refusal
+// is lifted only for a plain line taken apart at ; && and ||, when every part passes on its own:
+// - a list of file names that xargs or find -exec hands to a program that prints none of their text;
+// - a cat of files the line names, which must also pass checkBashCommand's rules as if sent alone.
+// One word this cannot place, and the refusal stands.
+const LIST_LINE = /^(?:[\w ./*'"|&;<>{}+~-]|\\[;()])+$/;
+const LIST_NAME = '(?:\\.{1,2}|\\w[\\w.-]*(?:~\\d*)?|\\*{1,2}|\\*(?:\\.\\w+)+)';
+// No name that starts with a dot, and * only as a whole name or before an extension.
+const LIST_PATH = new RegExp('^/?' + LIST_NAME + '(?:/' + LIST_NAME + ')*/?$');
+const LIST_SECRET = /env|id_|\.(?:pem|key|p12|pfx|jks|keystore)|secret|credential|token|passw|vault/i;
+const LIST_SECRET_DIR = /(?:^|\/)\.(?:ssh|aws|kube|azure|docker|gnupg|gem|config\/gcloud)(?:\/|$)/i;
+const LONE_CAT = /(?<!\w)(?:cat|less)(?!\w)/i;
+// Every mix of these letters that holds l, L, c or q was run on BSD and GNU grep: it prints names,
+// counts or nothing. An option outside this list may print lines.
+const GREP_OPTION = /^(?:-[lLcqiswxnHhEF]+|--(?:files-with-matches|files-without-match|count|quiet|silent|ignore-case|word-regexp))$/;
+const GREP_NO_TEXT = /^(?:-\w*[lLcq]|--(?:files|count|quiet|silent))/;
+const LIST_PROGRAMS = { grep: GREP_OPTION, egrep: GREP_OPTION, fgrep: GREP_OPTION, wc: /^-[lwcm]+$/, ls: /^-[A-Za-z0-9]+$/, rm: /^-[rRfiv]+$/ };
+const LIST_GIT = {
+  'ls-files': /^(?:-[zcmo]|--(?:cached|modified|others|exclude-standard))$/,
+  diff: /^(?:-z|--(?:name-only|cached|staged))$/,
+};
+// Filters read the pipe: none of these forms can name a file.
+const LIST_FILTER = /^(?:(?:head|tail)(?: -(?:\d+|n ?\d+))?|sort(?: -[nru]+)?|uniq(?: -[cdu]+)?|wc(?: -[lwcm]+)?)$/;
+// find's tests, with the form of the value each one takes.
+const FIND_NUMBER = /^[+-]?\d+[A-Za-z]?$/;
+const FIND_TESTS = {
+  '-name': LIST_PATH, '-iname': LIST_PATH, '-path': LIST_PATH, '-type': /^[fdl]$/, '-maxdepth': /^\d+$/, '-mindepth': /^\d+$/,
+  '-mtime': FIND_NUMBER, '-mmin': FIND_NUMBER, '-size': FIND_NUMBER,
+  '-not': null, '-o': null, '-print': null, '-print0': null, '(': null, ')': null,
+};
+
+const bareWord = (w) => (w && !w.spans.length ? w.value : '');
+const valuesOf = (words) => words.map(w => w.value);
+
+// A command's words, or null when one is not plain text, may name a secret file or is a cat other than
+// the command itself, or when a redirect is more than 2>&1 or one to /dev/null.
+function listWords(cmd) {
+  if (cmd.group || cmd.words[0].op) return null;
+  const words = [];
+  for (let i = 0; i < cmd.words.length; i++) {
+    const w = cmd.words[i];
+    if (w.op) {
+      const to = cmd.words[++i];
+      if (!to || !((w.op === '>' && to.value === '/dev/null') || (w.op === '>&' && /^[12]$/.test(to.value)))) return null;
+      continue;
+    }
+    if (w.dynamic || LIST_SECRET.test(w.value) || checkFilePath(w.value, 'strict').blocked) return null;
+    if (LONE_CAT.test(w.value) && (words.length || w.value !== 'cat')) return null;
+    words.push(w);
+  }
+  return words;
+}
+
+// The program xargs or find -exec runs prints names, counts or sizes and no text of the files it is
+// given. hole: it ends with {}, where the file goes.
+function showsNoFileText(words, hole) {
+  const name = bareWord(words[0]);
+  if (!Object.hasOwn(LIST_PROGRAMS, name)) return false;
+  const ops = valuesOf(words.slice(1));
+  if (hole && ops.pop() !== '{}') return false;
+  if (LIST_PROGRAMS[name] === GREP_OPTION && (!/^\w[\w -]*$/.test(ops.pop() || '') || !ops.some(o => GREP_NO_TEXT.test(o)))) return false;
+  return ops.every(o => LIST_PROGRAMS[name].test(o));
+}
+
+function xargsShowsNoFileText(words) {
+  let hole = false;
+  let j = 1;
+  for (; words[j] && words[j].value.startsWith('-'); j++) {
+    const v = words[j].value;
+    const next = words[j + 1]?.value;
+    if (/^-(?:[0r]+|[nPL]\d+)$/.test(v)) continue;
+    if (v === '-I{}') hole = true;
+    else if (v === '-I' && next === '{}') { hole = true; j++; }
+    else if (/^-[nPL]$/.test(v) && /^\d+$/.test(next)) j++;
+    else return false;
+  }
+  return showsNoFileText(words.slice(j), hole);
+}
+
+// 'list' for a find that only prints names, 'done' for one whose -exec shows no file text, else null.
+function findOutput(words) {
+  // An unquoted * is the shell's to expand, and could turn into anything.
+  const fits = (w, form) => !!w && form.test(w.value) && (!w.value.includes('*') || w.spans.some(s => s.start === w.start + 1 && s.end === w.end - 1));
+  let j = 1;
+  while (fits(words[j], LIST_PATH)) j++;
+  for (; j < words.length; j++) {
+    const v = words[j].value;
+    if (v === '-exec') return /^[;+]$/.test(words[words.length - 1].value) && showsNoFileText(words.slice(j + 1, -1), true) ? 'done' : null;
+    if (!Object.hasOwn(FIND_TESTS, v)) return null;
+    if (FIND_TESTS[v] && !fits(words[++j], FIND_TESTS[v])) return null;
+  }
+  return 'list';
+}
+
+function listOutput(words) {
+  const name = bareWord(words[0]);
+  if (name === 'find') return findOutput(words);
+  const values = valuesOf(words.slice(1));
+  if (name === 'ls') return values.every(v => LIST_PROGRAMS.ls.test(v) || LIST_PATH.test(v)) ? 'list' : null;
+  if (name !== 'git' || !Object.hasOwn(LIST_GIT, values[0] || '')) return null;
+  const [sub, ...rest] = values;
+  if (sub === 'diff' && !rest.slice(0, rest.concat('--').indexOf('--')).includes('--name-only')) return null;
+  return rest.every(v => v === '--' || LIST_GIT[sub].test(v) || LIST_PATH.test(v)) ? 'list' : null;
+}
+
+// The path a file operand reaches from the folder the command runs in, links followed, is not one the
+// file tools refuse and not in a folder of keys. An unknown folder counts as secret, and so does .. after
+// a name, which leaves a linked folder by its real parent. Reading the disk here is safe: no command this
+// exception accepts can create a file or a link.
+function opensNoSecret(file, cwd) {
+  if (!path.isAbsolute(file) && (typeof cwd !== 'string' || !path.isAbsolute(cwd))) return false;
+  if (/(?:^|\/)(?!\.{1,2}\/)[^/]+\/\.\.(?:\/|$)/.test(file)) return false;
+  // A path that is not there yet is judged by its name.
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch (e) { if (e.code === 'ENOENT') return path.resolve(p); throw e; } };
+  let paths;
+  try { paths = path.isAbsolute(file) ? [file, real(file)] : [path.resolve(cwd, file), real(real(cwd) + '/' + file)]; } catch { return false; }
+  return paths.map(toPosixPath).every(p => !checkFilePath(p, 'strict').blocked && !LIST_SECRET_DIR.test(p) && !/^\./.test(base(p)) && !LIST_SECRET.test(base(p)));
+}
+
+// One part of the line: the words of each command of its pipeline.
+function partIsHarmless(stages, text, safetyLevel, cwd) {
+  const [first, ...rest] = stages;
+  if (bareWord(first[0]) === 'cat') {
+    const files = valuesOf(first.slice(1)).filter(v => !/^-[benstuv]+$/.test(v));
+    if (!files.length || !files.every(f => LIST_PATH.test(f) && !f.includes('*') && opensNoSecret(f, cwd)) || judgeBashCommand(text, safetyLevel).blocked) return false;
+  } else {
+    const out = listOutput(first);
+    if (!out) return false;
+    if (out === 'list' && rest.length && bareWord(rest[0][0]) === 'xargs' && !xargsShowsNoFileText(rest.shift())) return false;
+  }
+  return rest.every(words => bareWord(words[0]) && LIST_FILTER.test(valuesOf(words).join(' ')));
+}
+
+function listReachesNoCat(cmd, safetyLevel, cwd) {
+  if (!LIST_LINE.test(cmd)) return false;
+  const read = readShell(cmd);
+  if (!read.sure || read.frames.length !== 1) return false;
+  // Another rule that wants the line keeps it, and with it the level of the first rule.
+  if (judgeBashCommand(cmd, safetyLevel, BASH_PATTERNS.filter(p => !p.unseen)).blocked) return false;
+  let stages = [];
+  let start = 0;
+  for (const c of read.top.cmds) {
+    const words = listWords(c);
+    if (!words) return false;
+    if (!stages.length) start = c.words[0].start;
+    stages.push(words);
+    if (c.op === '|') continue;
+    if (!['&&', '||', ';', ''].includes(c.op) || !partIsHarmless(stages, cmd.slice(start, c.words[c.words.length - 1].end), safetyLevel, cwd)) return false;
+    stages = [];
+  }
+  return !stages.length;
+}
+
+// cwd: the folder the command runs in, when the caller knows it.
+function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
+  const verdict = judgeBashCommand(cmd, safetyLevel);
+  return verdict.blocked && verdict.pattern.unseen && listReachesNoCat(cmd, safetyLevel, cwd) ? { blocked: false, pattern: null } : verdict;
+}
+
+function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
   if (!cmd) return { blocked: false, pattern: null };
   cmd = cmd.replace(/\\\r?\n\s*/g, ' ');
   const threshold = LEVELS[safetyLevel] || 2;
@@ -1027,10 +1186,11 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   // also: a check in code.
   const views = texts.flatMap(t => [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))]);
   const quoted = views.concat(read.map(v => maskTemplates(v.masked)));
-  let rule = BASH_PATTERNS.find(p => LEVELS[p.level] <= threshold
+  let rule = rules.find(p => LEVELS[p.level] <= threshold
     && ((p.quoted ? quoted : views).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v)) || (p.also && texts.some(t => p.also(t))))
     && (!p.stdinGrep || stdinGrepMatch(p, texts))
     && (!p.spaced || spacedMatch(p, cmd)));
+  if (rule && rule.unseen && !views.some(v => /\.env/i.test(v))) rule = { ...rule, reason: rule.unseen };
   // env-dump also reads each command in code, so a dump anywhere in the line counts.
   const dump = BASH_PATTERNS.find(p => p.id === 'env-dump');
   if (!rule && LEVELS[dump.level] <= threshold && texts.some(dumpsEnvironment)) rule = dump;
@@ -1908,7 +2068,7 @@ function commandName(command) {
   return undefined;
 }
 
-function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL) {
+function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   if (toolName === 'Grep') {
     const searchPath = typeof toolInput?.path === 'string' ? toPosixPath(toolInput.path) : '';
     const filters = [toolInput?.glob, toolInput?.include]
@@ -1925,7 +2085,7 @@ function check(toolName, toolInput, safetyLevel = SAFETY_LEVEL) {
     return checkFilePath(toolInput?.file_path, safetyLevel);
   }
   if (toolName === 'Bash') {
-    return checkBashCommand(toolInput?.command, safetyLevel);
+    return checkBashCommand(toolInput?.command, safetyLevel, cwd);
   }
   return { blocked: false, pattern: null };
 }
@@ -1956,7 +2116,7 @@ async function main() {
       return console.log('{}');
     }
 
-    const result = check(tool_name, tool_input);
+    const result = check(tool_name, tool_input, SAFETY_LEVEL, cwd);
 
     if (result.blocked) {
       const p = result.pattern;
