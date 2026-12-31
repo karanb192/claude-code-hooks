@@ -703,8 +703,8 @@ const QUOTED_PART = /'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\\[^\x00-\x
 const SEARCH_WORD = '--(?:include|exclude|exclude-dir)=[\\w.*-]+|(?:~(?=[\\/ \\t\\n;&|]|$)|[\\w.\\/:@+,-]|' + QUOTED_PART.source + ')(?:[\\w.\\/:@+,=-]|' + QUOTED_PART.source + ')*';
 const SEARCH_LINE_TOKEN = new RegExp('[ \\t]+|(2>&1|[12]?>[ \\t]?\\/dev\\/null)(?=[ \\t\\n;&|]|$)|(&&|\\|\\||[;|\\n])|(' + SEARCH_WORD + ')(?=[ \\t\\n;&|]|$)', 'y');
 
-// Every word of a search command or a git call that starts with - must be one of these, wherever it
-// stands, so which word is the value of which option makes no difference.
+// Every word of a search command that starts with - must be one of these, wherever it stands. All its
+// quoted text is search text, so which word is the value of which option makes no difference.
 const SEARCH_OPTION = new RegExp('^(?:-|--|-\\d+|-e[^]*|-[ABCEFGHILNPRSTUWabcdefghijlmnopqrstuvwxy]+\\d*|--(?:' + [
   'after-context', 'before-context', 'context', 'max-count', 'max-depth', 'max-columns', 'regexp', 'include', 'exclude', 'exclude-dir', 'glob', 'iglob', 'type', 'type-not', 'binary-files', 'sort', 'colou?r',
 ].join('|') + ')(?:=[^]*)?|--(?:' + [
@@ -713,12 +713,18 @@ const SEARCH_OPTION = new RegExp('^(?:-|--|-\\d+|-e[^]*|-[ABCEFGHILNPRSTUWabcdef
   'no-messages', 'quiet', 'silent', 'recursive', 'dereference-recursive', 'follow', 'text', 'null', 'hidden', 'no-ignore', 'no-ignore-vcs', 'trim', 'stats', 'json', 'vimgrep', 'multiline', 'multiline-dotall',
   'cached', 'untracked', 'no-index', 'and', 'or', 'not', 'all-match', 'function-context', 'show-function', 'break', 'line-buffered',
 ].join('|') + '))$');
-const GIT_READ_OPTION = new RegExp('^(?:--|-\\d+|-n\\d*|-[bipsuEFP]|-sb|-[SG][^]*|--(?:' + [
-  'grep', 'max-count', 'since', 'after', 'until', 'before', 'author', 'committer', 'date', 'format', 'pretty', 'branches', 'tags', 'remotes', 'decorate', 'stat', 'porcelain',
+// In git log, show and diff only some text is a pattern, so no word may depend on the word before it. An
+// option that takes a value is here only with the value in the same word; without it, git takes the next
+// word. One that may go without a value (--pretty, --stat) never takes the next word.
+const GIT_READ_OPTION = new RegExp('^(?:--|-n?\\d+|-[bipsuEFP]|-sb|-[SG][^]+|--grep=[^]+|--(?:' + [
+  'max-count', 'since', 'after', 'until', 'before', 'author', 'committer', 'date', 'format',
+].join('|') + ')=[^]*|--(?:' + [
+  'pretty', 'branches', 'tags', 'remotes', 'decorate', 'stat', 'porcelain',
 ].join('|') + ')(?:=[^]*)?|--(?:' + [
   'all-match', 'invert-grep', 'regexp-ignore-case', 'extended-regexp', 'fixed-strings', 'perl-regexp', 'pickaxe-regex', 'oneline', 'all', 'graph', 'no-merges', 'merges', 'first-parent', 'reverse', 'follow',
   'patch', 'no-patch', 'shortstat', 'numstat', 'name-only', 'name-status', 'abbrev-commit', 'no-color', 'cached', 'staged', 'short', 'branch',
 ].join('|') + '))$');
+const GIT_PATTERN = /^(?:--grep=|-[SG])/;
 const isOption = (w) => w.value.startsWith('-');
 const optionsIn = (words, known) => words.every((w) => !isOption(w) || known.test(w.value));
 const SEARCHES = /^(?:grep|egrep|fgrep|rg)$/;
@@ -741,7 +747,10 @@ function searchPatterns(words) {
     const sub = typed(k++);
     if (/^(?:log|show|diff|status)$/.test(sub)) {
       const args = words.slice(k);
-      return optionsIn(args, GIT_READ_OPTION) ? args.filter((w, i) => /^(?:--grep=|-[SG])/.test(w.value) || (i > 0 && /^(?:--grep|-[SG])$/.test(args[i - 1].value))) : null;
+      if (!optionsIn(args, GIT_READ_OPTION)) return null;
+      // After -- every word is a file name, and git status searches for nothing.
+      const end = args.findIndex((w) => w.value === '--');
+      return sub === 'status' ? [] : args.slice(0, end < 0 ? args.length : end).filter((w) => GIT_PATTERN.test(w.value));
     }
     if (sub !== 'grep') return null;
   } else if (!SEARCHES.test(program)) return null;

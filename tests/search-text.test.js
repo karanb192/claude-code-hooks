@@ -28,10 +28,24 @@ const dangerous = require(file('block-dangerous-commands'));
 const gitSafety = require(file('git-safety'));
 const id = (r) => (r.blocked ? r.pattern.id : null);
 const LEVELS = ['critical', 'high', 'strict'];
-// The first refusal of either guard, for a session on main.
-const refusal = (cmd, level) => id(dangerous.checkCommand(cmd, level)) || id(gitSafety.checkCommand(cmd, 'main', level));
-const allowed = (cmds) => { for (const c of cmds) for (const l of LEVELS) assert.strictEqual(refusal(c, l), null, `${l}: ${c}`); };
-const refused = (cmds) => { for (const c of cmds) assert.ok(refusal(c, 'high'), c); };
+// git-safety for a session on main.
+const GUARDS = {
+  'block-dangerous-commands': (cmd, level) => id(dangerous.checkCommand(cmd, level)),
+  'git-safety': (cmd, level) => id(gitSafety.checkCommand(cmd, 'main', level)),
+};
+const allowed = (cmds) => { for (const c of cmds) for (const l of LEVELS) for (const [g, judge] of Object.entries(GUARDS)) assert.strictEqual(judge(c, l), null, `${g}, ${l}: ${c}`); };
+// Each guard on its own refuses a line that holds one of its own commands.
+const OWN = {
+  'block-dangerous-commands': /reset --hard|curl [^\n]*bash|rm -rf \//,
+  'git-safety': /reset --hard|gh pr merge|git commit/,
+};
+const refused = (cmds) => {
+  for (const c of cmds) {
+    const owners = Object.keys(GUARDS).filter((g) => OWN[g].test(c));
+    assert.ok(owners.length, `no guard is named for: ${c}`);
+    for (const g of owners) for (const l of ['high', 'strict']) assert.ok(GUARDS[g](c, l), `${g}, ${l}: ${c}`);
+  }
+};
 
 it('the marked block is byte-identical in the two guards', () => {
   assert.strictEqual(block('git-safety'), block('block-dangerous-commands'), 'git-safety drifted from block-dangerous-commands; copy the block over');
@@ -49,8 +63,10 @@ describe('quoted text given to a search is not a command', () => {
     "fgrep -c 'rm -rf ~' notes.md",
     "git grep -n 'git commit' main -- docs",
     "git -C ../app --no-pager grep -e 'git push origin main'",
-    "git log --oneline --grep 'gh pr merge'",
-    "git log -S 'git reset --hard' -- a.js",
+    "git log --oneline --grep='gh pr merge'",
+    "git log -S'git reset --hard' -- a.js",
+    "git show -S\"git commit\" --format='%h %s' -n5",
+    "git log --pretty --decorate --stat --branches --tags --remotes --since=2026-01-01 --grep='git commit'",
     "git log --all -G'git commit' -5",
     'git diff main -S"git merge"',
   ]));
@@ -123,8 +139,8 @@ describe('the text counts as before', () => {
     "git grep -nOsh 'git reset --hard'",
     "git grep --open-files-in-pager=sh 'git reset --hard'",
     "git grep --open=sh 'git reset --hard'",
-    "git log --ext-diff -S 'git reset --hard'",
-    "git log --output=run.sh --grep 'git reset --hard'",
+    "git log --ext-diff -S'git reset --hard'",
+    "git log --output=run.sh --grep='git reset --hard'",
     "git -c core.pager=sh log --grep='git reset --hard'",
     "git --paginate grep 'git reset --hard'",
     "git --exec-path=. grep 'git reset --hard'",
@@ -142,6 +158,30 @@ describe('the text counts as before', () => {
     "if grep -q 'git reset --hard' f; then echo y; fi",
     "(grep 'git reset --hard' f)",
     "grep 'git reset --hard' f &",
+  ]));
+  it('when a value of git log, show or diff stands apart from its option', () => refused([
+    "git log --grep '-S' --format='git reset --hard'",
+    "git show --grep '-S' --format='git reset --hard'",
+    "git diff --grep '-S' --format='git reset --hard'",
+    "git log --author --grep 'git reset --hard'",
+    'git log --grep "git reset --hard"',
+    "git show --grep 'git reset --hard'",
+    "git log -S 'git reset --hard'",
+    "git show -S 'git reset --hard'",
+    "git diff -G 'git reset --hard'",
+    "git log -S'' 'git reset --hard'",
+    ...['--max-count', '-n', '--since', '--after', '--until', '--before', '--author', '--committer', '--date', '--format'].flatMap((o) => ['log', 'show', 'diff'].map((sub) => `git ${sub} ${o} x --grep='git reset --hard'`)),
+  ]));
+  it('when it is a file name after -- or an argument of git status', () => refused([
+    "git log -- --grep='git reset --hard'",
+    "git show -- --grep='git reset --hard'",
+    "git diff -- --grep='git reset --hard'",
+    "git log '--' -S'git reset --hard'",
+    "git diff main -- f -G'git reset --hard'",
+    "git log --grep='a b' -- 'git reset --hard'",
+    "git status --grep='git reset --hard'",
+    "git status -S'git reset --hard'",
+    "git status -- --grep='git reset --hard'",
   ]));
   it('when it is not a search pattern or is typed without quotes', () => refused([
     "git log --format='git reset --hard'",
