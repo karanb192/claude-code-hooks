@@ -23,7 +23,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install standup-auto
 | `Stop` | async (zero added latency) | Snapshots the session's outcome (task, branch + diffstat, tests + exit codes, PRs, blockers) to the day's ledger. |
 | `SessionEnd` | sync | Runs the same idempotent upsert as `Stop`, capturing the session's final state. |
 
-The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card. `/standup-autopilot:standup` shows it again until a session of the new day has been recorded. A ledger that cannot be read does not use up the day.
+The card appears once per local calendar day, the first time a session starts that day, and covers the most recent of the previous seven days that has a ledger. Every new session counts, so a `claude -p` run in the early morning uses up that day's card. `/standup-autopilot:standup` shows it again until a session with work of the new day has been recorded, and the session you run the command in counts as one. A ledger that cannot be read does not use up the day.
 
 `/standup-autopilot:standup` renders the standup card for the most recent day with recorded sessions, today included: one line per repo (what got done, tests run, PRs, diffstat) plus any unresolved blockers, restated as a ready-to-paste update. A repo with several sessions that day gets a line for each session's task under it, for the latest eight, and a count of the earlier ones. The heading is "Today", "Yesterday" or the date. Days on which sessions were only opened and closed are passed over when an earlier day has work.
 
