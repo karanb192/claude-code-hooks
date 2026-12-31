@@ -16,6 +16,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const mod = require('../pr-provenance-stamp.js');
 const {
@@ -1785,14 +1786,21 @@ describe('A zero exit is a pass unless the runner says otherwise', () => {
     assert.strictEqual(extractTestResult('node --test', out('not ok 2 - subtracts')).ok, false);
   });
 
-  it('reads 30,000 characters of hostile output in well under a second', () => {
-    const hostile = [' '.repeat(30000), 'PASSED' + ' '.repeat(30000) + 'x', '='.repeat(30000), '1 a, '.repeat(6000), 'Tests run:'.repeat(3000), '"\\'.repeat(10000)];
-    const start = process.hrtime.bigint();
-    for (const text of hostile) {
-      extractTestResult('npm test', out(text));
-      extractTestResult(`npm test | tail -5 ${text.slice(0, 5000)}`, out(text));
-    }
-    assert.ok(Number(process.hrtime.bigint() - start) / 1e6 < 1000);
+  it('reads hostile output and commands in time that grows in step with them', () => {
+    const hostile = {
+      spaces: (size) => ' '.repeat(size),
+      'spaces after a result': (size) => 'PASSED' + ' '.repeat(size) + 'x',
+      'a ruler': (size) => '='.repeat(size),
+      counts: (size) => '1 a, '.repeat(size / 5),
+      labels: (size) => 'Tests run:'.repeat(size / 10),
+      'escaped quotes': (size) => '"\\'.repeat(size / 2),
+    };
+    const cases = Object.entries(hostile).flatMap(([name, text]) => ['npm test', 'npm test | tail -5'].flatMap((command) => [
+      { id: `${name} in the output of ${command}`, size: 30000, input: (size) => [command, text(size)] },
+      // Escaped quotes in a command take time with the square of their number, so they get a limit instead of the comparison.
+      { id: `${name} after ${command}`, ...(name === 'escaped quotes' ? { size: 5000, limitMs: 100 } : { size: 30000 }), input: (size) => [`${command} ${text(size)}`, '5 passed'] },
+    ]));
+    assertInStep(SCRIPT_PATH, (plugin, [command, stdout]) => { plugin.extractTestResult(command, { stdout, stderr: '', interrupted: false }); }, cases);
   });
 
   it('keeps passing summaries green, piped or not', () => {

@@ -8,8 +8,8 @@
 require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { spawnSync } = require('node:child_process');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool } = require(SCRIPT);
@@ -44,30 +44,14 @@ const FRAMES = [
 // find with -delete, sed with -i) scanned the rest of the command from every
 // repeat of the verb, so a command made of one verb took seconds to answer.
 describe('Regression: a command that repeats one verb', () => {
-  // In a child, over stdin: a slow pattern is killed instead of hanging the
-  // suite, and the inputs are larger than one argument may be.
-  it('gives the right verdict on 100,000 characters of one verb, each in under 250 ms', () => {
-    const cases = VERBS.flatMap(verb => FRAMES.map(([frame, verdict], index) =>
-      ({ id: `${verb.trim()}, form ${index}`, command: frame(repeated(verb, 100000)), verdict: verdict(verb) })));
-    const script = `
-      const { checkTool } = require(${JSON.stringify(SCRIPT)});
-      const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-      checkTool('Bash', { command: 'echo warm' });
-      for (const level of ['high', 'strict']) for (const { id, command, verdict } of cases) {
-        process.stdout.write(id + ' at ' + level + '\\n');
-        const start = process.hrtime.bigint();
-        const result = checkTool('Bash', { command }, level);
-        const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        const got = result.blocked ? result.id : 'allow';
-        if (!(ms < 250)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
-        if (got !== verdict) { process.stdout.write('WRONG ' + got + ', wanted ' + verdict + '\\n'); process.exit(3); }
-      }
-      process.stdout.write('OK\\n');
-    `;
-    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify(cases), timeout: 60000, encoding: 'utf8' });
-    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
-    if (child.error) assert.fail(`${child.error.code} on: ${last}`);
-    assert.strictEqual(child.status, 0, last + child.stderr);
+  it('gives the right verdict on 100,000 characters of one verb, in time that grows in step with them', () => {
+    const cases = ['high', 'strict'].flatMap(level => VERBS.flatMap(verb => FRAMES.map(([frame, verdict], index) =>
+      ({ id: `${verb.trim()}, form ${index} at ${level}`, given: level, size: 100000, input: size => frame(repeated(verb, size)), verdict: verdict(verb) }))));
+    const judge = (guard, command, level) => {
+      const result = guard.checkTool('Bash', { command }, level);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts when the verb is repeated a few times', () => {
