@@ -9,6 +9,10 @@
 require('./isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { assertInStep, outOfStep, PARTS, ROUNDS } = require('./growth.js');
 
 describe('the comparison', () => {
@@ -84,6 +88,19 @@ describe('the child process', () => {
   it('stops a process that waits for something that never comes', () => {
     const wait = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
     assert.throws(() => assertInStep(SCRIPT, wait, once('asleep'), { stalledMs: 1000 }), /asleep: stopped: no progress for 1000 ms/);
+  });
+
+  it('stops a process that gets stuck before it can watch itself', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'growth-test-'));
+    const stuck = path.join(dir, 'stuck.js');
+    fs.writeFileSync(stuck, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);');
+    // In a process of its own, so that a helper that waits forever fails this test instead of hanging it.
+    const program = `process.env.NODE_OPTIONS = ${JSON.stringify(`--require ${JSON.stringify(stuck)}`)};
+      require(${JSON.stringify(SCRIPT)}).assertInStep(${JSON.stringify(SCRIPT)}, () => {}, [{ id: 'never starts', input: (size) => size, size: 16 }], { stalledMs: 100 });`;
+    const { status, stderr } = spawnSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.strictEqual(status, 1, 'the helper itself had to be stopped');
+    assert.match(stderr, /stopped: the process did not end within 1000 ms, so it is stuck and not slow/);
   });
 
   it('fails when the code throws, and says what it threw', () => {

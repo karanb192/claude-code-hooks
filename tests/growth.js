@@ -29,6 +29,9 @@ const MOST_CPU_MS = 5000;
 // An emergency stop for a process that waits for something that never comes, and so uses no CPU.
 // No measurement comes near it, however busy the machine is.
 const STALLED_MS = 120000;
+// The process watches its own measurements for that. This many times as long is the most that the
+// process may take in all, which also ends one that gets stuck before or after it can watch itself.
+const WHOLE_LIFE = 10;
 
 /**
  * Returns what was measured when run() is out of step, and nothing when it is
@@ -130,14 +133,17 @@ function assertInStep(script, judge, cases, limits = {}) {
   // this much over stdin now and then waits for it forever, before it can start its own stop.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'growth-'));
   const request = path.join(dir, 'request.json');
+  const most = { cpuMs: MOST_CPU_MS, stalledMs: STALLED_MS, ...limits };
+  const timeout = most.stalledMs * WHOLE_LIFE;
   let result;
   try {
-    fs.writeFileSync(request, JSON.stringify({ script, judge: String(judge), cases: sent, limits: { cpuMs: MOST_CPU_MS, stalledMs: STALLED_MS, ...limits } }));
-    result = spawnSync(process.execPath, [__filename, request], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 26 });
+    fs.writeFileSync(request, JSON.stringify({ script, judge: String(judge), cases: sent, limits: most }));
+    result = spawnSync(process.execPath, [__filename, request], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 26, timeout, killSignal: 'SIGKILL' });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
   const { error, status, signal, stdout, stderr } = result;
+  if (error?.code === 'ETIMEDOUT') assert.fail(`stopped: the process did not end within ${timeout} ms, so it is stuck and not slow\n${stdout}${stderr}`);
   if (error) throw error;
   if (status === 0 && stdout === 'done\n') return;
   assert.fail(`${stdout.trim()}${signal ? ` (${signal})` : ''}\n${stderr}`);
