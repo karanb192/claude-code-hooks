@@ -12,7 +12,8 @@
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files (a rename never pays).
+ *     marker text is not found by git grep in the folder where the session
+ *     last scanned the board (so a `git mv` normally does not pay).
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -72,7 +73,7 @@ const BLAME_CALL_TIMEOUT_MS = 250; // per git-blame subprocess timeout
 const MAX_BOUNTIES_PER_FILE = 50; // pathological files can't flood the board
 const MAX_TOTAL_BOUNTIES = 1000; // hard cap on ledger size
 const RECONCILE_TIME_BUDGET_MS = 700; // PostToolUse re-read budget (Bash rescans)
-const MAX_DELETED_FILE_GREPS = 8; // repo-wide verifications per PostToolUse event
+const MAX_DELETED_FILE_GREPS = 8; // git grep searches for removed files' markers per PostToolUse event
 const TOP_QUESTS = 3; // side quests injected via additionalContext
 const BOARD_RENDER_LIMIT = 12; // rows shown in the rendered board card
 
@@ -557,7 +558,8 @@ function touchedPaths(data) {
 }
 
 /**
- * Does the exact marker text still exist anywhere in the repo's tracked files?
+ * Does git grep, run in cwd (the folder where the session last scanned the
+ * board), still find the exact marker text in a tracked file?
  * Used before paying out bounties from a DELETED (or renamed) file: a rename
  * moves the same debt elsewhere and must not pay. Returns true/false, or null
  * when git grep itself failed (caller should then withhold payment).
@@ -618,8 +620,8 @@ function handlePostToolUse(data) {
 
     if (missing) {
       // File deleted (or renamed). Deleting dead debt is a legit clear, but a
-      // rename just moves it: verify each marker is gone from the whole repo
-      // before paying. Unverifiable bounties are dropped WITHOUT payout.
+      // rename just moves it: verify with git grep that each marker is not
+      // found before paying. Unverifiable bounties are dropped WITHOUT payout.
       const inFile = open.filter((b) => b.file === rel);
       open = open.filter((b) => b.file !== rel);
       for (const b of inFile) {
