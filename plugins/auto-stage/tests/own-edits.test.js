@@ -510,11 +510,13 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         assert.equal(other.staged('x.js'), 'let   x = 1;\n//\n');
 
         // The same without anything staged: the edit brings back the committed text.
-        const clean = repository({ 'x.js': 'let   x = 1;\n//\n' });
+        const clean = repository({ 'x.js': 'let   x = 1;\n//\n', 'sub/x.js': 'let   y = 1;\n' });
         clean.write('x.js', 'let   x = 2;\n//\n');
+        clean.write('sub/x.js', 'let   y = 2;\n');
         await tool.edit(clean, 'x.js', 'let   x = 2;', 'let   x = 1;', { order: ['format-code'] });
+        await tool.edit(clean, 'sub/x.js', 'let   y = 2;', 'let   y = 1;', { order: ['format-code'] });
         assert.equal(clean.git('diff', '--cached'), '');
-        assert.equal(clean.read('x.js'), 'let x = 1;\n//\n');
+        assert.deepEqual([clean.read('x.js'), clean.read('sub/x.js')], ['let x = 1;\n//\n', 'let y = 1;\n']);
       }
     });
 
