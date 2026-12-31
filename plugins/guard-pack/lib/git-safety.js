@@ -69,7 +69,13 @@ const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*
 // other line is judged as before. Three quiet redirects are taken out first.
 const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t\n;&|)])/g;
 const PLAIN_LINE = /^(?:[\w \t\n.\/:=@^~,+;&|()-]|\$\()*$/;
-const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
+// Not plain either: (( as in arithmetic, whose inside is not read as commands, and a ( glued to
+// the word before it, which can be a function, a qualifier or part of the word.
+const GLUED = /\(\(|[^\s$(;&|]\(/;
+const isPlain = (typed) => {
+  const line = String(typed).replace(QUIET, '$1');
+  return PLAIN_LINE.test(line) && !GLUED.test(line);
+};
 // Set by checkCommand for the line it is judging.
 let plain = false;
 // Other commands whose names start like a rule's command.

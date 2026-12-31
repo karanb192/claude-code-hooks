@@ -137,6 +137,11 @@ describe('commands whose names only start with merge or commit', () => {
     shouldBlock('git commit-graph write; ./release.sh', 'commit-on-protected');
     shouldBlock('git rebase --quit; make', 'rebase-on-protected');
   });
+  it('keeps a line with arithmetic or with a bracket glued to a word', () => {
+    for (const c of ['git merge-base main HEAD; echo $((1 + $(make)))', 'git merge-base main HEAD; ((x = $(make)))', 'git merge-base main HEAD; f() make', 'git merge-base main HEAD; ls x(e:make:)', 'git merge-base(N) main HEAD', 'git merge --abort; echo $((1+1))'])
+      shouldBlock(c, 'merge-on-protected');
+    shouldBlock('git commit-graph write; echo $(($(make)))', 'commit-on-protected');
+  });
   it('allows them next to commands that run nothing and to other plain git calls', () => {
     for (const c of ['cd app && git merge --abort', 'git merge --abort && git status', 'git merge --abort; git stash pop', 'git merge-base --is-ancestor a b && echo yes', 'git log $(git merge-base main HEAD)..HEAD --oneline | head -5', 'git fetch && git merge-base main HEAD', 'git -C . --no-pager merge-base a b | cat'])
       shouldAllow(c);
