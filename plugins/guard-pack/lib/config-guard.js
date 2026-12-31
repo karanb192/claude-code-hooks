@@ -1347,6 +1347,30 @@ function checkBashCommand(rawCmd = '', safetyLevel = SAFETY_LEVEL, cwd = process
   return viaCd ? checkCommandText(viaCd, safetyLevel, cwd, true) : direct;
 }
 
+// MOVE_COPY_VERB matches its words anywhere in the text, so a search term, a
+// file name or `npm install` reads like the program. It is set aside only on a
+// line made of nothing but the commands below, every word of it literal: no
+// expansion, glob, escape, substitution or subshell, no redirect but the quiet
+// ones. Any other line keeps the match.
+// These read and print. None has an option that writes a file or runs a program
+// the line names, which is why rg, sort, find and less are not here.
+const READER = /^(?:cat|diff|egrep|fgrep|grep|head|ls|tail|wc)$/;
+// The install of a package manager, by package name: no path and no option
+// that takes a value, so nothing on the line says where it writes.
+const NODE_INSTALL = /^(?:npm|pnpm|yarn|bun) install(?: (?:-D|--save-dev|--save-exact|--silent|--no-audit|--no-fund|--legacy-peer-deps|--ignore-scripts|--frozen-lockfile|(?:@[\w-]+\/)?\w[\w.-]*(?:@[\w.~-]+)?))*$/;
+const LINE_WORD = /(?:~\/[\w.\/+@:,-]*|[\w.\/+@:,-][\w.\/+@:,=-]*|"[\w.\/+@:,=~ -]*"|'[\w.\/+@:,=~ -]*')/.source;
+const QUIET_REDIRECT = '(?:2>&1|>&2|2?>/dev/null)';
+const PLAIN_COMMAND = new RegExp(`^[ \\t]*${LINE_WORD}(?:[ \\t]+(?:${QUIET_REDIRECT}|${LINE_WORD}))*[ \\t]*$`);
+const QUIET_WORD = new RegExp(` ${QUIET_REDIRECT}(?= |$)`, 'g');
+function onlyReadsOrInstallsPackages(line) {
+  // A separator inside quotes leaves a piece with an open quote, which is not plain.
+  return line.split(/&&|\|\||[;|\n]/).every((piece) => {
+    if (!PLAIN_COMMAND.test(piece)) return false;
+    const plain = piece.trim().replace(/[ \t]+/g, ' ').replace(QUIET_WORD, '');
+    return READER.test(plain.split(' ')[0]) || NODE_INSTALL.test(plain);
+  });
+}
+
 function checkCommandText(rawCmd, safetyLevel, cwd, dirMoves = true) {
   // Quotes around part of a word do not change the path: .claude/"settings.json".
   const cmd = stripTextHeredocs(rawCmd).replace(/(?<=[\w./~-])(["'])([^"'\s]*)\1|(["'])([^"'\s]*)\3(?=[\w./-])/g, '$2$4');
@@ -1367,7 +1391,7 @@ function checkCommandText(rawCmd, safetyLevel, cwd, dirMoves = true) {
       return { blocked: true, id: t.id, level: t.level, reason: `in-place edit of protected config: ${t.reason}` };
     if (DELETE_VERB.test(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `deleting protected config: ${t.reason}` };
-    if (MOVE_COPY_VERB.test(cmd))
+    if (MOVE_COPY_VERB.test(cmd) && !onlyReadsOrInstallsPackages(rawCmd))
       return { blocked: true, id: t.id, level: t.level, reason: `moving/copying/linking a protected config path: ${t.reason}` };
     if (WRITE_VERB.test(cmd) || patchWrites(cmd) || tarWrites(cmd, t.regex) || unzipWrites(cmd))
       return { blocked: true, id: t.id, level: t.level, reason: `writing to protected config: ${t.reason}` };
