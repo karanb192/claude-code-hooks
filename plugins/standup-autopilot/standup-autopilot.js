@@ -305,8 +305,11 @@ function extractToolEvents(messages) {
             ? block.content.map((c) => (c && c.text) || '').join(' ')
             : '';
         const refused = !!(msg.permissionDecision && msg.permissionDecision.decision === 'reject');
-        const interrupted = !!(msg.toolUseResult && msg.toolUseResult.interrupted === true);
-        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t, refused, interrupted, ...where });
+        // Claude Code's own notes on a shell call. It reports some non-zero exits as no error,
+        // such as that of a line that ends in a grep, and then says how it read the status.
+        const { interrupted, backgroundTaskId: taskId, returnCodeInterpretation } = Object(msg.toolUseResult);
+        const unfinished = interrupted === true || !!taskId || !!returnCodeInterpretation;
+        events.push({ kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t, refused, unfinished, taskId, ...where });
       }
     }
   }
@@ -442,7 +445,8 @@ function shellSegments(command) {
   return segments;
 }
 
-// True when exit status 0 of the whole line proves that segment i ran and succeeded.
+// True when exit status 0 of the whole line proves that every command in it from segment i
+// on succeeded.
 function statusCovers(segments, i) {
   return !!segments[i] && segments[i].op !== '||'
     && segments.slice(i + 1).every((s) => s.op === '&&')
@@ -493,9 +497,6 @@ const runsTest = (s) => !isLookup(s) && TEST_RUNNER_RE.test(afterPrefixes(s.bare
 // command (grep pytest, echo npm test, a commit message) is none.
 const isTestSegment = (s) => runsTest(s) || (!isLookup(s) && shellSegments(quotedScript(s)).some(runsTest)) || substitutesTest(s);
 const MOVES_RE = /^[({!\s]*(?:(?:builtin|command)\s+)?(?:cd|chdir|pushd|popd|sl|(?:Set|Push|Pop)-Location)(?:\s|$)/i;
-// Commands that change what a later command in the same call runs on.
-const CHANGES_SETTING_RE = /^[({\s]*(?:(?:cd|pushd|popd|export|unset|source|\.|nvm|fnm|asdf|conda|pyenv|eval|alias)(?:\s|$)|[A-Za-z_]\w*=\S*$)/;
-
 // The commands below decide what the reader understands. Both lists name what is known;
 // a command that is on neither can have moved the shell or switched the branch, so what
 // ran next to it ran in an unknown place.
@@ -562,12 +563,11 @@ function* pathsIn(segments) {
   }
 }
 
-// Takes a command line apart into what identifies it. `test` is the position of the
-// test command in `segments`, or -1. `item` is that test command alone, so that it stays
-// the same test after a build step or with its output cut; where the call holds several
-// tests, or changes the setting first, it is the whole line. A leading `cd` becomes
-// `dir`, and `cd` holds what joins it to the rest; `from` and `whole` are the call as it
-// was made.
+// Takes a command line apart. `line` is what identifies it: the whole line as it was typed,
+// apart from spacing, comments, "2>&1" and a leading `cd`, which becomes `dir`. `from` and
+// `whole` are the call with that `cd`, and `cd` holds what joins it to the rest. `test` is
+// the position of the first test in `segments`, or -1. `item` is that test alone, so that
+// the card counts it once however its output was shown; it settles nothing.
 function readCommand(command, cwd, realpath = (d) => d, tool = 'Bash') {
   const all = shellSegments(command);
   let segments = all;
@@ -582,10 +582,8 @@ function readCommand(command, cwd, realpath = (d) => d, tool = 'Bash') {
   const lineOf = (list) => list.map((s, i) => `${i ? s.op : ''} ${s.text}`.trim()).join(' ');
   const line = lineOf(segments);
   const tests = segments.filter(isTestSegment);
-  const test = segments.indexOf(tests[0]);
-  const plain = tests.length === 1 && !segments.slice(0, test).some((s) => CHANGES_SETTING_RE.test(s.bare));
   return {
-    segments, dir: place(dir), line, test, item: plain ? tests[0].core : line,
+    segments, dir: place(dir), line, test: segments.indexOf(tests[0]), item: tests.length === 1 ? tests[0].core : line,
     cd: cd ? all[1].op : '', cdTo: cd ? cd[1] || cd[2] || cd[3] : '', from: place(cwd || ''), whole: lineOf(all), all, tool, command,
   };
 }
@@ -609,6 +607,9 @@ function cdWorked(read, result, realpath = (d) => d) {
   return !result.is_error || /\S/.test(result.text.replace(/^\s*Exit code \d+/, ''));
 }
 
+// Broad error-word match: a result with one of these words is not clean, so it settles
+// nothing by itself.
+const ERROR_RE = /\b(error|failed|failure|exception|traceback|cannot|not found|ENOENT|refused|timed out|flaky)\b/i;
 // Strict error match for FLAGGING blockers: an incidental "failed"/"cannot"
 // in ordinary output (file contents, grep hits, prose) must not become a
 // blocker unless the tool itself reported is_error.
@@ -651,51 +652,47 @@ function parseTestCounts(text) {
   return null;
 }
 
-// Claude Code's own words for a call that never ran, or that the user stopped.
-const DID_NOT_RUN_RE = /^\s*(?:<tool_use_error>|\[Request interrupted|\[?Tool call |The user doesn't want to|Permission (?:to|for) |This command requires approval|Claude requested permissions|(?:Hook )?PreToolUse:|Output redirection to [^\n]* needs approval)/;
-// Also for a command that ran into its time limit and went on in the background. The ID
-// comes back in the call that reads the output.
+// What Claude Code says about a call that went to the background, also after its time limit.
+// A command can print such a line as well, so this only ever stops a call from counting as a
+// success. The ID comes back in the call that reads the output.
 const IN_BACKGROUND_RE = /^\s*Command\b[^\n]{0,200}\bbackground(?:[^\n]{0,80}\bID: ([\w-]+))?/m;
-const didNotRun = (result) => result.refused || (result.is_error && DID_NOT_RUN_RE.test(result.text));
-const inBackground = (use, result) => use.input.run_in_background === true || IN_BACKGROUND_RE.test(result.text);
+const inBackground = (use, result) => !!result.taskId || use.input.run_in_background === true || IN_BACKGROUND_RE.test(result.text);
 // A runner's own verdict that something failed, for output whose exit status says nothing.
 const RUNNER_FAILED_RE = /^[ \t]*(?:not ok\b(?!.*#\s*(?:TODO|SKIP)\b)|(?:--- )?FAIL\b|test result: FAILED|[#\u2139] fail [1-9])/m;
+const FAILED_COUNT_RE = /\b([1-9]\d*)\s+(?:failing|failed)\b(?!\s+to\b)/i;
 
-// What a call that holds a test says about how that test ended: 'fail', 'pass', or
-// 'unknown' when the outcome could be that of another command in the call, or cannot be
-// told. Failures in the output count wherever they were printed.
-function judgeTestRun({ segments, test }, result, counts) {
-  const before = segments.slice(0, test);
-  const after = segments.slice(test + 1);
-  // The verdict comes last, so tail keeps it. grep and head can drop it.
-  const shown = after.every((s) => /^\|&?$/.test(s.op) && /^(?:tail|tee|cat)\b/.test(s.bare));
-  const alone = !before.length && shown;
-  const quoted = runsTest(segments[test]) ? '' : segments[test].text;
-  const script = /[|;\n`]|\$\(|(?<![&>])&(?![&>])/.test(quoted);
-  if (counts && counts.failed > 0) return 'fail'; // also when a script swallowed the exit status
-  if (result.is_error) {
-    if (/\b(?:cd|pushd)\s/.test(quoted)) return 'unknown';
-    const own = alone || (!after.length && /^[;\n]$/.test(segments[test].op)) || segments.every(isTestSegment);
-    return own ? 'fail' : 'unknown';
-  }
-  if (result.interrupted) return 'unknown';
-  if (!script && statusCovers(segments, test)) return 'pass';
-  if (RUNNER_FAILED_RE.test(result.text)) return 'fail';
-  if (!alone || script) return 'unknown';
-  return counts && counts.passed > 0 && !counts.verdict && !/\b[1-9]\d*\s+(?:errors?|failing|failed)\b/i.test(result.text) ? 'pass' : 'unknown';
-}
-
-// The counts of a call. With several tests in it, the summary of one runner does not
-// speak for the others.
-function countsOf({ segments }, text) {
+// The counts of a call. A summary without failures does not speak for other failures that
+// the same output shows.
+function countsOf(text) {
   const counts = parseTestCounts(text);
-  if (!counts || counts.failed || segments.filter(isTestSegment).length < 2) return counts;
-  const failed = /\b([1-9]\d*)\s+(?:failing|failed)\b(?!\s+to\b)/i.exec(text);
+  const failed = counts && !counts.failed && FAILED_COUNT_RE.exec(text);
   return failed ? { ...counts, failed: Number(failed[1]) } : counts;
 }
+const showsFailure = (text) => ((countsOf(text) || {}).failed || 0) > 0 || RUNNER_FAILED_RE.test(text);
 
-// Commands and tools that only look something up. When one finds nothing, no work is
-// left undone, so it is no blocker.
+// Commands that show what comes through the pipe and read nothing else.
+const SHOWS_PIPE_RE = /^(?:tail(?:\s+-(?:\d+|[nc]\s*[-+]?\d+))*|cat|tee(?:\s+-a)?(?:\s+[\w./][\w./-]*)*)$/;
+// Claude Code reads exit status 1 of these as "nothing found", not as an error.
+const STATUS_READ_AS_OK_RE = /^(?:\S*\/)?(?:[ef]?grep|rg|find|diff|test|\[)(?=\s|$)/;
+const NO_FAILURES_RE = /\b(?:0 (?:failed|failing|failures?|errors?)|(?:fail|failed|failures?|errors?):? 0)\b/gi;
+const TROUBLE_RE = /\b(?:errors?|err!|fail(?:s|ed|ing|ures?)?|exception|traceback|cannot|not found|not met|refused|denied|timed out|killed|aborted|crashed|ENOENT|ELIFECYCLE)\b|err!/i;
+
+// Whether a call proves that everything in its line succeeded. Either the exit status covers
+// every command, or the line is one test whose output comes through a pipe: that hides the
+// status, so the output must show passed tests and no sign of trouble.
+function provesSuccess({ segments, test }, use, result) {
+  if (result.is_error || result.unfinished || inBackground(use, result) || showsFailure(result.text)) return false;
+  const counts = countsOf(result.text);
+  const passed = !!counts && counts.passed > 0;
+  if (statusCovers(segments, 0) && segments.every((s) => !/^(?:!|if|while|until)(?=\s)/.test(s.bare))) {
+    return !STATUS_READ_AS_OK_RE.test(segments[segments.length - 1].bare) && (passed || !STRONG_ERROR_RE.test(result.text));
+  }
+  return test === 0 && passed && !counts.verdict && !TROUBLE_RE.test(result.text.replace(NO_FAILURES_RE, ''))
+    && segments.slice(1).every((s) => /^\|&?$/.test(s.op) && SHOWS_PIPE_RE.test(s.bare));
+}
+
+// Commands and tools that only look something up. When one finds nothing, no work is left
+// undone, so any later result without an error settles it.
 const LOOKUP_RE = /^(?:\S*\/)?(?:ls|cat|head|tail|less|stat|file|wc|find|grep|egrep|fgrep|rg|ag|which|type|test|\[|diff|jq|sort|uniq|cd|pwd|echo|printf|tree|du|git\s+(?:log|show|diff|status|blame|grep|rev-parse|ls-files|reflog|describe)|gh\s+(?:pr|issue|run|repo|release)\s+(?:view|list|diff|checks|status)|command\s+-v)(?:\s|$)/;
 const isLookup = (s) => LOOKUP_RE.test(s.bare) && !/>(?!&|\s*\/dev\/null)|\s-(?:exec|delete)/.test(s.bare);
 const LOOKUP_TOOL_RE = /^(?:Read|Grep|Glob|LS|NotebookRead|WebFetch|WebSearch|ToolSearch|BashOutput|TaskOutput|ListMcpResourcesTool|ReadMcpResourceTool)$/;
@@ -706,14 +703,12 @@ const CRASH_RE = /^[ \t]*(?:(?:Uncaught )?[\w.$]*(?:Error|Exception)(?: \[\w+\])
 
 const TEST_NAME_RE = /\b(?:npm (?:run )?test|pytest|jest|vitest|mocha|go test|cargo test|node --test|rspec|phpunit)\b/i;
 
-// Whether a command that is no test failed: true, false, or null for "says nothing".
-function judgeCommand({ segments, command }, result) {
-  if (!segments.length || segments.every(isLookup)) return null;
-  // A program that is given the name of a runner and prints failures has run it.
-  if (TEST_NAME_RE.test(command) && !segments.every(stays) && (parseTestCounts(result.text) || {}).failed) return true;
-  const last = segments[segments.length - 1];
-  if (result.is_error) return !(segments.length > 1 && /^(?:\|&?|;|\n)$/.test(last.op) && isLookup(last)) || null;
-  return (statusCovers(segments, 0) ? CRASH_RE : STRONG_ERROR_RE).test(result.text);
+// Whether a command that is no test failed.
+function commandFailed({ segments, command }, result) {
+  // A command that names a runner can be about a test, as in `cat jest.log`.
+  if (TEST_NAME_RE.test(command) && (result.is_error || showsFailure(result.text))) return true;
+  if (!segments.length || segments.every(isLookup)) return false;
+  return result.is_error || (statusCovers(segments, 0) ? CRASH_RE : STRONG_ERROR_RE).test(result.text);
 }
 
 const GIT_SWITCH_RE = /^git\s+(?:-c\s+\S+\s+|-C\s+([\w./@+-]+)\s+)*(?:checkout|switch)(?=\s)/;
@@ -795,7 +790,6 @@ function placesOf(events, results, ctx = {}) {
   let astray = false;
   let lastCwd;
   let lastRow;
-  const start = events.length ? repoOf(place(events[0].cwd)) : '';
 
   // Whether a command names a path in another repository, whose branch is not followed.
   const leavesRepo = (read, dir) => {
@@ -848,12 +842,14 @@ function placesOf(events, results, ctx = {}) {
 
     const use = useOf.get(ev);
     const call = calls.get(use);
-    if (!call || didNotRun(ev)) return;
+    if (!call || ev.refused) return;
     const { read } = call;
     const moved = cdWorked(read, ev, realpath);
     const inRow = !ev.cwd || [read.from, read.dir].includes(place(ev.cwd));
-    call.dirKnown = !(call.astray && !(moved && path.isAbsolute(read.cdTo || ''))) && moved && inRow
-      && (!commandOf(use) || (knowsDirectory(read) && !leavesRepo(read, read.dir)));
+    const placed = !(call.astray && !(moved && path.isAbsolute(read.cdTo || ''))) && inRow && knowsDirectory(read) && !leavesRepo(read, read.dir);
+    call.dirKnown = placed && moved;
+    // After a `cd ... &&` that may not have worked, the line as typed still names one place.
+    call.typedKnown = placed && read.cd === '&&';
     if (!ev.is_error && movesShell(read) && (!ev.cwd || place(ev.cwd) === read.from) && !/^Shell cwd was reset to /m.test(ev.text)) astray = true;
 
     // Another call that ran at the same time can have switched the branch.
@@ -861,7 +857,7 @@ function placesOf(events, results, ctx = {}) {
     if (!call.quiet && inBackground(use, ev)) running = true;
     let switched = null;
     // A call that was stopped or went on in the background may not have got to its checkout.
-    if (!call.quiet && !onlyCdFailed(read, ev) && !ev.interrupted && !inBackground(use, ev)) switched = readSwitch(read, ev, moved);
+    if (!call.quiet && !ev.unfinished && !inBackground(use, ev)) switched = readSwitch(read, ev, moved);
     if (switched && switched.none) switched = null;
     else if (switched && switched.name) {
       named.add(switched.name);
@@ -875,7 +871,7 @@ function placesOf(events, results, ctx = {}) {
         else if (read.test !== -1) call.branch = label();
       }
       if (switched.created) made.push({ repo: target, name: switched.name, from: before, position, use });
-    } else if (!call.quiet && !onlyCdFailed(read, ev)) {
+    } else if (!call.quiet) {
       call.branch = label();
       doubtAll();
     }
@@ -884,11 +880,6 @@ function placesOf(events, results, ctx = {}) {
     if (log && !log.moves.length) call.branch = log.name;
     else if (log) call.branch = switched && log.moves.length === 1 && log.moves[0] === call.branch ? call.branch : label();
     else if (ctx.rootOf && !ctx.rootOf(read.dir || place('')) && (!ev.branch || ev.branch === 'HEAD')) call.branch = NO_REPOSITORY;
-    // What another tool worked on is not known, so both repositories it can have used count.
-    if (!commandOf(use) && start !== call.repo) {
-      const other = branchInLog(logOf(start), use, ev, named);
-      call.branch += `\n${other && !other.moves.length ? other.name : stateOf(start).name}`;
-    }
   });
 
   // git's log knows the branch a new one was made from better than the rows do.
@@ -953,7 +944,7 @@ const PR_ADDRESS_RE = /^https?:\/\/[^\s/]+\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
 // The pull request this one call created, as ['#12'], judged by its own result only.
 // When the address can come from anything else, none.
 function createdPrs(use, result) {
-  if (didNotRun(result)) return [];
+  if (result.refused) return [];
   const text = result.text || '';
   if (PR_TOOL_RE.test(use.name || '')) {
     if (result.is_error) return [];
@@ -991,6 +982,7 @@ function storedKey(key) {
 // Ledger records without this number come from versions that listed every test run and
 // every PR that was mentioned.
 const LEDGER_FORMAT = 2;
+const MAX_OTHER_ERRORS = 5;
 
 /**
  * Given transcript messages + the hook input, build the per-session digest.
@@ -1024,14 +1016,15 @@ function buildDigest(allMessages, ctx = {}) {
   const position = new Map(toolEvents.map((ev, i) => [ev, i]));
   const prs = [...new Set([...results].flatMap(([use, result]) => createdPrs(use, result)))];
 
-  // Every failure belongs to the test, command or file whose call failed. Only a later call
-  // for the same one, known to have run in the same directory and on the same branch,
-  // settles it. A branch made from the one that failed carries on its work, so a pass there
-  // settles what failed before it was made.
+  // Every failure belongs to the whole command line that was typed. Only a later call of the
+  // same line, known to have run in the same directory and on the same branch, settles it,
+  // and only when it proves that everything in the line succeeded. A branch made from the one
+  // that failed carries on its work, so a success there settles what failed before it was made.
   const realpath = ctx.realpath || ((d) => d);
-  const runs = new Map(); // tests: the latest run per owner and branch
-  const errors = new Map(); // anything else that failed, per owner and branch
-  const stamps = new Map(); // owner -> latest conclusive run per branch, for other sessions
+  const runs = new Map(); // tests: the latest run per line and place
+  const errors = new Map(); // anything else that failed, in the same way
+  const stamps = new Map(); // key for other sessions -> latest conclusive run
+  const told = new Set(); // results that are reported above, or that prove a success
   const settles = (call, failure) => {
     let { branch, position: at } = call;
     if (failure.branch === branch) return true;
@@ -1042,98 +1035,88 @@ function buildDigest(allMessages, ctx = {}) {
     }
     return false;
   };
-  const clear = (failures, owner, call) => {
-    if (!call.dirKnown) return;
-    for (const [key, failure] of failures) {
-      if (failure.owners.includes(owner) && failure.dirKnown && settles(call, failure)) failures.delete(key);
-    }
-  };
 
-  const background = new Map(); // ID -> what the test that runs there is
-  for (const [use, result] of [...results].sort((x, y) => position.get(x[1]) - position.get(y[1]))) {
-    if (didNotRun(result)) continue;
+  const background = new Map(); // ID -> the line that runs there
+  const inOrder = [...results].sort((x, y) => position.get(x[1]) - position.get(y[1]));
+  for (const [use, result] of inOrder) {
+    if (result.refused) continue;
     const call = calls.get(use);
-    // The output of a test in the background can show that it failed. It does not show the
-    // exit status, so it never settles anything.
-    if (background.size && (LOOKUP_TOOL_RE.test(use.name) || call.read.segments.every(isLookup))) {
-      const input = JSON.stringify(use.input);
-      const id = [...background.keys()].find((k) => input.includes(k));
-      const counts = id && parseTestCounts(result.text);
-      if (id && ((counts && counts.failed) || RUNNER_FAILED_RE.test(result.text) || STRONG_ERROR_RE.test(result.text))) {
-        errors.set(`background\n${id}`, { ...background.get(id), position: position.get(result), result });
-      }
-    }
     const { read, dirKnown, branch } = call;
-    const seen = { dirKnown, branch, position: position.get(result), result };
-    const setError = (owner, failed, more = []) => {
-      if (failed === null) return;
-      if (!failed) return clear(errors, owner, call);
-      const key = `${owner}\n${dirKnown ? branch : ''}`;
-      errors.delete(key);
-      errors.set(key, { ...seen, owners: [owner, ...more] });
+    const seen = { position: position.get(result), result, branch };
+    const fail = (list, key, failure) => {
+      told.add(result);
+      list.delete(key);
+      list.set(key, { ...seen, ...failure });
     };
     const command = commandOf(use);
-    if (!command) {
-      const file = use.input.file_path || use.input.notebook_path;
-      if (EDIT_TOOL_RE.test(use.name)) {
-        // The path says which file it is, wherever the session is and on any branch.
-        const owner = `file\n${realpath(path.resolve(use.cwd || ctx.cwd || '/', String(file)))}`;
-        errors.delete(owner);
-        if (result.is_error) errors.set(owner, { ...seen, owners: [owner] });
-      } else if (!LOOKUP_TOOL_RE.test(use.name)) {
-        setError(`tool\n${use.name}\n${read.from}\n${JSON.stringify(use.input)}`, result.is_error);
+
+    // The output of a call in the background can show that it failed. It does not show the
+    // exit status, so it never settles anything.
+    if (background.size && (LOOKUP_TOOL_RE.test(use.name) || (command && read.segments.every(isLookup)))) {
+      const input = JSON.stringify(use.input);
+      const id = [...background.keys()].find((k) => input.includes(k));
+      if (id && (showsFailure(result.text) || STRONG_ERROR_RE.test(result.text))) {
+        fail(errors, `background\n${id}`, { ...background.get(id), test: true });
       }
+    }
+
+    if (!command) {
+      // Where another tool works is not known. What it reports is settled by a later call with
+      // the same input, or for an edit on the same file, whose result shows no trouble at all.
+      const file = EDIT_TOOL_RE.test(use.name) && (use.input.file_path || use.input.notebook_path);
+      if (LOOKUP_TOOL_RE.test(use.name)) continue;
+      const owner = file ? `file\n${realpath(path.resolve(use.cwd || ctx.cwd || '/', String(file)))}` : `tool\n${use.name}\n${JSON.stringify(use.input)}`;
+      const runsTests = !file && TEST_NAME_RE.test(String(use.input.command || use.input.cmd || ''));
+      if (result.is_error || (runsTests && showsFailure(result.text))) fail(errors, owner, { test: runsTests });
+      else if (!runsTests && !ERROR_RE.test(result.text)) errors.delete(owner);
       continue;
     }
 
-    // When the `cd` is what failed, nothing else ran.
-    if (onlyCdFailed(read, result)) continue;
-    // A call in an unknown directory is known only as it was made, and nothing settles it.
-    const line = dirKnown ? `command\n${read.dir}\n${read.line}` : `command\n${read.from}\n${read.whole}`;
-    const detached = inBackground(use, result);
-    if (read.test === -1) {
-      if (!detached && !(result.interrupted && !result.is_error)) setError(line, judgeCommand(read, result));
+    const place = `${dirKnown ? 'in' : call.typedKnown ? 'typed in' : 'unknown'}\n`;
+    const line = place + (dirKnown ? `${read.dir}\n${read.line}` : `${read.from}\n${read.whole}`);
+    const key = `${line}\n${branch}`;
+    const succeeded = provesSuccess(read, use, result);
+    if (succeeded && dirKnown) {
+      const lines = [line, ...(call.typedKnown ? [`typed in\n${read.from}\n${read.whole}`] : [])];
+      for (const list of [runs, errors]) {
+        for (const [k, failure] of list) if (lines.includes(failure.line) && failure.settleable && settles(call, failure)) list.delete(k);
+      }
+    }
+    const [, id] = (inBackground(use, result) && IN_BACKGROUND_RE.exec(result.text)) || [];
+    if (result.taskId || id) background.set(result.taskId || id, { line, settleable: dirKnown, branch });
+    const failure = { line, settleable: dirKnown || call.typedKnown };
+
+    // When the `cd` is what failed, no test ran.
+    if (read.test === -1 || onlyCdFailed(read, result)) {
+      if (commandFailed(read, result)) fail(errors, key, { ...failure, test: TEST_NAME_RE.test(command) });
       continue;
     }
-    const counts = countsOf(read, result.text);
-    const state = detached ? 'unknown' : judgeTestRun(read, result, counts);
-    const owner = dirKnown ? `test\n${read.dir}\n${read.item}` : `test, place unknown\n${read.from}\n${read.whole}`;
-    const run = { ...seen, owners: [owner], item: read.item, command, state, counts, stamp: {} };
+    const state = result.is_error || showsFailure(result.text) ? 'fail' : succeeded ? 'pass' : 'unknown';
     if (state === 'unknown') {
-      if (![...runs.values()].some((r) => r.owners.includes(owner))) runs.set(`${owner}\n${state}`, run);
-      // Something in the call failed, and it can have been the test.
-      const [, id] = (detached && IN_BACKGROUND_RE.exec(result.text)) || [];
-      if (id) background.set(id, { ...seen, owners: [line, owner] });
-      if (!detached && (result.is_error || STRONG_ERROR_RE.test(result.text))) setError(line, true, [owner]);
+      if (![...runs.values()].some((r) => r.line === line)) runs.set(key, { ...seen, line, read, dirKnown, command, state, counts: null, stamp: {} });
+      // Something in the call can have failed, and it can have been the test.
+      if (STRONG_ERROR_RE.test(result.text)) fail(errors, key, { ...failure, test: true });
       continue;
     }
-
+    told.add(result);
     // Two sessions on two branches are two pieces of work, so what they compare holds the
     // branch. Only a certain place and time can be compared.
-    if (dirKnown && result.at && branch && branch !== 'HEAD' && branch[0] !== '?') {
-      run.stamp = { key: storedKey(`${branch}\n${owner}`), at: result.at };
-    }
-    if (!stamps.has(owner)) stamps.set(owner, new Map());
-    if (run.stamp.key) stamps.get(owner).set(run.stamp.key, { ...run.stamp, state });
-    if (state === 'pass') {
-      clear(runs, owner, call);
-      clear(errors, owner, call);
-      clear(errors, line, call);
-    }
-    for (const [key, r] of runs) if (r.owners.includes(owner) && r.state !== 'fail') runs.delete(key);
-    const key = `${owner}\n${dirKnown ? branch : ''}\n${state}`;
-    runs.delete(key);
-    runs.set(key, run);
+    const certain = dirKnown && result.at && branch && branch !== 'HEAD' && branch[0] !== '?';
+    const stamp = certain ? { key: storedKey(`${branch}\n${line}`), at: result.at } : {};
+    if (stamp.key) stamps.set(stamp.key, { at: stamp.at, state });
+    for (const [k, r] of runs) if (r.line === line && r.state !== 'fail') runs.delete(k);
+    runs.set(`${key}\n${state}`, { ...seen, ...failure, read, dirKnown, command, state, counts: countsOf(result.text), stamp });
   }
 
   const tests = [];
   const failing = []; // { text, owner }
-  const found = [];
+  const found = []; // { text, owner, position }
   const snippetOf = (text) => redactSecrets((text || '').replace(/\s+/g, ' ').trim()).slice(0, 160);
   for (const run of runs.values()) {
-    // A pass in an unknown place counts only where the test did not run otherwise.
-    if (run.state === 'pass' && !run.dirKnown && [...runs.values()].some((r) => r !== run && r.item === run.item)) continue;
-    const counts = run.state === 'unknown' ? null : run.counts;
+    // The same test can pass in several lines, or in an unknown place. The card counts it once.
+    if (run.state !== 'fail' && [...runs.values()].some((r) => r !== run && r.read.item === run.read.item
+      && (run.dirKnown ? r.dirKnown && r.read.dir === run.read.dir && r.position > run.position && r.state !== 'unknown' : r.dirKnown || r.position > run.position))) continue;
+    const { counts } = run;
     const entry = {
       command: redactSecrets(run.command).slice(0, 120),
       exitError: run.state === 'fail' && (run.result.is_error || !(counts && counts.failed)),
@@ -1141,20 +1124,32 @@ function buildDigest(allMessages, ctx = {}) {
       failed: counts ? counts.failed : null,
       ...run.stamp,
     };
-    // Passes on branches this session left again. They still answer an earlier session.
-    const [owner] = run.owners;
-    const passed = [...(stamps.get(owner) || new Map()).values()].filter((b) => b.state === 'pass' && b.key !== entry.key);
-    stamps.delete(owner);
-    if (passed.length) entry.passed_before = passed.map(({ key, at }) => ({ key, at }));
     tests.push(entry);
     if (run.state !== 'fail') continue;
     failing.push({ text: failingLine(entry), owner: entry.key || null });
-    if (!entry.failed) found.push({ text: snippetOf(run.result.text), owner: entry.key || null });
+    if (!entry.failed) found.push({ text: snippetOf(run.result.text), owner: entry.key || null, position: run.position });
   }
-  for (const { result, owners } of [...errors.values()].reverse()) {
-    const failedTest = owners.length > 1 || (parseTestCounts(result.text) || {}).failed;
-    (failedTest ? failing : found).push({ text: snippetOf(result.text), owner: null });
+  // Passes that are not the last word of an entry above. They still answer an earlier session.
+  const passed = [...stamps].filter(([key, { state }]) => state === 'pass' && !tests.some((t) => t.key === key));
+  if (passed.length) tests[0].passed_before = passed.map(([key, { at }]) => ({ key, at }));
+
+  for (const { result, position: at, test } of errors.values()) {
+    if (test || showsFailure(result.text)) failing.push({ text: snippetOf(result.text), owner: null });
+    else found.push({ text: snippetOf(result.text), owner: null, position: at });
   }
+  // Errors of look-ups, of calls that never ran and in ordinary output stand until any later
+  // result shows no error.
+  const ownResults = new Set(results.values());
+  const ids = new Set([...results.keys()].map((use) => use.id).filter(Boolean));
+  const outputs = toolEvents.filter((ev) => ev.kind === 'result' && (ownResults.has(ev) || !ids.has(ev.id)));
+  const lastClean = position.get(outputs.filter((ev) => !ev.is_error && !ERROR_RE.test(ev.text)).pop()) ?? -1;
+  for (const ev of outputs) {
+    const at = position.get(ev);
+    if (at >= lastClean && !told.has(ev) && (ev.is_error || STRONG_ERROR_RE.test(ev.text))) found.push({ text: snippetOf(ev.text), owner: null, position: at });
+  }
+  // Of the other errors, those since the last clean result come first, then the latest.
+  const age = ({ position: at }) => (at >= lastClean ? at - toolEvents.length : toolEvents.length - at);
+  found.sort((x, y) => age(x) - age(y));
 
   // One line can have several owners: two commands that both say "Exit code 1".
   const byText = new Map();
@@ -1163,8 +1158,8 @@ function buildDigest(allMessages, ctx = {}) {
     if (!byText.has(text)) byText.set(text, new Set());
     byText.get(text).add(owner);
   }
-  // Every failing test is kept. Other errors fill up to five lines.
-  const blockers = [...byText].slice(0, Math.max(5, new Set(failing.map((f) => f.text)).size));
+  // Every failing test is kept, and up to five other errors.
+  const blockers = [...byText].slice(0, new Set(failing.map((f) => f.text).filter(Boolean)).size + MAX_OTHER_ERRORS);
 
   return {
     format: LEDGER_FORMAT,

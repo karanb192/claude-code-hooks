@@ -624,9 +624,8 @@ describe('Unit: a test that failed and then passed', () => {
     assert.deepStrictEqual(summaryOf(call('npm test', FAILED, { error: true }), call('npm test', 'done')).blockers, []);
   });
 
-  for (const rerun of ['npm test 2>&1 | tail -5', 'npm test 2>&1 | tee out.log', 'npm test > out.log 2>&1', 'npm run build && npm test && echo ok',
-    'cd /work/api && npm test', 'cd "/work/api"\nnpm test', '# do not run "lint" here\nnpm test']) {
-    it(`is the same test when only what is around it differs: ${JSON.stringify(rerun)}`, () => {
+  for (const rerun of ['npm test 2>&1', 'npm   test', 'cd /work/api && npm test', 'cd "/work/api"\nnpm test', '# do not run "lint" here\nnpm test']) {
+    it(`is the same command line: ${JSON.stringify(rerun)}`, () => {
       const s = summaryOf(call('npm test', FAILED, { error: true }), call(rerun, PASSED));
       assert.strictEqual(s.tests, 'tests 10/10');
       assert.deepStrictEqual(s.blockers, []);
@@ -645,7 +644,7 @@ describe('Unit: a test that failed and then passed', () => {
   for (const marker of ['#', 'ℹ']) {
     it(`a complete node --test summary behind tail is a pass (${marker})`, () => {
       const summary = (pass, fail) => ['tests 10', 'suites 1', `pass ${pass}`, `fail ${fail}`, 'cancelled 0', 'skipped 0'].map((l) => `${marker} ${l}`).join('\n');
-      const s = summaryOf(call('node --test', `Exit code 1\n${summary(9, 1)}`, { error: true }), call('node --test 2>&1 | tail -8', summary(10, 0)));
+      const s = summaryOf(call('node --test 2>&1 | tail -8', summary(9, 1)), call('node --test 2>&1 | tail -8', summary(10, 0)));
       assert.strictEqual(s.tests, 'tests 10/10');
       assert.deepStrictEqual(s.blockers, []);
     });
@@ -736,11 +735,9 @@ describe('Unit: genuine failures are still reported', () => {
     });
   }
 
-  it('a filter that finds nothing can hide a failed test, so its error stays until the test passes', () => {
-    const filtered = [call('npm test', PASSED), call('npm test | grep failing', 'Exit code 1', { error: true })];
-    assert.strictEqual(summaryOf(...filtered).tests, 'tests 10/10');
-    assert.deepStrictEqual(summaryOf(...filtered).blockers, ['Exit code 1']);
-    assert.deepStrictEqual(summaryOf(...filtered, call('npm test', PASSED)).blockers, []);
+  it('a filter that finds nothing can hide a failed test, so it stays', () => {
+    const filtered = [call('npm test', PASSED), call('npm test | grep failing', 'Exit code 1', { error: true }), call('npm test', PASSED)];
+    assert.deepStrictEqual(summaryOf(...filtered).blockers, ['tests failing: npm test | grep failing', 'Exit code 1']);
   });
 
   it('an unrelated error is not cleared by a passing test', () => {
@@ -865,10 +862,13 @@ describe('Unit: branches within a session, and between sessions', () => {
   });
   it('a pass in another session counts for the branch that was checked out, also while the rows still name the old one', () => {
     for (const [command, text] of [['git checkout feat/x', "Switched to branch 'feat/x'"], ['git switch -c feat/x', "Switched to a new branch 'feat/x'"]]) {
-      for (const work of [[git(command, text), green('main')], [call(`${command} && npm test`, `${text}\n${PASSED}`, { branch: 'main', at: AT[1] })]]) {
-        assert.deepStrictEqual(dayOf([red('main')], work).blockers, [FAIL_LINE], command);
-        assert.deepStrictEqual(dayOf([red('feat/x')], work).blockers, [], command);
-      }
+      const work = [git(command, text), green('main')];
+      assert.deepStrictEqual(dayOf([red('main')], work).blockers, [FAIL_LINE], command);
+      assert.deepStrictEqual(dayOf([red('feat/x')], work).blockers, [], command);
+      // The same line in two sessions, with the checkout in it.
+      const line = `${command} && npm test`;
+      const failed = call(line, `${text}\n${FAILED}`, { error: true, branch: 'main', at: AT[0] });
+      assert.deepStrictEqual(dayOf([failed], [call(line, `${text}\n${PASSED}`, { branch: 'main', at: AT[1] })]).blockers, [], command);
     }
   });
   it('a checkout that does not name the branch leaves it unknown, also when the rows name one later', () => {
@@ -946,8 +946,12 @@ describe('Unit: evidence is the right tool, a command that ran, and the right pl
       assert.ok(!summaryOf(call(command, 'Exit code 1', { error: true })).blockers.some((b) => b.startsWith('tests failing')));
     });
   }
-  it('a look-up for the name of a test runner that finds nothing is no blocker', () => {
-    assert.deepStrictEqual(summaryOf(call('grep -n pytest README.md', 'Exit code 1', { error: true })).blockers, []);
+  it('a look-up for the name of a test runner that finds nothing is an error, but no failing test', () => {
+    const missed = call('grep -n pytest README.md', 'Exit code 1', { error: true });
+    assert.deepStrictEqual(summaryOf(missed).blockers, ['Exit code 1']);
+    assert.deepStrictEqual(summaryOf(missed, call('ls', 'a.js')).blockers, ['Exit code 1']);
+    assert.strictEqual(summaryOf(missed).tests, '');
+    assert.deepStrictEqual(summaryOf(call('cat jest.log', '2 failed, 8 passed'), call('ls', 'a.js')).blockers, ['2 failed, 8 passed']);
   });
   for (const command of ['CI=1 npm test', 'npm run test:unit', 'npx --yes jest a.test.js', 'python3 -m pytest -q', 'poetry run pytest', 'timeout 60 go test ./...', './node_modules/.bin/vitest run', 'node node_modules/jest/bin/jest.js',
     'node --test-reporter=spec --test', 'bundle exec rspec', 'docker compose exec app pytest', "bash -lc 'cd app && npm test'", '(cargo test)', 'npm run build && npm test']) {
@@ -971,9 +975,13 @@ describe('Unit: evidence is the right tool, a command that ran, and the right pl
     for (const message of ['(eval):cd:1: no such file or directory: sub', '/bin/bash: line 1: cd: sub: No such file or directory']) {
       it(`is no failed test and changes nothing: ${message}`, () => {
         const missed = call('cd sub && npm test', `Exit code 1\n${message}`, { error: true });
+        const line = `Exit code 1 ${message}`;
         assert.deepStrictEqual(digestOf(missed).tests, []);
-        assert.deepStrictEqual(digestOf(missed).blockers, []);
-        assert.deepStrictEqual(summaryOf(inSub, missed).blockers, ['tests failing: cd sub && npm test (1 failed)']);
+        assert.deepStrictEqual(digestOf(missed).blockers, [line]);
+        assert.deepStrictEqual(summaryOf(inSub, missed).blockers, ['tests failing: cd sub && npm test (1 failed)', line]);
+        // The same line settles it, another line with the same test does not.
+        assert.deepStrictEqual(summaryOf(missed, call('cd sub && npm test', PASSED)).blockers, []);
+        assert.deepStrictEqual(summaryOf(missed, call('npm test', PASSED)).blockers, [line]);
         assert.deepStrictEqual(summaryOf(inSub, call('cd sub; npm test', `${message}\n${PASSED}`)).blockers, ['tests failing: cd sub && npm test (1 failed)']);
         assert.deepStrictEqual(summaryOf(red(), call('cd sub; npm test', `${message}\n${PASSED}`)).blockers, [FAIL_LINE]);
       });
@@ -1100,10 +1108,13 @@ describe('Unit: a pass settles a failure only when the place it ran in is known'
     stays(red(), [pass('ls'), call('ls', 'a.js', { branch: 'other', at: AT[1] }), pass('npm test'), call('ls', 'a.js', { branch: 'main', at: AT[1] }), pass('npm test')], {});
   });
 
-  for (const command of ['npm test', 'npm test 2>&1 | tail -20', 'npm run build && npm test', 'npm ci; npm test', 'git pull && npm test', 'git add -A && git commit -m "Fix it" && npm test && git push', 'mkdir -p out && npm test > out/log', 'cat > a.js <<\'EOF\'\nconst a = `$(cd ../lib)`;\nEOF\nnpm test',
-    'cd /work/api && npm test', 'cd ../api && npm test', 'set -e; npm test', 'git checkout -- a.js && npm test', 'git -C ../lib fetch && npm test']) {
-    it(`but it does after anything that leaves the place as it is: ${JSON.stringify(command)}`, () => {
-      for (const ctx of [{}, ON_MAIN]) assert.deepStrictEqual(blockersAfter(red(), [pass(command, PASSED)], ctx), []);
+  for (const command of ['npm test', 'npm test 2>&1 | tail -20', 'npm run build && npm test', 'git pull && npm test', 'git add -A && git commit -m "Fix it" && npm test && git push', 'mkdir -p out && npm test > out/log', 'cat > a.js <<\'EOF\'\nconst a = `$(cd ../lib)`;\nEOF',
+    'cd /work/api && npm test', 'cd ../api && npm test', 'set -e && npm test', 'git checkout -- a.js && npm test', 'git -C ../lib fetch && npm test']) {
+    it(`but it does when nothing in the line leaves the place: ${JSON.stringify(command)}`, () => {
+      for (const ctx of [{}, ON_MAIN]) {
+        const later = command.startsWith('cat >') ? [pass(command, ''), pass('npm test', PASSED)] : [pass(command, PASSED)];
+        assert.deepStrictEqual(blockersAfter(red(command.startsWith('cat >') ? 'npm test' : command), later, ctx), []);
+      }
     });
   }
   it('and after the usual ways to prepare it, when both runs do the same', () => {
@@ -1115,7 +1126,8 @@ describe('Unit: a pass settles a failure only when the place it ran in is known'
     for (const ctx of [{}, ON_MAIN]) assert.deepStrictEqual(blockersAfter(red(), [pass('npm test', PASSED, 'PowerShell')], ctx), []);
   });
   it('a script next to the test is no obstacle when the log of checkouts shows that it stayed on the branch', () => {
-    assert.deepStrictEqual(blockersAfter(red(), [pass('./build.sh && npm test', PASSED)], ON_MAIN), []);
+    assert.deepStrictEqual(blockersAfter(red('./build.sh && npm test'), [pass('./build.sh && npm test', PASSED)], ON_MAIN), []);
+    stays(red('./build.sh && npm test'), [pass('./build.sh && npm test', PASSED)], {});
   });
 
   describe('with the log of checkouts', () => {
@@ -1143,6 +1155,99 @@ describe('Unit: a pass settles a failure only when the place it ran in is known'
       assert.deepStrictEqual(blockersAfter(red(), [pass('npm test')], ctx), []);
       stays(red(), [pass('./use-other.sh', 'done'), pass('npm test')], ctx);
     });
+  });
+});
+
+describe('Unit: a failure belongs to the whole command line', () => {
+  const failed = (command, text = FAILED) => call(command, text, { error: true });
+  const lineOf = (command) => `tests failing: ${command}`;
+  const kept = (command, ...later) => {
+    const { blockers } = summaryOf(failed(command, 'Exit code 2\nsomething went wrong'), ...later);
+    assert.ok(blockers.includes(lineOf(command)), blockers.join('\n'));
+  };
+
+  for (const command of ['npm test && npm run build', 'npm run build && npm test', 'npm test && git push', 'npm run lint; npm test', 'npm test; npm run build', 'npm test | tee /root/out.log', 'npm test > /root/out.log', 'npm test | tail -5',
+    'npm test && npx jest', 'CI=1 npm test', 'export CI=1 && npm test', 'npm test || npm run report', 'npm run build\nnpm test', '(npm test)', 'npm test && echo done']) {
+    it(`a pass of the test alone does not settle ${JSON.stringify(command)}, nor the other way round`, () => {
+      kept(command, call('npm test', PASSED));
+      kept('npm test', call(command, PASSED));
+    });
+  }
+  it('the same line does, when its exit status covers all of it', () => {
+    for (const command of ['npm test && npm run build', 'npm run build && npm test', 'npm test && npx jest', 'CI=1 npm test', 'npm test > out.log', 'cd web && npm test && npm run build']) {
+      assert.deepStrictEqual(summaryOf(failed(command), call(command, PASSED)).blockers, [], command);
+    }
+    for (const command of ['npm run lint; npm test', 'npm test; npm run build', 'npm run build\nnpm test', 'npm test || true', 'npm test & wait', '! npm test', 'npm test && grep -q ok out.log', 'npm run build && npm test | tail -5']) {
+      kept(command, call(command, PASSED));
+    }
+  });
+  it('not when the output shows a failure, or Claude Code explains the exit status', () => {
+    for (const text of ['10 passed\n1 failed', '10 passing\nnot ok 3 - adds', 'FAIL src/a.test.js\n10 passed', '# pass 10\n# fail 1', '10 passed, 0 failed\n2 failed', 'Error: Cannot find module']) {
+      const { blockers } = summaryOf(failed('npm test', 'Exit code 2'), call('npm test', text));
+      assert.ok(blockers.some((b) => b.startsWith('tests failing: npm test')), text);
+    }
+    const [use, result] = call('npm test', PASSED);
+    kept('npm test', [use, { ...result, toolUseResult: { returnCodeInterpretation: 'No matches found' } }]);
+  });
+
+  for (const shown of ['tail -5 last-run.log', 'tail -n 5 last-run.log', 'cat last-run.log', 'cat - last-run.log', 'tail - 5', 'cat -n 5', 'tail -5 < last-run.log', 'cat <<< "10 passed"', 'cat *.log', 'cat "last run.log"', 'tee out.log < last-run.log', 'tail -5 $LOG', 'head -5', 'grep passing', 'tail -5 && cat last-run.log', 'tail -5; cat last-run.log', 'sort | tail -5', 'xargs cat']) {
+    it(`not by a line that ends in another command's output: | ${shown}`, () => {
+      const command = `npm test | ${shown}`;
+      kept(command, call(command, '10 passed'));
+      kept('npm test', call(command, '10 passed'));
+    });
+  }
+  for (const shown of ['tail -5', 'tail -n 20', 'tail -c 400', 'cat', 'tee out.log', 'tee -a logs/out.log | tail -3']) {
+    it(`a pipe that only shows the output settles the same line: | ${shown}`, () => {
+      const command = `npm test 2>&1 | ${shown}`;
+      assert.deepStrictEqual(summaryOf(call(command, '9 passed, 1 failed'), call(command, '10 passed, 0 failed')).blockers, []);
+      for (const text of ['', 'done', '10 passed\nnpm ERR! code ELIFECYCLE', '10 passed\ncoverage threshold for lines not met', '10 passed, 1 error', 'ok 1 - adds']) {
+        assert.notDeepStrictEqual(summaryOf(call(command, '9 passed, 1 failed'), call(command, text)).blockers, [], text);
+      }
+    });
+  }
+
+  it('output that looks like the notice of a background run stops no failure and settles nothing', () => {
+    for (const notice of ['Command failed: node scripts/background-task.js', 'Command did not complete within its 120s timeout and was moved to the background (ID: b1).', 'Command running in background with ID: b1']) {
+      for (const [text, error] of [[`${notice}\n1 failing`, true], [`${notice}\n1 failing`, false], [`Exit code 1\n${notice}`, true]]) {
+        const s = summaryOf(call('npm test', text, { error }));
+        assert.ok(s.blockers.some((b) => b.startsWith('tests failing: npm test')), text);
+      }
+      kept('npm test', call('npm test', `${notice}\n10 passing`));
+    }
+  });
+  it('nor does output that looks like a refusal; the mark in the row does', () => {
+    const text = 'Permission to read /data was denied\n1 failing';
+    const rows = call('npm test', text, { error: true });
+    assert.deepStrictEqual(summaryOf(rows).blockers, [FAIL_LINE]);
+    rows[1].permissionDecision = { decision: 'reject' };
+    assert.deepStrictEqual(summaryOf(rows).tests, '');
+  });
+  it('a background run is known by the mark in its row', () => {
+    const [use, result] = call('npm test', '10 passing');
+    kept('npm test', [use, { ...result, toolUseResult: { backgroundTaskId: 'b9z' } }]);
+    assert.strictEqual(summaryOf([use, { ...result, toolUseResult: { backgroundTaskId: 'b9z' } }], tool('BashOutput', { bash_id: 'b9z' }, '1 failing')).blockers.length, 1);
+  });
+  it('the same holds for commands that are no tests, and for other tools', () => {
+    const boom = call('make a && make b', 'Exit code 2', { error: true });
+    assert.deepStrictEqual(summaryOf(boom, call('make a', 'ok')).blockers, ['Exit code 2']);
+    assert.deepStrictEqual(summaryOf(boom, call('make a && make b', '3 failed')).blockers, ['Exit code 2']);
+    assert.deepStrictEqual(summaryOf(boom, call('make a && make b', 'ok')).blockers, []);
+    const run = (text, error) => tool('mcp__ci__run', { command: 'npm test' }, text, { error });
+    assert.deepStrictEqual(summaryOf(run('1 failing'), run('10 passing')).blockers, ['1 failing']);
+    const query = (text, error) => tool('mcp__db__query', { sql: 'select 1' }, text, { error });
+    assert.deepStrictEqual(summaryOf(query('locked', true), query('1 row')).blockers, []);
+    assert.deepStrictEqual(summaryOf(query('locked', true), query('failed: locked')).blockers, ['locked']);
+  });
+  it('the same line that failed in an unknown place on two branches is two failures', () => {
+    const on = (n) => call('npm test & wait', `${n} failing`);
+    const s = summarizeDay([buildDigest([on(3), call('git switch other', "Switched to branch 'other'"), on(4)].flat(), { cwd: '/work/api' })])[0];
+    assert.strictEqual(s.blockers.length, 2);
+  });
+  it('the card counts a test once, however its lines look', () => {
+    assert.strictEqual(summaryOf(call('npm test', PASSED), call('npm test 2>&1 | tail -5', PASSED), call('npm run build && npm test', PASSED)).tests, 'tests 10/10');
+    assert.strictEqual(summaryOf(call('pushd web && npm test', PASSED), call('popd && npm test', PASSED)).tests, 'tests 10/10');
+    assert.strictEqual(summaryOf(call('npm test', PASSED), call('pushd web && npm test', PASSED)).tests, 'tests 10/10');
   });
 });
 
@@ -1175,9 +1280,14 @@ describe('Unit: a failure is not lost to what surrounds it', () => {
     }
     assert.deepStrictEqual(summaryOf(started, tool('Read', { file_path: 'notes.txt' }, '1 failing')).blockers, []);
   });
+  it('a failure read from the background belongs to the branch that the test ran on', () => {
+    const started = call('npm test', 'Command running in background with ID: b7x', { input: { run_in_background: true } });
+    const work = [started, call('git switch other', "Switched to branch 'other'"), tool('BashOutput', { bash_id: 'b7x' }, '1 failing'), call('npm test', PASSED)];
+    assert.deepStrictEqual(buildDigest(work.flat(), { cwd: '/work/api' }).blockers, ['1 failing']);
+  });
   it('more than five failing tests are all kept', () => {
     const files = [1, 2, 3, 4, 5, 6, 7].map((n) => call(`npx jest ${n}.test.js`, 'Exit code 1\nassertion', { error: true }));
-    assert.deepStrictEqual(summaryOf(...files).blockers, [1, 2, 3, 4, 5, 6, 7].map((n) => `tests failing: npx jest ${n}.test.js`));
+    assert.deepStrictEqual(summaryOf(...files).blockers, [...[1, 2, 3, 4, 5, 6, 7].map((n) => `tests failing: npx jest ${n}.test.js`), 'Exit code 1 assertion']);
   });
 });
 
@@ -1205,21 +1315,27 @@ describe('Unit: a blocker goes only when its own call succeeds', () => {
     const s = summaryOf(call('make a', 'Exit code 1', { error: true }), call('make b', 'Exit code 1', { error: true }), call('make a', 'ok'));
     assert.deepStrictEqual(s.blockers, ['Exit code 1']);
   });
-  it('a look-up that finds nothing and a call that never ran are no blockers', () => {
-    assert.deepStrictEqual(summaryOf(
+  it('an error of a look-up and a call that was refused stand until the next clean result', () => {
+    const refused = call('node deploy.js', 'This command requires approval', { error: true });
+    refused[1].permissionDecision = { decision: 'reject' };
+    const calls = [
+      call('git log -3', 'fatal: old commit title'),
       call('grep -rn todo src', 'Exit code 1', { error: true }),
       call('cat notes.md 2>&1 | head -3', 'Exit code 1\ncat: notes.md: No such file', { error: true }),
-      call('git log -3', 'fatal: old commit title'),
-      call('node deploy.js', 'This command requires approval', { error: true })
-    ).blockers, []);
+      refused,
+    ];
+    assert.strictEqual(summaryOf(...calls).blockers.length, 4);
+    assert.deepStrictEqual(summaryOf(...calls, call('ls', 'a.js')).blockers, []);
   });
   it('a look-up command that writes a file is work', () => {
     assert.deepStrictEqual(summaryOf(call('echo x > /etc/a', 'Exit code 1\npermission denied', { error: true })).blockers, ['Exit code 1 permission denied']);
   });
-  it('failing tests come first, then the latest errors', () => {
+  it('failing tests come first, then five errors: those since the last clean result, then the latest', () => {
     const errors = [1, 2, 3, 4, 5, 6].map((n) => call(`make ${n}`, `Exit code ${n}`, { error: true }));
     const s = summaryOf(call('npm test', FAILED, { error: true }), ...errors);
-    assert.deepStrictEqual(s.blockers, [FAIL_LINE, 'Exit code 6', 'Exit code 5', 'Exit code 4', 'Exit code 3']);
+    assert.deepStrictEqual(s.blockers, [FAIL_LINE, 'Exit code 1', 'Exit code 2', 'Exit code 3', 'Exit code 4', 'Exit code 5']);
+    const later = summaryOf(...errors, call('ls', 'a.js'), call('make 7', 'Exit code 7', { error: true }));
+    assert.deepStrictEqual(later.blockers, ['Exit code 7', 'Exit code 6', 'Exit code 5', 'Exit code 4', 'Exit code 3']);
   });
 });
 
@@ -1869,9 +1985,10 @@ describe('Integration: spawn with temp HOME', () => {
       assistantText('Looked around, the test is still red.'),
     ]);
     assert.deepStrictEqual(out.card.slice(1), [
-      '  • [api] Looked around, the test is still red.: tests 9/10 (failing)', 'Blocked on:', `  ⚠ [api] ${FAIL_LINE}`, '  ⚠ [api] Error: file is locked',
+      '  • [api] Looked around, the test is still red.: tests 9/10 (failing)', 'Blocked on:', `  ⚠ [api] ${FAIL_LINE}`,
+      '  ⚠ [api] Exit code 1 (eval):cd:1: no such file or directory: sub', '  ⚠ [api] Exit code 1', '  ⚠ [api] Error: file is locked',
     ]);
-    assert.ok(out.context.includes(`- [api] ${FAIL_LINE}\n- [api] Error: file is locked\n`), out.context);
+    assert.ok(out.context.includes('- [api] Error: file is locked\n'), out.context);
   });
 
   it('two repositories on disk: a checkout in the nested one is not taken for this one', { skip: !hasGit() }, async () => {
