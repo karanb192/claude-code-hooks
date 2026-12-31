@@ -452,12 +452,16 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         const checks = calls().findIndex((call) => / add -- /.test(call));
         assert.notEqual(good.index(), before);
         assert.ok(checks > 3);
-        for (let n = 1; n <= checks; n++) {
-          const r = start(), index = r.index();
-          const asked = standInGit(r, `if [ $n = ${n} ]; then echo 'fatal: ${MARKER}' | tee /dev/stderr; exit 128; fi`);
-          await edit(r);
-          assert.equal(r.index(), index, `${plugin}: ${asked()[n - 1]}`);
-          assert.ok(!asked().some((call) => / add -- /.test(call)), `${plugin}: ${asked()[n - 1]}`);
+        for (const code of [1, 128]) {
+          for (let n = 1; n <= checks; n++) {
+            // Here 1 is Git's own answer for "nothing found", and not a failure.
+            if (code === 1 && / --get-regexp /.test(calls()[n - 1])) continue;
+            const r = start(), index = r.index();
+            const asked = standInGit(r, `if [ $n = ${n} ]; then echo 'fatal: ${MARKER}' | tee /dev/stderr; exit ${code}; fi`);
+            await edit(r);
+            assert.equal(r.index(), index, `${plugin}, exit ${code}: ${asked()[n - 1]}`);
+            assert.ok(!asked().some((call) => / add -- /.test(call)), `${plugin}, exit ${code}: ${asked()[n - 1]}`);
+          }
         }
       }
     });
@@ -520,12 +524,42 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       }
     });
 
-    inClaude('stages the formatted version before the first commit, and next to a staged executable bit only when the text is staged too', async () => {
+    inClaude('leaves the formatting unstaged before the first commit, unless format-code is first', async () => {
       const r = repository();
       r.git('update-ref', '-d', 'HEAD');
       await tool.create(r, 'x.js', 'let   x = 1;\n', { order: first['auto-stage first'] });
-      assert.equal(r.staged('x.js'), 'let x = 1;\n');
+      assert.deepEqual([r.staged('x.js'), r.read('x.js')], ['let   x = 1;\n', 'let x = 1;\n']);
+      assert.match(r.log('format-code').at(-1).reason, /a check failed with exit code 128/);
+      await tool.create(r, 'y.js', 'let   y = 1;\n', { order: first['format-code first'] });
+      assert.equal(r.staged('y.js'), 'let y = 1;\n');
+    });
 
+    // The edit brings back the committed text, but Git cannot say what is committed.
+    for (const [name, file] of [['the file of the branch', '.git/refs/heads/main'], ['packed-refs', '.git/packed-refs']]) {
+      const options = { skip: (process.platform === 'win32' || process.getuid() === 0) && 'needs a file that the user cannot read' };
+      inClaude(`leaves the index alone when ${name} cannot be read`, options, async () => {
+        const r = repository({ 'x.js': 'let z;\n' });
+        r.git('branch', '-M', 'main');
+        // For the first case packed-refs keeps the older commit.
+        if (name === 'the file of the branch') r.git('pack-refs', '--all');
+        r.write('x.js', 'let   x = 1;\n');
+        r.commit();
+        if (name === 'packed-refs') r.git('pack-refs', '--all');
+        r.write('x.js', 'let   other;\n');
+        const index = fs.readFileSync(r.full('.git/index'));
+        fs.chmodSync(r.full(file), 0);
+        try {
+          await tool.edit(r, 'x.js', 'let   other;', 'let   x = 1;', { order: ['format-code'] });
+        } finally {
+          fs.chmodSync(r.full(file), 0o644);
+        }
+        assert.equal(r.read('x.js'), 'let x = 1;\n');
+        assert.ok(fs.readFileSync(r.full('.git/index')).equals(index));
+        assert.match(r.log('format-code').at(-1).reason, /a check failed with exit code 128/);
+      });
+    }
+
+    inClaude('takes a staged executable bit for no staged text', async () => {
       const mode = repository({ 'x.js': 'let   x = 1;\n' });
       fs.chmodSync(mode.full('x.js'), 0o755);
       mode.git('add', 'x.js');

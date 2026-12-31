@@ -160,14 +160,10 @@ function hasFilter(git, file) {
 const STAGE = 'stage';
 
 // Whether the content in the index is staged: it is not what the last commit has
-// at this path. A repository without a commit has nothing there.
+// at this path. Throws when Git cannot read that, which also happens before the
+// first commit: Git gives the same answer for no commit and for a branch it
+// cannot read, so neither is taken for "nothing committed".
 function isStaged(git, name, blob) {
-  try {
-    git(['rev-parse', '--quiet', '--verify', 'HEAD']);
-  } catch (error) {
-    if (error.status !== 1) throw error;
-    return true;
-  }
   const committed = git(['ls-tree', '-z', 'HEAD', '--', name]);
   return !committed || !committed.includes(` blob ${blob}\t`);
 }
