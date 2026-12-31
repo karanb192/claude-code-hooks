@@ -14,6 +14,8 @@
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 
 const PARTS = 16;
@@ -59,8 +61,8 @@ function cpuMs() {
   return (user + system) / 1000;
 }
 
-function child() {
-  const { script, judge, cases, limits } = JSON.parse(fs.readFileSync(0, 'utf8'));
+function child(request) {
+  const { script, judge, cases, limits } = JSON.parse(fs.readFileSync(request, 'utf8'));
   // One line in all, however many cases there are: a pipe that is full refuses more until it is read.
   const say = (line) => fs.writeSync(1, `${line}\n`);
 
@@ -124,15 +126,22 @@ function child() {
 function assertInStep(script, judge, cases, limits = {}) {
   assert.ok(cases.length > 0, 'nothing to measure');
   const sent = cases.map(({ input, size, ...rest }) => ({ ...rest, long: input(size), short: input(Math.ceil(size / PARTS)) }));
-  // Over stdin: Linux caps a single argument at 128 KiB.
-  const { error, status, signal, stdout, stderr } = spawnSync(process.execPath, [__filename], {
-    input: JSON.stringify({ script, judge: String(judge), cases: sent, limits: { cpuMs: MOST_CPU_MS, stalledMs: STALLED_MS, ...limits } }),
-    encoding: 'utf8', maxBuffer: 1 << 26,
-  });
+  // In a file: Linux caps a single argument at 128 KiB, and on macOS a process that is sent
+  // this much over stdin now and then waits for it forever, before it can start its own stop.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'growth-'));
+  const request = path.join(dir, 'request.json');
+  let result;
+  try {
+    fs.writeFileSync(request, JSON.stringify({ script, judge: String(judge), cases: sent, limits: { cpuMs: MOST_CPU_MS, stalledMs: STALLED_MS, ...limits } }));
+    result = spawnSync(process.execPath, [__filename, request], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 26 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const { error, status, signal, stdout, stderr } = result;
   if (error) throw error;
   if (status === 0 && stdout === 'done\n') return;
   assert.fail(`${stdout.trim()}${signal ? ` (${signal})` : ''}\n${stderr}`);
 }
 
-if (require.main === module) child();
+if (require.main === module) child(process.argv[2]);
 else module.exports = { assertInStep, outOfStep, PARTS, ROUNDS };
