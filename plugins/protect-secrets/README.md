@@ -45,7 +45,9 @@ The guard does not see which files `git ls-files | xargs cat` or `find src -name
 - `cat` is part of another word: `git ls-files | xargs grep -l category`.
 - `cat` is a later command that reads a file the line names: `git diff --name-only | xargs wc -l && cat README.md`.
 
-Understood means that the list comes from `ls`, `git ls-files`, `git diff --name-only` or `find`, and that `xargs` or `find -exec` runs `grep`, `wc`, `ls` or `rm` with plain options. A variable, a substitution, a redirect to a file, a subshell, another program or a name that may be a secret anywhere on the line keeps the refusal. `grep` must print only names or counts (`-l`, `-L`, `-c`, `-q`), or search for the word that holds `cat` or `less`.
+Understood means that the list comes from `ls`, `git ls-files`, `git diff --name-only` or `find`, and that `xargs` or `find -exec` runs `wc`, `ls`, `rm` or `grep` with plain options. `grep` must print only names or counts (`-l`, `-L`, `-c`, `-q`): a search that prints lines, such as `xargs grep -n category`, may print a secret file's lines and is refused. A variable, a substitution, `cd`, a redirect to a file, a subshell, another program or a name that may be a secret anywhere on the line keeps the refusal.
+
+The later `cat` is judged as if it were sent alone, and by the path it reaches from the folder of the call with links followed, so `cat config` inside `~/.aws` is refused. When the folder is not known, a later `cat` of a relative name stays refused. That is always so on Codex, which reports the folder of the session and not the folder of the command.
 
 ## Search and Windows coverage
 
