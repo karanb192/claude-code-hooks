@@ -7,6 +7,8 @@
  *
  *   - only files that are really in the project's folder are read, and nothing outside it
  *     is looked at, not even to tell whether it exists;
+ *   - only Markdown and text files are read, told by the name as it is written and by the
+ *     name of the file that a link leads to;
  *   - `check` is called at every step and throws when the time is up.
  */
 
@@ -22,6 +24,8 @@ const MAX_IMPORT_DEPTH = 5;
 const MAX_IMPORTS_PER_FILE = 64;
 const MAX_LINKS = 40;
 const ABSENT = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG']);
+const TEXT_RE = /\.(?:md|markdown|mdc|txt)$/i;
+const NOT_TEXT = 'not a Markdown or text file';
 const OUTSIDE = 'outside the project';
 const FROM_OUTSIDE = 'named by a CLAUDE.md outside the project';
 
@@ -135,7 +139,7 @@ function readText(fd, size) {
  *   options.check  called at every step, throws when the time is up
  *
  * Returns { files, unread }: the text of each file, in the order in which they are reached,
- * and { target, why } for each import that leads out of the project, as it is written.
+ * and { target, why } for each import that is left out, as it is written.
  * Every limit, and every error on a file that exists, throws.
  */
 function readImports(source, text, { root, home, check = () => {} }) {
@@ -146,23 +150,23 @@ function readImports(source, text, { root, home, check = () => {} }) {
   let reads = 1;
   let readBytes = Buffer.byteLength(text);
   let total = readBytes;
-  // A name without a "/" or "." is more likely a person than a file.
-  const reject = (target, why) => { if (/[./]/.test(target)) unread.set(target, { target, why }); };
+  const reject = (target, why) => unread.set(target, { target, why });
 
-  // Returns whether the file is in the project, or null when there is none.
+  // Returns why the file is left out, or null when it is not there, or '' when it was used.
   const add = (file, depth = 0) => {
     check();
     let real;
     let st;
     try {
       real = realIn(root, file);
-      if (real === null) return false;
+      if (real === null) return OUTSIDE;
+      if (!entries.has(real) && !TEXT_RE.test(real)) return NOT_TEXT;
       st = fs.lstatSync(real);
     } catch (e) {
       if (ABSENT.has(e.code)) return null;
       throw new Error(`cannot read ${file} (${e.code || e.message})`);
     }
-    if (st.isDirectory()) return true;
+    if (st.isDirectory()) return '';
     // A FIFO or device would hang the hook; Claude Code cannot load one as text either.
     if (!st.isFile()) throw new Error(`${file} is not a regular file`);
     let entry = entries.get(real);
@@ -184,21 +188,22 @@ function readImports(source, text, { root, home, check = () => {} }) {
       files.push(content);
     }
     const key = `${path.dirname(file)}\0${real}`;
-    if (expanded.has(key) && expanded.get(key) <= depth) return true;
+    if (expanded.has(key) && expanded.get(key) <= depth) return '';
     expanded.set(key, depth);
-    if (depth >= MAX_IMPORT_DEPTH) return true;
+    if (depth >= MAX_IMPORT_DEPTH) return '';
     for (const imp of importsOf(entry.content, check)) {
+      if (!TEXT_RE.test(imp)) { reject(imp, NOT_TEXT); continue; }
       const target = imp.startsWith('~/') ? path.join(home, imp.slice(2)) : imp;
       const found = [];
       for (const dir of new Set([path.dirname(file), path.dirname(real)])) found.push(add(path.resolve(dir, target), depth + 1));
-      if (found.includes(false) && !found.includes(true)) reject(imp, OUTSIDE);
+      if (!found.includes('') && found.some(Boolean)) reject(imp, found.find(Boolean));
     }
-    return true;
+    return '';
   };
 
   const real = fs.realpathSync.native(source);
   if (root === null || !isInside(root, real)) {
-    for (const imp of importsOf(text, check)) reject(imp, FROM_OUTSIDE);
+    for (const imp of importsOf(text, check)) reject(imp, TEXT_RE.test(imp) ? FROM_OUTSIDE : NOT_TEXT);
   } else {
     entries.set(real, { content: text });
     const linked = path.join(fs.realpathSync.native(path.dirname(source)), path.basename(source));

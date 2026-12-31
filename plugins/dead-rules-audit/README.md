@@ -41,14 +41,15 @@ An imported rule has no counts, no compliance and no `promote→hook` flag. Whet
 
 The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200.
 
-An import is `@` and a path, at the start of a line or behind a space, outside inline code and fenced code blocks. The path is relative to the file that has the import, or begins with `~/` for the home folder. A name alone, such as `@README` or `@someone`, is an import when the project has a file with that name, and otherwise just text. Imported files can import others, five levels deep. Every line outside a fenced block that is written as a rule is listed, also in an HTML comment.
+An import is `@` and a path, at the start of a line or behind a space, outside inline code and fenced code blocks. The path is relative to the file that has the import, or begins with `~/` for the home folder. Only files whose names end in `.md`, `.markdown`, `.mdc` or `.txt` are read, in small or capital letters. Imported files can import others, five levels deep. Every line outside a fenced block that is written as a rule is listed, also in an HTML comment.
 
-**Only files in the project's own folder are read:** the git checkout, or outside git the folder of the CLAUDE.md. It counts where a file really is, links followed, whichever file has the import. The card of one project must not show the text of another. These imports are named on the card as they are written, without looking whether the file exists:
+**Only files in the project's own folder are read:** the git checkout, or outside git the folder of the CLAUDE.md. It counts where a file really is, links followed, whichever file has the import. The card of one project must not show the text of another. These imports are named on the card as they are written, and not opened:
 
+- anything else than a Markdown or text file, by its name or by the name of the file that a link leads to, such as `@.env`, `@README` or `@run.py`. The `@someone` of a sentence is named too, because the plugin does not look whether there is such a file;
 - an import of a file outside that folder, which `@~/...` usually is;
 - all imports of a CLAUDE.md that is not in that folder: one above several repositories, or your personal `~/.claude/CLAUDE.md`. The rules in that CLAUDE.md itself are judged as always.
 
-An import that leads to no file in the project is not named.
+An import of a Markdown or text file that is not there is not named.
 
 **The list is complete or not there.** When something keeps the plugin from reading all imports, the card says "The list is not available this time" and why: a file that cannot be read or is no ordinary file, more than 500 ms of work, more than 64 imports in one file, a file of more than 2 MB, or more than 200 files or 16 MB together.
 

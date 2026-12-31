@@ -119,13 +119,30 @@ describe('which files are read', () => {
     put({ 'E.md': '@F.md', 'F.md': '@G.md', 'G.md': '@H.md', 'H.md': 'end' });
     assert.deepStrictEqual(texts(load()).pop(), 'end');
   });
-  it('a file under every name it has, whatever its ending', POSIX_ONLY, () => {
-    put({ 'CLAUDE.md': '@tool.py\n@tool.md\n@package.json\n@README', 'tool.py': 'T', 'package.json': '{}', README: 'R' });
-    fs.symlinkSync('tool.py', path.join(app, 'tool.md'));
-    assert.deepStrictEqual(texts(load()), ['T', '{}', 'R']);
+  it('only Markdown and text files, by the name that is written, and nothing else is looked at', () => {
+    const others = ['.env', 'someone', 'README', 'run.py', 'package.json', 'a.mdx', 'md', 'a.md.bak', 'docs/NOTES', 'a.md#part', 'gone.py', '../out.py', '~/.netrc'];
+    put({ 'CLAUDE.md': `Ask @someone first. ${others.map(n => `@${n}`).join(' ')}\n@A.MD @b.markdown @c.Mdc @d.txt`, 'A.MD': 'A', 'b.markdown': 'B', 'c.Mdc': 'C', 'd.txt': 'D' });
+    put({ '.env': 'KEY=1\n- Never use `x`', someone: 'x', README: '@d.txt', 'run.py': '# never', 'package.json': '{}', 'a.mdx': 'x', md: 'x', 'a.md.bak': 'x', 'docs/NOTES': 'x' });
+    const { looked, result } = watch(() => load());
+    assert.deepStrictEqual(texts(result), ['A', 'B', 'C', 'D']);
+    assert.deepStrictEqual(result.unread, ['someone', ...others.filter(n => n !== 'someone')].map(target => ({ target, why: 'not a Markdown or text file' })));
+    const names = looked.map(p => path.relative(app, p));
+    assert.deepStrictEqual(names.filter(n => others.includes(n)), []);
   });
-  it('a name that no file has is no import, and nothing is said of it', () => {
-    put({ 'CLAUDE.md': 'Ask @someone first, or @team/backend, see @gone.md and @docs', 'docs/a.md': 'A' });
+  it('nor a link with such a name to another kind of file, which is not opened', POSIX_ONLY, () => {
+    put({ 'CLAUDE.md': '@env.md @tool.TXT @good.md @far.md @bare', '.env': 'KEY=1\n- Never use `x`', 'tool.py': '# never', 'real.md': 'R' });
+    for (const [name, target] of [['env.md', '.env'], ['tool.TXT', 'tool.py'], ['good.md', 'real.md'], ['far.md', 'env.md'], ['bare', 'real.md']]) fs.symlinkSync(target, path.join(app, name));
+    const real = fs.openSync;
+    const opened = [];
+    fs.openSync = (file, ...args) => { opened.push(path.basename(String(file))); return real(file, ...args); };
+    let loaded;
+    try { loaded = readImports(path.join(app, 'CLAUDE.md'), '@env.md @tool.TXT @good.md @far.md @bare', { root: app, home }); } finally { fs.openSync = real; }
+    assert.deepStrictEqual(texts(loaded), ['R']);
+    assert.deepStrictEqual(opened, ['real.md']);
+    assert.deepStrictEqual(loaded.unread.map(u => `${u.target}: ${u.why}`), ['env.md', 'tool.TXT', 'far.md', 'bare'].map(n => `${n}: not a Markdown or text file`));
+  });
+  it('a Markdown file that is not there is no import, and nothing is said of it', () => {
+    put({ 'CLAUDE.md': 'see @gone.md, @docs/gone.txt and @docs.md', 'docs.md/a.md': 'A' });
     assert.deepStrictEqual(load(), { files: [], unread: [] });
   });
   it('nothing outside the project, also through a link, and the caller is told', POSIX_ONLY, () => {
@@ -140,9 +157,9 @@ describe('which files are read', () => {
     assert.deepStrictEqual(loaded.unread, ['../secret.md', '~/mine.md', `${tmp}/secret.md`, 'link.md', 'up/secret.md'].map(target => ({ target, why: 'outside the project' })));
   });
   it('and whether something is there is not looked up', POSIX_ONLY, () => {
-    put({ NOTES: 'N', 'there.md': 'T' }, tmp);
+    put({ 'NOTES.md': 'N', 'there.md': 'T' }, tmp);
     for (const [i, name] of ['there.md', 'gone.md'].entries()) fs.symlinkSync(path.join(tmp, name), path.join(app, `link${i}.md`));
-    const paths = [`${tmp}/NOTES`, `${tmp}/GONE`, '../NOTES', '../GONE', '~/NOTES', '/net/host/NOTES', 'link0.md', 'link1.md'];
+    const paths = [`${tmp}/NOTES.md`, `${tmp}/GONE.md`, '../NOTES.md', '../GONE.md', '~/NOTES.md', '/net/host/NOTES.md', 'link0.md', 'link1.md'];
     fs.mkdirSync(app, { recursive: true });
     put({ 'CLAUDE.md': paths.map(p => `@${p}`).join('\n') });
     const { looked, result } = watch(() => load());
@@ -154,7 +171,7 @@ describe('which files are read', () => {
     put({ 'mine.md': 'M' }, home);
     const why = 'named by a CLAUDE.md outside the project';
     for (const root of [path.join(app, 'sub'), null]) {
-      assert.deepStrictEqual(load({ root }), { files: [], unread: ['sub/in.md', 'out.md', '~/mine.md'].map(target => ({ target, why })) });
+      assert.deepStrictEqual(load({ root }), { files: [], unread: [...['sub/in.md', 'out.md', '~/mine.md'].map(target => ({ target, why })), { target: 'someone', why: 'not a Markdown or text file' }] });
     }
   });
   it('a folder whose name begins like the project is outside it', () => {
@@ -233,11 +250,11 @@ describe('which files are read', () => {
   });
   it('the same as instructions-audit reads', POSIX_ONLY, () => {
     const { startupFiles } = require(ORIGINAL);
-    put({ 'CLAUDE.md': '@1.md\n~~~\n> ~~~\n@no.md\n~~~\n@sub/x.md, @link.md\n@README @someone\n@4.md', 'no.md': 'no', README: '@.env', '.env': 'E', 'sub/x.md': '@y.md @../z.txt', 'sub/y.md': 'Y', 'y.md': 'y', 'z.txt': 'Z', bin: Buffer.from([0, 255, 10, 64, 98]) });
-    for (let i = 1; i < 9; i += 1) put({ [`${i}.md`]: `${i}\n@${i + 1}.md @bin` });
+    put({ 'CLAUDE.md': '@1.md\n~~~\n> ~~~\n@no.md\n~~~\n@sub/x.md, @link.md\n@NOTES.TXT\n@4.md', 'no.md': 'no', 'NOTES.TXT': '@z.txt', 'sub/x.md': '@y.md @../z.txt', 'sub/y.md': 'Y', 'y.md': 'y', 'z.txt': 'Z', 'bin.md': Buffer.from([0, 255, 10, 64, 98]) });
+    for (let i = 1; i < 9; i += 1) put({ [`${i}.md`]: `${i}\n@${i + 1}.md @bin.md` });
     fs.symlinkSync('sub/x.md', path.join(app, 'link.md'));
     const theirs = startupFiles(app, home, 'none', path.join(home, '.claude')).filter(f => f.file.startsWith(app)).slice(1);
-    assert.ok(theirs.length > 12);
+    assert.ok(theirs.length > 11, String(theirs.length));
     assert.deepStrictEqual(load().files, theirs.map(f => f.content));
   });
 });
