@@ -2,7 +2,7 @@
 
 > A CLAUDE.md compliance scorecard that tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook.
 
-At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand.
+At SessionStart it finds the nearest CLAUDE.md, reads it with [the files it imports](#rules-in-imported-files), parses them into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand.
 
 ## Install
 
@@ -17,11 +17,28 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| SessionStart | sync | Parse CLAUDE.md into numbered atomic rules; remember which project the session started in. |
+| SessionStart | sync | Parse CLAUDE.md and its imports into numbered atomic rules; remember which project the session started in. |
 | PostToolUse (`Edit\|MultiEdit\|Write`) | async (zero added latency) | Score the change against each rule of the project that has the file; update per-rule relevant/followed/violated tallies in that project's ledger. |
 | SessionEnd | sync | Render the worst-first compliance scorecard and persist it. Claude Code discards a hook's output at SessionEnd, so it is not shown then: run `/dead-rules-audit:scorecard` to see it. |
 
 `/dead-rules-audit:scorecard` renders the current project's worst-first compliance scorecard on demand, highlighting the worst offenders and any `promote→hook` rules.
+
+## Rules in imported files
+
+Rules in files that CLAUDE.md imports with `@path` are scored like its own. A change to an imported file counts from the next edit. The same rule in several files is one rule, and one edit breaks it once.
+
+Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments.
+
+| Not read | Why | On the card |
+|----------|-----|-------------|
+| A file outside the project: outside the git repository, or outside the folder of the CLAUDE.md when there is none. `@~/...` in a project's CLAUDE.md is one. | Claude Code loads it only after you approve it, and does not document how a hook could know that. Your personal `~/.claude/CLAUDE.md` needs no approval, so its imports are read from anywhere. | named |
+| What goes over 256 KB for CLAUDE.md and its imports together, or over 100 imports | keeps every edit fast | named |
+| A file that cannot be opened | | named |
+| A file that is not text or Markdown, such as `@package.json` | Claude Code loads it, but it holds no rules | not named |
+
+A card also says when there is no CLAUDE.md, or no rule in it and its imports. More edits do not help then.
+
+`AGENTS.md` is read only when a CLAUDE.md imports it, and `CLAUDE.local.md` and `.claude/rules/` are not read.
 
 ## Which rules it judges
 
@@ -42,12 +59,13 @@ It judges few rules, and only when the edit proves that the forbidden code itsel
 
 The rule may add a replacement ("use `const` instead"), a short reason ("it is unsafe"), and a place that the path proves: a language, `.ts` files, or a folder of the project such as `src/ui`, spelled exactly like the path.
 
-**The rest of CLAUDE.md** must not limit it. A rule is not judged
+**The rest of CLAUDE.md**, with its imports, must not limit it. What stands around an import counts for all rules in that file. A rule is not judged
 
 - with any other words in it, on the next lines, or in the items under it: "unless", "directly", "in tests", "in production";
 - under a title or lead-in that may be a place or a topic, such as `Backend` or `Logging`. Titles such as `Code style` or `TypeScript conventions` are fine, and so is the project's own name as the title of the file;
 - in a section, or under a title, with other text than rules. The sentence that Claude Code writes at the top of a new CLAUDE.md is fine;
-- when another line allows the code, or speaks of exceptions or of "these rules".
+- when another line allows the code, or speaks of exceptions or of "these rules";
+- beside an import of a file that is there but was not read.
 
 **The edit** must leave no doubt. Nothing is judged
 
@@ -56,7 +74,7 @@ The rule may add a replacement ("use `const` instead"), a short reason ("it is u
 - in a JavaScript or TypeScript file with two `/` on a line of code, because they may be a regular expression;
 - when the file may give the name another meaning, as a parameter, variable, import or property, or puts the name of an imported module together from parts.
 
-A change to a rule, or to what limits it, makes it a new rule with its own counts. A sentence elsewhere in CLAUDE.md that limits a rule in other words than these can still be missed.
+A change to a rule, or to what limits it, makes it a new rule with its own counts. A sentence elsewhere in CLAUDE.md or an imported file that limits a rule in other words than these can still be missed.
 
 ## One scorecard per project
 
@@ -93,11 +111,11 @@ Versions up to 1.0.5 could count a rule as violated when its replacement was add
 
 ## Configuration
 
-No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards. Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
+No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` (CLAUDE.md and its imports together) and `MAX_RULES = 200` (those of CLAUDE.md first) guards. Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
 
 ## Data & privacy
 
-It records your CLAUDE.md rule text, per-rule relevant/followed/violated tallies, and the paths of the project folder and the edited files. Everything stays on the local machine: the source requires only `fs`, `path`, `os`, and `crypto`, makes zero network calls, and is fully deterministic.
+It records the rule text of your CLAUDE.md and its imports, per-rule relevant/followed/violated tallies, and the paths of the project folder and the edited files. Everything stays on the local machine: the source requires only `fs`, `path`, `os`, and `crypto`, makes zero network calls, and is fully deterministic.
 
 ## Uninstall
 
