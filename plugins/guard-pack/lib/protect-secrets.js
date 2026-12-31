@@ -1196,8 +1196,8 @@ function plainWords(cmd, line) {
 
 // The parts of a plain line between ; && and ||, each { text, stages } with the words of every command of
 // its pipeline, or null when the line is not plain.
-function plainParts(line) {
-  if (line.length > MAX_PLAIN_LENGTH || !PLAIN_LINE.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
+function plainParts(line, characters = PLAIN_LINE) {
+  if (line.length > MAX_PLAIN_LENGTH || !characters.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
   const read = readShell(line);
   if (!read.sure || read.frames.length !== 1) return null;
   const parts = [];
@@ -1278,12 +1278,80 @@ function passesInParts(line, cwd) {
   return !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !NAME_RULES.has(p.id))).blocked && parts.every(p => partPasses(p, cwd));
 }
 
+// The two curl rules read a line as text, so a word in the address is taken for a file that is sent. Such a
+// refusal is lifted only for a line that is one plain curl to one http address, when every option is one
+// of these and the same line with another address passes. Anything else, and the refusal stands.
+const CURL_RULES = new Set(['curl-upload-env', 'curl-post-secrets']);
+const PLAIN_CURL = /^[\w ./:@+,|&;>()[\]{}=%'"-]+$/;
+// The scheme is required: without one, a proto-default in a .curlrc can make the address a local file.
+const CURL_ADDRESS = /^https?:\/\/[A-Za-z0-9][\w.-]*(?::\d{1,5})?(?:\/[\w.-]+)*\/?$/;
+const CURL_SWITCH = new Set(['--silent', '--show-error', '--fail', '--include', '--insecure', '--location', '--compressed']);
+const CURL_LONG = { '--request': 'X', '--data': 'd', '--data-raw': 'd', '--data-binary': 'd', '--data-ascii': 'd', '--json': 'd', '--header': 'H', '--output': 'o', '--write-out': 'w', '--url': 'url' };
+const CURL_SHORT = /^-(?=.)([sSfikL]*)(?:([XdHow])(.*))?$/;
+const CURL_VALUE = {
+  X: /^(?:GET|POST|PUT|PATCH|DELETE)$/,
+  d: /^(?![-@<=])/,
+  H: /^(?:content-type|accept): ?[\w.+-]+\/[\w.+-]+(?:; ?charset=[\w-]+)?$/i,
+  o: /^\/dev\/null$/,
+  w: /^%\{http_code\}$/,
+};
+const SECRET_FOLDER = /(?:^|\/)\.?(?:secrets?|credentials?)(?:\.\w+)?\//i;
+
+// A body file must pass as a file that is printed. Its path as typed, and the place a link leads to, may not
+// look secret either, and it may not be a device or sit in a folder of secrets.
+function sendsPlainFile(file, cwd) {
+  if (LIST_SECRET.test(file) || !opensPlainFile(cwd)(file)) return false;
+  try {
+    const typed = path.resolve(fs.realpathSync.native(path.isAbsolute(file) ? '/' : cwd), file);
+    let real = typed;
+    try { real = fs.realpathSync.native(typed); } catch (e) { if (e.code !== 'ENOENT') return false; }
+    return ![typed, real].map(toPosixPath).some(p => SECRET_FOLDER.test(p) || /^\/(?:dev|proc)\//.test(p)) && (real === typed || !LIST_SECRET.test(real));
+  } catch { return false; }
+}
+
+// The address word of a curl whose every other word is an option above with a value of its form, or null.
+function curlAddress(words, cwd) {
+  let address = null;
+  for (let j = 1; j < words.length; j++) {
+    let kind = 'url';
+    let word = words[j];
+    let { value } = word;
+    if (value.startsWith('-')) {
+      if (CURL_SWITCH.has(value)) continue;
+      const short = CURL_SHORT.exec(value);
+      if (short && !short[2]) continue;
+      kind = short ? short[2] : Object.hasOwn(CURL_LONG, value) ? CURL_LONG[value] : '';
+      if (!kind) return null;
+      if (short && short[3]) value = short[3];
+      else if ((word = words[++j])) ({ value } = word);
+      else return null;
+    }
+    if (kind === 'url') {
+      // A .curlrc can save the reply under the address's last name, so that name may not be a protected file.
+      if (address || !CURL_ADDRESS.test(value) || [value, `${cwd}/${remoteName(value)}`].some(p => checkFilePath(p, 'strict').blocked)) return null;
+      address = word;
+    } else if (kind === 'd' && value.startsWith('@') ? !sendsPlainFile(value.slice(1), cwd) : !CURL_VALUE[kind].test(value)) return null;
+  }
+  return address;
+}
+
+function onlyAddressMatches(line, cwd) {
+  const parts = plainParts(line, PLAIN_CURL);
+  if (!parts || parts.length !== 1 || parts[0].stages.length !== 1) return false;
+  const [words] = parts[0].stages;
+  const address = bareWord(words[0]) === 'curl' && curlAddress(words, cwd);
+  // Another rule that wants the line, or this address, keeps it.
+  return !!address && !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !CURL_RULES.has(p.id))).blocked
+    && !judgeBashCommand(`${line.slice(0, address.start)}http://localhost/${line.slice(address.end)}`, 'strict').blocked;
+}
+
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
   if (!verdict.blocked) return verdict;
   const { id, unseen } = verdict.pattern;
-  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd)
+    : CURL_RULES.has(id) ? onlyAddressMatches(cmd, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
   return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
