@@ -343,6 +343,132 @@ function parseTestCounts(text) {
   return null;
 }
 
+// A whole PR address on any host. A branch or path such as fix/pull/12 is none.
+const PR_ADDRESS = String.raw`https?:\/\/([\w.:-]{1,255})\/[\w.-]{1,100}\/[\w.-]{1,100}\/pull\/(\d{1,10})`;
+const PR_ADDRESS_RE = new RegExp(`^${PR_ADDRESS}\\/?$`);
+const PR_ADDRESS_IN_TEXT_RE = new RegExp(`${PR_ADDRESS}(?![\\w-])`, 'g');
+// A create prints a line or two, and returns little more than the PR it made. What
+// is longer than this is not read, and lists nothing.
+const MAX_CREATE_OUTPUT = 256 * 1024;
+
+const prNumber = (match) => (match && match[1] === 'github.com' ? match[2] : '');
+// One command and nothing else: no list, pipe, redirect, substitution or second line.
+const PLAIN_CREATE_RE = /^[ \t]*gh[ \t]+pr[ \t]+(?:create|new)(?![\w-])(?!.*\$\()[^;&|<>`\r\n]*$/;
+const MCP_CREATE_RE = /^mcp__[\w-]{0,128}github[\w-]{0,128}__create_pull_request$/i;
+// With is_error false, any of these still means the call did not finish with exit zero.
+const NOT_EXIT_ZERO = ['interrupted', 'backgroundTaskId', 'timedOutAfterMs', 'returnCodeInterpretation', 'exitMeaning', 'hiddenRunFailure'];
+
+const numberOfAddress = (text) => (typeof text === 'string' && text.length <= MAX_CREATE_OUTPUT ? prNumber(PR_ADDRESS_RE.exec(text.trim())) : '');
+
+// Adds the PR numbers an object gives in its own fields. Its title and body are free text.
+function addNumbersOf(pr, found) {
+  if (!pr || typeof pr !== 'object') return;
+  if (Number.isInteger(pr.number)) found.add(String(pr.number));
+  for (const address of [pr.html_url, pr.url]) {
+    const number = numberOfAddress(address);
+    if (number) found.add(number);
+  }
+}
+
+const theOnly = (found) => (found.size === 1 ? found.values().next().value : '');
+
+// Claude Code records what a gh command did, wherever in the command line it stood.
+// Returns the PR it created, '' when it did something else, null without a record.
+// The field is not documented, so any shape but the one seen counts as no record.
+function recordedCreate({ details }) {
+  const pr = details && details.gitOperation && details.gitOperation.pr;
+  if (!pr || typeof pr.action !== 'string' || !pr.action) return null;
+  if (pr.action !== 'created') return '';
+  const found = new Set();
+  addNumbersOf(pr, found);
+  return theOnly(found) || null;
+}
+
+function printedPr(results) {
+  let only = null;
+  for (const { block, texts, details } of results) {
+    if (block.is_error !== false || NOT_EXIT_ZERO.some((field) => details && details[field])) return '';
+    const shown = texts.join(' ');
+    let inShown = false;
+    for (const output of [shown, details && details.stdout, details && details.stderr]) {
+      if (typeof output !== 'string') continue;
+      if (output.length > MAX_CREATE_OUTPUT || /already exists/i.test(output)) return '';
+      for (const match of output.matchAll(PR_ADDRESS_IN_TEXT_RE)) {
+        if (only && match[0] !== only[0]) return '';
+        only = match;
+        if (output === shown) inShown = true;
+      }
+    }
+    if (!inShown) return '';
+  }
+  return prNumber(only);
+}
+
+function returnedPr(results) {
+  const found = new Set();
+  for (const { block, texts, structured } of results) {
+    if (block.is_error) return '';
+    addNumbersOf(structured, found);
+    if (texts.length === 1 && numberOfAddress(texts[0])) found.add(numberOfAddress(texts[0]));
+    for (const text of texts) {
+      if (text.length > MAX_CREATE_OUTPUT) return '';
+      try { addNumbersOf(JSON.parse(text), found); } catch {}
+      if (found.size > 1) return '';
+    }
+  }
+  return theOnly(found);
+}
+
+/**
+ * PRs this session created, as '#12'. A call's own record decides when it has one.
+ * Without it, only a plain gh pr create or a GitHub MCP create counts, and only for
+ * the one PR it reports. A call can be written several times; copies must agree.
+ */
+function createdPrs(messages) {
+  const calls = new Map();
+  for (const msg of messages) {
+    const content = ((msg && msg.message) || msg || {}).content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block || (block.type !== 'tool_use' && block.type !== 'tool_result')) continue;
+      const key = (block.type === 'tool_use' ? block.id : block.tool_use_id) || block;
+      if (!calls.has(key)) calls.set(key, { uses: [], results: [] });
+      if (block.type === 'tool_use') {
+        calls.get(key).uses.push(block);
+      } else {
+        const texts = (Array.isArray(block.content) ? block.content.map((c) => c && c.text) : [block.content]).filter((t) => typeof t === 'string');
+        calls.get(key).results.push({ block, texts, details: msg.toolUseResult, structured: msg.mcpMeta && msg.mcpMeta.structuredContent });
+      }
+    }
+  }
+  const created = new Set();
+  for (const { uses, results } of calls.values()) {
+    const records = results.map(recordedCreate).filter((pr) => pr !== null);
+    const command = (use) => use.input && use.input.command;
+    if (records.length) {
+      created.add('#' + theOnly(new Set(records)));
+    } else if (uses.length && results.length && uses.every((u) => u.name === uses[0].name && command(u) === command(uses[0]))) {
+      if (uses[0].name === 'Bash' && PLAIN_CREATE_RE.test(command(uses[0]))) created.add('#' + printedPr(results));
+      if (MCP_CREATE_RE.test(uses[0].name)) created.add('#' + returnedPr(results));
+    }
+  }
+  return created;
+}
+
+function listPrs(messages, toolEvents) {
+  // Scan all text for PR urls / #numbers, then keep the ones created here.
+  const prSet = new Set();
+  const allText = messages.map(messageText).join('\n') + '\n' +
+    toolEvents.filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
+  let m;
+  PR_URL_RE.lastIndex = 0;
+  while ((m = PR_URL_RE.exec(allText))) prSet.add('#' + m[1]);
+  PR_HASH_RE.lastIndex = 0;
+  while ((m = PR_HASH_RE.exec(allText))) prSet.add('#' + m[1]);
+  const created = createdPrs(messages);
+  return [...prSet].filter((n) => created.has(n));
+}
+
 /**
  * Given transcript messages + the hook input, build the per-session digest.
  * Pure: no I/O. This is the heart of the hook.
@@ -409,16 +535,13 @@ function buildDigest(messages, ctx = {}) {
     });
   }
 
-  // PRs: scan all text for PR urls / #numbers.
-  const prSet = new Set();
-  const allText = messages.map(messageText).join('\n') + '\n' +
-    toolEvents.filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
-  let m;
-  PR_URL_RE.lastIndex = 0;
-  while ((m = PR_URL_RE.exec(allText))) prSet.add('#' + m[1]);
-  PR_HASH_RE.lastIndex = 0;
-  while ((m = PR_HASH_RE.exec(allText))) prSet.add('#' + m[1]);
-  const prs = [...prSet];
+  // The PR list is never worth losing the rest of the digest for.
+  let prs = [];
+  try {
+    prs = listPrs(messages, toolEvents);
+  } catch {
+    if (ctx.onError) ctx.onError('PR list not built');
+  }
 
   // Blockers: unresolved errors: tool_results flagged is_error, or result
   // text with a STRONG error signature (error:/traceback/ENOENT/…) that was
@@ -689,6 +812,7 @@ function handleStopOrEnd(data) {
     reason: data.reason,
     branch: git.branch,
     diffstat: git.diffstat,
+    onError: (error) => log({ level: 'ERROR', event: data.hook_event_name, error }),
   });
   const ok = upsertLedger(digest);
   log({
