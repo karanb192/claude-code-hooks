@@ -286,6 +286,71 @@ describe('on Codex', () => {
   }
 });
 
+// There is no Windows here. The guard is loaded with Node's Windows path rules, and stand-ins for the file
+// system and for git answer for the repositories below. This checks how the guard reads a path, not Windows.
+describe('with the path rules of Windows', () => {
+  const load = `
+    const Module = require('node:module');
+    const { win32 } = require('node:path');
+    const [guard, onCodex, session, lines] = JSON.parse(process.argv[1]);
+    const branches = { 'c:\\\\session': 'main', 'c:\\\\work': 'feat', 'd:\\\\work': 'main', 'd:\\\\run': 'feat', 'c:\\\\session\\\\sub': 'feat', 'c:\\\\my work': 'feat', '\\\\\\\\server\\\\share\\\\work': 'feat', '\\\\\\\\server\\\\share\\\\main': 'main', 'c:\\\\c\\\\work': 'feat' };
+    const asked = [];
+    const missing = () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); };
+    // Every entry of PATH below holds a git, so the test sees which one the guard takes.
+    const isGit = (file) => /git\\\\cmd\\\\git\\.exe$/i.test(file);
+    const fs = { ...require('node:fs'), statSync: (f) => (isGit(f) ? { isFile: () => true, isDirectory: () => false } : missing()), accessSync: (f) => (isGit(f) ? undefined : missing()), realpathSync: { native: (f) => f } };
+    const execFileSync = (program, args, { cwd }) => {
+      const folder = args[0] === '-C' ? args[1] : null;
+      if (folder !== null) asked.push([program, folder, cwd]);
+      const branch = branches[win32.resolve(cwd, folder || '.').replace(/\\\\$/, '').toLowerCase()];
+      if (!branch) missing();
+      return folder === null ? branch + '\\n' : 'refs/heads/' + branch + '\\n';
+    };
+    const real = Module._load;
+    Module._load = (name, ...rest) => ({ path: win32, fs, child_process: { execFileSync } })[name] || real(name, ...rest);
+    process.argv[1] = onCodex ? 'C:\\\\guard\\\\codex.js' : 'C:\\\\guard\\\\git-safety.js';
+    const { checkCommand } = require(guard);
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    process.env.PATH = '\\\\git\\\\cmd;git\\\\cmd;C:git\\\\cmd;C:\\\\git\\\\cmd';
+    process.stdout.write(JSON.stringify(lines.map((line) => { asked.length = 0; const r = checkCommand(line, null, 'high', session); return [r.blocked ? r.pattern.id : 'allow', [...asked]]; })));
+  `;
+  const LIB = path.join(ROOT, 'plugins/guard-pack/lib/git-safety.js');
+  const judgeAll = (guard, onCodex, folders, at = 'C:\\session') => {
+    const lines = folders.map((f) => `git -C ${f} commit -m x`);
+    const r = spawnSync(process.execPath, ['-e', load, JSON.stringify([guard, onCodex, at, lines])], { env, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const FULL = ["'C:\\work'", "'c:/work'", '"C:/work"', '"C:/my work"', "'C:\\work/'", "'\\\\server\\share\\work'"];
+  // C:\work is on feat and D:\work is on main, so the drive decides.
+  const NOT_FULL = ["'\\work'", "'/work'", '"/work"', "'C:work'", "'C:'", "'D:work'", "'\\\\work'", "'//server/share/work'", "'\\\\?\\C:\\work'", "'\\\\.\\C:\\work'", "'/c/work'"];
+  const UNSURE = ["'C:\\work\\'", "'C:\\work.'", "'C:\\work '", "'C:\\work. '", "'C:\\work\\...'", "'C:\\ work'", "'C:\\\\work'", "'C:/work:x'", "'C:/%X%'", "'C:/WORK~1'", "'C:/w\u00f6rk'", "'C:/a=/work'", "'C:/@x'"];
+  const RELATIVE = ["'sub'", '"./sub"', "'.\\sub'", "'../work'", '"../my work"', "'..\\session\\sub'", "'sub/..\\sub'"];
+  for (const [name, guard] of [['git-safety', GUARD], ['guard-pack', LIB]]) {
+    it(`Codex: a folder needs its drive or its share (${name})`, () => {
+      for (const [i, [verdict, asked]] of judgeAll(guard, true, FULL).entries()) {
+        assert.strictEqual(verdict, 'allow', FULL[i]);
+        assert.deepStrictEqual(asked, [['C:\\git\\cmd\\git.exe', FULL[i].slice(1, -1), 'C:\\session']]);
+      }
+      const refused = [...NOT_FULL, ...UNSURE, ...RELATIVE];
+      for (const [i, [verdict, asked]] of judgeAll(guard, true, refused).entries()) assert.deepStrictEqual([verdict, asked], [COMMIT, []], refused[i]);
+      const onMain = ["'D:\\work'", '"D:/work"', "'\\\\server\\share\\main'"];
+      for (const [i, [verdict]] of judgeAll(guard, true, onMain).entries()) assert.strictEqual(verdict, COMMIT, onMain[i]);
+    });
+    it(`elsewhere: a relative folder is asked about as typed, from the session's folder (${name})`, () => {
+      const allowed = [...FULL, ...RELATIVE];
+      for (const [i, [verdict, asked]] of judgeAll(guard, false, allowed).entries()) {
+        assert.strictEqual(verdict, 'allow', allowed[i]);
+        assert.deepStrictEqual(asked, [['C:\\git\\cmd\\git.exe', allowed[i].slice(1, -1), 'C:\\session']]);
+      }
+      const refused = [...NOT_FULL, ...UNSURE, "'sub.'", "'sub '", "'sub\\'", "'\\session\\sub'"];
+      for (const [i, [verdict, asked]] of judgeAll(guard, false, refused).entries()) assert.deepStrictEqual([verdict, asked], [COMMIT, []], refused[i]);
+      // A session folder without its drive says as little.
+      assert.deepStrictEqual(judgeAll(guard, false, ["'sub'", "'C:\\work'"], '\\session').map(([, asked]) => asked), [[], []]);
+    });
+  }
+});
+
 describe('what the guard starts for such a line', () => {
   // The guard takes its child_process functions at load, so they are counted from before the require.
   const count = `

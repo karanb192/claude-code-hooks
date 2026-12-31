@@ -1129,6 +1129,17 @@ function commitInFolder(typed) {
   return { folder: folder.value, call: 'git' + typed.slice(sub.start) };
 }
 
+// Names one place, whatever folder it is read from. On Windows that takes a drive letter and a separator,
+// or a network share: \work is on the drive of the folder it is read from, though path.isAbsolute takes it.
+const onWindows = () => process.platform === 'win32';
+const isFullPath = (p) => (onWindows() ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\/?.])/.test(p) : path.isAbsolute(p));
+
+// The folders judged on Windows: a full path, or one relative to the session's folder, made of ASCII names
+// that end in neither a dot nor a space. Others can reach git as another folder than the guard asks about:
+// Git Bash turns /c/work into C:/work, a backslash at the end can take the closing quote with it, and
+// C:work and \work depend on more than the folder they are read from.
+const WINDOWS_FOLDER = /^(?:[A-Za-z]:[\\/]|\\\\\w[\w.-]*\\\w[\w$.-]*\\)?(?:\.\.?|(?! )[\w .+-]*[\w+-])(?:[\\/](?:\.\.?|(?! )[\w .+-]*[\w+-]))*\/?$/;
+
 // Where the file system says a path leads. `path.join`, `path.resolve` and plain
 // `fs.realpathSync` drop `link/..` as text, which can name a different file.
 const realPath = fs.realpathSync.native;
@@ -1145,8 +1156,8 @@ function isProgram(file) {
 // The git this guard starts for such a line. A relative entry of PATH could name a program inside a
 // folder the command names. findRuff in format-code looks its program up the same way.
 function findGit() {
-  const name = process.platform === 'win32' ? 'git.exe' : 'git';
-  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)) {
+  const name = onWindows() ? 'git.exe' : 'git';
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(isFullPath)) {
     try {
       const program = path.join(realPath(dir), name);
       if (isProgram(program)) return program;
@@ -1181,9 +1192,9 @@ const ON_CODEX = path.basename(process.argv[1] || '') === 'codex.js' || /(?:^| )
 // The verdict for such a line, or null when it is not one or its branch is in doubt.
 const GIT_ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND'];
 function verdictInFolder(typed, safetyLevel, cwd) {
-  if (!cwd || !path.isAbsolute(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
+  if (!cwd || !isFullPath(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
   const line = commitInFolder(typed);
-  if (!line || (ON_CODEX && !path.isAbsolute(line.folder))) return null;
+  if (!line || (onWindows() && !WINDOWS_FOLDER.test(line.folder)) || (ON_CODEX && !isFullPath(line.folder))) return null;
   const branch = branchInFolder(line.folder, cwd);
   if (!branch) return null;
   const outer = plain;
