@@ -14,8 +14,8 @@
  *     belongs to, appends a ledger row.
  *   SessionEnd - aggregates the whole ledger and renders the leaderboard card
  *     (surfaced via systemMessage) + writes suggested-claude-md.txt for the repo.
- *   SessionStart (startup, resume, clear) - shows the card when the ledger has rows
- *     since it was last shown. Claude Code discards the SessionEnd one.
+ *   SessionStart (startup, resume, clear) - shows the card and writes nothing.
+ *     Claude Code discards the SessionEnd one.
  *
  * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl
  * Meaningful events also log to ~/.claude/hooks-logs/<date>.jsonl
@@ -665,47 +665,12 @@ function isForPerson(data, env = process.env) {
   return !headless && ['startup', 'resume', 'clear'].includes(data.source);
 }
 
-/**
- * Add the line that says the card was shown. Without it the card comes again at the
- * next start, so every doubt ends in no line: this never creates the ledger, and never
- * writes onto a last line that is not finished.
- */
-function markShown(ledger, line) {
-  try {
-    const fd = fs.openSync(ledger, fs.constants.O_RDWR | fs.constants.O_APPEND);
-    try {
-      const last = Buffer.alloc(1);
-      fs.readSync(fd, last, 0, 1, fs.fstatSync(fd).size - 1);
-      if (last.toString() === '\n') fs.writeSync(fd, line + '\n');
-    } finally { fs.closeSync(fd); }
-  } catch {}
-}
-
-/** Print the hook's answer, and call `written` only when that worked. */
-function print(answer, written) {
-  process.stdout.on('error', () => {});
-  process.stdout.write(JSON.stringify(answer) + '\n', (err) => { if (!err) written(); });
-}
-
-/** The card of a folder, as /context-hogs:leaderboard prints it. */
-function leaderboard(cwd, rows) {
-  return renderCard(aggregate(rows), { repo: path.basename(cwd || '') || undefined });
-}
-
-/**
- * The line markShown adds is a row without a path, which every version skips when it
- * counts. `written` is to be called once the answer has been written.
- */
+/** Shows the card /context-hogs:leaderboard prints for this folder. */
 function handleSessionStart(data) {
-  const nothing = { answer: {}, written: () => {} };
-  if (!isForPerson(data)) return nothing;
+  if (!isForPerson(data)) return {};
   const rows = readLedger(data.cwd);
-  const lastShown = rows.map((r) => !!(r && r.card_shown)).lastIndexOf(true);
-  if (!rows.slice(lastShown + 1).some((r) => r && r.path)) return nothing;
-  return {
-    answer: { systemMessage: `context-hogs: updated with the activity since the last card\n${leaderboard(data.cwd, rows)}` },
-    written: () => markShown(path.join(stateDir(data.cwd), 'ledger.jsonl'), JSON.stringify({ card_shown: new Date().toISOString() })),
-  };
+  if (!rows.length) return {};
+  return { systemMessage: renderCard(aggregate(rows), { repo: path.basename(data.cwd || '') || undefined }) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -730,8 +695,7 @@ async function main() {
     if (event === 'SessionEnd') {
       out = handleSessionEnd(data);
     } else if (event === 'SessionStart') {
-      const { answer, written } = handleSessionStart(data);
-      return print(answer, written);
+      out = handleSessionStart(data);
     } else if (event === 'PostToolUse' || (!event && data.tool_response !== undefined)) {
       // branch on tool for PostToolUse; ignore tools we don't attribute
       if (['Read', 'Grep', 'Glob', 'Bash'].includes(data.tool_name)) {
@@ -759,7 +723,9 @@ function renderCli() {
       );
       return;
     }
-    process.stdout.write(leaderboard(cwd, rows) + '\n');
+    const agg = aggregate(rows);
+    const meta = { repo: path.basename(cwd || '') || undefined };
+    process.stdout.write(renderCard(agg, meta) + '\n');
   } catch (e) {
     process.stdout.write('context-hogs: could not render leaderboard (' + e.message + ')\n');
   }

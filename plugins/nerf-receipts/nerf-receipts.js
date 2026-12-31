@@ -22,8 +22,7 @@
  *   - SessionEnd                       : finalize + append the record to the ledger
  *   - SessionStart                     : render the trend card via additionalContext
  *                                        for the model, and via systemMessage for the
- *                                        person when a session was recorded since they
- *                                        last saw it
+ *                                        person
  *
  * MODEL/VERSION SOURCING (verified against the hooks docs): hook input carries
  * a `model` field ONLY on SessionStart, and even there it is optional. So the
@@ -788,42 +787,6 @@ function isForPerson(data, env = process.env) {
   return !headless && ['startup', 'resume', 'clear'].includes(data.source);
 }
 
-/**
- * Add the line that says the card was shown. Without it the card comes again at the
- * next start, so every doubt ends in no line: this never creates the ledger, and never
- * writes onto a last line that is not finished.
- */
-function markShown(ledger, line) {
-  try {
-    const fd = fs.openSync(ledger, fs.constants.O_RDWR | fs.constants.O_APPEND);
-    try {
-      const last = Buffer.alloc(1);
-      fs.readSync(fd, last, 0, 1, fs.fstatSync(fd).size - 1);
-      if (last.toString() === '\n') fs.writeSync(fd, line + '\n');
-    } finally { fs.closeSync(fd); }
-  } catch {}
-}
-
-/** Print the hook's answer, and call `written` only when that worked. */
-function print(answer, written) {
-  process.stdout.on('error', () => {});
-  process.stdout.write(JSON.stringify(answer) + '\n', (err) => { if (!err) written(); });
-}
-
-// Every version leaves out a line that is not JSON. A JSON line would be counted on
-// the card, as a session recorded before 1.0.5.
-const SHOWN = '# card shown';
-
-/** Whether a session was recorded since the card was last shown. */
-function hasNewRecords() {
-  try {
-    const lines = fs.readFileSync(LEDGER, 'utf-8').split('\n');
-    const lastShown = lines.map((l) => l.startsWith(SHOWN)).lastIndexOf(true);
-    return lines.slice(lastShown + 1).some((l) => l.trim());
-  } catch { return false; }
-}
-
-/** `written` is to be called once the answer has been written. */
 function handleSessionStart(data) {
   // SessionStart is the only event documented to (optionally) carry the model
   // id: stash it so SessionEnd can attribute the session even when the
@@ -833,19 +796,15 @@ function handleSessionStart(data) {
   }
   const records = readLedger();
   const card = renderTrendCard(records);
-  if (!card) return { answer: {}, written: () => {} };
+  if (!card) return '{}';
   log({ level: 'TREND_CARD', sessions: records.length });
-  const forPerson = isForPerson(data) && hasNewRecords();
-  return {
-    answer: {
-      ...(forPerson ? { systemMessage: `nerf-receipts: updated with the sessions since the last card\n${card}` } : {}),
-      hookSpecificOutput: {
-        hookEventName: 'SessionStart',
-        additionalContext: card,
-      },
+  return JSON.stringify({
+    ...(isForPerson(data) ? { systemMessage: card } : {}),
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: card,
     },
-    written: () => { if (forPerson) markShown(LEDGER, `${SHOWN} ${new Date().toISOString()}`); },
-  };
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -922,10 +881,8 @@ async function main() {
         return console.log(handleStop(data));
       case 'SessionEnd':
         return console.log(handleSessionEnd(data));
-      case 'SessionStart': {
-        const { answer, written } = handleSessionStart(data);
-        return print(answer, written);
-      }
+      case 'SessionStart':
+        return console.log(handleSessionStart(data));
       default:
         return console.log('{}');
     }

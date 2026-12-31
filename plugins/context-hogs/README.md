@@ -21,29 +21,26 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install context-hogs
 |-------|------|--------------|
 | PostToolUse (`Read\|Grep\|Glob\|Bash`) | async (zero added latency) | Measures the tool result (text in bytes, images by width and height), resolves the file path(s) it belongs to, appends a ledger row. |
 | SessionEnd | sync | Aggregates the ledger rows it has kept, builds the leaderboard card, and writes a suggested CLAUDE.md ignore block when files qualify. Claude Code discards a hook's output at SessionEnd, so the card is not shown then. |
-| SessionStart (`startup\|resume\|clear`) | sync | Shows the leaderboard on your screen when something was recorded since you last saw it there. |
+| SessionStart (`startup\|resume\|clear`) | sync | Shows the leaderboard on your screen. |
 
 `/context-hogs:leaderboard` renders this repo's context-cost leaderboard on demand.
 
 ## When you see the card
 
-When a session starts, resumes or is cleared, and something was recorded in this folder since the card was last shown, you see what `/context-hogs:leaderboard` prints:
+Each time a session starts, resumes or is cleared, you see what `/context-hogs:leaderboard` prints for this folder:
 
 ```
-SessionStart:startup says: context-hogs: updated with the activity since the last card
-🐷 Context Hogs: most expensive files · shop
+SessionStart:startup says: 🐷 Context Hogs: most expensive files · shop
    2 files · 3 reads · ~24.0K tokens · ~$0.07 est
 ```
 
-- The totals are for everything recorded in the folder, not only for the last session.
+- The totals are for everything recorded in the folder. If nothing was recorded since the last session, you see the same totals again.
 - The card is on your screen and is not sent to the model, so it costs no tokens. Claude cannot see it: run the slash command when you want to discuss it.
 - Each folder has its own ledger. What Claude read after it moved to another folder is on the card, and on the leaderboard, of that folder.
-- `claude -p` does not display the card, so it leaves it for your next interactive session.
-- Two sessions that start at the same moment can both show it.
+- `claude -p` does not display the card.
+- Showing it writes nothing.
 
-After the card is shown, one line that says so is added to the ledger. It is not counted.
-
-Installed by copying the script instead of as a plugin? Add the `SessionStart` entry from the top of `context-hogs.js` to your `settings.json`, or no card is shown.
+There is no setting that turns only the card off. If you copied the script instead of installing the plugin, the card comes from the `SessionStart` entry in your `settings.json`: add it from the top of `context-hogs.js` to see the card, leave it out if you do not want it.
 
 ## Images
 

@@ -1435,7 +1435,6 @@ describe('Integration: --render CLI', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('Integration: the card at the next session start', () => {
-  const LEAD = 'nerf-receipts: updated with the sessions since the last card\n';
   let dir; // the project folder; the home folder of each test is inside it
   let home;
   let ledger;
@@ -1452,9 +1451,10 @@ describe('Integration: the card at the next session start', () => {
     run({ hook_event_name: 'PostToolUse', session_id: id, tool_name: 'Read', tool_use_id: `t-${id}`, tool_input: { file_path: path.join(dir, `${id}.js`) }, tool_response: 'x'.repeat(4000) });
     run({ hook_event_name: 'SessionEnd', session_id: id });
   };
-  /** Every file, folder and link under the plugin's data folder, with what is in it. */
-  const tree = (at = path.join(home, '.claude', 'nerf-receipts')) => Object.fromEntries(fs.readdirSync(at, { withFileTypes: true }).flatMap((e) => {
+  /** Every file, folder and link in the project and home folders, with what is in it. */
+  const tree = (at = dir) => Object.fromEntries(fs.readdirSync(at, { withFileTypes: true }).flatMap((e) => {
     const full = path.join(at, e.name);
+    if (e.name === 'hooks-logs') return []; // the plugin has always logged a card built at a start
     if (e.isSymbolicLink()) return [[full, `link to ${fs.readlinkSync(full)}`]];
     return e.isDirectory() ? [[full, 'folder'], ...Object.entries(tree(full))] : [[full, fs.readFileSync(full, 'utf8')]];
   }));
@@ -1469,99 +1469,49 @@ describe('Integration: the card at the next session start', () => {
   });
   afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
-  it('shows what the slash command prints, once', () => {
+  it('shows what the slash command prints, at every start, resume and /clear', () => {
     session('one');
-    const out = start();
-    assert.strictEqual(shown(out), LEAD + render().trimEnd());
-    const forModel = { hookEventName: 'SessionStart', additionalContext: render().trimEnd() };
-    assert.deepStrictEqual(JSON.parse(out).hookSpecificOutput, forModel, 'the model gets what it got before');
-    assert.deepStrictEqual(JSON.parse(start()), { hookSpecificOutput: forModel }, 'also when the person has seen the card');
-    assert.strictEqual(shown(start()), undefined, 'nothing was recorded since');
-    session('two');
-    assert.strictEqual(shown(start()), LEAD + render().trimEnd());
-  });
-
-  it('shows it after /clear and on resume, not after a compaction or in a fork', () => {
-    session('one');
-    const before = tree();
+    const card = render().trimEnd();
+    const model = { hookEventName: 'SessionStart', additionalContext: card };
+    assert.deepStrictEqual(JSON.parse(start()), { systemMessage: card, hookSpecificOutput: model }, 'the model gets what it got before');
+    for (const source of ['startup', 'resume', 'clear']) assert.strictEqual(shown(start({}, source)), render().trimEnd(), source);
     for (const source of ['compact', 'fork']) assert.strictEqual(shown(start({}, source)), undefined, source);
-    assert.deepStrictEqual(tree(), before);
-    assert.ok(shown(start({}, 'clear')));
-    assert.strictEqual(shown(start({}, 'resume')), undefined, 'resumed, and nothing was recorded since');
-    session('two');
-    assert.ok(shown(start({}, 'resume')));
   });
 
-  it('neither shows nor marks in a headless run', () => {
+  it('shows nothing in a headless run', () => {
     session('one');
-    const before = tree();
-    assert.strictEqual(shown(start({ CLAUDE_CODE_SESSION_ATTENDED: '0' })), undefined);
-    assert.strictEqual(shown(start({ CLAUDE_CODE_SESSION_ATTENDED: '', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), undefined);
-    assert.deepStrictEqual(tree(), before);
+    const model = { hookEventName: 'SessionStart', additionalContext: render().trimEnd() };
+    for (const extra of [{ CLAUDE_CODE_SESSION_ATTENDED: '0' }, { CLAUDE_CODE_SESSION_ATTENDED: '', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }]) {
+      assert.deepStrictEqual(JSON.parse(start(extra)), { hookSpecificOutput: model });
+    }
     assert.ok(shown(start({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })), 'an interactive session started inside a headless one');
   });
 
-  it('adds one line to its own ledger and changes nothing else', () => {
+  // Without a model in the input: with one, a start notes it in the session's own log, as before.
+  it('changes no file', () => {
     session('one');
     const data = path.dirname(ledger);
     fs.writeFileSync(path.join(data, 'notes.json'), '{"mine":true}');
     fs.writeFileSync(`${ledger}.tmp`, 'not finished');
     fs.mkdirSync(path.join(data, 'folder'));
     fs.symlinkSync(path.join(data, 'notes.json'), path.join(data, 'link'));
-    const before = tree();
+    const same = () => {
+      const before = tree();
+      for (const source of ['startup', 'resume', 'clear', 'compact', 'fork']) start({}, source);
+      assert.deepStrictEqual(tree(), before);
+    };
+    same();
+    // another ledger in its place: a link, with a last line that is not finished
+    const elsewhere = path.join(dir, 'elsewhere.jsonl');
+    fs.writeFileSync(elsewhere, fs.readFileSync(ledger, 'utf8') + '{"path":');
+    fs.unlinkSync(ledger);
+    fs.symlinkSync(elsewhere, ledger);
     assert.ok(shown(start()));
-    const after = tree();
-    const added = after[ledger].slice(before[ledger].length);
-    assert.ok(after[ledger].startsWith(before[ledger]));
-    assert.match(added, /^# card shown \S+\n$/);
-    assert.deepStrictEqual({ ...after, [ledger]: before[ledger] }, before);
+    same();
   });
 
-  it('leaves no mark when the answer cannot be written, so the card comes again', () => {
-    session('one');
-    const before = tree();
-    const fault = path.join(dir, 'fault.js');
-    fs.writeFileSync(fault, "process.stdout.write = (text, done) => { if (typeof done === 'function') done(new Error('EPIPE')); return false; };");
-    start({ NODE_OPTIONS: `--require ${fault}` });
-    assert.deepStrictEqual(tree(), before);
-    assert.ok(shown(start()));
-  });
-
-  it('changes nothing when the mark cannot be added, so the card comes again', () => {
-    session('one');
-    const before = tree();
-    const fault = path.join(dir, 'fault.js');
-    fs.writeFileSync(fault, "const fs = require('fs'); fs.writeSync = () => { throw new Error('ENOSPC'); };");
-    assert.ok(shown(start({ NODE_OPTIONS: `--require ${fault}` })));
-    assert.deepStrictEqual(tree(), before);
-    assert.ok(shown(start()));
-  });
-
-  it('does not write onto a last line that is not finished', () => {
-    session('one');
-    fs.writeFileSync(ledger, fs.readFileSync(ledger, 'utf8').trimEnd());
-    const before = tree();
-    assert.ok(shown(start()));
-    assert.deepStrictEqual(tree(), before);
-  });
-
-  it('the mark is not counted: the card and the end of a session are as without it', () => {
-    session('one');
-    const plain = fs.readFileSync(ledger, 'utf8');
-    const card = render();
-    assert.ok(shown(start()));
-    assert.notStrictEqual(fs.readFileSync(ledger, 'utf8'), plain, 'the premise');
-    assert.strictEqual(render(), card);
-    const end = () => run({ hook_event_name: 'SessionEnd', session_id: 'idle' });
-    const marked = end();
-    fs.writeFileSync(ledger, plain);
-    assert.strictEqual(end(), marked);
-  });
-
-  it('shows nothing and marks nothing below the number of sessions a card needs', () => {
+  it('shows nothing below the number of sessions a card needs', () => {
     fs.writeFileSync(ledger, JSON.stringify(sess('claude-x', 0.1, 1000)) + '\n');
-    const before = tree();
     assert.strictEqual(start(), '{}\n');
-    assert.deepStrictEqual(tree(), before);
   });
 });

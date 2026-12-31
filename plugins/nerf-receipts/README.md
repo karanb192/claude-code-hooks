@@ -31,23 +31,19 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipt
 | `Stop` | async (zero added latency) | Counts turn-end events |
 | `SubagentStop` | async (zero added latency) | Counts subagent turn-end events |
 | `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger |
-| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. Shows you the same card on your screen when a session was recorded since you last saw it there |
+| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. Shows you the same card on your screen |
 
 `/nerf-receipts:receipts` renders the model-quality trend card on demand (failure rate, edit churn, tokens/task by model version, each with a sparkline).
 
 ### When you see the card
 
-When a session starts, resumes or is cleared, and a session was recorded since the card was last shown, you see what `/nerf-receipts:receipts` prints, under this line:
+Each time a session starts, resumes or is cleared, you see what `/nerf-receipts:receipts` prints, from the sixth session that measured the same signal on.
 
-```
-SessionStart:startup says: nerf-receipts: updated with the sessions since the last card
-```
+- The card covers your recorded sessions in all projects. If none was recorded since you last saw it, you see the same card again.
+- `claude -p` does not display the card.
+- Showing it writes nothing to the ledger.
 
-- The card covers your recorded sessions in all projects, so it can appear in another project than the one you last worked in. There is none until 6 sessions have measured the same signal.
-- `claude -p` does not display the card, so it leaves it for your next interactive session.
-- Two sessions that start at the same moment can both show it.
-
-After the card is shown, one line that says so is added to the ledger. It is not counted.
+There is no setting that turns only the card off.
 
 ### What counts as a failed tool call
 
