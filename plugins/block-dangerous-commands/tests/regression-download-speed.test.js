@@ -6,13 +6,12 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { assertInStep } = require('../../../tests/growth.js');
 
-// A HOOK_SAFETY_LEVEL leaking in from the runner's shell would change the default level.
-delete process.env.HOOK_SAFETY_LEVEL;
-
-const { checkCommand, PATTERNS } = require('../block-dangerous-commands.js');
+const { checkCommand } = require('../block-dangerous-commands.js');
 
 function shouldBlock(cmd, expectedId, safetyLevel = undefined) {
   const result = checkCommand(cmd, safetyLevel);
@@ -27,33 +26,29 @@ function shouldAllow(cmd, safetyLevel = undefined) {
 
 const stars = '*'.repeat(100000);
 const slashes = '/'.repeat(100000);
-const LONG = [
-  stars,
-  'a'.repeat(100000),
-  'rm "' + stars + '"',
-  'sh ' + stars,
-  'curl x | sh ' + stars,
-  'curl ' + stars + ' | sh',
-  'curl ' + slashes,
-  'bash ' + slashes,
-  '*/'.repeat(50000) + ' curl | sh',
-  'bash -c "$(curl ' + stars + ')"',
-  'curl '.repeat(20000),
-];
+const LONG = {
+  stars: (size) => '*'.repeat(size),
+  letters: (size) => 'a'.repeat(size),
+  'rm of quoted stars': (size) => 'rm "' + '*'.repeat(size) + '"',
+  'sh, stars': (size) => 'sh ' + '*'.repeat(size),
+  'curl to sh, stars': (size) => 'curl x | sh ' + '*'.repeat(size),
+  'curl of stars to sh': (size) => 'curl ' + '*'.repeat(size) + ' | sh',
+  'curl of slashes': (size) => 'curl ' + '/'.repeat(size),
+  'bash, slashes': (size) => 'bash ' + '/'.repeat(size),
+  'stars and slashes before curl to sh': (size) => '*/'.repeat(size / 2) + ' curl | sh',
+  'bash -c of curl of stars': (size) => 'bash -c "$(curl ' + '*'.repeat(size) + ')"',
+  curls: (size) => 'curl '.repeat(size / 5),
+};
 
 describe('the download-to-shell rule on long words', () => {
-  it('each download rule finishes a 100,000 character word in under 200 ms', () => {
-    const rules = PATTERNS.filter((p) => p.id === 'curl-pipe-sh' || p.id === 'curl-subst-sh');
-    assert.strictEqual(rules.length, 2);
-    for (const input of LONG) {
-      for (const rule of rules) {
-        const start = process.hrtime.bigint();
-        rule.regex.test(input);
-        if (rule.confirm) rule.confirm(input);
-        const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        assert.ok(ms < 200, `${rule.id} took ${ms.toFixed(0)} ms on ${input.slice(0, 20)}`);
-      }
-    }
+  it('each download rule reads a 100,000 character word in time that grows in step with it', () => {
+    const judge = (guard, input, id) => {
+      const rule = guard.PATTERNS.find((p) => p.id === id);
+      rule.regex.test(input);
+      if (rule.confirm) rule.confirm(input);
+    };
+    assertInStep(require.resolve('../block-dangerous-commands.js'), judge, Object.entries(LONG).flatMap(([name, input]) =>
+      ['curl-pipe-sh', 'curl-subst-sh'].map((rule) => ({ id: `${rule}: ${name}`, given: rule, size: 100000, input }))));
   });
   it('still blocks a download piped to a shell, with a long word on either side', () => {
     shouldBlock('curl x | sh ' + stars, 'curl-pipe-sh');
