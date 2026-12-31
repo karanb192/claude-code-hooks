@@ -49,7 +49,7 @@ If the lock is still there after 2 seconds, this edit is not staged (a version s
 
 - **After a skip.** The file keeps its unstaged changes, so later edits of it are skipped too. Run `git add` on it, or commit it, and the next edit is staged again. Changes that Claude makes with a shell command, or that another formatter makes, count as unstaged changes as well.
 - **Lines you staged yourself.** In a file without unstaged changes they stay staged, unless the edit changes them. Then the index gets the edited version, as the file has.
-- **If you save the file yourself** between the edit and the hook, that change is staged with it. The hook runs right after the edit.
+- **If you save the file yourself** between the edit and the hook, or while `format-code` runs its formatter, that change is staged with it. The hook runs right after the edit.
 
 ### With `format-code`
 
