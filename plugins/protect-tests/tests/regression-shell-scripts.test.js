@@ -11,6 +11,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const { checkTool } = require('../protect-tests.js');
 
@@ -71,12 +72,12 @@ describe('Regression: shell edit scripts that add a marker', () => {
     blocked("perl -pe 's/^it/it.skip/' src/math.test.js > tests/a.test.js");
   });
 
-  it('answers long scripts quickly', () => {
-    const start = Date.now();
-    allowed(`sed -i 's/${'(ab)'.repeat(2000)}/${'\\1&'.repeat(2000)}/' tests/a.test.js`);
-    allowed(`sed -i ${'s/'.repeat(5000)} tests/a.test.js`);
-    allowed(`perl -pi -e '${'print "'.repeat(2000)}' tests/a.test.js`);
-    assert.ok(Date.now() - start < 1000, `took ${Date.now() - start} ms`);
+  it('answers long scripts in time that grows in step with them', () => {
+    assertInStep(require.resolve('../protect-tests.js'), (guard, command, dir) => guard.checkTool('Bash', { command }, undefined, dir).blocked, [
+      { id: 'groups and backreferences', given: dir, size: 2000, input: (size) => `sed -i 's/${'(ab)'.repeat(size)}/${'\\1&'.repeat(size)}/' tests/a.test.js`, verdict: false },
+      { id: 'unfinished substitutions', given: dir, size: 5000, input: (size) => `sed -i ${'s/'.repeat(size)} tests/a.test.js`, verdict: false },
+      { id: 'unfinished prints', given: dir, size: 2000, input: (size) => `perl -pi -e '${'print "'.repeat(size)}' tests/a.test.js`, verdict: false },
+    ]);
   });
 
   it('pairs a script only with the command that puts its own output over a test', () => {

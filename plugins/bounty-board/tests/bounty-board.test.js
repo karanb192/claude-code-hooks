@@ -12,11 +12,18 @@
 require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn, execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
+const { spawn, execFileSync } = childProcess;
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const NO_TIME_LIMITS = require.resolve('../../../tests/no-time-limits.js');
+require(NO_TIME_LIMITS);
+// Answers instead of git blame while a test sets it.
+let blame = null;
+const { execFileSync: runFile } = childProcess;
+childProcess.execFileSync = (file, args, options) => (blame && args[0] === 'blame' ? blame() : runFile(file, args, options));
 const mod = require('../bounty-board.js');
 const {
   RULES,
@@ -51,6 +58,8 @@ function initGitRepo(dir) {
   execFileSync('git', ['config', 'user.email', 'test@example.com'], opts);
   execFileSync('git', ['config', 'user.name', 'Test'], opts);
   execFileSync('git', ['config', 'commit.gpgsign', 'false'], opts);
+  // Its housekeeping goes on after a commit has returned, and would still write while a test removes the repository.
+  execFileSync('git', ['config', 'maintenance.auto', 'false'], opts);
 }
 
 function commitAll(dir, msg) {
@@ -64,7 +73,7 @@ function runHook(payload, homeDir, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const env = { ...process.env, HOME: homeDir, ...extraEnv };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH], { env });
+    const child = spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT_PATH], { env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -474,10 +483,10 @@ describe('Unit: scanRepo()', () => {
     }
   });
 
-  it('reports scan metadata within the time budget', () => {
+  it('reports scan metadata', () => {
     const { scannedFiles, elapsedMs } = scanRepo(repo);
     assert.ok(scannedFiles >= 1);
-    assert.ok(elapsedMs < 5000, 'scan should be fast');
+    assert.strictEqual(typeof elapsedMs, 'number');
   });
 
   it('returns [] for a non-git directory', () => {
@@ -521,7 +530,7 @@ describe('Unit: scan caps and skip paths', () => {
     assert.ok(b.length <= 50, `expected <=50, got ${b.length}`);
   });
 
-  it('stays within the hard time budget on a synthetic large repo', () => {
+  it('stops at the file cap and at each time budget on a synthetic large repo', (t) => {
     const repo = mkTmp('cch-bounty-large-');
     try {
       initGitRepo(repo);
@@ -538,13 +547,32 @@ describe('Unit: scan caps and skip paths', () => {
         }
       }
       commitAll(repo, 'init');
-      const started = Date.now();
-      const { bounties, scannedFiles } = scanRepo(repo);
-      const wall = Date.now() - started;
-      assert.ok(scannedFiles <= 400, `file cap respected (${scannedFiles})`);
-      assert.ok(bounties.length <= 1000, `board cap respected (${bounties.length})`);
-      // scan+blame hard budget is 1800ms (+ one in-flight blame); allow slack for CI.
-      assert.ok(wall < 3000, `scan wall time ${wall}ms should stay bounded`);
+      // Time passes only when a file is read or git blame runs, so the machine has no part in it.
+      const scan = ({ msPerFile, msPerBlame }) => {
+        let now = 0;
+        const reads = [];
+        const blames = [];
+        const { readFileSync } = fs;
+        t.mock.method(Date, 'now', () => now);
+        t.mock.method(fs, 'readFileSync', (...args) => { reads.push(now); now += msPerFile; return readFileSync(...args); });
+        blame = () => { blames.push(now); now += msPerBlame; return 'author-time 1700000000\n'; };
+        try {
+          const { bounties, scannedFiles, elapsedMs } = scanRepo(repo);
+          assert.strictEqual(scannedFiles, reads.length);
+          assert.strictEqual(elapsedMs, now);
+          assert.ok(bounties.length <= 1000, `board cap respected (${bounties.length})`);
+          assert.strictEqual(bounties.filter((b) => Number.isFinite(b.ageDays)).length, blames.length);
+          assert.ok(blames.length < bounties.length, 'the budget, not the number of bounties, ends the blaming');
+          return { files: scannedFiles, lastRead: reads.at(-1), lastBlame: blames.at(-1) };
+        } finally {
+          t.mock.restoreAll();
+          blame = null;
+        }
+      };
+      // 400 files in 400 ms: the file cap ends the scan, and blaming has 600 ms from there.
+      assert.deepStrictEqual(scan({ msPerFile: 1, msPerBlame: 7 }), { files: 400, lastRead: 399, lastBlame: 400 + 85 * 7 });
+      // No file is started after 1200 ms, and no blame after 1800 ms in all, which is less than 600 ms later.
+      assert.deepStrictEqual(scan({ msPerFile: 100, msPerBlame: 30 }), { files: 13, lastRead: 1200, lastBlame: 1300 + 16 * 30 });
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
@@ -1234,7 +1262,7 @@ function runRender(cwd, home) {
   return new Promise((resolve) => {
     const env = { ...process.env, HOME: home };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH, '--render'], { cwd, env });
+    const child = spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT_PATH, '--render'], { cwd, env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));

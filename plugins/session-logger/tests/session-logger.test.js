@@ -36,9 +36,9 @@ const {
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-function runHook(payload, extraEnv = {}) {
+function runHook(payload, extraEnv = {}, nodeArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [SCRIPT_PATH], {
+    const child = spawn('node', [...nodeArgs, SCRIPT_PATH], {
       env: { ...process.env, CC_SESSION_LOG_DIR: TMP_SESSIONS, ...extraEnv },
     });
     let stdout = '', stderr = '';
@@ -476,7 +476,7 @@ describe('Concurrency: parallel PostToolUse writes', () => {
           session_id: sid,
           tool_name: 'Bash',
           tool_input: { command: `concurrent-cmd-${i}` },
-        })
+        }, {}, ['--require', path.join(__dirname, 'fixtures', 'lock-without-deadline.js')])
       )
     );
     const f = fs.readdirSync(TMP_SESSIONS).find(x => x.endsWith('.md'));

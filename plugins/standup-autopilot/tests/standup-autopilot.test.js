@@ -16,6 +16,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const mod = require('../standup-autopilot.js');
 const {
@@ -272,13 +273,16 @@ describe('Unit: redactSecrets', () => {
       assert.strictEqual(redactSecrets(s), s);
     }
   });
-  it('flag redaction stays fast on long input', () => {
-    for (const s of ['--token'.repeat(20000), '--password "'.repeat(10000), '-'.repeat(100000), '--token' + ' '.repeat(100000),
-      'token=' + '\\'.repeat(100000), 'token=\\"'.repeat(10000), 'authorization: x' + ' '.repeat(100000)]) {
-      const t = process.hrtime.bigint();
-      redactSecrets(s);
-      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2000);
-    }
+  it('redacts flags in long input in time that grows in step with it', () => {
+    assertInStep(SCRIPT_PATH, (plugin, text) => { plugin.redactSecrets(text); }, [
+      { id: 'flags', size: 20000, input: (size) => '--token'.repeat(size) },
+      { id: 'open quotes', size: 10000, input: (size) => '--password "'.repeat(size) },
+      { id: 'dashes', size: 100000, input: (size) => '-'.repeat(size) },
+      { id: 'spaces after a flag', size: 100000, input: (size) => '--token' + ' '.repeat(size) },
+      { id: 'backslashes', size: 100000, input: (size) => 'token=' + '\\'.repeat(size) },
+      { id: 'escaped quotes', size: 10000, input: (size) => 'token=\\"'.repeat(size) },
+      { id: 'spaces after a header', size: 100000, input: (size) => 'authorization: x' + ' '.repeat(size) },
+    ]);
   });
   it('leaves prose about bearer tokens alone', () => {
     for (const s of ['Error: missing bearer token', 'bearer tokens, expired', 'use bearer authentication here', 'no bearer auth.']) {
@@ -687,21 +691,26 @@ describe('Unit: PRs are listed only when a call created them', () => {
     assert.deepStrictEqual(d.prs, []); // longer than what is read
   });
 
-  it('stays fast and quiet on long output', () => {
-    const N = 120000;
-    const big = [`${url(31)} `.repeat(N / 20), url(31) + ' https://'.repeat(N / 10), 'https://' + 'a'.repeat(N), 'https://a/'.repeat(N / 10), 'https://github.com/a/b/pull/' + '1'.repeat(N), ' '.repeat(N)];
-    for (const text of big) {
-      const started = Date.now();
+  it('reads long output in time that grows in step with it, without an error', () => {
+    const long = {
+      addresses: (size) => `${url(31)} `.repeat(size / 20),
+      'starts of addresses': (size) => url(31) + ' https://'.repeat(size / 10),
+      'a long host': (size) => 'https://' + 'a'.repeat(size),
+      'joined addresses': (size) => 'https://a/'.repeat(size / 10),
+      'a long number': (size) => 'https://github.com/a/b/pull/' + '1'.repeat(size),
+      spaces: (size) => ' '.repeat(size),
+    };
+    const judge = (plugin, messages) => {
       const errors = [];
-      createdOnly(text, errors);
-      assert.ok(Date.now() - started < 2000, text.slice(0, 40));
-      assert.deepStrictEqual(errors, []);
-    }
-    function createdOnly(text, errors) {
-      const details = { stdout: url(31), stderr: text };
-      buildDigest(call('x', 'gh pr create --fill', url(31), { details }), { onError: (e) => errors.push(e) });
-      buildDigest(call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }), { onError: (e) => errors.push(e) });
-    }
+      plugin.buildDigest(messages, { onError: (e) => errors.push(String(e)) });
+      return errors.join();
+    };
+    const routes = {
+      'printed by gh': (text) => call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: text } }),
+      'recorded by Claude Code': (text) => call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }),
+    };
+    assertInStep(SCRIPT_PATH, judge, Object.entries(long).flatMap(([name, text]) => Object.entries(routes).map(([route, messages]) =>
+      ({ id: `${name} ${route}`, size: 120000, input: (size) => messages(text(size)), verdict: '' }))));
   });
 
   describe('an error while the list is built', () => {
@@ -1081,6 +1090,10 @@ function runHook(payload, extraArgs = [], home, nodeArgs = []) {
   });
 }
 
+// Code that fixes the time of a hook at 09:00 on the given day.
+const clockAt = (day) => `const D = Date; globalThis.Date = class extends D {
+  constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+
 describe('Integration: spawn with temp HOME', () => {
   let tmpHome;
   before(() => { tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-int-')); });
@@ -1209,8 +1222,7 @@ describe('Integration: spawn with temp HOME', () => {
     const prev = '2026-06-17';
     const RealDate = Date;
     // Every spawned hook sees 09:00 on `day`, so a run over midnight changes nothing.
-    const CLOCK = `const D = Date; globalThis.Date = class extends D {
-      constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+    const CLOCK = clockAt(day);
     const CARD_TOP = [
       '',
       '┌─────────────────────────────────────────────────────────┐',
@@ -1433,21 +1445,22 @@ describe('Integration: spawn with temp HOME', () => {
     try {
       const N = 6;
       const runs = [];
+      const clock = path.join(home, 'clock.js');
+      fs.writeFileSync(clock, clockAt('2026-06-18'));
       for (let i = 0; i < N; i++) {
         runs.push(runHook({
           hook_event_name: i % 2 ? 'Stop' : 'SessionEnd',
           session_id: `race-${i}`,
           cwd: `/work/repo-${i}`,
-        }, [], home));
+        }, [], home, ['--require', clock]));
       }
       const results = await Promise.all(runs);
       for (const r of results) assert.strictEqual(r.code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
-      const files = fs.readdirSync(dir);
-      assert.strictEqual(files.length, 1);
+      assert.deepStrictEqual(fs.readdirSync(dir), ['2026-06-18.jsonl']);
       const seen = new Set(
-        fs.readFileSync(path.join(dir, files[0]), 'utf-8')
+        fs.readFileSync(path.join(dir, '2026-06-18.jsonl'), 'utf-8')
           .trim().split('\n')
           .map((l) => JSON.parse(l).session_id)
       );
@@ -1481,7 +1494,7 @@ describe('Integration: spawn with temp HOME', () => {
         hook_event_name: 'SessionEnd',
         session_id: 'git-1',
         cwd: repo,
-      }, [], home);
+      }, [], home, ['--require', require.resolve('../../../tests/no-time-limits.js')]);
       assert.strictEqual(code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
@@ -1584,5 +1597,186 @@ describe('Integration: --card render CLI', () => {
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Which day a card shows, its heading, and several sessions in one repo
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Integration: the card for a day', () => {
+  const NOW = '2026-12-24';
+  const TASKS = ['Added login for the api', 'Fixed billing export for the api', 'Bumped deps for the api'];
+  const row = (repo, id, task, more = {}) => ({ session_id: id, repo, cwd: `/work/${repo}`, task, tests: [], prs: [], blockers: [], diffstat: '', ...more });
+  const OLD = row('api', 'old', 'Old work');
+  const TODAY = TASKS.map((task, i) => row('api', `s${i}`, task));
+
+  let home;
+  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-day-')); });
+  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+
+  const ledger = (date) => path.join(home, '.claude', 'standup', `${date}.jsonl`);
+  function seed(date, rows) {
+    fs.mkdirSync(path.dirname(ledger(date)), { recursive: true });
+    fs.writeFileSync(ledger(date), rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r)) + '\n').join(''));
+  }
+  // Every file under the home folder with its content.
+  const files = () => fs.readdirSync(home, { recursive: true }).sort()
+    .map((f) => [f, fs.statSync(path.join(home, f)).isFile() ? fs.readFileSync(path.join(home, f), 'utf-8') : null]);
+
+  async function run(args, { payload = null, at = `${NOW}T09:00:00` } = {}) {
+    const clock = path.join(home, 'clock.js');
+    fs.writeFileSync(clock, `const D = Date; globalThis.Date = class extends D {
+      constructor(...a) { if (a.length) super(...a); else super('${at}'); } };`);
+    const before = files();
+    const { code, stdout, stderr } = await runHook(payload, args, home, ['--require', clock]);
+    assert.strictEqual(code, 0);
+    assert.strictEqual(stderr, '');
+    if (!payload) assert.deepStrictEqual(files(), before, 'rendering must not write');
+    return stdout;
+  }
+  // The card below its box, and the date in the box.
+  async function card(args = ['--render'], opts) {
+    const lines = (await run(args, opts)).trimEnd().split('\n');
+    return { date: /STANDUP · (\S+)/.exec(lines[1])[1], body: lines.slice(3) };
+  }
+
+  it('no date: today when today has sessions, not an older day', async () => {
+    seed('2026-12-15', [OLD]);
+    seed(NOW, TODAY);
+    for (const flag of ['--render', '--card']) assert.strictEqual((await card([flag])).date, NOW);
+  });
+
+  it('the heading names the day shown', async () => {
+    for (const date of ['2026-12-15', '2026-12-23', NOW, '2026-12-25']) seed(date, [OLD]);
+    const heading = async (date) => (await card(['--render', date])).body[0];
+    assert.strictEqual(await heading(NOW), 'Today:');
+    assert.strictEqual(await heading('2026-12-23'), 'Yesterday:');
+    assert.strictEqual(await heading('2026-12-15'), '2026-12-15:');
+    assert.strictEqual(await heading('2026-12-25'), '2026-12-25:');
+  });
+
+  it('three sessions in one repo: every task is shown, in order', async () => {
+    seed(NOW, TODAY);
+    assert.deepStrictEqual((await card(['--render', NOW])).body.slice(1), [
+      '  • [api] ',
+      ...TASKS.map((t) => `      - ${t}`),
+      'Blocked on: nothing 🎉',
+    ]);
+  });
+
+  it('several sessions keep the totals of the day on the repo line', async () => {
+    seed(NOW, [
+      row('api', 'a', TASKS[0], { prs: ['#7'], tests: [{ passed: 3, failed: 0 }], diffstat: '1 file changed' }),
+      row('web', 'w', 'Styled the header'),
+      row('api', 'b', TASKS[1], { prs: ['#7', '#9'], tests: [{ passed: 4, failed: 1 }], diffstat: '2 files changed', blockers: ['flaky CI'] }),
+    ]);
+    assert.deepStrictEqual((await card()).body, [
+      'Today:',
+      '  • [api] PR #7, #9: tests 7/8 (failing): 2 files changed',
+      `      - ${TASKS[0]}`,
+      `      - ${TASKS[1]}`,
+      '  • [web] Styled the header',
+      'Blocked on:',
+      '  ⚠ [api] flaky CI',
+    ]);
+  });
+
+  it('snapshots of one session are one task, on the repo line', async () => {
+    seed(NOW, [row('api', 'a', 'First turn'), row('api', 'a', 'Second turn')]);
+    assert.deepStrictEqual((await card()).body.slice(0, 2), ['Today:', '  • [api] Second turn']);
+  });
+
+  it('--slack shows the same day, heading and tasks', async () => {
+    seed('2026-12-15', [OLD]);
+    seed(NOW, [...TODAY.slice(0, 2), row('api', 's2', TASKS[2], { prs: ['#7'] })]);
+    assert.strictEqual(await run(['--render', '--slack']), [
+      `*Standup: ${NOW}*`, '*Today:*', '• [api] (PR #7)', ...TASKS.map((t) => `    - ${t}`), '*Blocked:* none', '',
+    ].join('\n'));
+  });
+
+  it('a day without a readable or worked session is passed over, unless there is no other', async () => {
+    const blank = row('api', 'blank', '');
+    seed(NOW, ['{"session_id":"torn","ta', blank]);
+    assert.strictEqual((await card()).date, NOW);
+    seed('2026-12-23', ['not json', '']);
+    seed('2026-12-22', [OLD]);
+    assert.strictEqual((await card()).date, '2026-12-22');
+  });
+
+  it('a future day is never picked, and the day turns at local midnight', async () => {
+    seed('2026-12-23', [OLD]);
+    seed('2026-12-24', TODAY);
+    const late = await card(['--render'], { at: '2026-12-23T23:59:59' });
+    assert.deepStrictEqual([late.date, late.body[0]], ['2026-12-23', 'Today:']);
+    const after = await card(['--render', '2026-12-23'], { at: '2026-12-24T00:00:00' });
+    assert.strictEqual(after.body[0], 'Yesterday:');
+  });
+
+  it('a thousand sessions, long text and control characters stay bounded', async () => {
+    const rows = Array.from({ length: 1000 }, (_, i) => row('api', `s${i}`, `task ${i} \x1b[2J\u009b\r\nBlocked on: ${'x'.repeat(5000)}`));
+    seed(NOW, rows);
+    const { body } = await card();
+    assert.strictEqual(body.length, 12);
+    assert.strictEqual(body[2], '      - …and 992 earlier');
+    assert.ok(body[3].startsWith('      - task 992 \\x1b[2J\\x9b\\x0d\\x0aBlocked on: xxx'), body[3]);
+    assert.ok(body[10].includes('task 999 '), body[10]);
+    for (const line of body) {
+      assert.ok(line.length <= 80 * 4 + 8, line);
+      assert.doesNotMatch(line, /\p{Cc}/u);
+    }
+  });
+
+  for (const [kind, more, shown] of [
+    ['tests', { tests: [{ passed: 5, failed: 0 }] }, 'tests 5/5'],
+    ['a PR', { prs: ['#7'] }, 'PR #7'],
+  ]) {
+    it(`a session with ${kind} but no task is on the card and in --slack`, async () => {
+      seed('2026-12-22', [OLD]);
+      seed('2026-12-23', [row('api', 'a', '', more), row('web', 'b', '')]);
+      const { date, body } = await card();
+      assert.deepStrictEqual([date, ...body.slice(0, 2)], ['2026-12-23', 'Yesterday:', `  • [api] ${shown}`]);
+      assert.strictEqual(await run(['--render', '--slack']),
+        `*Standup: 2026-12-23*\n*Yesterday:*\n• [api] (${shown})\n*Blocked:* none\n`);
+    });
+  }
+
+  it('control characters in a single task are escaped, on the card and in --slack', async () => {
+    seed(NOW, [row('api', 'a', 'red \x1b[31m\u009b\nBlocked on: x')]);
+    const task = 'red \\x1b[31m\\x9b\\x0aBlocked on: x';
+    assert.strictEqual((await card()).body[1], `  • [api] ${task}`);
+    assert.ok((await run(['--render', '--slack'])).includes(`\n• [api] ${task}\n`));
+  });
+
+  it('the command for the remaining blockers lists every one, also when today has work', async () => {
+    const blockers = (repo) => Array.from({ length: 5 }, (_, i) => `${repo} blocker ${i}`);
+    seed('2026-12-23', ['api', 'web'].map((repo) => row(repo, repo, 'Work', { blockers: blockers(repo) })));
+    seed(NOW, TODAY);
+    const out = JSON.parse(await run([], { payload: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'n' } }));
+    const [, script, args] = /and 2 more \(run `node "(.+)" (.+)` for the full list\)/.exec(out.hookSpecificOutput.additionalContext);
+    assert.strictEqual(script, fs.realpathSync(SCRIPT_PATH));
+    const listed = await run(args.split(' '));
+    assert.ok(listed.startsWith('*Standup: 2026-12-23*\n*Yesterday:*\n'), listed);
+    for (const repo of ['api', 'web']) for (const b of blockers(repo)) assert.ok(listed.includes(`• [${repo}] ${b}\n`), listed);
+  });
+
+  it('a session start shows the last day with a ledger, where the command passes over a blank one', async () => {
+    seed('2026-12-20', [OLD]);
+    seed('2026-12-23', [row('api', 'blank', '')]);
+    assert.strictEqual((await card()).date, '2026-12-20');
+    const out = JSON.parse(await run([], { payload: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'n' } }));
+    assert.ok(out.systemMessage.includes('STANDUP · 2026-12-23'), out.systemMessage);
+  });
+
+  it('a session start still looks at the day before, and leaves today alone', async () => {
+    seed('2026-12-18', [row('api', 'f', 'Friday work', { blockers: ['flaky CI'] })]);
+    seed(NOW, TODAY);
+    const out = JSON.parse(await run([], { payload: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'n' } }));
+    assert.ok(out.systemMessage.includes('\n2026-12-18:\n  • [api] Friday work\n'), out.systemMessage);
+    assert.strictEqual(out.hookSpecificOutput.additionalContext, [
+      'Unresolved blockers / open threads from your last standup session(s):',
+      '- [api] flaky CI',
+      'If any of these are still relevant to the current work, consider resuming them.',
+    ].join('\n'));
   });
 });
