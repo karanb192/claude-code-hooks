@@ -70,16 +70,20 @@ describe('the child process', () => {
   });
 
   it('stops work that never ends', () => {
-    assert.throws(() => assertInStep(SCRIPT, () => { for (;;); }, once('endless'), { cpuMs: 300 }), /endless: stopped: one measurement used more than 300 ms of CPU/);
+    assert.throws(() => assertInStep(SCRIPT, () => { for (;;); }, once('endless'), { cpuMs: 1000 }), /endless: stopped: one measurement used more than 1000 ms of CPU \(/);
   });
 
   it('stops a process that waits for something that never comes', () => {
     const wait = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
-    assert.throws(() => assertInStep(SCRIPT, wait, once('asleep'), { stalledMs: 1000 }), /stopped: no progress for 1000 ms/);
+    assert.throws(() => assertInStep(SCRIPT, wait, once('asleep'), { stalledMs: 1000 }), /asleep: stopped: no progress for 1000 ms/);
   });
 
   it('fails when the code throws, and says what it threw', () => {
-    assert.throws(() => assertInStep(SCRIPT, () => { throw new Error('broken on purpose'); }, once('throws')), /throws[\s\S]*broken on purpose/);
+    assert.throws(() => assertInStep(SCRIPT, () => { throw new Error('broken on purpose'); }, once('throws')), /throws: threw Error: broken on purpose/);
+  });
+
+  it('runs more cases than a pipe could name', () => {
+    assertInStep(SCRIPT, (guard, size) => size, Array.from({ length: 3000 }, (_, i) => once(`case ${i} ${'x'.repeat(100)}`, PARTS)[0]));
   });
 
   it('refuses to pass with nothing to measure', () => {

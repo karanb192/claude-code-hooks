@@ -61,41 +61,49 @@ function cpuMs() {
 
 function child() {
   const { script, judge, cases, limits } = JSON.parse(fs.readFileSync(0, 'utf8'));
-  // Not process.stdout: what is said last must be out before the process is killed.
+  // One line in all, however many cases there are: a pipe that is full refuses more until it is read.
   const say = (line) => fs.writeSync(1, `${line}\n`);
 
   // Neither a regex nor a wait can be stopped from its own thread, so another one watches.
   // It counts from the start of each measurement: the CPU time and the time on the clock.
-  const started = new Float64Array(new SharedArrayBuffer(16));
-  const start = () => { started[0] = cpuMs(); started[1] = Date.now(); };
+  // The third number is the case that is running, so that it can be named.
+  const now = new Float64Array(new SharedArrayBuffer(24));
+  const start = () => { now[0] = cpuMs(); now[1] = Date.now(); };
   start();
   new Worker(`
-    const { workerData: { started, limits } } = require('node:worker_threads');
-    const stop = (why) => { require('node:fs').writeSync(1, 'stopped: ' + why + '\\n'); process.kill(process.pid, 'SIGKILL'); };
-    setInterval(() => {
+    const { workerData: { now, ids, limits } } = require('node:worker_threads');
+    // Said once: the timer can fire again before the signal has ended the process.
+    const stop = (why) => { clearInterval(timer); require('node:fs').writeSync(1, ids[now[2]] + ': stopped: ' + why + '\\n'); process.kill(process.pid, 'SIGKILL'); };
+    const timer = setInterval(() => {
       const { user, system } = process.cpuUsage();
-      if ((user + system) / 1000 - started[0] > limits.cpuMs) stop('one measurement used more than ' + limits.cpuMs + ' ms of CPU');
-      if (Date.now() - started[1] > limits.stalledMs) stop('no progress for ' + limits.stalledMs + ' ms, so it is stuck and not slow');
+      if ((user + system) / 1000 - now[0] > limits.cpuMs) stop('one measurement used more than ' + limits.cpuMs + ' ms of CPU');
+      else if (Date.now() - now[1] > limits.stalledMs) stop('no progress for ' + limits.stalledMs + ' ms, so it is stuck and not slow');
     }, 50);
-  `, { eval: true, workerData: { started, limits } }).unref();
+  `, { eval: true, workerData: { now, ids: cases.map(({ id }) => id), limits } }).unref();
 
   const measure = (work) => {
     start();
-    const before = started[0];
+    const before = now[0];
     work();
     return cpuMs() - before;
   };
   const guard = require(script);
   const run = (0, eval)(`(${judge})`);
-  for (const { id, given, verdict, ...sizes } of cases) {
-    // Named before it runs, so a case that never returns still says which one it was.
-    say(id);
-    const slow = outOfStep((input) => run(guard, input, given), sizes, measure);
-    if (slow) { say(slow); process.exit(1); }
-    if (verdict === undefined) continue;
-    start();
-    const got = run(guard, sizes.long, given);
-    if (got !== verdict) { say(`gave ${got}, wanted ${verdict}`); process.exit(1); }
+  const problem = ({ given, verdict, ...sizes }) => {
+    try {
+      const slow = outOfStep((input) => run(guard, input, given), sizes, measure);
+      if (slow || verdict === undefined) return slow;
+      start();
+      const got = run(guard, sizes.long, given);
+      if (got !== verdict) return `gave ${got}, wanted ${verdict}`;
+    } catch (error) {
+      return `threw ${String(error && error.stack).slice(0, 2000)}`;
+    }
+  };
+  for (const [at, { id, ...rest }] of cases.entries()) {
+    now[2] = at;
+    const found = problem(rest);
+    if (found) { say(`${id}: ${found}`); process.exit(1); }
   }
   say('done');
 }
@@ -119,8 +127,8 @@ function assertInStep(script, judge, cases, limits = {}) {
     encoding: 'utf8', maxBuffer: 1 << 26,
   });
   if (error) throw error;
-  if (status === 0 && stdout.endsWith('done\n')) return;
-  assert.fail(`${stdout.trim().split('\n').slice(-2).join(': ')}${signal ? ` (${signal})` : ''}\n${stderr}`);
+  if (status === 0 && stdout === 'done\n') return;
+  assert.fail(`${stdout.trim()}${signal ? ` (${signal})` : ''}\n${stderr}`);
 }
 
 if (require.main === module) child();
