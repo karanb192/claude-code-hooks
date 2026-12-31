@@ -403,7 +403,7 @@
       <article class="step">
         <div class="step-head">
           <h3>Claude Code</h3>
-          <p>Run these in a shell, then restart Claude Code. The pack combines seven guards in one process.</p>
+          <p>Run these in a shell, then restart Claude Code. The pack combines seven guards in one process. config-watch and instructions-audit are separate plugins.</p>
         </div>
         <div class="code">
           <button class="copy" aria-label="Copy Claude Code install commands">copy</button>
@@ -801,7 +801,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <!-- 21 -->
       <article class="pcard obs">
         <h3><span class="no">21</span>guard-pack</h3>
-        <p>All seven guards in one Node process: one ~35ms Node startup per tool call instead of seven.</p>
+        <p>Combines seven guards (01, 02, 03, 07, 09, 10 and 22) into one Node process per matching call. config-watch and instructions-audit are not in it.</p>
         <span class="cmd">/plugin install guard-pack@claude-code-hooks</span>
         <div class="events"><span class="tag evt">PreToolUse</span></div>
       </article>
