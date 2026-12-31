@@ -56,8 +56,9 @@
  * - A case-only rename (`mv readme.md README.md`) is the CANONICAL fix for a
  *   miscapitalized name: allowed, not blocked. `mv -t DIR`/`--target-directory`
  *   moves INTO a directory (contents preserved): allowed.
- * - The same rename through a temporary name (`mv README.md tmp.md && mv tmp.md
- *   readme.md`) is allowed when it is the whole line: see isTwoStepRename.
+ * - The same rename through a temporary name (`mv 'README.md' 'tmp.md' && mv
+ *   'tmp.md' 'readme.md'`) is allowed when it is the whole line and every name is
+ *   in single quotes: see twoStepRename.
  * - Plain `rm` (no -r/-d) of a case-variant DIRECTORY: `rm` refuses to remove
  *   a directory, so nothing is destroyed → allowed.
  * - Heredoc bodies (`cat <<EOF … EOF`) are document text, not commands.
@@ -545,27 +546,33 @@ function splitArgs(tokens) {
   return { flags, operands };
 }
 
-// The whole line `mv A B && mv B C`: plain words, bare or in one pair of quotes,
-// with nothing the shell expands.
-const PLAIN_WORD = `([\\w./@%+,-]+|'[\\w./@%+, -]+'|"[\\w./@%+, -]+")`;
-const TWO_MOVES = new RegExp(`^[ \\t]*mv[ \\t]+${PLAIN_WORD}[ \\t]+${PLAIN_WORD}[ \\t]*&&[ \\t]*mv[ \\t]+${PLAIN_WORD}[ \\t]+${PLAIN_WORD}[ \\t\\n]*$`);
+// The whole line `mv A B && mv B C`. A name is bare or in one pair of quotes, with
+// no character that a shell expands.
+const NAME = `([\\w./@%+,-]+|'[\\w./@%+, -]+'|"[\\w./@%+, -]+")`;
+const TWO_MOVES = new RegExp(`^[ \\t]*mv[ \\t]+${NAME}[ \\t]+${NAME}[ \\t]*&&[ \\t]*mv[ \\t]+${NAME}[ \\t]+${NAME}[ \\t\\n]*$`);
 
 // Is the line a case-only rename through a temporary name, with `hit` the entry
-// the first mv moves away? All names must be in one folder. The temporary name
-// must be free: `mv -n` and `mv -i` (often an alias) can leave A in place and
-// still exit 0 when it is taken, and the second mv would then overwrite A.
-function isTwoStepRename(command, cwd, hit, fsx) {
+// the first mv moves away? 'literal' when every name is in single quotes,
+// 'rewritable' when one is not: a zsh global alias can turn a bare word into
+// another name before mv sees it, and history expansion reaches into double
+// quotes. All names must be in one folder. The temporary name must be free:
+// `mv -n` and `mv -i` (often an alias) can leave A in place and still exit 0 when
+// it is taken, and the second mv would then overwrite A.
+function twoStepRename(command, cwd, hit, fsx) {
   const m = TWO_MOVES.exec(command);
-  if (!m) return false;
-  const words = m.slice(1).map(w => w.replace(/^['"]|['"]$/g, ''));
-  if (words.some(w => w.startsWith('-') || w.split('/').includes('..'))) return false;
+  if (!m) return null;
+  const typed = m.slice(1);
+  const words = typed.map(w => w.replace(/^['"]|['"]$/g, ''));
+  if (words.some(w => w.startsWith('-') || w.split('/').includes('..'))) return null;
   const [from, temp, again, to] = words;
   const dirOf = (w) => w.slice(0, w.lastIndexOf('/') + 1);
   const nameOf = (w) => w.slice(w.lastIndexOf('/') + 1);
-  if (temp !== again || dirOf(from) !== dirOf(temp) || dirOf(temp) !== dirOf(to)) return false;
+  if (temp !== again || dirOf(from) !== dirOf(temp) || dirOf(temp) !== dirOf(to)) return null;
   const target = resolveTarget(to, cwd, true), free = resolveTarget(temp, cwd, true);
-  return !!target && !!nameOf(temp) && nameOf(from) === hit.actual && nameOf(to) === hit.typed
+  const renames = !!target && !!nameOf(temp) && nameOf(from) === hit.actual && nameOf(to) === hit.typed
     && path.dirname(target) === hit.parent && fsx.nameIsFree(free);
+  if (!renames) return null;
+  return typed.every(w => w.startsWith("'")) ? 'literal' : 'rewritable';
 }
 
 // Analyze one full command string. Returns the first destructive collision:
@@ -747,7 +754,10 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
           const hit = check(dest);
           // Overwriting a case-variant FILE clobbers data; moving INTO a
           // case-variant directory preserves contents.
-          if (hit && !hit.actualIsDir && !isTwoStepRename(command, cwd, hit, fsx)) return { level: 'high', cmd: 'mv', ...hit };
+          if (hit && !hit.actualIsDir) {
+            const rename = twoStepRename(command, cwd, hit, fsx);
+            if (rename !== 'literal') return { level: 'high', cmd: 'mv', ...hit, quoteNames: rename === 'rewritable' };
+          }
         }
       }
     } else if (cmd === 'mkdir' || cmd === 'touch') {
@@ -787,6 +797,12 @@ function checkCommand(command, cwd, safetyLevel = SAFETY_LEVEL, fsx = realFsx) {
   if (!hit) return { blocked: false };
   if (LEVELS[hit.level] > LEVELS[safetyLevel]) return { blocked: false };
   return { blocked: true, hit };
+}
+
+// The refusal without its emoji. The shared dispatcher uses it too.
+function formatReason(hit) {
+  const quote = hit.quoteNames ? '. To change only the case, write the same two commands with each name in single quotes.' : '';
+  return `[case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit${quote}`;
 }
 
 // ─── hook entrypoint ─────────────────────────────────────────────────────────
@@ -830,7 +846,7 @@ async function main() {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: decision,
-      permissionDecisionReason: `${EMOJIS[hit.level]} [case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit`,
+      permissionDecisionReason: `${EMOJIS[hit.level]} ${formatReason(hit)}`,
     },
   }));
 }
@@ -841,5 +857,5 @@ if (require.main === module) {
     console.log(guardError(e));
   });
 } else {
-  module.exports = { SAFETY_LEVEL, LEVELS, ASK, preprocess, splitSegments, tokenize, peelWrappers, resolveTarget, findCollision, analyzeCommand, checkCommand, realFsx };
+  module.exports = { SAFETY_LEVEL, LEVELS, ASK, preprocess, splitSegments, tokenize, peelWrappers, resolveTarget, findCollision, analyzeCommand, checkCommand, formatReason, realFsx };
 }

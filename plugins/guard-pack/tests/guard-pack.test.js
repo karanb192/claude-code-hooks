@@ -260,11 +260,15 @@ describe('Integration: case-insensitive-guard through the pack', () => {
     }
   });
 
-  it('passes a case-only rename through a temporary name', async () => {
+  it('passes a case-only rename through a temporary name in single quotes, and asks for the quotes', async () => {
     fs.writeFileSync(path.join(probeDir, 'README.md'), 'x');
-    const at = async (command) => decisionOf((await runHook(payload('Bash', { command }, { cwd: probeDir }))).output);
-    assert.strictEqual(await at('mv README.md tmp.md && mv tmp.md readme.md'), undefined);
-    assert.strictEqual(await at('mv README.md tmp.md; mv tmp.md readme.md'), folds ? 'deny' : undefined);
+    const at = async (command) => (await runHook(payload('Bash', { command }, { cwd: probeDir }))).output;
+    assert.deepStrictEqual(await at("mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'"), {});
+    const bare = await at('mv README.md tmp.md && mv tmp.md readme.md');
+    const other = await at("mv 'README.md' 'tmp.md'; mv 'tmp.md' 'readme.md'");
+    if (!folds) return assert.deepStrictEqual([bare, other], [{}, {}]);
+    assert.match(reasonOf(bare), /write the same two commands with each name in single quotes\. \(via guard-pack\)$/);
+    assert.match(reasonOf(other), /would be hit \(via guard-pack\)$/);
   });
 });
 

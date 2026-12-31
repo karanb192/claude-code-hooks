@@ -36,7 +36,16 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 
 What it deliberately does NOT flag: glob targets (shell glob matching is case-sensitive), `$VAR`/`$( )`/backtick targets (not statically resolvable, conservatively allowed; literal targets beside them are still checked), `xargs` input from anything but a literal `echo` or `find`, a brace list that would expand past 64 words (treated like `$VAR`; other targets on the line are still checked), `find -exec rm` that is not handed `{}`, path components of the session's own working directory or home directory (the cwd can be spelled in another case than the disk, and that is not the agent's typo), exact-case deletes (intentional), a case-only rename like `mv readme.md README.md` (the canonical fix), the same rename through a temporary name (see below), `mv -t DIR` (moves INTO a directory), plain `rm` of a case-variant directory (`rm` refuses directories, nothing is destroyed), and heredoc bodies (document text, not commands). On a case-sensitive volume it never fires: the miscased command fails harmlessly on its own.
 
-A case-only rename in two steps, `mv README.md tmp.md && mv tmp.md readme.md`, passes when it is the whole command: two plain `mv` calls joined by `&&`, no options, all names in one folder and typed out, the first name spelled as it is on disk, and nothing at the temporary name yet. Any other form is refused as before, for example with `;` between them, with options, or with a further command on the line. The direct `mv README.md readme.md` works there.
+A case-only rename in two steps passes when every name is in single quotes:
+
+```sh
+mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'
+```
+
+It must be the whole command: two plain `mv` calls joined by `&&`, no options, all names in one folder, the first name spelled as it is on disk, and nothing at the temporary name yet. Still refused:
+
+- **The same line without the single quotes.** A shell can rewrite a bare word before `mv` sees it (a zsh global alias does), and history expansion can rewrite a word in double quotes, so the guard cannot know which file moves. The refusal says to quote the names.
+- **Any other form,** for example with `;` between the two, with options, or with a further command on the line.
 
 ## Configuration
 

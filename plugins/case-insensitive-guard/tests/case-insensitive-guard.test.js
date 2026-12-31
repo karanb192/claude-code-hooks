@@ -24,6 +24,7 @@ const {
   preprocess,
   analyzeCommand,
   checkCommand,
+  formatReason,
   LEVELS,
   ASK,
 } = require('../case-insensitive-guard.js');
@@ -227,81 +228,125 @@ describe('Unit: analyzeCommand(): allows (true negatives)', () => {
 });
 
 // The folder holds README.md, notes.md, other.md, taken.md, 'My File.md' and
-// docs/README.md. Both groups below use these lines.
-const TWO_STEP_ALLOWED = [
-  'mv README.md tmp.md && mv tmp.md readme.md',
-  'mv README.md tmp.md&&mv tmp.md readme.md\n',
-  '  mv\tREADME.md  tmp.md  &&  mv tmp.md  Readme.md ',
-  'mv ./README.md ./tmp.md && mv ./tmp.md ./readme.md',
-  'mv docs/README.md docs/tmp.md && mv docs/tmp.md docs/readme.md',
-  'mv "My File.md" \'my file tmp.md\' && mv "my file tmp.md" "my file.md"',
+// docs/README.md. The fake and the real folder below use the same lines.
+const TWO_STEP_ALLOWED = [ // [line, old name, new name]
+  ["mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'", 'README.md', 'readme.md'],
+  ["mv 'README.md' 'tmp.md'&&mv 'tmp.md' 'readme.md'\n", 'README.md', 'readme.md'],
+  ["  mv\t'README.md'  'tmp.md'  &&  mv 'tmp.md'  'Readme.md' ", 'README.md', 'Readme.md'],
+  ["mv './README.md' './tmp.md' && mv './tmp.md' './readme.md'", 'README.md', 'readme.md'],
+  ["mv 'docs/README.md' 'docs/tmp.md' && mv 'docs/tmp.md' 'docs/readme.md'", 'docs/README.md', 'docs/readme.md'],
+  ["mv 'My File.md' 'my tmp.md' && mv 'my tmp.md' 'my file.md'", 'My File.md', 'my file.md'],
 ];
+// Each is one of the lines above with a name that is not in single quotes.
+const TWO_STEP_NOT_QUOTED = [
+  'mv README.md tmp.md && mv tmp.md readme.md',
+  'mv docs/README.md docs/tmp.md && mv docs/tmp.md docs/readme.md',
+  'mv "README.md" "tmp.md" && mv "tmp.md" "readme.md"',
+  'mv "My File.md" tmp.md && mv tmp.md "my file.md"',
+  "mv README.md 'tmp.md' && mv 'tmp.md' 'readme.md'",
+  "mv 'README.md' tmp.md && mv 'tmp.md' 'readme.md'",
+  "mv 'README.md' 'tmp.md' && mv \"tmp.md\" 'readme.md'",
+  "mv 'README.md' 'tmp.md' && mv 'tmp.md' readme.md",
+];
+// Refused with the quotes and without them, so the refusal must not suggest them.
 const TWO_STEP_REFUSED = {
   'the old name is still there when the last command runs': [
-    'mv other.md readme.md',
-    'mv notes.md tmp.md && mv tmp.md readme.md',
-    'cp README.md tmp.md && mv tmp.md readme.md',
-    'rm readme.md',
-    'mv docs/README.md docs/tmp.md && mv docs/tmp.md readme.md',
-    'mv README.md tmp.md && mv other.md readme.md',
+    "mv 'other.md' 'readme.md'",
+    "mv 'notes.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+    "cp 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+    "rm 'readme.md'",
+    "mv 'docs/README.md' 'docs/tmp.md' && mv 'docs/tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' && mv 'other.md' 'readme.md'",
   ],
   'the temporary name is taken': [
-    'mv README.md taken.md && mv taken.md readme.md',
-    'mv README.md TAKEN.md && mv TAKEN.md readme.md',
-    'mv README.md docs && mv docs/README.md readme.md',
+    "mv 'README.md' 'taken.md' && mv 'taken.md' 'readme.md'",
+    "mv 'README.md' 'TAKEN.md' && mv 'TAKEN.md' 'readme.md'",
+    "mv 'README.md' 'docs' && mv 'docs/README.md' 'readme.md'",
   ],
   'the second mv does not depend on the first': [
-    'mv README.md tmp.md ; mv tmp.md readme.md',
-    'mv README.md tmp.md || mv tmp.md readme.md',
-    'mv README.md tmp.md | mv tmp.md readme.md',
-    'mv README.md tmp.md & mv tmp.md readme.md',
-    'mv README.md tmp.md\nmv tmp.md readme.md',
+    "mv 'README.md' 'tmp.md' ; mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' || mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' | mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' & mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md'\nmv 'tmp.md' 'readme.md'",
   ],
   'options, several sources, or a folder as the target': [
-    'mv -n README.md tmp.md && mv tmp.md readme.md',
-    'mv -i README.md tmp.md && mv -i tmp.md readme.md',
-    'mv -f README.md tmp.md && mv -f tmp.md readme.md',
-    'mv -- README.md tmp.md && mv -- tmp.md readme.md',
-    'mv -t docs README.md && mv docs/README.md readme.md',
-    'mv README.md notes.md docs && mv docs/README.md readme.md',
-    'mv README.md tmp.md/ && mv tmp.md readme.md',
+    "mv -n 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+    "mv -i 'README.md' 'tmp.md' && mv -i 'tmp.md' 'readme.md'",
+    "mv -f 'README.md' 'tmp.md' && mv -f 'tmp.md' 'readme.md'",
+    "mv -- 'README.md' 'tmp.md' && mv -- 'tmp.md' 'readme.md'",
+    "mv -t 'docs' 'README.md' && mv 'docs/README.md' 'readme.md'",
+    "mv 'README.md' 'notes.md' 'docs' && mv 'docs/README.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md/' && mv 'tmp.md' 'readme.md'",
   ],
   'different folders, or a path with ..': [
-    'mv README.md docs/tmp.md && mv docs/tmp.md readme.md',
-    'mv docs/../README.md docs/../tmp.md && mv docs/../tmp.md docs/../readme.md',
+    "mv 'README.md' 'docs/tmp.md' && mv 'docs/tmp.md' 'readme.md'",
+    "mv 'docs/../README.md' 'docs/../tmp.md' && mv 'docs/../tmp.md' 'docs/../readme.md'",
   ],
   'a line that is more than the two calls': [
-    'mv README.md tmp.md && mv tmp.md readme.md && ls',
-    'cp notes.md README.md; mv README.md tmp.md && mv tmp.md readme.md',
-    'mv README.md tmp.md && cp notes.md README.md && mv tmp.md readme.md',
-    'mv README.md tmp.md && mv tmp.md readme.md; rm readme.md',
-    '(mv README.md tmp.md && mv tmp.md readme.md)',
-    'sudo mv README.md tmp.md && sudo mv tmp.md readme.md',
-    'mv README.md tmp.md 2>/dev/null && mv tmp.md readme.md',
+    "mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md' && ls",
+    "cp 'notes.md' 'README.md'; mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' && cp 'notes.md' 'README.md' && mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'; rm 'readme.md'",
+    "(mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md')",
+    "sudo mv 'README.md' 'tmp.md' && sudo mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp.md' 2>/dev/null && mv 'tmp.md' 'readme.md'",
+    "alias mv=cp; mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+  ],
+  'a name the shell builds': [
     'mv README.md $T && mv $T readme.md',
     'mv README.md "$T" && mv "$T" readme.md',
     'mv README.md tmp.{md,txt} && mv tmp.md readme.md',
     'mv README.md tmp.md && mv tmp.m? readme.md',
+    "mv $'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+  ],
+  'a quote that does not hold one whole name': [
+    "mv 'README''.md' 'tmp.md' && mv 'tmp.md' 'readme.md'",
+    "mv 'READ'ME.md 'tmp.md' && mv 'tmp.md' 'readme.md'",
+    "mv 'README.md' 'tmp'.md && mv 'tmp'.md 'readme.md'",
+    "mv 'README.md' 'tmp.md' && mv 'tmp.md' ''readme.md",
   ],
 };
+const QUOTE_HINT = /write the same two commands with each name in single quotes/;
+const withoutQuotes = (cmd) => cmd.replace(/'/g, '');
 
 describe('Unit: a case-only rename through a temporary name', () => {
   const fsx = makeFsx(
     { '/repo': ['README.md', 'notes.md', 'other.md', 'taken.md', 'My File.md', 'docs'], '/repo/docs': ['README.md'] },
     ['/repo', '/repo/docs'],
   );
-  it('passes at every level when it is the whole line', () => {
-    for (const cmd of [...TWO_STEP_ALLOWED, 'mv /repo/README.md /repo/tmp.md && mv /repo/tmp.md /repo/readme.md']) {
-      for (const level of Object.keys(LEVELS)) assert.deepStrictEqual(checkCommand(cmd, '/repo', level, fsx), { blocked: false }, `${level}: ${cmd}`);
+  const reasonAt = (cmd, level = 'high', disk = fsx) => {
+    const r = checkCommand(cmd, '/repo', level, disk);
+    return r.blocked ? formatReason(r.hit) : null;
+  };
+  it('passes at every level when every name is in single quotes', () => {
+    for (const cmd of [...TWO_STEP_ALLOWED.map(([c]) => c), "mv '/repo/README.md' '/repo/tmp.md' && mv '/repo/tmp.md' '/repo/readme.md'"]) {
+      for (const level of Object.keys(LEVELS)) assert.strictEqual(reasonAt(cmd, level), null, `${level}: ${cmd}`);
     }
   });
+  it('refused with a name not in single quotes, and the refusal says to quote', () => {
+    for (const cmd of TWO_STEP_NOT_QUOTED) for (const level of ['high', 'strict']) assert.match(reasonAt(cmd, level) ?? 'allowed', QUOTE_HINT, cmd);
+  });
+  it('refused when a zsh global alias could name another file: README and README.md', () => {
+    const two = makeFsx({ '/repo': ['README', 'README.md'] }, ['/repo']);
+    for (const level of ['high', 'strict']) assert.match(reasonAt('mv README tmp.md && mv tmp.md readme', level, two) ?? 'allowed', QUOTE_HINT);
+    assert.strictEqual(reasonAt("mv 'README' 'tmp.md' && mv 'tmp.md' 'readme'", 'high', two), null);
+  });
   for (const [group, commands] of Object.entries(TWO_STEP_REFUSED)) {
-    it(`refused: ${group}`, () => {
-      for (const cmd of commands) assert.strictEqual(checkCommand(cmd, '/repo', 'high', fsx).blocked, true, JSON.stringify(cmd));
+    it(`refused, without the advice to quote: ${group}`, () => {
+      for (const cmd of commands) {
+        assert.match(reasonAt(cmd) ?? 'allowed', /^\[case-collision\].*would be hit$/, JSON.stringify(cmd));
+      }
     });
   }
+  it('the refused lines that are plain words stay refused without quotes, and without the advice', () => {
+    for (const cmd of Object.entries(TWO_STEP_REFUSED).filter(([g]) => !/quote|builds/.test(g)).flatMap(([, c]) => c).map(withoutQuotes)) {
+      assert.match(reasonAt(cmd) ?? 'allowed', /^\[case-collision\].*would be hit$/, JSON.stringify(cmd));
+    }
+  });
   it('refused: a miscased parent folder is not what the first mv moves', () => {
-    assert.strictEqual(checkCommand('mv Docs/README.md Docs/tmp.md && mv Docs/tmp.md Docs/readme.md', '/repo', 'high', fsx).hit?.typed, 'Docs');
+    const cmd = "mv 'Docs/README.md' 'Docs/tmp.md' && mv 'Docs/tmp.md' 'Docs/readme.md'";
+    for (const c of [cmd, withoutQuotes(cmd)]) assert.match(reasonAt(c), /targets 'Docs'.*would be hit$/);
   });
 });
 
@@ -712,30 +757,63 @@ describe('Integration: a two-step case rename on a real case-insensitive folder'
       return await fn(d);
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   };
-  const contents = (d) => fs.readdirSync(d, { recursive: true }).map(n => path.join(d, n))
-    .filter(p => fs.statSync(p).isFile()).map(p => fs.readFileSync(p, 'utf8')).sort();
-  const decide = async (cmd, d, env) => (await runHook(bash(cmd, d), env)).output.hookSpecificOutput?.permissionDecision;
+  const read = (d) => Object.fromEntries(fs.readdirSync(d, { recursive: true }).filter(n => fs.statSync(path.join(d, n)).isFile())
+    .map(n => [n, fs.readFileSync(path.join(d, n), 'utf8')]));
+  // The names as readdir spells them: only the case of one name changed, so the
+  // temporary name is gone, and every file has its own content.
+  const assertRenamed = (d, before, from, to, cmd) => {
+    const expected = { ...before, [to]: before[from] };
+    delete expected[from];
+    assert.deepStrictEqual(read(d), expected, cmd);
+  };
+  const decide = async (cmd, d) => (await runHook(bash(cmd, d))).output.hookSpecificOutput;
 
-  it('passes, and running the line keeps the content of every file', async () => {
-    for (const cmd of TWO_STEP_ALLOWED) await withFiles(async (d) => {
-      const before = contents(d);
+  it('passes, and running the line changes the case of that one name', async () => {
+    for (const [cmd, from, to] of TWO_STEP_ALLOWED) await withFiles(async (d) => {
+      const before = read(d);
       assert.strictEqual(await decide(cmd, d), undefined, cmd);
       const run = spawnSync('sh', ['-c', cmd], { cwd: d, encoding: 'utf8' });
       assert.strictEqual(run.status, 0, run.stderr);
-      assert.deepStrictEqual(contents(d), before, cmd);
+      assertRenamed(d, before, from, to, cmd);
     });
   });
-  it('refused in every other form', async () => {
+  it('refused with a name not in single quotes, and the refusal says to quote', async () => {
+    for (const cmd of TWO_STEP_NOT_QUOTED) await withFiles(async (d) => {
+      const out = await decide(cmd, d);
+      assert.strictEqual(out?.permissionDecision, 'deny', cmd);
+      assert.match(out.permissionDecisionReason, QUOTE_HINT);
+    });
+  });
+  it('refused in every other form, without that advice', async () => {
     for (const cmd of Object.values(TWO_STEP_REFUSED).flat()) await withFiles(async (d) => {
-      assert.strictEqual(await decide(cmd, d), 'deny', JSON.stringify(cmd));
+      const out = await decide(cmd, d);
+      assert.strictEqual(out?.permissionDecision, 'deny', JSON.stringify(cmd));
+      assert.doesNotMatch(out.permissionDecisionReason, QUOTE_HINT, JSON.stringify(cmd));
     });
   });
+  it('with a zsh global alias on the name, the quoted line moves the file it names', { skip: spawnSync('zsh', ['-c', ':']).status !== 0 && 'no zsh' }, () => withFiles(async (d) => {
+    fs.writeFileSync(path.join(d, 'README'), 'content of README');
+    const before = read(d);
+    const cmd = "mv 'README' 'tmp.md' && mv 'tmp.md' 'readme'";
+    assert.strictEqual((await decide(withoutQuotes(cmd), d))?.permissionDecision, 'deny');
+    assert.strictEqual(await decide(cmd, d), undefined);
+    const run = spawnSync('zsh', ['-f', '-c', 'alias -g README=README.md; eval "$1"', 'zsh', cmd], { cwd: d, encoding: 'utf8' });
+    assert.strictEqual(run.status, 0, run.stderr);
+    assertRenamed(d, before, 'README', 'readme', cmd);
+  }));
   it('a link: moved like a file, and refused when a dangling one holds the temporary name', () => withFiles(async (d) => {
-    const cmd = 'mv README.md tmp.md && mv tmp.md readme.md';
+    const cmd = TWO_STEP_ALLOWED[0][0];
     fs.renameSync(path.join(d, 'README.md'), path.join(d, 'real.txt'));
     fs.symlinkSync('real.txt', path.join(d, 'README.md'));
+    const before = read(d);
     assert.strictEqual(await decide(cmd, d), undefined);
+    const run = spawnSync('sh', ['-c', cmd], { cwd: d, encoding: 'utf8' });
+    assert.strictEqual(run.status, 0, run.stderr);
+    assertRenamed(d, before, 'README.md', 'readme.md', cmd);
+    assert.strictEqual(fs.readlinkSync(path.join(d, 'readme.md')), 'real.txt');
     fs.symlinkSync('nowhere', path.join(d, 'tmp.md'));
-    assert.strictEqual(await decide(cmd, d), 'deny');
+    const back = await decide("mv 'readme.md' 'tmp.md' && mv 'tmp.md' 'README.md'", d);
+    assert.strictEqual(back?.permissionDecision, 'deny');
+    assert.doesNotMatch(back.permissionDecisionReason, QUOTE_HINT);
   }));
 });
