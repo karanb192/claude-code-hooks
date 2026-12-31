@@ -51,19 +51,14 @@ The later `cat` is judged as if it were sent alone, and by the path it reaches f
 
 ## `.env` and key names beside `cat` and `rm`
 
-The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, so a name in a later command, or inside a longer file name, can look like a file they were given. Such a refusal is lifted for a plain line in these cases, at every level:
+The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, so a name in a later command can look like a file they were given. Such a refusal is lifted, at every level, for a plain line of several commands that each pass on their own, at `strict` whatever your level is: `cat package.json && jq ".key" data.json`, `rm -rf dist && node -e "console.log(process.env.HOME)"`.
 
-- **Several commands that each pass on their own**, at `strict` whatever your level is: `cat package.json && jq ".key" data.json`, `rm -rf dist && node -e "console.log(process.env.HOME)"`.
-  - Every command is `cat`, `head`, `tail`, `wc`, `ls`, `mkdir`, `rm`, `echo`, `pwd`, `true`, `jq` with a path as its filter (`.a.key`, `.list[0]`), or `node -e` or `-p` with code that only prints one variable (`console.log(process.env.HOME)`). These act on the files the line names and start no other program. A line with any other program, such as `find`, `git`, `cp`, `grep` or `npm`, is judged as a whole.
-  - Only `;`, `&&` and `||` stand between commands, or a pipe into `head`, `tail`, `wc`, `sort`, `uniq` or `cat` that names no file. A line with any other pipe is judged as a whole.
-  - A file that is printed, given to `jq` or counted is also judged by the path it reaches from the folder of the call, links followed, and may have no second hard link. As above, a relative name stays refused when the folder is not known, which is always so on Codex.
-- **One `cat` of source files called `name.key.ts`**, or one `rm` of files called `name.env.js` (also `js`, `jsx`, `tsx`, `mjs`, `cjs`, `mts`, `cts`), as the file tools allow. `cat app.env.js` stays refused.
+- Every command is `cat`, `head`, `tail`, `wc`, `ls`, `mkdir`, `rm`, `echo`, `pwd`, `true`, `jq` with a path as its filter (`.a.key`, `.list[0]`), or `node -e` or `-p` with code that only prints one variable (`console.log(process.env.HOME)`). These act on the files the line names and start no other program. A line with any other program, such as `find`, `git`, `cp`, `grep` or `npm`, is judged as a whole.
+- Only `;`, `&&` and `||` stand between commands, or a pipe into `head`, `tail`, `wc`, `sort`, `uniq` or `cat` that names no file. A line with any other pipe is judged as a whole.
+- A file that is printed, given to `jq` or counted is also judged by the path it reaches from the folder of the call, links followed, and may have no second hard link. As above, a relative name stays refused when the folder is not known, which is always so on Codex.
+- A plain line has at most 4,096 characters and no variable, substitution, glob, group, backslash, line break, `&`, `=` or redirect other than `2>&1` or one to `/dev/null`.
 
-For that `cat` the file must exist, be a regular file with that kind of name where it really is, links followed, and have no second hard link.
-
-Public keys such as `~/.ssh/id_ed25519.pub` stay refused, to the shell and to the file tools: the guard does not decide what a file holds from its name or mode.
-
-A plain line has at most 4,096 characters and no variable, substitution, glob, group, backslash, line break, `&`, `=` or redirect other than `2>&1` or one to `/dev/null`.
+The guard does not decide what a file is or holds from its name or mode. So a longer name that holds `.key` or `.env` (`cat src/user.key.ts`, `rm -f dist/app.env.js`) and a public key (`~/.ssh/id_ed25519.pub`) stay refused.
 
 ## Search and Windows coverage
 

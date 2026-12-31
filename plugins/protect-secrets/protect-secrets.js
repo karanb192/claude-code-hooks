@@ -1169,10 +1169,9 @@ function listReachesNoCat(cmd, safetyLevel, cwd) {
   return !stages.length;
 }
 
-// cat-env, cat-ssh-key and rm-env read a line as text, so a name in a later command, or a longer file
-// name that holds .key or .env, is taken for an operand of the cat or rm. Such a refusal is lifted only
-// for a plain line, in two cases: several commands that each pass on their own, or one command whose
-// operands are ordinary names. One word this cannot place, and the refusal stands.
+// cat-env, cat-ssh-key and rm-env read a line as text, so a name in a later command is taken for an
+// operand of the cat or rm. Such a refusal is lifted only for a plain line of several commands that each
+// pass on their own. One word this cannot place, and the refusal stands.
 const NAME_RULES = new Set(['cat-env', 'cat-ssh-key', 'rm-env']);
 const MAX_PLAIN_LENGTH = 4096;
 const PLAIN_LINE = /^[\w ./:@+,~|&;>()[\]'"-]+$/;
@@ -1219,8 +1218,6 @@ function plainParts(line) {
   return op === '' || op === ';' ? parts : null;
 }
 
-// The programs a line of several commands may hold. Each one acts only on the files it names and starts no
-// other program. A program that is not here could read or copy files the line does not name.
 // A second hard link may be another name of a secret file, and only a missing file has no names to count.
 function hasOneName(file, cwd) {
   try {
@@ -1238,6 +1235,8 @@ const headOrTail = (args, cwd) => printsFiles(/^-n?\d+$/)(withoutCount(args), cw
 const REMOVED_PATH = /^\/?(?:\.\/)?(?!\.{1,2}(?:\/|$))[\w.@+][\w.@+-]*(?:\/(?!\.{1,2}(?:\/|$))[\w.@+-]+)*\/?$/;
 const JQ_PATH = /^\.(?:[A-Za-z_]\w*)?(?:\.[A-Za-z_]\w*|\[\d*\])*$/;
 const NODE_PRINTS_VARIABLE = /^(?:console\.log\(process\.env\.([A-Za-z_]\w*)\)|process\.env\.([A-Za-z_]\w*));?$/;
+// The programs a line of several commands may hold. Each one acts only on the files it names and starts no
+// other program. A program that is not here could read or copy files the line does not name.
 const PART_PROGRAMS = {
   cat: printsFiles(/^-[benstuv]+$/),
   head: headOrTail,
@@ -1272,53 +1271,9 @@ function partPasses({ text, stages: [first, ...rest] }, cwd) {
     && rest.every(filtersPipe) && !judgeBashCommand(text, 'strict').blocked;
 }
 
-const KEY_SOURCE = /^[A-Za-z0-9][\w-]*\.key\.[cm]?[jt]sx?$/;
-// A regular file with no second hard link that is called name.key.ts where it really is too, links
-// followed, and not in a folder of keys. False when the folder is not known.
-function isKeySource(file, cwd) {
-  if (!KEY_SOURCE.test(base(file)) || /(?:^|\/)\.\.(?:\/|$)/.test(file)) return false;
-  const typed = file.startsWith('~/') ? (process.env.HOME || '') + file.slice(1)
-    : path.isAbsolute(file) ? file : path.isAbsolute(cwd || '') ? cwd + '/' + file : '';
-  if (!path.isAbsolute(typed)) return false;
-  try {
-    const real = toPosixPath(fs.realpathSync.native(typed));
-    const stat = fs.statSync(real);
-    return stat.isFile() && stat.nlink === 1 && KEY_SOURCE.test(base(real)) && !LIST_SECRET_DIR.test(real);
-  } catch { return false; }
-}
-const ENV_SOURCE = /^[A-Za-z0-9][\w-]*\.env\.[cm]?[jt]sx?$/;
-const OPERAND_PATH = /^(?:~\/|\.?\/)?(?:[\w.@+-]+\/)*[\w.-]+$/;
-
-// The operand under a name the rules have no quarrel with, or null when it is neither of the two kinds.
-function ordinaryName(program, file, cwd) {
-  const dir = file.slice(0, file.lastIndexOf('/') + 1);
-  const name = base(file);
-  if (program === 'rm') return ENV_SOURCE.test(name) ? dir + name.replace('.env.', '-env.') : null;
-  return isKeySource(file, cwd) ? dir + name.replace('.key.', '-key.') : null;
-}
-
-function hasOrdinaryOperands(line, [first, ...rest], cwd) {
-  const program = bareWord(first[0]);
-  if (rest.length || (program !== 'cat' && program !== 'rm')) return false;
-  const option = program === 'cat' ? /^-[benstuv]+$/ : LIST_PROGRAMS.rm;
-  let text = '';
-  let at = 0;
-  for (const w of first.slice(1)) {
-    if (option.test(w.value)) continue;
-    // In quotes ~ is a folder of that name.
-    if (!OPERAND_PATH.test(w.value) || (w.value.startsWith('~') && w.spans.length)) return false;
-    const name = ordinaryName(program, w.value, cwd);
-    if (!name) return false;
-    text += line.slice(at, w.start) + name;
-    at = w.end;
-  }
-  return at > 0 && !judgeBashCommand(text + line.slice(at), 'strict').blocked;
-}
-
-function namesNoSecret(line, cwd) {
+function passesInParts(line, cwd) {
   const parts = plainParts(line);
-  if (!parts || !parts.length) return false;
-  if (parts.length === 1) return hasOrdinaryOperands(line, parts[0].stages, cwd);
+  if (!parts || parts.length < 2) return false;
   // Another rule that wants the line keeps it.
   return !judgeBashCommand(line, 'strict', BASH_PATTERNS.filter(p => !NAME_RULES.has(p.id))).blocked && parts.every(p => partPasses(p, cwd));
 }
@@ -1328,7 +1283,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
   if (!verdict.blocked) return verdict;
   const { id, unseen } = verdict.pattern;
-  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && namesNoSecret(cmd, cwd);
+  const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
   return lifted ? { blocked: false, pattern: null } : verdict;
 }
 
