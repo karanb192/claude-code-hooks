@@ -153,9 +153,9 @@ const PATTERNS = [
   // A bare --force-with-lease never matches the (?=\s|...) after --force, so it needs no exception.
   { level: 'high', id: 'git-force-main', segment: true, regex: new RegExp(GIT + 'push\\b(?=[^;&|\\n]*' + FORCE_FLAG + ')(?=[^;&|\\n]*' + MAIN_REF + ')|' + GIT + 'push\\b[^;&|\\n]*\\s["\']?\\+(?:[^\\s:]*:)?(?:refs\\/heads\\/)?(?:main|master)(?=$|[\\s;&|)<>"\'])'), reason: 'force push to main/master' },
   { level: 'high', id: 'git-reset-hard', regex: new RegExp(GIT + 'reset\\b[^;&|\\n]*\\s--h(?:a(?:rd?)?)?(?![\\w-])'),     reason: 'git reset --hard loses uncommitted work' },
-  { level: 'high', id: 'git-clean-f',    regex: new RegExp(GIT + 'clean\\s+(-\\w*f|-f)|' + GIT + 'clean\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s["\']?(?:--f(?:o(?:r(?:ce?)?)?)?(?![\\w-])|-[A-Za-df-z]*f)'), confirm: (t) => cleanForces(t), reason: 'git clean -f deletes untracked files' },
+  { level: 'high', id: 'git-clean-f',    regex: new RegExp(GIT + 'clean\\s+(-\\w*f|-f)|' + GIT + 'clean\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s["\']?(?:--f(?:o(?:r(?:ce?)?)?)?(?![\\w-])|-[A-Za-df-z]*f)'), confirm: (t, line, typed) => cleanForces(t) && !cleansAreDryRuns(typed), reason: 'git clean -f deletes untracked files' },
   // 777 with a leading 0 or a special bit (0777, 1777), or rwx for everyone spelled symbolically (a+rwx), as the mode.
-  { level: 'high', id: 'chmod-777',      regex: new RegExp('\\bchmod\\b.+\\b777\\b|' + CHMOD + '["\']?(?:0*[1-7]?777|(?:a|ugo|uog|gou|guo|ogu|oug)[+=](?=[rwxXst]*r)(?=[rwxXst]*w)(?=[rwxXst]*x)[rwxXst]+)["\']?(?=\\s|$|[;&|)<>])'), reason: 'chmod 777 is a security risk' },
+  { level: 'high', id: 'chmod-777',      regex: new RegExp('\\bchmod\\b.+\\b777\\b|' + CHMOD + '["\']?(?:0*[1-7]?777|(?:a|ugo|uog|gou|guo|ogu|oug)[+=](?=[rwxXst]*r)(?=[rwxXst]*w)(?=[rwxXst]*x)[rwxXst]+)["\']?(?=\\s|$|[;&|)<>])'), confirm: (t, line, typed) => !chmodSparesAll(typed), reason: 'chmod 777 is a security risk' },
   // docker volume rm|remove|prune after global options, compose down -v, system prune --volumes.
   { level: 'high', id: 'docker-vol-rm',  regex: new RegExp(volumeRemoval(DOCKER, COMPOSE) + '|' + volumeRemoval(DOCKER_FLAT, COMPOSE_FLAT) + '|' + volumeRemoval(DOCKER_PLAIN, COMPOSE_PLAIN)), reason: 'docker volume deletion loses data' },
 
@@ -688,6 +688,113 @@ function shellViews(cmd) {
   return views;
 }
 // <<< shell-reading
+
+// >>> search-text: kept identical in block-dangerous-commands and git-safety;
+// tests/search-text.test.js pins the two copies.
+
+// A search command only looks for the quoted text it gets. A line that a rule refuses is judged once
+// more with '' in place of that text, when the whole line is understood: every word is typed out,
+// every command is one of those below, with only the options listed, and nothing but /dev/null is
+// written. No command on such a line runs text or starts a program that an option names.
+const SEARCH_MAX_LENGTH = 4096;
+// In double quotes, a $ only at the end or after a backslash, where every shell reads it as a character.
+const QUOTED_PART = /'[^'\x00-\x1f\x7f]*'|"(?:[^"$`\\!\x00-\x1f\x7f]|\\[^\x00-\x1f\x7f]|\$(?="))*"/g;
+// The * in --include=*.js is not quoted, but whatever it expands to starts with the option's name.
+const SEARCH_WORD = '--(?:include|exclude|exclude-dir)=[\\w.*-]+|(?:~(?=[\\/ \\t\\n;&|]|$)|[\\w.\\/:@+,-]|' + QUOTED_PART.source + ')(?:[\\w.\\/:@+,=-]|' + QUOTED_PART.source + ')*';
+const SEARCH_LINE_TOKEN = new RegExp('[ \\t]+|(2>&1|[12]?>[ \\t]?\\/dev\\/null)(?=[ \\t\\n;&|]|$)|(&&|\\|\\||[;|\\n])|(' + SEARCH_WORD + ')(?=[ \\t\\n;&|]|$)', 'y');
+
+// Every word of a search command that starts with - must be one of these, wherever it stands. All its
+// quoted text is search text, so which word is the value of which option makes no difference.
+const SEARCH_OPTION = new RegExp('^(?:-|--|-\\d+|-e[^]*|-[ABCEFGHILNPRSTUWabcdefghijlmnopqrstuvwxy]+\\d*|--(?:' + [
+  'after-context', 'before-context', 'context', 'max-count', 'max-depth', 'max-columns', 'regexp', 'include', 'exclude', 'exclude-dir', 'glob', 'iglob', 'type', 'type-not', 'binary-files', 'sort', 'colou?r',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'no-color', 'files-with-matches', 'files-without-match', 'files', 'name-only', 'count', 'count-matches', 'line-number', 'no-line-number', 'column', 'ignore-case', 'smart-case', 'case-sensitive',
+  'fixed-strings', 'basic-regexp', 'extended-regexp', 'perl-regexp', 'pcre2', 'word-regexp', 'line-regexp', 'invert-match', 'only-matching', 'with-filename', 'no-filename', 'heading', 'no-heading',
+  'no-messages', 'quiet', 'silent', 'recursive', 'dereference-recursive', 'follow', 'text', 'null', 'hidden', 'no-ignore', 'no-ignore-vcs', 'trim', 'stats', 'json', 'vimgrep', 'multiline', 'multiline-dotall',
+  'cached', 'untracked', 'no-index', 'and', 'or', 'not', 'all-match', 'function-context', 'show-function', 'break', 'line-buffered',
+].join('|') + '))$');
+// In git log, show and diff only some text is a pattern, so no word may depend on the word before it. An
+// option that takes a value is here only with the value in the same word; without it, git takes the next
+// word. One that may go without a value (--pretty, --stat) never takes the next word.
+const GIT_READ_OPTION = new RegExp('^(?:--|-n?\\d+|-[bipsuEFP]|-sb|-[SG][^]+|--grep=[^]+|--(?:' + [
+  'max-count', 'since', 'after', 'until', 'before', 'author', 'committer', 'date', 'format',
+].join('|') + ')=[^]*|--(?:' + [
+  'pretty', 'branches', 'tags', 'remotes', 'decorate', 'stat', 'porcelain',
+].join('|') + ')(?:=[^]*)?|--(?:' + [
+  'all-match', 'invert-grep', 'regexp-ignore-case', 'extended-regexp', 'fixed-strings', 'perl-regexp', 'pickaxe-regex', 'oneline', 'all', 'graph', 'no-merges', 'merges', 'first-parent', 'reverse', 'follow',
+  'patch', 'no-patch', 'shortstat', 'numstat', 'name-only', 'name-status', 'abbrev-commit', 'no-color', 'cached', 'staged', 'short', 'branch',
+].join('|') + '))$');
+const GIT_PATTERN = /^(?:--grep=|-[SG])/;
+const isOption = (w) => w.value.startsWith('-');
+const optionsIn = (words, known) => words.every((w) => !isOption(w) || known.test(w.value));
+const SEARCHES = /^(?:grep|egrep|fgrep|rg)$/;
+// These run nothing and write no file, whatever their words are.
+const READS_ONLY = /^(?:cat|cut|echo|head|ls|nl|pwd|tail|tr|true|wc)$/;
+// sort -o and the second operand of uniq name a file to write.
+const FILTER_OPTIONS = { sort: /^-[bdfghnruV]*(?:k\d[\d.,bdfgnr]*)?$/, uniq: /^-[cdiu]+$/ };
+
+// The words of one command whose quoted text is a search pattern, or null when the command is not
+// one of those known here.
+function searchPatterns(words) {
+  const typed = (i) => (words[i] && words[i].text === words[i].value ? words[i].text : '');
+  const program = typed(0);
+  let k = 1;
+  if (READS_ONLY.test(program)) return [];
+  if (program === 'cd') return words.length <= 2 ? [] : null;
+  if (Object.prototype.hasOwnProperty.call(FILTER_OPTIONS, program)) return words.slice(1).every((w) => FILTER_OPTIONS[program].test(w.value)) ? [] : null;
+  if (program === 'git') {
+    for (; /^(?:-C|-P|--no-pager)$/.test(typed(k)); k++) if (typed(k) === '-C' && (!words[++k] || isOption(words[k]))) return null;
+    const sub = typed(k++);
+    if (/^(?:log|show|diff|status)$/.test(sub)) {
+      const args = words.slice(k);
+      if (!optionsIn(args, GIT_READ_OPTION)) return null;
+      // After -- every word is a file name, and git status searches for nothing.
+      const end = args.findIndex((w) => w.value === '--');
+      return sub === 'status' ? [] : args.slice(0, end < 0 ? args.length : end).filter((w) => GIT_PATTERN.test(w.value));
+    }
+    if (sub !== 'grep') return null;
+  } else if (!SEARCHES.test(program)) return null;
+  const args = words.slice(k);
+  return optionsIn(args, SEARCH_OPTION) ? args : null;
+}
+
+// The line with '' in place of the quoted text of every search pattern, or null when the line is not
+// understood to its end or holds no such text. Text next to the quotes stays, and still counts.
+function withoutSearchText(line) {
+  if (line.length > SEARCH_MAX_LENGTH) return null;
+  const commands = [];
+  let words = [];
+  let separator = '\n';
+  SEARCH_LINE_TOKEN.lastIndex = 0;
+  while (SEARCH_LINE_TOKEN.lastIndex < line.length) {
+    const from = SEARCH_LINE_TOKEN.lastIndex;
+    const token = SEARCH_LINE_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, , sep, word] = token;
+    if (word) words.push({ text, value: text.replace(QUOTED_PART, (q) => q.slice(1, -1)), from });
+    if (!sep) continue;
+    if (words.length) {
+      commands.push(words);
+      words = [];
+      separator = sep;
+    } else if (sep !== '\n') return null;
+  }
+  if (words.length) commands.push(words);
+  else if (separator !== ';' && separator !== '\n') return null;
+  let out = '';
+  let at = 0;
+  for (const command of commands) {
+    const patterns = searchPatterns(command);
+    if (!patterns) return null;
+    for (const { text, from } of patterns) {
+      out += line.slice(at, from) + text.replace(QUOTED_PART, "''");
+      at = from + text.length;
+    }
+  }
+  out += line.slice(at);
+  return out === line ? null : out;
+}
+// <<< search-text
 
 // Shells that run a script read on stdin. Wider than SHELL_NAME in the shared
 // reader, which only decides which -c programs it reads.
@@ -1358,8 +1465,9 @@ function gitArgs(cmd, sub, textRegex) {
 
 // git clean deletes only with a force flag and no dry run. The value of -e or
 // --exclude is a pattern (-e -foo), not a flag. A force flag in the first word
-// after clean (-f, -nf, -fn, -efoo) counts on its own, as it always has, and a
-// force flag after a redirect counts too; a dry run after a redirect is not read.
+// after clean (-f, -nf, -fn, -efoo) counts on its own here, and a force flag
+// after a redirect counts too; a dry run after a redirect is not read.
+// cleansAreDryRuns lets -nf and -f -n through on a line it understands whole.
 const GIT_CLEAN = new RegExp(GIT + 'clean\\b', 'g');
 const GIT_CLEAN_FIRST = new RegExp(GIT + 'clean\\s+(-\\w*f|-f)');
 function cleanForces(cmd) {
@@ -1387,6 +1495,93 @@ function cleanForces(cmd) {
       }
     }
     return force && !dry;
+  });
+}
+
+// chmod-777 and git-clean-f refuse a whole line for one match in it. Each lets a
+// harmless form through only on a line that is understood to its end: the
+// commands below joined by ; & && || or a line break, every word typed out with
+// letters, digits and . / : @ = ~ , + - only. A quote, a backslash, a variable, a
+// glob, a pipe or a redirect to a file leaves the line to the rule, because the
+// text can then reach a program that turns it into another command. Quiet
+// redirects may end a command.
+const QUIET_END = /(?<=[\w.\/:@=~,+-])(?:[ \t]+(?:2>&1|1?>&2|[12]?>[ \t]?\/dev\/null)){1,3}(?=[ \t]*(?:$|[;&|\n]))/g;
+const PLAIN_LINE = /^[\w \t\n.\/:@=~,+;&|-]*$/;
+const JOINS = new Set(['', '\n', ';', '&', '&&', '||']);
+// Run nothing they are handed and change no file.
+const CALM = new Set(['cd', 'ls', 'pwd', 'echo']);
+// No + or , and no = but in --name=value, so never a symbolic mode.
+const PLAIN_ARG = /^(?:--[\w-]+=)?(?:~\/)?[\w.\/:@-]+$/;
+const plainName = (w) => PLAIN_ARG.test(w) && !w.startsWith('-');
+
+// The words of each command on such a line, or null.
+function plainCommands(typed) {
+  const line = typed.replace(QUIET_END, '');
+  if (!PLAIN_LINE.test(line)) return null;
+  const read = readShell(line);
+  if (!read.sure || read.frames.length !== 1) return null;
+  const cmds = read.top.cmds;
+  if (cmds.some((c) => c.group || !JOINS.has(c.op) || c.words.some((w) => w.op || w.dynamic || w.spans.length))) return null;
+  return cmds.map((c) => c.words.map((w) => w.value));
+}
+
+// True when 777 on the line is only a file name or a port. Every chmod is the
+// program itself with a mode that gives others no write access. Beside it stand
+// ls, pwd and echo, and at most one other program: ./ and the exact characters
+// of a bare file name that an earlier chmod with no options was given
+// (chmod +x run.sh && ./run.sh --port 777). No path is compared in any other
+// spelling, and cd leaves the line to the rule, since text cannot tell whether
+// two spellings name one file. One program, because a shell with autocd set
+// enters a folder that is run; no options, because BSD chmod -R passes over a
+// link that running the name follows.
+const CHMOD_FLAG = /^(?:-[Rvfc]+|--(?:recursive|verbose|changes|silent|quiet))$/;
+const CHMOD_MODE = /^(?:0?[0-7]{2}[0145]|(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+)(?:,(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+))*)$/;
+const bareName = (w) => /^\w[\w.-]*$/.test(w) && !w.includes('..');
+function chmodSparesAll(typed) {
+  const cmds = plainCommands(typed);
+  if (!cmds) return false;
+  const runnable = new Set();
+  let ran = false;
+  return cmds.every(([program, ...args]) => {
+    if (args.some((w) => /chmod/i.test(w))) return false;
+    if (program === 'chmod') {
+      const k = args.findIndex((w) => !CHMOD_FLAG.test(w));
+      const files = args.slice(k + 1);
+      if (k < 0 || !CHMOD_MODE.test(args[k]) || !files.length || !files.every(plainName)) return false;
+      if (k === 0) for (const w of files) if (bareName(w)) runnable.add('./' + w);
+      return true;
+    }
+    if (runnable.has(program) && !ran) ran = true;
+    else if (program === 'cd' || !CALM.has(program)) return false;
+    return args.every((w, i) => PLAIN_ARG.test(w) && (!w.includes('777') || w === '--port=777' || (w === '777' && args[i - 1] === '--port') || (plainName(w) && /\D/.test(w))));
+  });
+}
+
+// True when every git call on the line is a clean that only lists files. In git a
+// dry run wins over any force flag, in any order and with any
+// clean.requireForce; only a later --no-dry-run undoes it, and an n that belongs
+// to -e (-fden, -fd -e -n) is a pattern. So every option is one of these, -e is a
+// word of its own before a plain pattern, and -- and -i stay with the rule.
+const CLEAN_FLAG = /^(?:-[dfnqxX]+|--(?:dry-run|force|quiet))$/;
+function cleansAreDryRuns(typed) {
+  const cmds = plainCommands(typed);
+  return !!cmds && cmds.every(([program, ...args]) => {
+    if (CALM.has(program)) return args.every((w) => PLAIN_ARG.test(w) && w !== 'clean');
+    if (program !== 'git') return false;
+    let k = 0;
+    while (GIT_INERT_GLOBALS.has(args[k])) {
+      if (args[k] === '-C' && !plainName(args[++k] || '')) return false;
+      k++;
+    }
+    if (args[k] !== 'clean') return false;
+    let dry = false;
+    for (k++; k < args.length; k++) {
+      const w = args[k];
+      if (CLEAN_FLAG.test(w)) dry = dry || w === '--dry-run' || /^-\w*n/.test(w);
+      else if (w === '-e') { if (!plainName(args[++k] || '')) return false; }
+      else if (!plainName(w) && !(w.startsWith('--exclude=') && PLAIN_ARG.test(w))) return false;
+    }
+    return dry;
   });
 }
 
@@ -1449,22 +1644,200 @@ function withWholeLineNote(p, cmd) {
   return p.id.startsWith('rm-') && /[;&|\n]/.test(cmd) ? { ...p, reason: `${p.reason}. ${WHOLE_LINE_NOTE}` } : p;
 }
 
+// The rm rules read a line as text, so a path in one command is taken for the
+// target of an rm in another. A literal line is judged once more in parts: every
+// word typed out, no redirect but the quiet ones, only ; && || between commands,
+// and beside the rm only the programs below. A command may be piped into filters
+// that name no file; it is judged with them, as one command.
+const MAX_LITERAL_LENGTH = 4096;
+const LITERAL_TOKEN = /[ \t]+|(2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t;&|]|$)|(&&|\|\||[;|])|(?:((?!\d+>)(?:~(?=[\/ \t;&|>]|$)|[\w.\/:@+,-])[\w.\/:@+,=-]*)|'([^'$`\\\x00-\x1f\x7f]*)'|"([^"$`\\!\x00-\x1f\x7f]*)")(?=[ \t;&|>]|$)/y;
+
+// What may stand beside an rm: the first word typed exactly so, and for git and
+// the package managers the second word too. With PLAIN_WORDS every further word
+// is a plain name, since an option of theirs can name a command to run or a file
+// to write. A cd may end the line, where it has no later command to move.
+const ANY_WORDS = /^/;
+const PLAIN_WORDS = /^(?!.*(?:\.\.|::))\w[\w.\/:@-]*$/;
+const BESIDE_RM = new Map([
+  ...['rm', 'ls', 'du', 'pwd', 'echo', 'cat', 'grep', 'true', 'mkdir', 'touch', 'cp', 'git add', 'git commit', 'git status'].map((name) => [name, ANY_WORDS]),
+  ...['git diff', 'git log', 'git fetch', 'git pull', 'git push', 'npm ci', 'npm install', 'npm run', 'npm test', 'pnpm install', 'yarn install'].map((name) => [name, PLAIN_WORDS]),
+]);
+function mayStandBesideRm({ words, at, text, piped }, isLast) {
+  const typed = (i) => (words[i] !== undefined && at[i].to - at[i].from === words[i].length ? text.slice(at[i].from, at[i].to) : '');
+  if (typed(0) === 'cd') return isLast && !piped && words.length <= 2;
+  const n = BESIDE_RM.has(typed(0)) ? 1 : 2;
+  const rest = BESIDE_RM.get(n === 1 ? typed(0) : `${typed(0)} ${typed(1)}`);
+  return rest !== undefined && words.slice(n).every((w) => rest.test(w));
+}
+
+function isFilter([program, ...args]) {
+  if (program === 'cat') return !args.length;
+  if (program === 'wc') return args.every((a) => /^-[clmw]+$/.test(a));
+  if (program === 'head' || program === 'tail') return /^(?:-\d+|-[cn] ?[+-]?\d+)?$/.test(args.join(' '));
+  if (program !== 'grep') return false;
+  const pattern = args.pop();
+  return pattern !== undefined && !pattern.startsWith('-') && args.every((a) => /^-[EFchinoqvwx]+$/.test(a));
+}
+
+// The commands of a literal line, each { text, words, at } with at the place of
+// every word in text, or null when the line is not literal.
+function literalCommands(line) {
+  const commands = [];
+  let command = null;
+  let separator = '';
+  const finish = (end) => {
+    if (!command || !command.words.length) return false;
+    if (separator === '|') {
+      if (!isFilter(command.words)) return false;
+      const piped = commands[commands.length - 1];
+      piped.text = line.slice(piped.start, end);
+      piped.piped = true;
+    } else commands.push({ ...command, text: line.slice(command.start, end) });
+    command = null;
+    return true;
+  };
+  LITERAL_TOKEN.lastIndex = 0;
+  while (LITERAL_TOKEN.lastIndex < line.length) {
+    const from = LITERAL_TOKEN.lastIndex;
+    const token = LITERAL_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, quiet, sep, bare, sq, dq] = token;
+    const word = bare ?? sq ?? dq;
+    if (sep) {
+      if (!finish(from)) return null;
+      separator = sep;
+    } else if (quiet || word !== undefined) {
+      command ??= { words: [], at: [], start: from };
+      if (word === undefined) continue;
+      command.words.push(word);
+      command.at.push({ from: from - command.start, to: from - command.start + text.length });
+    }
+  }
+  return (command ? finish(line.length) : separator === ';') ? commands : null;
+}
+
+// docker run --rm removes the container it started. The flag is cut only where
+// nothing before it but docker run and options that take no value can make it
+// anything else. What follows is one command of literal words. A "$NAME" may
+// stand only in the value of -v, -w or -e, before anything that could be the
+// image, and inside double quotes, so it cannot become a second word.
+const DOCKER_CHAR = "[\\w.\\/:@+,=~-]|'[^'`$\\x00-\\x1f\\x7f]*'";
+const DOCKER_WORD = '(?!\\d+>)(?:' + DOCKER_CHAR + '|"[^"$`\\\\!\\x00-\\x1f\\x7f]*")+';
+const DOCKER_VAR_WORD = '(?:' + DOCKER_CHAR + '|"(?:[^"$`\\\\!\\x00-\\x1f\\x7f]|\\$(?=[A-Za-z_])|\\$\\{[A-Za-z_]\\w*\\})*")+';
+const DOCKER_SWITCH = '-[dit]+|--(?:detach|init|interactive|tty)';
+const DOCKER_RUN_RM = new RegExp('^([ \\t]*docker[ \\t]+run(?:[ \\t]+(?:' + DOCKER_SWITCH + '))*[ \\t]+)--rm(' +
+  '(?:[ \\t]+(?:' + DOCKER_SWITCH + '|(?:-[vwe][ \\t]+|--(?:volume|workdir|env)(?:=|[ \\t]+))' + DOCKER_VAR_WORD + '|--(?!(?:volume|workdir|env)=)[\\w-]+=' + DOCKER_WORD + ')(?=[ \\t]|$))*' +
+  '(?:[ \\t]+(?:2>&1|[12]?>[ \\t]*\\/dev\\/null|' + DOCKER_WORD + ')(?=[ \\t]|$))+[ \\t]*)$');
+
+// git rm --cached takes paths out of the index and leaves the files.
+function unstagesOnly([program, sub, ...args]) {
+  if (program !== 'git' || sub !== 'rm') return false;
+  let k = 0;
+  while (/^(?:--cached|-r|-q|-rq|-qr)$/.test(args[k] || '')) k++;
+  if (!args.slice(0, k).includes('--cached')) return false;
+  const dashes = args[k] === '--';
+  const paths = args.slice(dashes ? k + 1 : k);
+  return paths.length > 0 && (dashes || paths.every((w) => !w.startsWith('-')));
+}
+
+// One command in which rm deletes no file of the user's, with the word taken
+// out, or null.
+function withoutMention(line, commands) {
+  const docker = DOCKER_RUN_RM.exec(line);
+  if (docker) return judgedWhole([docker[2]]) ? null : docker[1] + docker[2];
+  if (!commands || commands.length !== 1 || commands[0].piped || !unstagesOnly(commands[0].words)) return null;
+  const [{ text, at }] = commands;
+  return text.slice(0, at[1].from) + 'x' + text.slice(at[1].to);
+}
+
+// A named entry in a temp folder is no system folder, so an rm of one is judged as
+// if the folder were /tmp. This goes by the text of the path alone: one of these
+// folders and one plain name. Nothing may follow the name, not even a slash: the
+// entry can be a link, and rm then deletes in the folder it points to. The folder
+// under /var/folders is the one mktemp uses on macOS.
+const TEMP_FOLDER = '\\/(?:var\\/tmp|dev\\/shm|var\\/folders\\/[\\w+-]+\\/[\\w+-]+\\/T)';
+const TEMP_NAME = '\\/(?!\\.$)[\\w .,:@%#=+()-]+$';
+const TEMP_FOLDER_AHEAD = new RegExp(TEMP_FOLDER + '(?=\\/)');
+const TEMP_ENTRY = new RegExp('^' + TEMP_FOLDER + TEMP_NAME);
+const TMP_ENTRY = new RegExp('^\\/tmp' + TEMP_NAME);
+const isRm = ({ words }) => words[0] === 'rm';
+const deletesTempEntry = (c) => isRm(c) && c.words.some((w) => TEMP_ENTRY.test(w));
+const plainTargets = ({ words }) => words.every((w) => !w.includes('..') && (!/^~|\//.test(w) || TEMP_ENTRY.test(w) || TMP_ENTRY.test(w)));
+function spelledUnderTmp({ words, at, text }) {
+  let out = '';
+  let done = 0;
+  words.forEach((w, i) => {
+    if (!TEMP_ENTRY.test(w)) return;
+    out += text.slice(done, at[i].from) + text.slice(at[i].from, at[i].to).replace(TEMP_FOLDER_AHEAD, '/tmp');
+    done = at[i].to;
+  });
+  return out + text.slice(done);
+}
+
+const RM_NAMED = /\b[gs]?rm\b/i;
+const OTHER_RULES = PATTERNS.filter((p) => !p.id.startsWith('rm-'));
+
+// A line that holds one of these words as a name is judged as a whole, in every
+// exception. It counts by its path and in quoted text (alpine sh -c "mv a b").
+const WHOLE_LINE_PROGRAM = /^g?(?:find|rsync|mv|shred|truncate|dd|xargs)(?:\.exe)?$/i;
+const WHOLE_LINE_GIT = /^(?:checkout|restore|clean|reset|stash|switch)$/;
+const holdsWholeLineGit = (words) => {
+  const git = words.findIndex((w) => /^git(?:\.exe)?$/i.test(base(w)));
+  return git >= 0 && words.slice(git + 1).some((w) => WHOLE_LINE_GIT.test(w));
+};
+function judgedWhole(words) {
+  return holdsWholeLineGit(words) || words.some((w) => [w, w.replace(/\$\{\w+\}|\$\w+|["'\\]/g, '')].some((text) => {
+    const names = text.split(/[^\w.\/+-]+/);
+    return names.some((n) => WHOLE_LINE_PROGRAM.test(base(n))) || holdsWholeLineGit(names);
+  }));
+}
+
+// True when a line that an rm rule refused passes in parts: no other rule
+// refuses the line, only the programs of BESIDE_RM stand beside the rm, and
+// every command passes every rule when it is sent alone.
+// A command that names rm anywhere is also read as the operands of an rm, so a
+// path after operands without a flag before them still counts.
+// A line whose rm deletes a temp entry gets a second reading, as if the entry were
+// under /tmp. In that one every word of every rm on the line is such an entry, one
+// directly in /tmp, or holds no slash, no .. and no ~ at the start.
+function passesInParts(line, safetyLevel) {
+  if (line.length > MAX_LITERAL_LENGTH || checkAsText(line, safetyLevel, OTHER_RULES).blocked) return false;
+  const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel).blocked);
+  const commands = literalCommands(line);
+  const rest = withoutMention(line, commands);
+  if (rest !== null) return passes(rest);
+  if (commands === null) return false;
+  const eachPasses = (read) => commands.every((c, i) => mayStandBesideRm(c, i === commands.length - 1) && !judgedWhole(c.words) && passes(read(c)));
+  if (commands.length > 1 && eachPasses((c) => c.text)) return true;
+  return commands.some(deletesTempEntry) && commands.filter(isRm).every(plainTargets) && eachPasses((c) => (isRm(c) ? spelledUnderTmp(c) : c.text));
+}
+
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
+  const verdict = checkAsText(cmd, safetyLevel);
+  if (!verdict.blocked) return verdict;
+  const searched = withoutSearchText(cmd);
+  if (searched !== null && !checkAsText(searched, safetyLevel).blocked) return { blocked: false, pattern: null };
+  if (!verdict.pattern.id.startsWith('rm-')) return verdict;
+  return passesInParts(cmd, safetyLevel) ? { blocked: false, pattern: null } : verdict;
+}
+
+function checkAsText(cmd, safetyLevel, rules = PATTERNS) {
   const threshold = LEVELS[safetyLevel] || 2;
+  const typed = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd);
   const quoted = /["'\\]/.test(cmd);
   const blanked = quotedGlobsBlanked(cmd);
   const globViews = blanked === cmd ? null : shellViews(blanked);
-  const hit = (p, regex, vs) => vs.some((v) => regex.test(p.segment ? v.masked : v.text) && (!p.confirm || p.confirm(v.text, cmd)));
+  const hit = (p, regex, vs) => vs.some((v) => regex.test(p.segment ? v.masked : v.text) && (!p.confirm || p.confirm(v.text, cmd, typed)));
   const reduce = (vs) => {
     if (!vs) return null;
     const out = vs.map((v) => { const text = reducedPaths(v.text); return text === v.text ? null : { text, masked: maskQuotedSeparators(text) }; }).filter(Boolean);
     return out.length ? out : null;
   };
   let reduced;
-  for (const p of PATTERNS) {
+  for (const p of rules) {
     if (LEVELS[p.level] > threshold) continue;
     const full = quoted && p.quoted ? p.quoted : p.regex;
     const plain = p.plain && (quoted && p.plainQuoted ? p.plainQuoted : p.plain);

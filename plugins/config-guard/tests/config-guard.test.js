@@ -13,6 +13,7 @@ const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const { assertInStep } = require('../../../tests/growth.js');
 
 // The module reads HOOK_SAFETY_LEVEL at load time; clear it before requiring
 // so a runner shell's env cannot shift the default the unit tests assume.
@@ -27,6 +28,7 @@ const {
   checkTool,
   checkFilePath,
   checkBashCommand,
+  registeredHookScripts,
 } = require('../config-guard.js');
 
 const SCRIPT_PATH = path.join(__dirname, '../config-guard.js');
@@ -546,23 +548,93 @@ describe('Unit: heredoc text is not a command', () => {
     ]) it(`blocks: ${JSON.stringify(c.slice(0, 60))}`, () => bashBlocked(c));
   });
 
-  it('long near-miss heredoc openers are judged in linear time', () => {
-    for (const cmd of [
-      'cat ' + 'a '.repeat(20000) + "<<'EOF' !",
-      'cat ' + 'a"b"\'c\''.repeat(5000) + ' !',
-      'git ' + '"x" '.repeat(20000) + '-m "$(cat <<EOF !',
-      'git a && '.repeat(5000) + "git commit -m \"$(cat <<'EOF' !",
-      "cat > r.md <<'EOF'\n" + 'rm ~/.claude/plugins\n'.repeat(20000) + 'EOF',
-    ]) {
-      const start = process.hrtime.bigint();
-      checkBashCommand(cmd);
-      assert.ok(Number(process.hrtime.bigint() - start) / 1e6 < 200, cmd.slice(0, 40));
-    }
+  it('judges long near-miss heredoc openers in time that grows in step with them', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => { guard.checkBashCommand(command); }, [
+      { id: 'words', size: 20000, input: (size) => 'cat ' + 'a '.repeat(size) + "<<'EOF' !" },
+      { id: 'joined quotes', size: 5000, input: (size) => 'cat ' + 'a"b"\'c\''.repeat(size) + ' !' },
+      { id: 'quoted words', size: 20000, input: (size) => 'git ' + '"x" '.repeat(size) + '-m "$(cat <<EOF !' },
+      { id: 'commands', size: 5000, input: (size) => 'git a && '.repeat(size) + "git commit -m \"$(cat <<'EOF' !" },
+      { id: 'heredoc lines', size: 20000, input: (size) => "cat > r.md <<'EOF'\n" + 'rm ~/.claude/plugins\n'.repeat(size) + 'EOF' },
+    ]);
   });
 
   it('a heredoc mention of a CLI write in a commit body passes; the real CLI call does not', () => {
     bashAllowed("git commit -m \"$(cat <<'EOF'\nDocs: claude plugin install is refused\nEOF\n)\"");
     bashBlocked('claude plugin install x@y', 'claude-cli-config');
+  });
+});
+
+describe('Unit: a move or copy verb that is not a program on the line', () => {
+  for (const c of [
+    'grep -rn install ~/.claude/plugins',
+    'ls ~/.claude/plugins | grep install',
+    'cat .claude/hooks/pre-install.sh',
+    'npm install && cat .claude/settings.json',
+    'npm install; ls .claude/hooks',
+    'grep -rn "npm install" .claude/hooks | head -5',
+    "grep -n 'cp' .claude/hooks/pre-commit.sh",
+    'diff scripts/pre-install.sh .claude/hooks/pre-install.sh',
+    'npm install --silent --no-audit >/dev/null 2>&1 || tail -5 .mcp.json',
+    'grep -E "install.+" .claude/settings.json',
+    'pnpm install --frozen-lockfile\ncat .claude/settings.json',
+  ]) it(`allows: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashAllowed(c, level); });
+
+  for (const c of [
+    // The verb is the program.
+    'install -m 644 settings.json .claude/settings.json',
+    'npm install && cp settings.json .claude/settings.json',
+    'mv guard.js .claude/hooks/guard.js',
+    'rm .claude/hooks/pre-install.sh',
+    'grep install notes.txt; install a.js .claude/hooks/a.js',
+    'npm install\ncp a.js .claude/hooks/a.js',
+    'ls .claude/hooks | xargs install -t out',
+    'sudo install a.js .claude/hooks/a.js',
+    '"install" a.js .claude/hooks/a.js',
+    'find .claude/hooks -name a.js -exec install {} b.js +',
+    // The package manager decides what an operand is, so none is accepted.
+    'npm install local.tgz && cat .claude/settings.json',
+    'npm install foo@local.tar.gz && cat .claude/settings.json',
+    'npm install hooks.json.tgz',
+    'npm install lodash && cat .claude/settings.json',
+    'npm install @types/node; cat .claude/settings.json',
+    'yarn install ./x && cat .claude/settings.json',
+    'npm install "local.tgz" && cat .claude/settings.json',
+    'npm install --silent local.tgz && cat .claude/settings.json',
+    'npm install -- local.tgz && cat .claude/settings.json',
+    'npm install -g && cat .claude/hooks/pre-install.sh',
+    // The package manager is told where to write.
+    'npm install --prefix .claude/hooks',
+    'npm install --prefix=.claude/hooks x',
+    'npm install ./x --prefix ~/.claude/plugins',
+    'npm install .claude/hooks',
+    'npm ln && cat .claude/settings.json',
+    'cd .claude/hooks && npm install',
+    // Part of the line is not literal, or is not one of the commands.
+    'npm install && cat .claude/settings.json && $NEXT',
+    'grep install $(cp a.js .claude/hooks/a.js)',
+    'grep install "$(cp a.js .claude/hooks/a.js)"',
+    'grep install <(cp a.js .claude/hooks/a.js)',
+    'cat .claude/hooks/pre-install.sh | sh',
+    'cat .claude/hooks/pre-install.sh > .claude/hooks/a.js',
+    'cat .claude/hooks/pre-install.sh > a.js',
+    'npm install & cat .claude/settings.json',
+    'grep -rn install .claude/hooks/*.sh',
+    'grep "install|cp" .claude/hooks/a.sh',
+    'sort -o .claude/hooks/a.js pre-install.txt',
+    'cat() { cp a.js "$1"; }; cat .claude/hooks/a.js',
+    'npm install && make && cat .claude/settings.json',
+    '\u00a0cat .claude/hooks/pre-install.sh',
+  ]) it(`blocks: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashBlocked(c, null, level); });
+
+  it('judges long lines in time that grows in step with them', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => { guard.checkBashCommand(command); }, [
+      { id: 'spaces', size: 100000, input: (size) => 'cat .claude/hooks/a install' + ' '.repeat(size) + '!' },
+      { id: 'words', size: 50000, input: (size) => 'cat .claude/hooks/a install' + ' x'.repeat(size) + ' !' },
+      { id: 'quoted words', size: 20000, input: (size) => 'cat .claude/hooks/a install' + ' "x"'.repeat(size) + ' "' },
+      { id: 'commands', size: 5000, input: (size) => 'cat .claude/hooks/a ;' + 'cat install;'.repeat(size) + '!' },
+      { id: 'options', size: 10000, input: (size) => 'npm install' + ' --silent'.repeat(size) + ' x ; cat .claude/hooks/a' },
+      { id: 'dashes', size: 50000, input: (size) => 'npm install ' + 'a-'.repeat(size) + '/ ; cat .claude/hooks/a' },
+    ]);
   });
 });
 
@@ -655,10 +727,10 @@ describe('Regression: guard self-protection inputs', () => {
     for (const cmd of ['claude plugin list', 'claude plugins list', 'claude plugin details x', 'claude plugin marketplace list', 'claude --debug mcp list', 'claude --version']) bashAllowed(cmd);
   });
 
-  it('answers a long option run without backtracking', () => {
-    const start = Date.now();
-    bashAllowed(`claude ${'-a b '.repeat(2000)}x`);
-    assert.ok(Date.now() - start < 1000);
+  it('answers a long option run in time that grows in step with it', () => {
+    assertInStep(SCRIPT_PATH, (guard, command) => guard.checkBashCommand(command).blocked, [
+      { id: 'options', size: 2000, input: (size) => `claude ${'-a b '.repeat(size)}x`, verdict: false },
+    ]);
   });
 });
 
@@ -727,15 +799,16 @@ describe('Regression: registered hook commands are read as commands', () => {
     }
   });
 
-  it('skips a settings file too large to be real settings', async () => {
+  it('skips a settings file too large to be real settings', async (t) => {
     const big = fs.mkdtempSync(path.join(os.tmpdir(), 'config-guard-bigsettings-'));
     after(() => fs.rmSync(big, { recursive: true, force: true }));
     fs.mkdirSync(path.join(big, '.claude'));
     fs.writeFileSync(path.join(big, '.claude', 'settings.json'), JSON.stringify({ pad: 'x'.repeat(2 * 1024 * 1024) }));
-    const start = Date.now();
+    const read = t.mock.method(fs, 'readFileSync');
+    registeredHookScripts(big);
+    assert.deepStrictEqual(read.mock.calls.map((call) => call.arguments[0]).filter((file) => String(file).startsWith(big)), []);
     const out = (await runHook({ ...toolPayload('Write', { file_path: path.join(big, 'notes.md'), content: 'x' }), cwd: big }, { HOME: home, CLAUDE_PROJECT_DIR: big })).output;
     assert.deepStrictEqual(out, {});
-    assert.ok(Date.now() - start < 3000);
   });
 });
 

@@ -8,10 +8,10 @@
 require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
-const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const { checkTool, SKIP_MARKERS } = require(SCRIPT);
@@ -55,30 +55,14 @@ describe('Regression: text that opens many annotations', () => {
     return result.blocked ? result.id : 'allow';
   };
 
-  // In a child, over stdin: a slow pattern is killed instead of hanging the
-  // suite, and the inputs are larger than one argument may be.
-  it('gives the right verdict on 50,000 characters of unclosed annotations, each in under 250 ms', () => {
-    const cases = PIECES.flatMap(([piece, file]) => FRAMES.map(([name, call, high, strict]) =>
-      ({ id: `${JSON.stringify(piece)}, ${name}`, call: call(piece.repeat(Math.ceil(50000 / piece.length)), file), verdicts: { high, strict } })));
-    const script = `
-      const { checkTool } = require(${JSON.stringify(SCRIPT)});
-      const { cwd, cases } = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-      checkTool('Bash', { command: 'echo warm' });
-      for (const level of ['high', 'strict']) for (const { id, call, verdicts } of cases) {
-        process.stdout.write(id + ' at ' + level + '\\n');
-        const start = process.hrtime.bigint();
-        const result = checkTool(call[0], call[1], level, cwd);
-        const ms = Number(process.hrtime.bigint() - start) / 1e6;
-        const got = result.blocked ? result.id : 'allow';
-        if (!(ms < 250)) { process.stdout.write('SLOW ' + ms.toFixed(0) + ' ms\\n'); process.exit(2); }
-        if (got !== verdicts[level]) { process.stdout.write('WRONG ' + got + ', wanted ' + verdicts[level] + '\\n'); process.exit(3); }
-      }
-      process.stdout.write('OK\\n');
-    `;
-    const child = spawnSync(process.execPath, ['-e', script], { input: JSON.stringify({ cwd, cases }), timeout: 60000, encoding: 'utf8' });
-    const last = (child.stdout ?? '').trim().split('\n').slice(-2).join(' / ');
-    if (child.error) assert.fail(`${child.error.code} on: ${last}`);
-    assert.strictEqual(child.status, 0, last + child.stderr);
+  it('gives the right verdict on 50,000 characters of unclosed annotations, in time that grows in step with them', () => {
+    const cases = ['high', 'strict'].flatMap(level => PIECES.flatMap(([piece, file]) => FRAMES.map(([name, call, high, strict]) =>
+      ({ id: `${JSON.stringify(piece)}, ${name} at ${level}`, given: { level, cwd }, size: 50000, input: size => call(piece.repeat(Math.ceil(size / piece.length)), file), verdict: { high, strict }[level] }))));
+    const judge = (guard, [tool, input], { level, cwd }) => {
+      const result = guard.checkTool(tool, input, level, cwd);
+      return result.blocked ? result.id : 'allow';
+    };
+    assertInStep(SCRIPT, judge, cases);
   });
 
   it('gives the same verdicts on a few unclosed annotations', () => {

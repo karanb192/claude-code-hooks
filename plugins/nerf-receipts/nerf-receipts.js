@@ -21,6 +21,8 @@
  *   - Stop / SubagentStop              : count turn-end events
  *   - SessionEnd                       : finalize + append the record to the ledger
  *   - SessionStart                     : render the trend card via additionalContext
+ *                                        for the model, and via systemMessage for the
+ *                                        person
  *
  * MODEL/VERSION SOURCING (verified against the hooks docs): hook input carries
  * a `model` field ONLY on SessionStart, and even there it is optional. So the
@@ -772,6 +774,19 @@ function handleSessionEnd(data) {
   return '{}';
 }
 
+/**
+ * Whether a person will see a systemMessage from this session start. `claude -p` does
+ * not display one, and compact and fork do not start a new session in front of the
+ * person. Neither variable is documented: both were read from a running 2.1.358, and
+ * the second is for a version that does not set the first.
+ */
+function isForPerson(data, env = process.env) {
+  const headless = env.CLAUDE_CODE_SESSION_ATTENDED
+    ? env.CLAUDE_CODE_SESSION_ATTENDED === '0'
+    : /^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+  return !headless && ['startup', 'resume', 'clear'].includes(data.source);
+}
+
 function handleSessionStart(data) {
   // SessionStart is the only event documented to (optionally) carry the model
   // id: stash it so SessionEnd can attribute the session even when the
@@ -784,6 +799,7 @@ function handleSessionStart(data) {
   if (!card) return '{}';
   log({ level: 'TREND_CARD', sessions: records.length });
   return JSON.stringify({
+    ...(isForPerson(data) ? { systemMessage: card } : {}),
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
       additionalContext: card,

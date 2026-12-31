@@ -66,7 +66,7 @@
     {
       "name": "pr-provenance-stamp",
       "source": "./plugins/pr-provenance-stamp",
-      "description": "Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and a truthful agent-authored line split) into your PR body on `gh pr create`. Claude Code only.",
+      "description": "Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and the lines tracked as agent edits) into your PR body on `gh pr create`. Claude Code only.",
       "category": "git",
       "tags": [
         "pr",
@@ -111,7 +111,7 @@
     {
       "name": "bounty-board",
       "source": "./plugins/bounty-board",
-      "description": "Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and verifies + pays out bounties you genuinely clear. Claude Code only.",
+      "description": "Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and pays a bounty when it finds the marker gone. Claude Code only.",
       "category": "productivity",
       "tags": [
         "tech-debt",
@@ -233,7 +233,7 @@
     {
       "name": "auto-stage",
       "source": "./plugins/auto-stage",
-      "description": "Stage files after Claude edits or writes them, or after successful native Codex patches. Stages whole files, including pre-existing edits; review the index before committing.",
+      "description": "Stage files after Claude edits or writes them, or after successful native Codex patches. A file that had unstaged changes before the edit is left alone, and the log says so.",
       "category": "git",
       "tags": [
         "git",
@@ -246,7 +246,7 @@
     {
       "name": "format-code",
       "source": "./plugins/format-code",
-      "description": "Format Claude edits and native Codex patches with ruff and prettier, without lint autofixes. Codex uses installed tools, skips project formatter settings and ignore files, and never downloads tools.",
+      "description": "Format Claude edits and native Codex patches with ruff and prettier, without lint autofixes. Codex uses installed tools, skips project formatter settings and ignore files, and never downloads tools. With auto-stage installed too, the formatted version is staged in Claude Code.",
       "category": "automation",
       "tags": [
         "formatting",
@@ -304,7 +304,7 @@
     {
       "name": "guard-pack",
       "source": "./plugins/guard-pack",
-      "description": "All seven guard hooks in one Node process: subagent-spawn-cap, config-guard, block-dangerous-commands, protect-secrets, protect-tests, git-safety, and case-insensitive-guard, first blocking verdict wins. One ~35 ms Node startup per tool call instead of seven. Do not install alongside the individual guard plugins. Also runs in Codex CLI, file edits included.",
+      "description": "All seven guard hooks in one Node process: subagent-spawn-cap, config-guard, block-dangerous-commands, protect-secrets, protect-tests, git-safety, and case-insensitive-guard, first blocking verdict wins. One Node process per tool call instead of one for every guard that matches. Do not install alongside the individual guard plugins. Also runs in Codex CLI, file edits included.",
       "category": "security",
       "tags": [
         "security",

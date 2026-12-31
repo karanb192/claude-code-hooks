@@ -34,15 +34,70 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 
 ## How it reads a Bash command
 
-It shares its command reader with [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command). Quotes and escapes do not change the verdict: `cat ./.e"nv"`, `c''at .env` and `cat .\env` are refused like `cat .env`, as is a read inside a substitution such as `echo "$(c'a't .env)"`. Quoted `echo`, `printf`, commit and heredoc text that only mentions a secret file is not matched, so `echo 'never cat .env'` is allowed. A double-quoted string that expands is not a message: `echo "$API_KEY"` is still refused. A `;`, `|`, `&` or newline inside quotes does not end a command, so `echo "user=$USER; token=$GITHUB_TOKEN"` and a multi-line `gemini -p` prompt that names `$OPENAI_API_KEY` are refused too. Such a separator still ends a variable name, so `echo "$USER;TOKEN"` prints `$USER` and the word `TOKEN` and is allowed.
+It shares its command reader with [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command). Quotes and escapes do not change the verdict: `cat ./.e"nv"`, `c''at .env` and `cat .\env` are refused like `cat .env`, as is a read inside a substitution such as `echo "$(c'a't .env)"`. Quoted `echo`, `printf`, commit and heredoc text that only mentions a secret file is not matched on a line where no command can run it, so `echo 'never cat .env'` is allowed. Two kinds of text are still checked: `echo` or `printf` text that goes into a file or a pipe, and heredoc text [written to a script file](#text-written-to-a-script-file). A double-quoted string that expands is not a message: `echo "$API_KEY"` is still refused. A `;`, `|`, `&` or newline inside quotes does not end a command, so `echo "user=$USER; token=$GITHUB_TOKEN"` and a multi-line `gemini -p` prompt that names `$OPENAI_API_KEY` are refused too. Such a separator still ends a variable name, so `echo "$USER;TOKEN"` prints `$USER` and the word `TOKEN` and is allowed.
 
 A word whose quotes hold a space keeps its quotes for the patterns, but the file check reads each operand as bash passes it, so `cat "my dir/.e"nv` is refused as a read of `.env`.
+
+## Text written to a script file
+
+`cat > deploy.sh <<'EOF'` with `source .env` in its text is refused, also when no command on the line runs `deploy.sh`. A later call can run the script, so its text is checked when it is written. Heredoc text written to a script, a shell profile, a git hook or git's config, or a cron, launchd, systemd or `/etc` file is checked like a command. The rules for `cat` read the whole line as text, so after `cat >` a comment that names `.env` is refused too.
+
+When the line would pass without that text, the reason says that the script is the cause. For the example above:
+
+```
+🔐 [cat-env] Cannot execute: The text of the script this command writes holds a name this rule covers: Reading .env file exposes secrets. Text written to a script, hook, shell profile or system file is checked, because it can run later.
+```
+
+It says "matched this rule" instead when the text matches that rule on its own, as `cat .env` does. The words after the colon always belong to the rule whose id is shown, also when the text matches other rules. If the guard cannot tell what in the text made that rule match, the reason stays as it is for any other command.
+
+The reason names the script for `cat > file`, `tee file` and `cat | tee file` with a quoted heredoc, or one that holds no `$`, backtick or backslash, on a command of at most 8,192 characters. A redirect with a number, such as `2>/dev/null` or `2>&1`, on one of these commands keeps the rule's own reason. The pattern id, the level and the verdict do not depend on it.
+
+## Variable names in `echo` and `printf`
+
+The rules for `echo` and `printf` look for a secret word anywhere in a variable's name, so `$AUTHOR` (AUTH) and `$monkey` (KEY) match too. Such a refusal is lifted, at every level, when the whole line is one `echo` or `printf` and every expansion on it is one of these:
+
+- A name made only of ordinary words: `$AUTHOR`, `$GIT_AUTHOR_NAME`, `$KEYWORDS`, `$monkey`, or `TOKENS` beside a counting word, as in `$TOKENS_USED` and `$MAX_TOKENS`. The words are a short fixed list in the script.
+- `${API_KEY:+yes}` or `${API_KEY+yes}` with a typed word, which prints the word and never the value. `${API_KEY:-none}` and `${API_KEY:+$API_KEY}` print the value and stay refused.
+
+A `printf` format must be quoted text with no conversion but `%s`. A second command, a pipe, a redirect, an assignment, a loop, a substitution, a glob or any other variable on the line keeps the refusal, and so does a line over 4,096 characters. A name in which a secret word stands as a part of its own (`$key`, `$CACHE_KEY`, `$AUTH_HEADER`) or is joined to a word that is not on the list (`$GITHUBTOKEN`, `$apiKey`) stays refused. That includes the variable of a loop over typed words, `for key in a b; do echo "$key"; done`: what it holds also depends on how the shell declared it earlier, which the line does not show.
+
+## `xargs` and `find -exec`
+
+The guard does not see which files `git ls-files | xargs cat` or `find src -name '*.ts' -exec cat {} +` will print, and one may be a secret file, so both are refused at `high`, and the reason says so. The same rules refuse any line with `cat` after `xargs` or `find -exec` (or `less` after `find -exec`), unless the guard understands the whole line and no listed file can reach that `cat`:
+
+- `cat` is part of another word: `git ls-files | xargs grep -l category`.
+- `cat` is a later command that reads a file the line names: `git diff --name-only | xargs wc -l && cat README.md`.
+
+Understood means that the list comes from `ls`, `git ls-files`, `git diff --name-only` or `find`, and that `xargs` or `find -exec` runs `wc`, `ls`, `rm` or `grep` with plain options. `grep` must print only names or counts (`-l`, `-L`, `-c`, `-q`): a search that prints lines, such as `xargs grep -n category`, may print a secret file's lines and is refused. A variable, a substitution, `cd`, a redirect to a file, a subshell, another program or a name that may be a secret anywhere on the line keeps the refusal.
+
+The later `cat` is judged as if it were sent alone, and by the path it reaches from the folder of the call with links followed, so `cat config` inside `~/.aws` is refused. When the folder is not known, a later `cat` of a relative name stays refused. That is always so on Codex, which reports the folder of the session and not the folder of the command.
+
+## `.env` and key names beside `cat` and `rm`
+
+The rules for `cat` (and `head`, `tail`, `less`) and `rm` read a line as text, so a name in a later command can look like a file they were given. Such a refusal is lifted, at every level, for a plain line of several commands that each pass on their own, at `strict` whatever your level is: `cat package.json && jq ".key" data.json`, `rm -rf dist && node -e "console.log(process.env.HOME)"`.
+
+- Every command is `cat`, `head`, `tail`, `wc`, `ls`, `mkdir`, `rm`, `echo`, `pwd`, `true`, `jq` with a path as its filter (`.a.key`, `.list[0]`), or `node -e` or `-p` with code that only prints one variable (`console.log(process.env.HOME)`). These act on the files the line names and start no other program. A line with any other program, such as `find`, `git`, `cp`, `grep` or `npm`, is judged as a whole.
+- Only `;`, `&&` and `||` stand between commands, or a pipe into `head`, `tail`, `wc`, `sort`, `uniq` or `cat` that names no file. A line with any other pipe is judged as a whole.
+- A file that is printed, given to `jq` or counted is also judged by the path it reaches from the folder of the call, links followed, and may have no second hard link. As above, a relative name stays refused when the folder is not known, which is always so on Codex.
+- A plain line has at most 4,096 characters and no variable, substitution, glob, group, backslash, line break, `&`, `=` or redirect other than `2>&1` or one to `/dev/null`.
+
+The guard does not decide what a file is or holds from its name or mode. So a longer name that holds `.key` or `.env` (`cat src/user.key.ts`, `rm -f dist/app.env.js`) and a public key (`~/.ssh/id_ed25519.pub`) stay refused.
+
+## An address with `secrets` or `credentials` in it
+
+The upload rules for `curl` read a line as text, so a word in the address can look like a file that is sent. Such a refusal is lifted for one plain `curl` when every rule, at `strict` as well as at your level, allows the same line with that part of the address replaced by an ordinary word: `curl -X POST http://localhost:3000/api/secrets -d "{}"`, `curl -d @payload.json http://localhost/credentials/verify`.
+
+- Only a part of the path that is exactly `secrets` or `credentials` is replaced. The word in a host name (`http://secrets.example.com/v1`, `http://credentials:8080/v1`) or inside a longer name (`/app-secrets`, `/secrets.json`) still counts, and so does the word anywhere else on the line. The order of the options does not matter.
+- The line has one address. It starts with `http://` or `https://` and holds only a host, a port and a path of letters, digits, `_`, `.` and `-`: no user, query string, fragment, escape or glob, and no quote inside it.
+- The options are `-X` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `-d`, `--data`, `--data-raw`, `--data-binary`, `--data-ascii`, `--json`, a `Content-Type` or `Accept` header, `--url`, `-o /dev/null`, `-w "%{http_code}"`, and `-s`, `-S`, `-f`, `-i`, `-k`, `-L`, `--compressed` with their long names. Any other option, such as `-F`, `-T`, `-K`, `-u`, `-b` or an `Authorization` header, keeps the refusal.
+- A body is text typed on the line that names no protected file, or `@` and a file. The file must exist and be a regular file, not a link, a named pipe or a folder, with no second hard link. It is judged by its name and by the path it has from the folder of the call. A relative name stays refused when the folder is not known, which is always so on Codex.
+- The line has at most 1,024 characters. A variable, a substitution, an unquoted glob, a backslash, a line break, `~`, a second command, a pipe, a wrapper such as `sudo` or `env`, or a redirect other than `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null` keeps the refusal. So does `wget`, and a model API host.
 
 ## Search and Windows coverage
 
 `Grep` checks `path`, `glob`, and the legacy `include` field, plus each filter joined to the search directory. For example, `path: C:\Users\me\.aws` with `glob: credentials` is blocked. Every candidate is checked at the configured safety level; an allowed template or an inactive rule cannot hide another sensitive target. When several targets match, the most severe rule wins.
 
-The guard normalizes backslashes in file and search targets, including relative paths, UNC paths, and mixed separators. It does not resolve symlinks, expand globs, or change filename case rules. Bash command strings keep their existing checks because backslashes there can be shell escapes. `PowerShell` calls are outside this plugin's matcher.
+The guard normalizes backslashes in file and search targets, including relative paths, UNC paths, and mixed separators. Except where the sections above say so, it does not resolve symlinks, expand globs, or change filename case rules. Bash command strings keep their existing checks because backslashes there can be shell escapes. `PowerShell` calls are outside this plugin's matcher.
 
 **Broad searches can still expose secrets.** A directory-only search, a pattern-only search, or a glob such as `*` need not name a sensitive file. This hook does not enumerate the files a search will read or filter its output. Use the [native permissions and sandbox controls](#native-pairing) alongside it.
 
@@ -58,7 +113,7 @@ Patterns are tiered; each level includes everything below it:
 
 ## Configuration
 
-All optional, set via environment variables (in the hook command, or exported where Claude Code runs):
+All optional, set via environment variables (in the `env` block of `settings.json`, or exported where Claude Code runs; either way every guard that reads a variable sees it):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|

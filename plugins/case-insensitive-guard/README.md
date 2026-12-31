@@ -32,9 +32,28 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| PreToolUse (`Bash`) | sync (it must answer before the command runs) | Parses the command, resolves every destructive target against the real filesystem, and returns `permissionDecision: "deny"` (or `"ask"`, see below) with both names in the reason when a case-variant would be hit. Safe commands pass through untouched. |
+| PreToolUse (`Bash`) | sync (it must answer before the command runs) | Parses the command, resolves every destructive target against the real filesystem, and returns `permissionDecision: "deny"` (or `"ask"`, see below) with both names in the reason when a case-variant would be hit. When the miscased name is a folder on the way to the target, the reason says so (see below). Safe commands pass through untouched. |
 
-What it deliberately does NOT flag: glob targets (shell glob matching is case-sensitive), `$VAR`/`$( )`/backtick targets (not statically resolvable, conservatively allowed; literal targets beside them are still checked), `xargs` input from anything but a literal `echo` or `find`, a brace list that would expand past 64 words (treated like `$VAR`; other targets on the line are still checked), `find -exec rm` that is not handed `{}`, path components of the session's own working directory or home directory (the cwd can be spelled in another case than the disk, and that is not the agent's typo), exact-case deletes (intentional), a case-only rename like `mv readme.md README.md` (the canonical fix), `mv -t DIR` (moves INTO a directory), plain `rm` of a case-variant directory (`rm` refuses directories, nothing is destroyed), and heredoc bodies (document text, not commands). On a case-sensitive volume it never fires: the miscased command fails harmlessly on its own.
+What it deliberately does NOT flag: glob targets (shell glob matching is case-sensitive), `$VAR`/`$( )`/backtick targets (not statically resolvable, conservatively allowed; literal targets beside them are still checked), `xargs` input from anything but a literal `echo` or `find`, a brace list that would expand past 64 words (treated like `$VAR`; other targets on the line are still checked), `find -exec rm` that is not handed `{}`, path components of the session's own working directory or home directory (the cwd can be spelled in another case than the disk, and that is not the agent's typo), exact-case deletes (intentional), a case-only rename like `mv readme.md README.md` (the canonical fix), the same rename through a temporary name (see below), `mv -t DIR` (moves INTO a directory), plain `rm` of a case-variant directory (`rm` refuses directories, nothing is destroyed), and heredoc bodies (document text, not commands). On a case-sensitive volume it never fires: the miscased command fails harmlessly on its own.
+
+A miscased parent folder is refused at the same level as a miscased target, but the reason is worded for it. With `Content/sub` on disk, `rm -rf content/sub` and `cd content && rm -rf sub` both get:
+
+```
+[case-collision] rm -r acts on a path under the folder 'content', which is spelled 'Content' on disk: this directory is case-insensitive, so both names are the same folder
+```
+
+In this text a character that does not show, such as a tab, is written as an escape (`\t`), and a backslash in a name is doubled, so different names give different text.
+
+A case-only rename in two steps passes when every name is in single quotes:
+
+```sh
+mv 'README.md' 'tmp.md' && mv 'tmp.md' 'readme.md'
+```
+
+It must be the whole command: two plain `mv` calls joined by `&&`, no options, all names in one folder, the first name spelled as it is on disk, and nothing at the temporary name yet. Still refused:
+
+- **The same line without the single quotes.** A shell can rewrite a bare word before `mv` sees it (a zsh global alias does), and history expansion can rewrite a word in double quotes, so the guard cannot know which file moves. The refusal says to quote the names.
+- **Any other form,** for example with `;` between the two, with options, or with a further command on the line.
 
 ## Configuration
 
@@ -56,12 +75,14 @@ Safety levels are cumulative:
 | `high` | + non-recursive deletes that really remove something: `rm` of a case-variant FILE, `rm -d`/`rmdir` of a case-variant dir, `mv` overwriting a case-variant FILE |
 | `strict` | + `mkdir`/`touch` onto an existing case-variant (usually a no-op, but often a sign the agent has the wrong name in mind) |
 
-Set them inline in your hook command, or export them in your shell profile:
+Set them in the `env` block of `settings.json`, or export them in your shell profile. Do not add them to the installed plugin's hook command: a plugin update replaces that file. Both places set the variables for every guard that reads them, not only this one, so the example below also makes the other guards strict and turns their strict refusals into prompts.
 
 ```json
 {
-  "type": "command",
-  "command": "HOOK_SAFETY_LEVEL=strict HOOK_ASK_STRICT=true node \"${CLAUDE_PLUGIN_ROOT}/case-insensitive-guard.js\""
+  "env": {
+    "HOOK_SAFETY_LEVEL": "strict",
+    "HOOK_ASK_STRICT": "true"
+  }
 }
 ```
 

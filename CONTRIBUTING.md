@@ -24,8 +24,13 @@ plugins/<name>/
 ├── README.md                       # what it does, config, env vars
 ├── .claude-plugin/
 │   └── plugin.json                 # metadata ONLY (see below)
+├── .codex-plugin/                  # OPTIONAL: only if the plugin also runs in Codex CLI
+│   └── plugin.json                 # same version; its `hooks` key names codex-hooks.json
+├── codex.js                        # OPTIONAL: the Codex entry point
 ├── hooks/
-│   └── hooks.json                  # event → command wiring
+│   ├── hooks.json                  # event → command wiring
+│   └── codex-hooks.json            # OPTIONAL: the same for Codex, with .codex-plugin/
+├── lib/                            # OPTIONAL: files the scripts load
 ├── skills/                         # OPTIONAL: only if the plugin has an on-demand card
 │   └── <skill>/
 │       └── SKILL.md                # the /<name>:<skill> command
@@ -62,7 +67,7 @@ guard plugins read `HOOK_SAFETY_LEVEL` (validated against `critical`/`high`/`str
 falling back to the default on anything else); follow that pattern, validate the
 value, and keep a sane default.
 
-### `plugin.json` is metadata-only
+### `.claude-plugin/plugin.json` is metadata-only
 
 It carries **only** these keys: `name`, `description`, `version`, `author`
 (`{ name, url }`), `homepage`, `license`, `keywords`. Nothing else.
@@ -107,7 +112,11 @@ guard that denies asynchronously denies nothing).
 `SessionEnd` is not on that list: Claude Code discards what a hook returns there,
 `systemMessage` included, so nothing a plugin builds at session end is displayed. Use the
 event to save state (`context-hogs` writes its suggestion file there, `dead-rules-audit` and
-`nerf-receipts` save their records) and show the card through the plugin's slash command.
+`nerf-receipts` save their records) and show the card through the plugin's slash command. To
+show it by itself as well, return it as `systemMessage` from a synchronous `SessionStart`: the
+person sees that text and the model does not. `context-hogs`, `nerf-receipts`,
+`dead-rules-audit` and `bounty-board` do so. `bounty-board` removes its ledger at session end,
+so it shows the board there and its payout card from `PostToolUse`, each time a bounty is paid.
 
 ### The skill (card-rendering plugins only)
 
@@ -145,7 +154,8 @@ any commands.
 - Read the event JSON from **stdin**, `JSON.parse` it, and branch on
   `data.hook_event_name`.
 - **Never crash the agent loop**: on any error (bad JSON included) print `{}` and
-  `exit 0`. Wrap `main()` in try/catch.
+  `exit 0`. Wrap `main()` in try/catch. (`cache-tax` is the one plugin that prints
+  nothing on bad input; it also exits 0.)
 - **Guards are the exception.** A plugin that returns a `permissionDecision` must
   refuse the call when its check throws after the input parsed: print a deny with a
   `[guard-error]` reason (Codex: exit 2 with the reason on stderr), or `{}` only when
@@ -177,6 +187,9 @@ when they load. If your hook reads variables with a new prefix, add the prefix t
 a setting yourself only where a test is about it. `npm test` also fails if any test wrote
 to the home folder it was given. Resolve paths via `__dirname` so the suite passes from
 any cwd.
+
+Test speed with [`tests/growth.js`](tests/growth.js), which compares how the time grows with
+the input. A limit on the clock never decides a verdict: a busy machine would fail it.
 
 The `npm test` glob (`plugins/**/tests/*.test.js`) picks the file up automatically,
 **as long as it sits exactly one level under `plugins/<name>/tests/`**. The meta guard
@@ -223,7 +236,8 @@ npm test
 - Keep it concise: no over-engineering
 - Use Node.js built-in modules where possible
 - Log to `~/.claude/hooks-logs/` using JSONL format
-- Handle errors gracefully: always output `{}` on failure
+- Handle errors gracefully: output `{}` on failure, except in a guard, which refuses
+  the call (see [the contract](#the-hook-script-contract))
 - Export core functions for testability
 - Tunables are env vars with validated values and sane defaults, never
   edit-this-constant knobs

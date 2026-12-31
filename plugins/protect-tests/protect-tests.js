@@ -79,7 +79,8 @@ const TEST_TOKEN = testTokenPattern('[\\w.*?[\\]-]');
 const CLASS_TEST_TOKEN = /(?:^|[\s'"/=*])(?:[\w?-]*Tests?|Test(?:(?!\*Test)[\w*?-])*)\.(?:java|kt|cs)(?![\w.])|[\w-]\.Tests?(?=[\s'"/;&|)]|$)/;
 const testToken = (cmd) => TEST_TOKEN.test(cmd) || CLASS_TEST_TOKEN.test(cmd);
 // A literal test file name anywhere in the command keeps the long-standing
-// whole-command pairing with a delete or rename verb. A glob or class name
+// whole-command pairing with a delete or rename verb; judgedApart below is the
+// way out of it for a plain line. A glob or class name
 // counts only in the same command as the verb, so `ls *.test.js && rm x.log`
 // is not a delete of tests, unless a loop, xargs or a substitution can feed
 // the glob's matches to the verb.
@@ -160,7 +161,15 @@ function moveWords(args) {
   return words;
 }
 
-const isDirectory = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+// Every look a check takes at the disk goes through here and is counted, so
+// judgedApart can tell a verdict that depends on it.
+const disk = {
+  looks: 0,
+  stat(p) { this.looks++; return fs.statSync(p); },
+  read(p) { this.looks++; return fs.readFileSync(p, 'utf8'); },
+};
+
+const isDirectory = (p) => { try { return disk.stat(p).isDirectory(); } catch { return false; } };
 
 // A test moved to a temp or trash folder is a delete; one renamed to a
 // disabled suffix, or from a test name to a name no runner collects, or a
@@ -268,9 +277,9 @@ const MAX_READ_BYTES = 2 * 1024 * 1024;
 function readExisting(filePath, cwd) {
   try {
     const abs = path.resolve(cwd || process.cwd(), filePath);
-    const st = fs.statSync(abs);
+    const st = disk.stat(abs);
     if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
-    return fs.readFileSync(abs, 'utf8');
+    return disk.read(abs);
   } catch {
     return null;
   }
@@ -712,10 +721,131 @@ function editAddsMarker(edits, filePath, cwd) {
     addedMarker(pre + ((e && e.old_string) || ''), pre + ((e && e.new_string) || ''))));
 }
 
+// The rules above read a line as text, so a test name in one command and an rm
+// in another are taken for a delete of the test. A plain line is judged once
+// more in parts: every word literal, no redirect but the quiet ones, nothing
+// that changes the shell for the next command, and only ; && || between
+// commands, or a pipe into a filter that reads what it is piped.
+const MAX_PLAIN_LENGTH = 4096;
+const PLAIN_TOKEN = /[ \t]+|(2>&1|[12]?>\/dev\/null)(?=[ \t;&|]|$)|(&&|\|\||[;|])|(?:((?!\d+>)[\w.\/:@+,-][\w.\/:@+,=-]*)|'([^'\x00-\x08\x0b-\x1f\x7f]*)'|"([^"$`\\!\x00-\x08\x0b-\x1f\x7f]*)")(?=[ \t;&|>]|$)/y;
+const CHANGES_SHELL = new Set(('cd chdir pushd popd alias unalias export declare typeset integer float local readonly read readarray mapfile printf getopts let vared set unset setopt unsetopt shopt emulate autoload ' +
+  'zmodload enable disable hash rehash unhash functions source . eval exec trap command builtin noglob nocorrect time coproc - ' +
+  'if then elif else fi for foreach while until do done case esac select function repeat end').split(' '));
+
+function isFilter([program, ...args]) {
+  if (program === 'cat') return !args.length;
+  if (program === 'wc') return args.every(a => /^-[clmw]+$/.test(a));
+  if (program === 'head' || program === 'tail') return /^(?:-\d+|-[cn] ?[+-]?\d+)?$/.test(args.join(' '));
+  if (program !== 'grep') return false;
+  const pattern = args.pop();
+  return pattern !== undefined && !pattern.startsWith('-') && args.every(a => /^-[EFchinoqvwx]+$/.test(a));
+}
+
+// The commands of a plain line, each { text, words, at } with at the place of
+// every word in text, or null when the line is not plain.
+function plainCommands(line) {
+  if (line.length > MAX_PLAIN_LENGTH) return null;
+  const commands = [];
+  let command = null;
+  let separator = '';
+  const finish = (end) => {
+    if (!command || !command.words.length) return false;
+    const { words, start } = command;
+    if (CHANGES_SHELL.has(words[0]) || words[0].includes('=') || (separator === '|' && !isFilter(words))) return false;
+    commands.push({ words, at: command.at, text: line.slice(start, end) });
+    command = null;
+    return true;
+  };
+  PLAIN_TOKEN.lastIndex = 0;
+  while (PLAIN_TOKEN.lastIndex < line.length) {
+    const from = PLAIN_TOKEN.lastIndex;
+    const token = PLAIN_TOKEN.exec(line);
+    if (!token) return null;
+    const [text, quiet, sep, bare, sq, dq] = token;
+    const word = bare ?? sq ?? dq;
+    if (sep) {
+      if (!finish(from)) return null;
+      separator = sep;
+    } else if (quiet || word !== undefined) {
+      command ??= { words: [], at: [], start: from };
+      if (word === undefined) continue;
+      command.words.push(word);
+      command.at.push({ from: from - command.start, to: from - command.start + text.length, quoted: bare === undefined });
+    }
+  }
+  return (command ? finish(line.length) : separator === ';') ? commands : null;
+}
+
+// One command in which a verb is only mentioned, with the mention taken out, or
+// null. docker run --rm removes its own container; with a volume or another
+// option it could reach the working tree. git commit -m "text" records the
+// text. grep looks for its pattern.
+function withoutMention({ text, words, at }) {
+  const cut = (i, put) => text.slice(0, at[i].from) + put + text.slice(at[i].to);
+  const [program, second] = words;
+  if (program === 'docker' && second === 'run') {
+    const image = words.findIndex((w, i) => i > 1 && !/^(?:--rm|-i|-t|-it|-ti)$/.test(w));
+    const flag = words.indexOf('--rm');
+    return flag > 1 && flag < image && !words[image].startsWith('-') ? cut(flag, '') : null;
+  }
+  if (program === 'git' && second === 'commit') {
+    const last = words.length - 1;
+    const plain = words.slice(2, last - 1).every(w => /^-[aqs]$/.test(w)) && /^-a?m$/.test(words[last - 1]);
+    return last > 2 && plain && at[last].quoted ? cut(last, 'x') : null;
+  }
+  if (program === 'grep') {
+    const pattern = words.findIndex((w, i) => i > 0 && !w.startsWith('-'));
+    const plain = words.every((w, i) => !i || i === pattern || !w.startsWith('-') || /^-[EFHLRchilnoqrsvwx]+$/.test(w));
+    const mention = pattern > 0 && (DELETE_VERB.test(words[pattern]) || RENAME_VERB.test(words[pattern]));
+    return mention && plain ? cut(pattern, 'x') : null;
+  }
+  return null;
+}
+
+// rm tests/__pycache__ as cd tests && rm __pycache__, the form deletesInTestDir
+// reads, or null. Every operand is one name in the same folder. That folder is a
+// test folder and not the working folder, or the names would not be looked at.
+// With .. the shell and rm can mean different folders.
+function asDeleteInDir({ words }, cwd) {
+  const first = words.findIndex((w, i) => i > 0 && !/^-[dfiIPRrv]+$/.test(w));
+  if (words[0] !== 'rm' || first < 0) return null;
+  const targets = words.slice(first).map(w => w.match(/^(?!-)([\w.@+,:\/-]*[\w.@+,:-])\/((?!-)[\w.@+,:-]+)$/));
+  if (!targets.every(t => t && t[1] === targets[0][1] && !t[0].split('/').includes('..') && t[2] !== '.')) return null;
+  const folder = targets[0][1];
+  const base = path.resolve(cwd || process.cwd());
+  const dir = path.resolve(base, folder);
+  if (dir === base || !TEST_PATH.test(dir.replace(/\\/g, '/') + '/')) return null;
+  return `cd ${folder} && rm ${[...words.slice(1, first), ...targets.map(t => t[2])].join(' ')}`;
+}
+
+// True when a plain line passes in parts: every command, sent alone, passes the
+// text rules. A look at the disk for any command but the first ends it, since
+// the commands before it can change what is there.
+function judgedApart(line, safetyLevel, cwd) {
+  const commands = plainCommands(line);
+  if (!commands) return false;
+  const passes = (command) => !checkAsText('Bash', { command }, safetyLevel, cwd).blocked;
+  if (commands.length === 1) {
+    const rest = withoutMention(commands[0]) ?? asDeleteInDir(commands[0], cwd);
+    return rest !== null && passes(rest);
+  }
+  return commands.every(({ text }, i) => {
+    const before = disk.looks;
+    return passes(text) && (i === 0 || disk.looks === before);
+  });
+}
+
 // Returns { blocked, id, level, reason }: pure apart from reading the target
 // test file for Write and shell redirects, so it is unit-testable. cwd
 // resolves relative paths; it defaults to the process's working directory.
 function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
+  const verdict = checkAsText(toolName, toolInput, safetyLevel, cwd);
+  if (toolName !== 'Bash' || (verdict.id !== 'delete-test' && verdict.id !== 'rename-test')) return verdict;
+  const line = toolInput.command;
+  return judgedApart(line, safetyLevel, cwd) && !shellAddsMarker(line, cwd) ? { blocked: false } : verdict;
+}
+
+function checkAsText(toolName, toolInput, safetyLevel, cwd) {
   const threshold = LEVELS[safetyLevel] || 2;
   const allow = () => ({ blocked: false });
   const deny = (level, id, reason) =>

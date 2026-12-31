@@ -7,12 +7,10 @@
  * Run: node --test plugins/protect-secrets/tests/regression-strict-grep.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const path = require('node:path');
-
-const standalone = require('../protect-secrets.js');
-const bundled = require('../../guard-pack/lib/protect-secrets.js');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const REFUSED = [
   ["grep password -r .", 'strict'],
@@ -53,22 +51,8 @@ const LONG_GREPS = [
   ['many recursive flags and no term', '-r ', 20000],
 ];
 
-// CPU time, not the clock: a busy CI runner stretches the clock and fails a fixed limit at random.
-function cpuMs(fn) {
-  const start = process.cpuUsage();
-  fn();
-  const used = process.cpuUsage(start);
-  return (used.user + used.system) / 1000;
-}
-
-// The speed check below runs one command sixteen times and a command sixteen times as long once.
-// The two cost about the same when time grows in step with length. When time grows with the square
-// of the length, which is what the grep rule once did, the long one costs about ten times as much.
-// The limit is five: on Node 18 a healthy rule already measures up to about twice.
-const PARTS = 16;
-const ROUNDS = 5;
-const LIMIT = 5;
-for (const [name, mod] of [['protect-secrets', standalone], ['guard-pack copy', bundled]]) {
+for (const [name, script] of [['protect-secrets', '../protect-secrets.js'], ['guard-pack copy', '../../guard-pack/lib/protect-secrets.js']]) {
+  const mod = require(script);
   describe(`${name}: recorded inputs are refused`, () => {
     for (const [command, level] of REFUSED) {
       it(`${level}: ${JSON.stringify(command)}`, () => {
@@ -80,20 +64,10 @@ for (const [name, mod] of [['protect-secrets', standalone], ['guard-pack copy', 
 
   for (const [label, word, size] of LONG_GREPS) {
     it(`${name}: a long grep with ${label} takes time in step with its length`, () => {
-      const short = 'grep ' + word.repeat(size / PARTS);
-      const long = 'grep ' + word.repeat(size);
-      const run = (command) => mod.check('Bash', { command }, 'strict');
-      assert.strictEqual(run(short).blocked, false);
-      assert.strictEqual(run(long).blocked, false);
-      let parts = Infinity;
-      let whole = Infinity;
-      for (let i = 0; i < ROUNDS; i++) {
-        parts = Math.min(parts, cpuMs(() => { for (let j = 0; j < PARTS; j++) run(short); }));
-        whole = Math.min(whole, cpuMs(() => run(long)));
-      }
-      const said = `${size} words took ${whole.toFixed(0)} ms of CPU, ${PARTS} runs of ${size / PARTS} took ${parts.toFixed(0)} ms`;
-      assert.ok(whole < LIMIT * parts, said);
-      assert.ok(whole < 5000, said);
+      assertInStep(require.resolve(script), (guard, command) => guard.check('Bash', { command }, 'strict').blocked, [
+        { id: label, size, input: (words) => 'grep ' + word.repeat(words), verdict: false },
+      ]);
+      for (const words of [size / 16, size]) assert.strictEqual(mod.check('Bash', { command: 'grep ' + word.repeat(words) }, 'strict').blocked, false, `${words} words`);
     });
   }
 

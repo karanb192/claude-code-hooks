@@ -58,9 +58,10 @@ const GUARDS = [
   {
     name: 'protect-secrets',
     emojis: STD_EMOJIS,
-    run(mod, tool, input) {
+    run(mod, tool, input, cwd, event) {
       if (!mod.HANDLED_TOOLS.includes(tool)) return null;
-      const r = mod.check(tool, input);
+      // Codex reports the session's folder, and a command can run in another one, so it stays unknown.
+      const r = mod.check(tool, input, undefined, event?.hook_host === 'codex' ? undefined : cwd);
       if (!r.blocked) return null;
       const p = r.pattern;
       const action = { Read: 'read', Edit: 'modify', Write: 'write to', Bash: 'execute', Grep: 'search' }[tool];
@@ -99,7 +100,7 @@ const GUARDS = [
       const hit = r.hit;
       return {
         id: 'case-collision', level: hit.level, ask: mod.ASK[hit.level] === true,
-        reason: `[case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit`,
+        reason: mod.formatReason(hit),
       };
     },
   },

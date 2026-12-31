@@ -10,13 +10,20 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
-const { spawn, execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = childProcess;
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const NO_TIME_LIMITS = require.resolve('../../../tests/no-time-limits.js');
+require(NO_TIME_LIMITS);
+// Answers instead of git blame while a test sets it.
+let blame = null;
+const { execFileSync: runFile } = childProcess;
+childProcess.execFileSync = (file, args, options) => (blame && args[0] === 'blame' ? blame() : runFile(file, args, options));
 const mod = require('../bounty-board.js');
 const {
   RULES,
@@ -49,6 +56,8 @@ function initGitRepo(dir) {
   execFileSync('git', ['config', 'user.email', 'test@example.com'], opts);
   execFileSync('git', ['config', 'user.name', 'Test'], opts);
   execFileSync('git', ['config', 'commit.gpgsign', 'false'], opts);
+  // Its housekeeping goes on after a commit has returned, and would still write while a test removes the repository.
+  execFileSync('git', ['config', 'maintenance.auto', 'false'], opts);
 }
 
 function commitAll(dir, msg) {
@@ -62,7 +71,7 @@ function runHook(payload, homeDir) {
   return new Promise((resolve, reject) => {
     const env = { ...process.env, HOME: homeDir };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH], { env });
+    const child = spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT_PATH], { env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -370,6 +379,29 @@ describe('Unit: renderBoard()', () => {
     const card = renderBoard(bounties, 'r');
     assert.ok(card.indexOf('FIXME') < card.indexOf('TODO'));
   });
+
+  const row = (b) => renderBoard([{ line: 7, ageDays: NaN, ...b }], 'r').split('\n')[4];
+
+  it('never cuts a price or a line number, whatever the rule, the age and the path', () => {
+    for (const { id, severity } of RULES) {
+      for (const ageDays of [NaN, 0.5, 29, 360, 800, 9000]) {
+        for (const file of ['a.js', 'src/components/authn.js', `${'deep/'.repeat(12)}login.js`]) {
+          const xp = priceBounty(severity, ageDays);
+          const text = row({ rule: id, file, line: 1234, xp, ageDays });
+          assert.strictEqual(text.length, 64);
+          assert.ok(text.endsWith(` ${ageLabel(ageDays)} · ${xp.toLocaleString('en-US')} XP║`), text);
+          if (text.includes(':1234 ')) continue;
+          assert.ok(file.length > 23 && ageLabel(ageDays).length < 8, text); // a path cut at 28, as before
+        }
+      }
+    }
+    assert.strictEqual(row({ rule: 'FIXME', file: 'auth.js', xp: 1410, ageDays: 364 }), '║  WANTED: FIXME    auth.js:7               12mo old · 1,410 XP║');
+    assert.strictEqual(row({ rule: 'FIXME', file: 'src/components/authn.js', xp: 1410, ageDays: 364 }), '║  WANTED: FIXME    src/components/authn.:7 12mo old · 1,410 XP║');
+  });
+
+  it('leaves a row whose price fits as it was', () => {
+    assert.strictEqual(row({ rule: 'TODO', file: 'src/components/forms/login.js', xp: 100 }), '║  WANTED: TODO     src/components/forms/login.j   new · 100 XP║');
+  });
 });
 
 describe('Unit: renderSideQuests()', () => {
@@ -472,10 +504,10 @@ describe('Unit: scanRepo()', () => {
     }
   });
 
-  it('reports scan metadata within the time budget', () => {
+  it('reports scan metadata', () => {
     const { scannedFiles, elapsedMs } = scanRepo(repo);
     assert.ok(scannedFiles >= 1);
-    assert.ok(elapsedMs < 5000, 'scan should be fast');
+    assert.strictEqual(typeof elapsedMs, 'number');
   });
 
   it('returns [] for a non-git directory', () => {
@@ -519,7 +551,7 @@ describe('Unit: scan caps and skip paths', () => {
     assert.ok(b.length <= 50, `expected <=50, got ${b.length}`);
   });
 
-  it('stays within the hard time budget on a synthetic large repo', () => {
+  it('stops at the file cap and at each time budget on a synthetic large repo', (t) => {
     const repo = mkTmp('cch-bounty-large-');
     try {
       initGitRepo(repo);
@@ -534,13 +566,32 @@ describe('Unit: scan caps and skip paths', () => {
         }
       }
       commitAll(repo, 'init');
-      const started = Date.now();
-      const { bounties, scannedFiles } = scanRepo(repo);
-      const wall = Date.now() - started;
-      assert.ok(scannedFiles <= 400, `file cap respected (${scannedFiles})`);
-      assert.ok(bounties.length <= 1000, `board cap respected (${bounties.length})`);
-      // scan+blame hard budget is 1800ms (+ one in-flight blame); allow slack for CI.
-      assert.ok(wall < 3000, `scan wall time ${wall}ms should stay bounded`);
+      // Time passes only when a file is read or git blame runs, so the machine has no part in it.
+      const scan = ({ msPerFile, msPerBlame }) => {
+        let now = 0;
+        const reads = [];
+        const blames = [];
+        const { readFileSync } = fs;
+        t.mock.method(Date, 'now', () => now);
+        t.mock.method(fs, 'readFileSync', (...args) => { reads.push(now); now += msPerFile; return readFileSync(...args); });
+        blame = () => { blames.push(now); now += msPerBlame; return 'author-time 1700000000\n'; };
+        try {
+          const { bounties, scannedFiles, elapsedMs } = scanRepo(repo);
+          assert.strictEqual(scannedFiles, reads.length);
+          assert.strictEqual(elapsedMs, now);
+          assert.ok(bounties.length <= 1000, `board cap respected (${bounties.length})`);
+          assert.strictEqual(bounties.filter((b) => Number.isFinite(b.ageDays)).length, blames.length);
+          assert.ok(blames.length < bounties.length, 'the budget, not the number of bounties, ends the blaming');
+          return { files: scannedFiles, lastRead: reads.at(-1), lastBlame: blames.at(-1) };
+        } finally {
+          t.mock.restoreAll();
+          blame = null;
+        }
+      };
+      // 400 files in 400 ms: the file cap ends the scan, and blaming has 600 ms from there.
+      assert.deepStrictEqual(scan({ msPerFile: 1, msPerBlame: 7 }), { files: 400, lastRead: 399, lastBlame: 400 + 85 * 7 });
+      // No file is started after 1200 ms, and no blame after 1800 ms in all, which is less than 600 ms later.
+      assert.deepStrictEqual(scan({ msPerFile: 100, msPerBlame: 30 }), { files: 13, lastRead: 1200, lastBlame: 1300 + 16 * 30 });
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
@@ -720,6 +771,44 @@ describe('Integration: payout gaming', () => {
   });
 });
 
+// ── Integration: a marker that is gone is paid, whatever took it away ────────
+
+describe('Integration: what pays after a Bash command', () => {
+  for (const [command, xp] of [
+    ['git switch -q main', 950],
+    ['git stash -q', 500],
+    ['mv new.js renamed.js', 350],
+    ['git mv new.js renamed.js', 0],
+  ]) {
+    it(`${command}: ${xp} XP`, async () => {
+      const home = mkTmp('cch-bounty-pays-home-');
+      const repo = mkTmp('cch-bounty-pays-repo-');
+      const sh = (line) => execFileSync('sh', ['-c', line], { cwd: repo, stdio: 'ignore' });
+      const fire = (event, data) => runHook({ hook_event_name: event, session_id: 'pays', cwd: repo, ...data }, home);
+      try {
+        initGitRepo(repo);
+        sh('git checkout -q -b main');
+        fs.writeFileSync(path.join(repo, 'old.js'), 'let a = 1;\n');
+        commitAll(repo, 'base');
+        sh('git checkout -q -b feature');
+        fs.writeFileSync(path.join(repo, 'old.js'), '// FIXME fragile\n// TODO tidy\nlet a = 1;\n');
+        fs.writeFileSync(path.join(repo, 'new.js'), '// HACK shim\n');
+        commitAll(repo, 'debt');
+        if (command.startsWith('git stash')) fs.appendFileSync(path.join(repo, 'old.js'), '// FIXME uncommitted\n');
+        await fire('SessionStart', { source: 'startup' });
+        sh(command);
+        const { output } = await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
+        assert.strictEqual('hookSpecificOutput' in output, xp > 0);
+        const ledger = path.join(home, '.claude', 'bounty-board', 'pays.json');
+        assert.strictEqual(JSON.parse(fs.readFileSync(ledger, 'utf-8')).earnedXp, xp);
+      } finally {
+        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 // ── Integration: resume/compact must not reset session earnings ─────────────
 
 describe('Integration: SessionStart on resume', () => {
@@ -768,6 +857,187 @@ describe('Integration: SessionStart on resume', () => {
     assert.strictEqual(after.earnedXp, mid.earnedXp, 'resume must not reset earnings');
     assert.strictEqual(after.cleared.length, mid.cleared.length);
     assert.ok(after.open.every((b) => b.rule !== 'FIXME'), 'paid bounty not re-listed');
+  });
+});
+
+// ── Integration: the cards a person sees ─────────────────────────────────────
+
+describe('Integration: the cards on the screen', () => {
+  let dir; // holds the project and the home folders of one test
+  let repo;
+  const PERSON = { CLAUDE_CODE_SESSION_ATTENDED: '1' };
+  const HEADLESS = { CLAUDE_CODE_SESSION_ATTENDED: '0' };
+  const run = (payload, extra = PERSON, home = 'home', args = []) => {
+    const env = { PATH: process.env.PATH, HOME: path.join(dir, home), USERPROFILE: path.join(dir, home), ...extra };
+    const input = JSON.stringify({ session_id: 'cards', cwd: repo, ...payload });
+    const r = spawnSync(process.execPath, ['--require', NO_TIME_LIMITS, SCRIPT_PATH, ...args], { cwd: repo, env, input, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const start = (source, extra, home) => JSON.parse(run({ hook_event_name: 'SessionStart', source }, extra, home));
+  const write = (name, text) => fs.writeFileSync(path.join(repo, name), text);
+  const edited = (name, extra, home) =>
+    JSON.parse(run({ hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: path.join(repo, name) } }, extra, home));
+  const ledger = (home = 'home') => path.join(dir, home, '.claude', 'bounty-board', 'cards.json');
+  const rows = (card) => card.split('\n').filter((l) => l.includes('✓')).map((l) => l.match(/✓ (\S+) +(\S+)/).slice(1).join(' '));
+
+  beforeEach(() => {
+    dir = fs.realpathSync(mkTmp('cch-bounty-cards-'));
+    repo = path.join(dir, 'shop');
+    fs.mkdirSync(repo);
+    initGitRepo(repo);
+    write('auth.js', '// FIXME insecure token check\nlet a = 1;\n');
+    write('util.js', '// TODO add caching\n// HACK retry twice\n');
+    commitAll(repo, 'init');
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('shows the board of the slash command at every start, resume and /clear, and Claude gets what it got before', () => {
+    const board = run({}, PERSON, 'home', ['--render']).trimEnd();
+    assert.match(board, /3 open bounties/);
+    for (const source of ['startup', 'resume', 'clear', 'compact', 'fork']) {
+      const { systemMessage, hookSpecificOutput, ...rest } = start(source);
+      assert.strictEqual(systemMessage, ['compact', 'fork'].includes(source) ? undefined : board, source);
+      assert.ok(hookSpecificOutput.additionalContext.startsWith(`${board}\n\n🤠 Bounty Board: opportunistic side quests`), source);
+      assert.deepStrictEqual(rest, {});
+    }
+  });
+
+  it('shows what the session has earned each time a bounty is paid', () => {
+    start('startup');
+    write('auth.js', 'let a = 1;\n');
+    const first = edited('auth.js');
+    assert.strictEqual(first.systemMessage, renderPayout([{ rule: 'FIXME', file: 'auth.js', line: 1, xp: 500 }], 500, 2));
+    assert.strictEqual(first.hookSpecificOutput.additionalContext, '🏆 Bounty cleared! FIXME auth.js:1 (+500 XP). Session total: 500 XP.');
+    assert.deepStrictEqual(edited('auth.js'), {}, 'nothing paid, nothing shown');
+    write('util.js', '// TODO add caching\n');
+    const second = edited('util.js').systemMessage;
+    assert.match(second, /cleared this session: 2 /);
+    assert.match(second, /XP earned: +850 /);
+    assert.match(second, /remaining on board: +1 /);
+    assert.deepStrictEqual(rows(second), ['HACK util.js:2', 'FIXME auth.js:1']);
+  });
+
+  it('lists what was just paid also after more than eight payouts', () => {
+    write('many.js', Array.from({ length: 9 }, (_, i) => `// TODO item ${i}\n`).join(''));
+    commitAll(repo, 'more');
+    start('startup');
+    write('many.js', 'let m = 1;\n');
+    edited('many.js');
+    write('auth.js', 'let a = 1;\n');
+    const card = edited('auth.js').systemMessage;
+    assert.match(card, /cleared this session: 10 /);
+    assert.strictEqual(rows(card).length, 8);
+    assert.strictEqual(rows(card)[0], 'FIXME auth.js:1');
+  });
+
+  it('shows nothing in a headless run', () => {
+    for (const [i, extra] of [HEADLESS, { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }].entries()) {
+      write('auth.js', '// FIXME insecure token check\n');
+      assert.deepStrictEqual(Object.keys(start('startup', extra, `h${i}`)), ['hookSpecificOutput']);
+      write('auth.js', 'let a = 1;\n');
+      assert.deepStrictEqual(Object.keys(edited('auth.js', extra, `h${i}`)), ['hookSpecificOutput']);
+    }
+    assert.ok(start('startup', { ...PERSON, CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }).systemMessage, 'an interactive session started inside a headless one');
+  });
+
+  it('pays, stores and logs the same with the cards shown as without them', () => {
+    const session = (home, extra) => {
+      write('auth.js', '// FIXME insecure token check\nlet a = 1;\n');
+      const seen = [start('startup', extra, home)];
+      write('auth.js', 'let a = 1;\n');
+      seen.push(edited('auth.js', extra, home), start('resume', extra, home));
+      const state = JSON.parse(fs.readFileSync(ledger(home), 'utf-8'));
+      run({ hook_event_name: 'SessionEnd' }, extra, home);
+      assert.strictEqual(fs.existsSync(ledger(home)), false);
+      const logs = path.join(dir, home, '.claude', 'hooks-logs');
+      const lines = fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n').map(JSON.parse));
+      const untimed = ({ ts, startedAt, elapsedMs, ...row }) => row;
+      const bounties = (list) => list.map(({ ageDays, ...b }) => b);
+      return {
+        shown: seen.filter((o) => 'systemMessage' in o).length,
+        kept: { ...untimed(state), open: bounties(state.open), cleared: bounties(state.cleared), logs: lines.map(untimed) },
+        files: fs.readdirSync(path.join(dir, home, '.claude'), { recursive: true }).length,
+      };
+    };
+    const person = session('person', PERSON);
+    const headless = session('headless', HEADLESS);
+    assert.deepStrictEqual([person.shown, headless.shown], [3, 0]);
+    assert.strictEqual(person.kept.earnedXp, 500);
+    assert.deepStrictEqual(person.kept, headless.kept);
+    assert.strictEqual(person.files, headless.files);
+  });
+
+  it('counts what a session had earned before the plugin was updated', () => {
+    fs.mkdirSync(path.dirname(ledger()), { recursive: true });
+    // As 1.0.5 wrote it.
+    fs.writeFileSync(ledger(), JSON.stringify({
+      cwd: repo,
+      startedAt: '2026-12-01T00:00:00.000Z',
+      open: [{ id: 'b', file: 'auth.js', line: 1, rule: 'FIXME', severity: 5, kind: 'comment', text: '// FIXME insecure token check', ageDays: 10, xp: 530 }],
+      initialCount: 2,
+      cleared: [{ id: 'a', file: 'old.js', line: 4, rule: 'XXX', severity: 4, kind: 'comment', text: '// XXX', ageDays: 0, xp: 350 }],
+      earnedXp: 350,
+    }));
+    write('auth.js', 'let a = 1;\n');
+    const card = edited('auth.js').systemMessage;
+    assert.match(card, /XP earned: +880 /);
+    assert.deepStrictEqual(rows(card), ['FIXME auth.js:1', 'XXX old.js:4']);
+  });
+
+  const damaged = (file) => {
+    const state = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    state.cleared.push({ id: 'x', file: 'old.js', line: 1, xp: 100 }); // no rule
+    fs.writeFileSync(file, JSON.stringify(state));
+  };
+  const logged = () => {
+    const logs = path.join(dir, 'home', '.claude', 'hooks-logs');
+    return fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n').map(JSON.parse));
+  };
+
+  it('still tells Claude of a payout when the card cannot be made', () => {
+    start('startup');
+    damaged(ledger());
+    write('auth.js', 'let a = 1;\n');
+    const text = '🏆 Bounty cleared! FIXME auth.js:1 (+500 XP). Session total: 500 XP.';
+    assert.deepStrictEqual(edited('auth.js'), { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
+    assert.strictEqual(run({ hook_event_name: 'SessionEnd' }), '{}\n');
+    assert.strictEqual(fs.existsSync(ledger()), false);
+    const errors = logged().filter((l) => l.level === 'ERROR').map(({ ts, ...l }) => l);
+    assert.deepStrictEqual(errors, ['PostToolUse', 'SessionEnd'].map((event) => ({ hook: 'bounty-board', level: 'ERROR', where: 'card', event })));
+  });
+
+  it('shows no card when the ledger cannot be saved', () => {
+    const noRename = path.join(dir, 'no-rename.js');
+    fs.writeFileSync(noRename, "require('fs').renameSync = () => { throw new Error('disk full'); };\n");
+    const FULL = { ...PERSON, NODE_OPTIONS: `--require "${noRename}"` };
+    const unsaved = start('startup', FULL);
+    assert.deepStrictEqual(Object.keys(unsaved), ['hookSpecificOutput']);
+    assert.strictEqual(fs.existsSync(ledger()), false);
+    assert.deepStrictEqual(start('startup').hookSpecificOutput, unsaved.hookSpecificOutput);
+    write('auth.js', 'let a = 1;\n');
+    const paid = edited('auth.js', FULL);
+    assert.deepStrictEqual(Object.keys(paid), ['hookSpecificOutput']);
+    assert.match(paid.hookSpecificOutput.additionalContext, /\+500 XP/);
+    assert.strictEqual(JSON.parse(fs.readFileSync(ledger(), 'utf-8')).earnedXp, 0);
+    assert.match(edited('auth.js').systemMessage, /XP earned: +500 /);
+  });
+
+  it('shows a mark for each invisible or reordering character of a file name', () => {
+    const name = 'a\u202Esj.txt\u200B.js';
+    write(name, '// FIXME hidden\n');
+    commitAll(repo, 'odd name');
+    const { systemMessage, hookSpecificOutput } = start('startup');
+    assert.ok(systemMessage.includes('a\uFFFDsj.txt\uFFFD.js:1'));
+    assert.ok(hookSpecificOutput.additionalContext.includes(`${name}:1`), 'what Claude gets is as before');
+    write(name, '\n');
+    assert.ok(edited(name).systemMessage.includes('a\uFFFDsj.txt\uFFFD.js:1'));
+  });
+
+  it('shows nothing when there are no open bounties', () => {
+    write('auth.js', '');
+    write('util.js', '');
+    assert.deepStrictEqual(start('startup'), {});
   });
 });
 
@@ -848,7 +1118,7 @@ function runRender(cwd, home) {
   return new Promise((resolve) => {
     const env = { ...process.env, HOME: home };
     delete env.CCH_SLA_WEBHOOK;
-    const child = spawn('node', [SCRIPT_PATH, '--render'], { cwd, env });
+    const child = spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT_PATH, '--render'], { cwd, env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
