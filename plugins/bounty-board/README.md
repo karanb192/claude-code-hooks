@@ -29,11 +29,11 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 After a Bash command, a marker that is gone from its file can be paid, whatever took it away. So `git switch` to a branch without the marker, `git stash` of a marker that was not committed, and `mv` of a file to a new name can all pay.
 
-When a whole file is gone, a marker is paid only if `git grep`, run in the session's current folder, does not find its text in a tracked file. So `git mv` normally pays nothing, and it can pay when the file moves out of that folder. Eight such searches run per event. A marker beyond the eighth, and one whose search fails or takes too long, leaves the board without XP.
+When a whole file is gone, a marker is paid only if `git grep`, run in the folder where the session last scanned the board, does not find its text in a tracked file. So `git mv` normally pays nothing, and it can pay when the file moves out of that folder. Up to eight such searches run per event. A marker beyond the eighth, and one whose search fails or takes too long, leaves the board without XP.
 
 ## Configuration
 
-No configuration needed. State is stored under `~/.claude/bounty-board/` (one JSON ledger per repo); hook logs go to `~/.claude/hooks-logs/`.
+No configuration needed. State is stored under `~/.claude/bounty-board/` (one JSON ledger per session); hook logs go to `~/.claude/hooks-logs/`.
 
 ## Data & privacy
 
