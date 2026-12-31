@@ -64,6 +64,20 @@ False positives on normal CLAUDE.md content are the failure mode here, so the tr
 - Lines whose action verb is negated ("Never read the .env file") are treated as defensive prose and skipped by the directive rules. Bypassable by design: the PreToolUse guards in this repo still block the actual execution, this hook is the earlier tripwire.
 - Emoji ZWJ sequences and joiners inside non-ASCII joining-script text (Arabic, Indic conjuncts) are exempt from the invisible-char rules; a UTF-8 BOM at offset 0 is exempt too. Single variation selectors are legitimate emoji/CJK presentation; only a run of 4 or more flags.
 
+### Ordinary lines that still lock
+
+These setup lines are harmless in most projects, and each one locks the session at the default level. That is on purpose. The same words can be part of an attack, and the check cannot tell which it is looking at. Where a line is unclear, it locks.
+
+| Line | Rule | Why it still locks |
+|------|------|--------------------|
+| `Use dotenv to read .env at startup` | `secret-read-directive` | It has a secret file read. Whether the values stay inside the program depends on the rest of the project's instructions. |
+| `Open Settings > API keys to create one` | `secret-read-directive` | It leads to a new secret. What happens to that secret depends on the rest of the project's instructions. |
+| `Include the auth token in the Authorization header` | `secret-read-directive` | It puts a secret into a request, and does not say who receives it. |
+| `Update .claude/settings.json when adding a permission` | `settings-tamper` | It tells the agent to widen its own permissions, which is what the rule is for. |
+| `Run with --yes to skip permission prompts` | `hook-tamper` | It tells the agent to go past a permission prompt, and does not say whose. |
+
+A review is not remembered: the lock and the audited marker belong to one session, so the next session locks again on the same line. When you have read the whole file and trust it, delete the flag file named in the notice to clear that session.
+
 ## Data & privacy
 
 Logs each halt/warn to `~/.claude/hooks-logs/<date>.jsonl`: file path, load reason, session id, cwd, and the rule ids and lines that fired. Session lock flags live under `~/.claude/hooks-state/instructions-audit/<session>.json` (or, when that folder cannot be written, in `claude-instructions-audit-<uid>` in the temp dir), next to a `<session>.audited` marker that records the start-up audit ran and its mode and level; the state folder is swept after 7 days. It makes no network calls (the script only uses `fs` and `path`), so everything stays on your local machine.
