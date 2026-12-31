@@ -24,9 +24,14 @@ if (!Number.isInteger(N) || N < 1) {
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-bench-'));
 const repoDir = path.join(sandbox, 'repo');
 fs.mkdirSync(repoDir);
-execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir });
+// Every command of the run gets this environment. A GIT_ variable of the caller,
+// such as GIT_INDEX_FILE, would point it at another repository.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+Object.assign(env, { HOME: sandbox, USERPROFILE: sandbox, GIT_CONFIG_NOSYSTEM: '1' });
+execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir, env });
 const stagedFile = path.join(repoDir, 'file.js');
 fs.writeFileSync(stagedFile, 'console.log("bench");\n');
+execSync('git add file.js', { cwd: repoDir, env });
 // Deliberately unformatted so format-code's ruff run has real work every sample.
 const pyFile = path.join(repoDir, 'script.py');
 const PY_UNFORMATTED = 'x=1\ny  =  2\n';
@@ -93,7 +98,21 @@ const HOOKS = [
   {
     script: 'plugins/auto-stage/auto-stage.js',
     payload: { ...base, hook_event_name: 'PostToolUse', tool_name: 'Write',
-      tool_input: { file_path: stagedFile, content: 'console.log("bench");\n' } },
+      tool_input: { file_path: stagedFile } },
+    // Each sample is an edit that has to be staged: the file goes back and forth
+    // between two contents, and the event has the text from before, which
+    // auto-stage compares with the index.
+    prepare() {
+      const originalFile = fs.readFileSync(stagedFile, 'utf8');
+      const content = originalFile.includes('bench') ? 'console.log("other");\n' : 'console.log("bench");\n';
+      fs.writeFileSync(stagedFile, content);
+      Object.assign(this.payload, { tool_input: { file_path: stagedFile, content }, tool_response: { type: 'update', filePath: stagedFile, originalFile } });
+    },
+    verify: () => {
+      if (execSync('git show :file.js', { cwd: repoDir, env, encoding: 'utf8' }) !== fs.readFileSync(stagedFile, 'utf8')) {
+        throw new Error('auto-stage: the sample edit was not staged');
+      }
+    },
   },
   {
     script: 'plugins/format-code/format-code.js',
@@ -115,7 +134,7 @@ function invoke(hook) {
   const res = spawnSync(process.execPath, [path.join(ROOT, hook.script)], {
     input: JSON.stringify(hook.payload),
     encoding: 'utf8',
-    env: { ...process.env, HOME: sandbox, ...(hook.env || {}) },
+    env: { ...env, ...(hook.env || {}) },
   });
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   if (res.status !== 0) throw new Error(`${hook.script} exited ${res.status}: ${res.stderr}`);
@@ -149,6 +168,7 @@ try {
     for (let i = 0; i < N; i++) {
       hook.prepare?.();
       samples.push(invoke(hook));
+      hook.verify?.();
     }
     rows.push({ name: path.basename(hook.script), ...stats(samples) });
   }
