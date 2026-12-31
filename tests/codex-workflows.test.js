@@ -44,6 +44,14 @@ function run(name, data, extra = {}) {
   assert.equal(result.stderr, '');
 }
 
+// Both events of one patch, with the files changed in between as Codex would.
+function stagePatch(cwd, lines, apply) {
+  const data = { cwd, tool_use_id: 'call-1', ...patch(...lines) };
+  run('auto-stage', { ...data, hook_event_name: 'PreToolUse' });
+  apply();
+  run('auto-stage', data);
+}
+
 for (const name of names) {
   test(`${name} installs alone with native manifests and identical vendored adapters`, () => {
     const dir = path.join(temp, name);
@@ -52,6 +60,7 @@ for (const name of names) {
     const h = JSON.parse(fs.readFileSync(path.join(dir, m.hooks))).hooks;
     assert.equal(h.PostToolUse[0].hooks[0].command, 'node "${PLUGIN_ROOT}/codex.js"');
     assert.equal(h.PostToolUse[0].hooks[0].async, undefined);
+    if (name === 'auto-stage') assert.deepEqual(h.PreToolUse, h.PostToolUse);
     if (name === 'session-logger') assert.deepEqual(Object.keys(h), ['SessionStart', 'PostToolUse', 'SessionEnd']);
     for (const f of ['host.js', 'codex-workflow.js']) {
       const source = f === 'host.js' ? 'guard-pack' : 'auto-stage';
@@ -63,12 +72,13 @@ for (const name of names) {
 
 test('stages native add/update/delete/move paths and no unrelated edits', () => {
   const dir = repo();
-  fs.writeFileSync(path.join(dir, 'new.txt'), 'new\n');
-  fs.writeFileSync(path.join(dir, 'old.txt'), 'changed\n');
-  fs.renameSync(path.join(dir, 'move.txt'), path.join(dir, 'moved.txt'));
-  fs.rmSync(path.join(dir, 'gone'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'unrelated.txt'), 'untouched');
-  run('auto-stage', { cwd: dir, ...patch('*** Add File: new.txt', '+new', '*** Update File: old.txt', '@@', '-old', '+changed', '*** Delete File: gone/last.txt', '*** Update File: move.txt', '*** Move to: moved.txt', '@@', '-move', '+move') });
+  stagePatch(dir, ['*** Add File: new.txt', '+new', '*** Update File: old.txt', '@@', '-old', '+changed', '*** Delete File: gone/last.txt', '*** Update File: move.txt', '*** Move to: moved.txt', '@@', '-move', '+move'], () => {
+    fs.writeFileSync(path.join(dir, 'new.txt'), 'new\n');
+    fs.writeFileSync(path.join(dir, 'old.txt'), 'changed\n');
+    fs.renameSync(path.join(dir, 'move.txt'), path.join(dir, 'moved.txt'));
+    fs.rmSync(path.join(dir, 'gone'), { recursive: true });
+  });
   assert.deepEqual(git(dir, 'diff', '--cached', '--name-only', '--no-renames', '-z').split('\0').filter(Boolean).sort(), ['gone/last.txt', 'move.txt', 'moved.txt', 'new.txt', 'old.txt']);
 });
 
@@ -80,8 +90,7 @@ test('staging rejects embedded bare repositories without executing their configu
   git(nested, 'config', 'core.worktree', '.');
   git(nested, 'config', 'filter.probe.clean', `touch '${marker}'; cat`);
   fs.writeFileSync(path.join(nested, '.gitattributes'), '*.txt filter=probe\n');
-  fs.writeFileSync(path.join(nested, 'item.txt'), 'value\n');
-  run('auto-stage', { cwd: dir, ...patch('*** Add File: nested/item.txt', '+value') });
+  stagePatch(dir, ['*** Add File: nested/item.txt', '+value'], () => fs.writeFileSync(path.join(nested, 'item.txt'), 'value\n'));
   assert.equal(fs.existsSync(marker), false);
   assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
   assert.equal(fs.existsSync(path.join(nested, 'index')), false);
@@ -90,8 +99,9 @@ test('staging rejects embedded bare repositories without executing their configu
 test('staging skips other repositories and works from a session subdirectory', () => {
   const dir = repo(), outside = repo(), nested = path.join(dir, 'nested'), cwd = path.join(dir, 'session');
   fs.mkdirSync(nested); fs.mkdirSync(cwd); git(nested, 'init', '-q');
-  for (const d of [nested, outside, cwd]) fs.writeFileSync(path.join(d, 'new.txt'), 'value');
-  run('auto-stage', { cwd, ...patch('*** Add File: new.txt', '+value', '*** Add File: ../nested/new.txt', '+value', `*** Add File: ${outside}/new.txt`, '+value') });
+  stagePatch(cwd, ['*** Add File: new.txt', '+value', '*** Add File: ../nested/new.txt', '+value', `*** Add File: ${outside}/new.txt`, '+value'], () => {
+    for (const d of [nested, outside, cwd]) fs.writeFileSync(path.join(d, 'new.txt'), 'value\n');
+  });
   assert.equal(git(dir, 'diff', '--cached', '--name-only'), 'session/new.txt\n');
   for (const d of [nested, outside]) assert.equal(git(d, 'diff', '--cached', '--name-only'), '');
 });
@@ -107,8 +117,9 @@ test('staging disables monitor and index hooks and skips clean and process filte
   git(dir, 'config', 'filter.cleaner.clean', `${command}; cat`);
   git(dir, 'config', 'filter.processor.process', command);
   fs.writeFileSync(path.join(dir, '.gitattributes'), 'filtered.txt filter=cleaner\nprocess.txt filter=processor\n');
-  for (const f of ['filtered.txt', 'process.txt', 'plain.txt']) fs.writeFileSync(path.join(dir, f), 'value');
-  run('auto-stage', { cwd: dir, ...patch('*** Add File: filtered.txt', '+value', '*** Add File: process.txt', '+value', '*** Add File: plain.txt', '+value') });
+  stagePatch(dir, ['*** Add File: filtered.txt', '+value', '*** Add File: process.txt', '+value', '*** Add File: plain.txt', '+value'], () => {
+    for (const f of ['filtered.txt', 'process.txt', 'plain.txt']) fs.writeFileSync(path.join(dir, f), 'value\n');
+  });
   assert.equal(fs.existsSync(marker), false);
   assert.equal(git(dir, '-c', 'core.fsmonitor=false', 'diff', '--cached', '--name-only'), 'plain.txt\n');
 });
@@ -116,18 +127,18 @@ test('staging disables monitor and index hooks and skips clean and process filte
 test('staging treats metacharacters and git pathspecs as literal filenames', () => {
   const dir = repo();
   const files = ['odd[1].txt', 'odd1.txt', '-option.txt', '$(touch pwned).txt', 'quote\"file.txt'];
-  for (const file of files) fs.writeFileSync(path.join(dir, file), 'value');
   const selected = files.filter((f) => f !== 'odd1.txt');
-  run('auto-stage', { cwd: dir, ...patch(...selected.flatMap((f) => [`*** Add File: ${f}`, '+value'])) });
+  stagePatch(dir, selected.flatMap((f) => [`*** Add File: ${f}`, '+value']), () => {
+    for (const file of files) fs.writeFileSync(path.join(dir, file), 'value\n');
+  });
   assert.deepEqual(git(dir, 'diff', '--cached', '--name-only', '-z').split('\0').filter(Boolean).sort(), selected.sort());
   assert.equal(fs.existsSync(path.join(dir, 'pwned')), false);
 });
 
 test('staging respects ignores and skips shell writes, failure events and unreadable patches', () => {
   const dir = repo();
-  fs.writeFileSync(path.join(dir, 'ignored.txt'), 'private');
-  fs.writeFileSync(path.join(dir, 'old.txt'), 'changed');
-  run('auto-stage', { cwd: dir, ...patch('*** Add File: ignored.txt', '+private') });
+  fs.writeFileSync(path.join(dir, 'old.txt'), 'changed\n');
+  stagePatch(dir, ['*** Add File: ignored.txt', '+private'], () => fs.writeFileSync(path.join(dir, 'ignored.txt'), 'private\n'));
   run('auto-stage', { cwd: dir, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'echo changed > old.txt' } });
   run('auto-stage', { cwd: dir, ...patch('*** Update File: old.txt', '@@', '-old', '+changed'), hook_event_name: 'PostToolUseFailure' });
   run('auto-stage', { cwd: dir, ...patch('not a patch') });

@@ -27,6 +27,8 @@ fs.mkdirSync(repoDir);
 execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir });
 const stagedFile = path.join(repoDir, 'file.js');
 fs.writeFileSync(stagedFile, 'console.log("bench");\n');
+// auto-stage leaves a file alone that Git does not track yet.
+execSync('git add file.js', { cwd: repoDir });
 // Deliberately unformatted so format-code's ruff run has real work every sample.
 const pyFile = path.join(repoDir, 'script.py');
 const PY_UNFORMATTED = 'x=1\ny  =  2\n';
@@ -93,7 +95,8 @@ const HOOKS = [
   {
     script: 'plugins/auto-stage/auto-stage.js',
     payload: { ...base, hook_event_name: 'PostToolUse', tool_name: 'Write',
-      tool_input: { file_path: stagedFile, content: 'console.log("bench");\n' } },
+      tool_input: { file_path: stagedFile, content: 'console.log("bench");\n' },
+      tool_response: { type: 'update', filePath: stagedFile, originalFile: 'console.log("bench");\n' } },
   },
   {
     script: 'plugins/format-code/format-code.js',

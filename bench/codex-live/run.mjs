@@ -73,7 +73,7 @@ function listHooks(home, cwd) {
 // content hash, which hooks/list reports joined by a slash.
 async function approve(home, cwd, plugin = 'guard-pack') {
   const hooks = (await listHooks(home, cwd)).filter((h) => h.pluginId === `${plugin}@claude-code-hooks`);
-  const expected = plugin === 'session-logger' ? 3 : 1;
+  const expected = { 'session-logger': 3, 'auto-stage': 2 }[plugin] ?? 1;
   if (hooks.length !== expected) throw new Error(`expected ${expected} ${plugin} hooks, found ${hooks.length}`);
   for (const hook of hooks) {
     const [decl, content] = hook.currentHash.split('/');

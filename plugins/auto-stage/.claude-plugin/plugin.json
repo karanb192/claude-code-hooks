@@ -1,7 +1,7 @@
 {
   "name": "auto-stage",
-  "description": "Automatic git staging for Claude Code. A PostToolUse hook on Edit|Write runs `git add` on each file Claude modifies, so its changes are normally in the index when you review. It stages the whole file, including edits of your own that were already in it. Files outside a git repo are skipped, .gitignore is respected (ignored files fail to stage and the failure is logged, never forced), and the git call is shell-free so hostile filenames cannot inject commands.",
-  "version": "1.1.4",
+  "description": "Automatic git staging for Claude Code. A PostToolUse hook on Edit|Write stages each edit Claude makes, so its changes are normally in the index when you review. Your own unstaged edits are never staged: a file that had some before the edit is left as it is, and the log says so. Files outside a git repo are skipped, .gitignore is respected, and the git calls are shell-free so hostile filenames cannot inject commands.",
+  "version": "1.2.0",
   "author": {
     "name": "Karan Bansal",
     "url": "https://github.com/karanb192"
