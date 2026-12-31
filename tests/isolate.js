@@ -20,12 +20,16 @@ const path = require('node:path');
 //    that name still holds after HOME has moved. npm's prefix stays, because it
 //    says where Prettier is installed;
 // 3. for any other tool, a variable whose name says it holds a cache, log,
-//    config or state folder.
+//    config or state folder;
+// 4. the start-up files of a shell (BASH_ENV, ENV and ZDOTDIR). Code there runs in
+//    every shell a test starts and could set any of the above again. CDPATH goes
+//    too: with it, a `cd name` in such a shell can land in a folder of the caller.
 // NODE_OPTIONS and NODE_V8_COVERAGE stay: they are requests about this run.
 const AMBIENT = new RegExp('^(?:'
   + '(?:HOOK|CONFIG_GUARD|CONFIG_WATCH|SPAWN_CAP|CACHE_TAX|CONTEXT_HOGS|CC_SESSION|CCH|CLAUDE|CODEX)_.*'
   + '|(?:GIT|UV|RUFF|PRETTIER)_.*|npm_config_(?!(?:(?:global|local)_)?prefix$).*'
   + '|.*_(?:CACHE|LOGS?|CONFIG|STATE)_(?:DIR|HOME)|XDG_DATA_HOME|NODE_COMPILE_CACHE'
+  + '|BASH_ENV|ENV|ZDOTDIR|CDPATH'
   + ')$', 'i');
 
 for (const name of Object.keys(process.env)) if (AMBIENT.test(name)) delete process.env[name];
