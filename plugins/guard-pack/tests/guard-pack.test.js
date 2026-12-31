@@ -116,9 +116,9 @@ describe('Integration: verdicts through the pack', () => {
   it('block-dangerous-commands: an rm refusal on a line with another command says the rule reads the whole line', async () => {
     const hint = 'This rule reads the whole line, so a path that belongs to another command on the line can trigger it.';
     for (const [command, start] of [
-      ['rm -f a.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
-      ['rm -rf dist && cd ..', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
-      ['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', '🚨 [rm-system] rm targeting system directory'],
+      ['rm -f *.txt && git add .', '🚨 [rm-cwd] rm deleting current directory contents'],
+      ['rm -rf dist && cd .. && ls', '🚨 [rm-parent] rm of a path ending in .. deletes a parent directory'],
+      ['rm -f out.png 2>/dev/null; cat /etc/hosts | sort', '🚨 [rm-system] rm targeting system directory'],
     ]) {
       const { output } = await runHook(payload('Bash', { command }));
       assert.strictEqual(decisionOf(output), 'deny');
