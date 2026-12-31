@@ -675,37 +675,16 @@ const CALL_WORDS = {
 };
 const COMMIT_FLAG = /^(?:-[aqs]+|--all|--quiet|--signoff|--allow-empty)$/;
 
-// With cat, the message sits inside "$( )", and every shell must take all of it as text. Without " ` and
-// $ it can only be text. $ is refused. With " or `, each ) must have its ( and both must read the same
-// way, inside or outside quotes: between the two there is no backslash and at most one kind of quote,
-// an even number of times. A # may start a comment, which hides quotes and brackets up to the end of
-// its line.
-function messageIsText(message) {
-  if (!/["`$]/.test(message)) return true;
-  if (message.includes('$')) return false;
-  const seen = { "'": 0, '"': 0, '`': 0, '#': 0, '\\': 0, '\n': 0 };
-  const opened = [];
-  let comment = false;
-  for (let i = 0; i < message.length; i++) {
-    const c = message[i];
-    if (c in seen) {
-      seen[c]++;
-      if (c === '#' || c === '\n') comment = c === '#';
-    } else if (c === '(') {
-      if (message[i - 1] === '\\') return false;
-      opened.push({ ...seen, comment });
-    } else if (c === ')') {
-      if (!opened.length) return false;
-      const from = opened.pop();
-      const between = (x) => seen[x] - from[x];
-      const quotes = ["'", '"', '`'].map(between).filter(Boolean);
-      if (between('\\') || (from.comment && between('\n'))) return false;
-      if (quotes.length > 1 || (quotes.length && (quotes[0] % 2 || between('#')))) return false;
-    }
-  }
-  return true;
-}
+// With cat, the message sits inside "$( )", and shells do not agree on how to read every text there. So
+// it is allowed only when it is short and made of characters that every shell the tests know hands to
+// cat unchanged, with one of a few delimiters that are not the name of a command. No quote, bracket ( ),
+// backslash, backtick, $ or << is among them. A message read from standard input needs none of this.
+const CAT_TEXT = /^(?!.*<<)[A-Za-z0-9 \n.,:;\/_+=@#%&*?![\]<>-]{0,4000}$/s;
+const CAT_DELIMITER = /^(?:EOF|EOT|EOM|END|MSG|COMMIT_MSG)$/;
 
+// false, or { onStdin } for a line of the form above. onStdin is empty when the line is allowed. When the
+// cat form is refused for its message or delimiter alone, it is the same line with the message on
+// standard input, which the refusal can suggest.
 function commitsOnNewBranch(typed) {
   const open = /^([\w \t\n\\.\/@+,&-]+)("\$\(cat[ \t]+)?<<[ \t]*(['"])([A-Za-z_]\w*)\3([^\n]*)\n/.exec(typed);
   if (!open || /[\x00-\x08\x0b-\x1f\x7f]/.test(typed)) return false;
@@ -715,12 +694,15 @@ function commitsOnNewBranch(typed) {
   const end = lines.findIndex((l) => l.trimStart().startsWith(delim));
   if (end < 0 || lines[end] !== delim) return false;
   const after = lines.slice(end + 1).join('\n');
+  const message = lines.slice(0, end).join('\n');
+  let onStdin = '';
   // The line with " or < where the message was: neither can be typed in the rest of it.
   let line;
   if (cat) {
     const close = /^[ \t]*\)"([\w \t\n\\.\/@+,&-]*)$/.exec(after);
-    if (!close || /[^ \t]/.test(rest) || !messageIsText(lines.slice(0, end).join('\n'))) return false;
+    if (!close || /[^ \t]/.test(rest)) return false;
     line = before + '"' + close[1];
+    if (!CAT_TEXT.test(message) || !CAT_DELIMITER.test(delim)) onStdin = `${before.replace(/m[ \t]*$/, 'F -')} <<'EOF'${close[1].trimEnd()}\n${message}\nEOF`;
   } else {
     if (/[^ \t\n]/.test(after) || !/^(?:[ \t&]|$)/.test(rest) || !/^[\w \t.\/&-]*$/.test(rest)) return false;
     line = before + ' <' + rest;
@@ -742,15 +724,15 @@ function commitsOnNewBranch(typed) {
       if (!NAME.test(name || '') || PROTECTED_BRANCHES.includes(name.toLowerCase()) || (start !== undefined && !NAME.test(start))) return false;
       created = true;
     } else if (sub === 'commit') {
-      const message = args.splice(-value.length);
-      if (!created || committed || message.length !== value.length || !message.every((w, k) => (k ? w === value[k] : value[0].test(w)))) return false;
+      const given = args.splice(-value.length);
+      if (!created || committed || given.length !== value.length || !given.every((w, k) => (k ? w === value[k] : value[0].test(w)))) return false;
       if (!args.every((w) => COMMIT_FLAG.test(w))) return false;
       committed = true;
     } else if (!Object.hasOwn(CALL_WORDS, sub || '') || !args.every(CALL_WORDS[sub])) {
       return false;
     }
   }
-  return committed;
+  return committed && { onStdin };
 }
 
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
@@ -1178,11 +1160,14 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
+    let onStdin = '';
     if (p.branchOnly) {
       if (!branch) branch = getCurrentBranch(cwd);
       if (!isProtectedBranch(branch)) continue;
       if (!writesCommit(p, views, branch)) continue;
-      if (p.sub === 'commit' && commitsOnNewBranch(asTyped)) continue;
+      const heredoc = p.sub === 'commit' && commitsOnNewBranch(asTyped);
+      if (heredoc && !heredoc.onStdin) continue;
+      onStdin = heredoc ? heredoc.onStdin : '';
       // The session is on a protected branch, but every such call in the line
       // runs only after a switch to a branch that is not protected.
       const r = resolve();
@@ -1195,7 +1180,8 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     }
 
     const reason = p.reason.replace('{branch}', branch || '');
-    return { blocked: true, pattern: p, reason };
+    const hint = onStdin && !checkCommand(onStdin, branch, safetyLevel, cwd).blocked ? ". The same commit works with git commit -F - <<'EOF'" : '';
+    return { blocked: true, pattern: p, reason: reason + hint };
   }
 
   if (LEVELS.high <= threshold) {

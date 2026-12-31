@@ -61,7 +61,8 @@ EOF
 - The branch is new and typed out: `git checkout -b <name>`, `git switch -c <name>` or `git switch --create <name>`, with an optional start point.
 - Every command is joined by `&&` and written in plain words: `cd <dir>` as the first, `git add`, `git status`, `git log`, the switch, and one commit after it.
 - The delimiter is quoted (`'EOF'` or `"EOF"`), and the substitution runs `cat` and nothing else.
-- With `cat`, a message that holds `$`, or brackets that do not pair up cleanly around quotes and backslashes, is refused. `git commit -F - <<'EOF'` takes any text.
+- With `cat`, the message is at most 4000 characters: letters, digits, spaces, line breaks and `. , : ; / _ + = @ # % & * ? ! [ ] < > -`, without `<<`. The delimiter is `EOF`, `EOT`, `EOM`, `END`, `MSG` or `COMMIT_MSG`. Shells do not agree on how to read other text there, so a message with a quote, a parenthesis or a backtick, for example, is refused, and the refusal says to use the other form.
+- `git commit -F - <<'EOF'` takes any text without control characters, as long as no line of it starts with the delimiter.
 
 Any other line with a heredoc commit is refused on `main`, including one with a `git push` after the commit. Create the branch in one call, then commit in the next.
 
