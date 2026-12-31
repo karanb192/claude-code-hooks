@@ -104,12 +104,11 @@ describe('Regression: long words in a command', () => {
       'a.test', '.test.x', 'x.test.', 'Testing.md', 'FooTest.javax', 'Test.javas', 'Foo.Testsx', 'FooTest.java.orig', 'aTest*.py', 'x.tests', 'atests/x.log', 'contest/x.log']) {
       shouldAllow(`rm ${name}`);
     }
-    // A listed test is not the operand of a delete in another command.
+    // A listed test is not the operand of a delete in another command, unless something can hand it over.
     for (const name of ['*.test.js', 'test_*.py', '*Test.java', 'Foo*Tests.java', 'Test*Test*.java']) shouldAllow(`ls ${name} && rm notes.log`);
     for (const name of ['a.test.js', 'test_math.py', 'math_test.go', 'user_spec.rb']) {
       shouldAllow(`ls ${name} && rm notes.log`);
-      // A copy can carry the test to the name that is deleted.
-      shouldBlock(`cp ${name} notes.log && rm notes.log`, 'delete-test');
+      shouldBlock(`ls ${name} | xargs rm`, 'delete-test');
     }
   });
 });
