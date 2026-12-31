@@ -1539,22 +1539,28 @@ function withWholeLineNote(p, cmd) {
 
 // The rm rules read a line as text, so a path in one command is taken for the
 // target of an rm in another. A literal line is judged once more in parts: every
-// word typed out, no redirect but the quiet ones, nothing that changes the shell
-// for the next command, and only ; && || between commands. A command may be
-// piped into filters that name no file; it is judged with them, as one command.
+// word typed out, no redirect but the quiet ones, only ; && || between commands,
+// and beside the rm only the programs below. A command may be piped into filters
+// that name no file; it is judged with them, as one command.
 const MAX_LITERAL_LENGTH = 4096;
 const LITERAL_TOKEN = /[ \t]+|(2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t;&|]|$)|(&&|\|\||[;|])|(?:((?!\d+>)(?:~(?=[\/ \t;&|>]|$)|[\w.\/:@+,-])[\w.\/:@+,=-]*)|'([^'$`\\\x00-\x1f\x7f]*)'|"([^"$`\\!\x00-\x1f\x7f]*)")(?=[ \t;&|>]|$)/y;
-const CHANGES_SHELL = new Set(('cd chdir pushd popd alias unalias export declare typeset integer float local readonly read readarray mapfile printf getopts let vared set unset setopt unsetopt shopt emulate autoload ' +
-  'zmodload enable disable hash rehash unhash functions source . eval exec trap command builtin noglob nocorrect time coproc - umask ulimit limit unlimit bind bindkey fc history r print private strftime zparseopts zstyle wait ' +
-  'if then elif else fi for foreach while until do done case esac select function repeat end').split(' '));
 
-// A cd that ends the line has no later command to move. A path run with no
-// arguments can be a folder, which a shell with autocd set enters.
-function sparesNextCommand({ words, piped }, isLast) {
-  const [program] = words;
-  if (isLast && !piped && program === 'cd') return words.length <= 2;
-  if (!program || program.includes('=') || CHANGES_SHELL.has(program)) return false;
-  return isLast || words.length > 1 || !/^[.~]|\//.test(program);
+// What may stand beside an rm: the first word typed exactly so, and for git and
+// the package managers the second word too. With PLAIN_WORDS every further word
+// is a plain name, since an option of theirs can name a command to run or a file
+// to write. A cd may end the line, where it has no later command to move.
+const ANY_WORDS = /^/;
+const PLAIN_WORDS = /^(?!.*(?:\.\.|::))\w[\w.\/:@-]*$/;
+const BESIDE_RM = new Map([
+  ...['rm', 'ls', 'du', 'pwd', 'echo', 'cat', 'grep', 'true', 'mkdir', 'touch', 'cp', 'git add', 'git commit', 'git status'].map((name) => [name, ANY_WORDS]),
+  ...['git diff', 'git log', 'git fetch', 'git pull', 'git push', 'npm ci', 'npm install', 'npm run', 'npm test', 'pnpm install', 'yarn install'].map((name) => [name, PLAIN_WORDS]),
+]);
+function mayStandBesideRm({ words, at, text, piped }, isLast) {
+  const typed = (i) => (words[i] !== undefined && at[i].to - at[i].from === words[i].length ? text.slice(at[i].from, at[i].to) : '');
+  if (typed(0) === 'cd') return isLast && !piped && words.length <= 2;
+  const n = BESIDE_RM.has(typed(0)) ? 1 : 2;
+  const rest = BESIDE_RM.get(n === 1 ? typed(0) : `${typed(0)} ${typed(1)}`);
+  return rest !== undefined && words.slice(n).every((w) => rest.test(w));
 }
 
 function isFilter([program, ...args]) {
@@ -1600,8 +1606,7 @@ function literalCommands(line) {
       command.at.push({ from: from - command.start, to: from - command.start + text.length });
     }
   }
-  if (!(command ? finish(line.length) : separator === ';')) return null;
-  return commands.every((c, i) => sparesNextCommand(c, i === commands.length - 1)) ? commands : null;
+  return (command ? finish(line.length) : separator === ';') ? commands : null;
 }
 
 // docker run --rm removes the container it started. The flag is cut only where
@@ -1641,12 +1646,12 @@ function withoutMention(line, commands) {
 const RM_NAMED = /\b[gs]?rm\b/i;
 const OTHER_RULES = PATTERNS.filter((p) => !p.id.startsWith('rm-'));
 
-// A line that holds one of these commands is judged as a whole. The name counts
-// as any word of a command, by its path or in quoted text (sudo mv, sh -c "mv a b").
-const WHOLE_LINE_PROGRAM = /^g?(?:find|rsync|mv|shred|truncate|dd|xargs)$/i;
+// A line that holds one of these words as a name is judged as a whole, in every
+// exception. It counts by its path and in quoted text (alpine sh -c "mv a b").
+const WHOLE_LINE_PROGRAM = /^g?(?:find|rsync|mv|shred|truncate|dd|xargs)(?:\.exe)?$/i;
 const WHOLE_LINE_GIT = /^(?:checkout|restore|clean|reset|stash|switch)$/;
 const holdsWholeLineGit = (words) => {
-  const git = words.findIndex((w) => /^git$/i.test(base(w)));
+  const git = words.findIndex((w) => /^git(?:\.exe)?$/i.test(base(w)));
   return git >= 0 && words.slice(git + 1).some((w) => WHOLE_LINE_GIT.test(w));
 };
 function judgedWhole(words) {
@@ -1657,7 +1662,8 @@ function judgedWhole(words) {
 }
 
 // True when a line that an rm rule refused passes in parts: no other rule
-// refuses the line, and every command passes every rule when it is sent alone.
+// refuses the line, only the programs of BESIDE_RM stand beside the rm, and
+// every command passes every rule when it is sent alone.
 // A command that names rm anywhere is also read as the operands of an rm, so a
 // path after operands without a flag before them still counts.
 function passesInParts(line, safetyLevel) {
@@ -1666,7 +1672,8 @@ function passesInParts(line, safetyLevel) {
   const commands = literalCommands(line);
   const rest = withoutMention(line, commands);
   if (rest !== null) return passes(rest);
-  return commands !== null && commands.length > 1 && !commands.some(({ words }) => judgedWhole(words)) && commands.every(({ text }) => passes(text));
+  return commands !== null && commands.length > 1 &&
+    commands.every((c, i) => mayStandBesideRm(c, i === commands.length - 1) && !judgedWhole(c.words) && passes(c.text));
 }
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {

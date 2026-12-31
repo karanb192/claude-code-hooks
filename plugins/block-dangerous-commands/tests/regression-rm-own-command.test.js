@@ -41,10 +41,8 @@ describe('a literal line is judged command by command', () => {
       'rm -f out.png 2>/dev/null; cat /etc/hosts',
       'rm -rf fa2 && cp -r a fa2 && grep -c x fa2/index.html || true; ls /',
       'ls /usr/local/bin; rm -rf dist; ls /;',
-      'rm -rf "old dist" && npx eslint .',
+      'rm -rf "old dist" && git add .',
       "rm -f 'a.txt';git add .",
-      'docker rm -f web && docker build -t web .',
-      'git rm old.js && git add .',
       'grep -F "rm -rf build" Makefile && git add .',
     ], 'allow');
   });
@@ -66,21 +64,60 @@ describe('a literal line is judged command by command', () => {
   });
 });
 
+describe('what may stand beside the rm', () => {
+  it('is a short list of programs, and of subcommands of git and the package managers', () => {
+    each(['ls -la .', 'du -sh .', 'pwd .', 'echo done .', 'cat ./', 'grep -rn x .', 'mkdir -p .', 'touch .', 'cp -r a .', 'git add .', 'git commit -m "clean up the build" .', 'git status .'].flatMap((c) => [`rm -rf dist && ${c}`, `${c}; rm -rf dist`, `rm -rf dist || true && ${c} | head -1`]), 'allow');
+    each(['git diff main', 'git log main', 'git fetch origin', 'git pull origin main', 'git push', 'git push origin HEAD:main', 'npm ci', 'npm install left-pad@1.3.0', 'npm run lint:fix', 'npm test', 'pnpm install', 'yarn install'].flatMap((c) => [`rm -rf dist && ${c} && ls .`, `ls . && ${c} && rm -rf dist`]), 'allow');
+  });
+  it('is nothing else', () => {
+    each(['npx eslint .', 'npx -c "ls" .', 'npm exec eslint .', 'npm x eslint .', 'npm .', 'pnpm exec eslint .', 'pnpm eslint .', 'yarn eslint .', 'yarn run eslint .', 'node build.js .', 'node -e "x" .', 'make .', 'python3 a.py .', 'sh a.sh .', './build.sh .', 'tar cf a.tar .', 'ln -s a .', 'tee .', 'sed -i s/a/b/ .', 'chmod +x .',
+      'docker build -t web .', 'git rm a.txt .', 'git mv a .', 'git merge .', 'git .', 'git', 'cd', 'less', 'foo'].map((c) => `rm -rf dist && ${c} && ls .`), 'rm-cwd');
+  });
+  it('takes only plain words after a subcommand whose options can name a command or a file', () => {
+    each(['git fetch --upload-pack=x origin', 'git fetch --upload-pack "x y" origin', 'git pull --upload-pack=x origin', 'git push --receive-pack=x origin', 'git push --exec=x origin', 'git push --force origin', 'git push origin +x', 'git push origin :x', 'git fetch ext::x', 'git fetch "a b"', 'git diff --output=a', 'git log --output=a', 'git diff --ext-diff',
+      'npm run x --script-shell=y', 'npm ci --prefix=y', 'npm install --git=x', 'yarn install --modules-folder=y', 'pnpm install -C y'].map((c) => `rm -rf dist && ${c} && ls .`), 'rm-cwd');
+    each(['git diff .', 'git pull .', 'npm run x .', 'npm install ./'].map((c) => `rm -rf dist && ${c}`), 'rm-cwd');
+  });
+  it('is typed exactly so', () => {
+    each(['git add .', 'ls .', 'cp -r a .'].flatMap((c) => [`./bin/${c}`, `bin/${c}`, c.replace(' ', '.exe '), c.replace(/^\w+/, (w) => w.toUpperCase()), c.replace(/^\w+/, '"$&"'), c.replace(/^\w+/, "'$&'"), c.replace(/^\w/, '$&""'), `\\${c}`,
+      ...['env', 'env -i', 'env A=1', 'A=1', 'sudo', 'command', 'exec', 'builtin', 'nohup', 'time', 'nice', 'timeout 5', 'xargs', 'busybox', 'then', '!', '-'].map((w) => `${w} ${c}`)]).map((c) => `rm -rf dist && ${c}`), 'rm-cwd');
+    each(['git -C web add .', 'git -c a.b=c add .', 'git --no-pager log && ls .', 'git "add" .', "git 'add' .", 'git ADD .', 'npm --prefix web ci && ls .'].map((c) => `rm -rf dist && ${c}`), 'rm-cwd');
+  });
+});
+
 describe('a line that holds a command judged as a whole', () => {
   const COMMANDS = ['find . -name x', 'rsync -a a .', 'mv a .', 'shred ./', 'truncate -s 0 .', 'dd if=a of=b .', 'xargs ls .', 'git checkout -- .', 'git restore .', 'git clean -n .', 'git reset .', 'git stash -u .', 'git switch -f .'];
+  // Every way to write one of them that can be generated from its text.
+  function spellings(c) {
+    const [program, ...rest] = c.split(' ');
+    const args = rest.join(' ');
+    const names = [program, `./bin/${program}`, `../bin/${program}`, `${program}.exe`, `./bin/${program}.exe`, `${program}.cmd`, program.toUpperCase(), program[0].toUpperCase() + program.slice(1), `g${program}`, `"${program}"`, `'${program}'`, `${program[0]}""${program.slice(1)}`, `${program[0]}'${program.slice(1)}'`, `\\${program}`, `$'${program}'`, '$X', '"$X"'];
+    const out = names.map((n) => `${n} ${args}`);
+    for (const w of ['env', 'env -i', 'env A=1', 'env -u A', './bin/env', 'env.exe', 'sudo', 'sudo -n', 'sudo -u me', 'command', 'command -p', 'exec', 'builtin', 'eval', 'nohup', 'time', 'nice -n 5', 'timeout 5', 'stdbuf -oL', 'setsid', 'xargs', 'busybox', 'npx', 'npx -c', 'npm exec --', 'pnpm exec', 'yarn exec', 'noglob', 'A=1', '!', 'sh a.sh']) out.push(`${w} ${c}`, `${w} ${program}.exe ${args}`);
+    for (const w of ['env -S', 'env --split-string', 'sh -c', 'bash -lc', 'sudo sh -c', 'eval', 'npx -c', 'npm exec -c', 'su -c', 'node -e', 'python3 -c']) out.push(`${w} '${program}' ${args}`, `${w} '${c}' .`, `${w} "cd a;${c}" .`);
+    if (program !== 'git') return out;
+    const [sub, ...more] = rest;
+    const tail = more.join(' ');
+    for (const g of ['git', 'git.exe', '"git"', './bin/git', 'env git', 'sudo git', 'command git']) {
+      for (const o of ['-C .', '-C web', '-c a.b=c', '--no-pager', '-p', '--git-dir=x', '--git-dir x', '--work-tree=x', '--literal-pathspecs']) out.push(`${g} ${o} ${sub} ${tail}`);
+      out.push(`${g} -c alias.undo=${sub} undo ${tail}`, `${g} -c "alias.undo=${sub}" undo ${tail}`, `${g} -c alias.undo='!git ${sub} .' undo ${tail}`, `${g} --config-env=alias.undo=X undo ${tail}`, `${g} undo ${tail}`, `${g} "${sub}" ${tail}`, `${g} ${sub[0]}""${sub.slice(1)} ${tail}`, `${g} \\${sub} ${tail}`);
+    }
+    out.push(`env -S 'git -C .' ${sub} ${tail}`, `env -S "git" ${sub} ${tail}`);
+    return out;
+  }
   it('keeps the refusal, on either side of the rm', () => {
     each(COMMANDS.flatMap((c) => [`rm -rf dist && ${c}`, `${c}; rm -rf dist && ls .`, `rm -rf dist || ${c} | head -1`]), 'rm-cwd');
   });
-  it('knows the command by its path, behind another program and in quoted text', () => {
-    each(COMMANDS.flatMap((c) => [`rm -rf dist && sudo ${c}`, `rm -rf dist && env A=1 ${c}`, `rm -rf dist && ./bin/${c}`, `rm -rf dist && sh -c "cd a;${c}" .`, `rm -rf dist && "${c.split(' ')[0]}"${c.slice(c.indexOf(' '))}`]), 'rm-cwd');
-    each(['git -C web checkout .', 'git -c a.b=c reset .', 'git --work-tree x restore .', 'git "clean" -n .', `sh -c "'git' -C web reset" .`, 'gfind .', 'MV a .'].map((c) => `rm -rf dist && ${c}`), 'rm-cwd');
+  it('keeps the refusal in every spelling', () => {
+    each(["rm -f stale.txt && env -S 'git -C .' restore .", 'rm -f stale.txt && git -c alias.undo=restore undo .', 'rm -f stale.txt && git.exe restore .', 'rm -f stale.txt && find.exe . -delete'], 'rm-cwd');
+    each(COMMANDS.flatMap(spellings).flatMap((c) => [`rm -f stale.txt && ${c}`, `rm -f stale.txt; ${c}; ls .`]), 'rm-cwd');
   });
   it('keeps the refusal of a docker run --rm too', () => {
     each(COMMANDS.flatMap((c) => [`docker run --rm -i alpine ${c}`, `docker run --rm -v "$HOME":/h alpine ./bin/${c}`, `docker run --rm -i alpine sh -c 'cd a;${c}' .`]), 'rm-cwd');
     each(['docker run --rm -v "$HOME":/h alpine find /h -delete .', `docker run --rm -i alpine fi""nd .`, 'docker run --rm -i alpine fi"$X"nd .', `docker run --rm -i alpine sh -c 'fi""nd x' .`, `docker run --rm -i alpine sh -c 'g\\it clean x' .`], 'rm-cwd');
   });
   it('is not a line with the name inside a longer word', () => {
-    each(['git add src/find.js .', 'npx eslint remove-dd .', 'git add . && git commit -m "clean up the build"', 'git status .', 'npm run clean .'].map((c) => `rm -rf dist && ${c}`), 'allow');
+    each(['git add src/find.js .', 'ls remove-dd .', 'git commit -m "clean up the build" .'].map((c) => `rm -rf dist && ${c}`), 'allow');
   });
 });
 
@@ -108,10 +145,9 @@ describe('a cd', () => {
     each(['rm -rf dist && cd .. && ls', 'cd .. && rm -rf dist && cd ..', 'rm -rf dist && cd a ..'], 'rm-parent');
     each(['cd / && rm -rf etc && git add .', 'rm -rf dist; "cd" web; git add .', 'rm -rf dist; pushd web; git add .', 'rm -rf dist; pushd .'], 'rm-cwd');
   });
-  it('is not hidden in a path run with no arguments', () => {
+  it('is not hidden in a path run as a command', () => {
     each(['rm -rf a; ../web; rm -rf dist; git add .', 'rm -rf a; web/; git add .', 'rm -rf a; ..; git add .'], 'rm-cwd');
     each(['rm -rf a; ~; ls'], 'rm-home');
-    each(['rm -f a.txt && git add . && ./test.sh', 'rm -rf dist && ./build.sh web && git add .'], 'allow');
   });
 });
 
