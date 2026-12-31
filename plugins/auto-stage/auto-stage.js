@@ -132,9 +132,31 @@ const SKIPPED = {
   unknown: 'the hook event does not say what the file held before this edit',
   taken: 'the index already had a file at this path, which was not on disk before this edit',
   conflict: 'the file has a merge conflict',
+  folder: 'the index has a folder at this path',
   notFile: 'not a regular file',
   endings: 'the file mixes line endings, or is not UTF-8 text',
 };
+
+// The closest folder of the file that exists. Deleting a file can remove its folder too.
+function folderOf(file) {
+  let dir = path.dirname(file);
+  while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+  return dir;
+}
+
+// The one index entry of exactly this path, null when there is nothing, or
+// { skipped }. A path that was a folder also finds the files in it.
+// `git(file, args, input)` runs in folderOf(file).
+function indexEntry(git, file) {
+  const entries = git(file, ['ls-files', '--stage', '-z', '--', file]).split('\0').filter(Boolean)
+    .map((entry) => /^(\d+) (\S+) (\d)\t([\s\S]*)$/.exec(entry));
+  if (!entries.length) return null;
+  const own = path.relative(folderOf(file), file).split(path.sep).join('/').normalize();
+  if (entries.some(([, , , , name]) => name.normalize() !== own)) return { skipped: SKIPPED.folder };
+  if (entries.length > 1 || entries[0][3] !== '0') return { skipped: SKIPPED.conflict };
+  const [, mode, blob, , name] = entries[0];
+  return { mode, blob, name };
+}
 
 // null when the version in the index is the file as it was before the edit, so
 // that `git add` stages the edit and nothing else. Otherwise the reason not to.
@@ -143,13 +165,13 @@ const SKIPPED = {
 // hosts report text with LF; the file on disk has kept them. A moved file is
 // compared with the entry of its old path.
 function whyNotStaged(git, file, before, entryPath = file) {
-  const entries = git(['ls-files', '--stage', '-z', '--', entryPath]).split('\0').filter(Boolean);
-  if (before === null) return entries.length ? SKIPPED.taken : null;
+  const entry = indexEntry(git, entryPath);
+  if (before === null) return entry ? SKIPPED.taken : null;
   if (before === undefined) return SKIPPED.unknown;
   // An empty file looks the same in the event as no file, and holds no work.
-  if (!entries.length) return before === '' ? null : SKIPPED.untracked;
-  const [, mode, blob, stage, name] = /^(\d+) (\S+) (\d)\t([\s\S]*)$/.exec(entries[0]);
-  if (entries.length > 1 || stage !== '0') return SKIPPED.conflict;
+  if (!entry) return before === '' ? null : SKIPPED.untracked;
+  if (entry.skipped) return entry.skipped;
+  const { mode, blob, name } = entry;
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat?.isFile() || !mode.startsWith('100')) return SKIPPED.notFile;
 
@@ -159,9 +181,9 @@ function whyNotStaged(git, file, before, entryPath = file) {
   if (!Buffer.from(text).equals(bytes) || (crlf && /(^|[^\r])\n/.test(text))) return SKIPPED.endings;
   const content = crlf ? before.replace(/\r?\n/g, '\r\n') : before;
   // Git's own conversion, so that filters, attributes and line endings are its business.
-  if (git(['hash-object', `--path=${name}`, '--stdin'], content).trim() !== blob) return SKIPPED.dirty;
+  if (git(entryPath, ['hash-object', `--path=${name}`, '--stdin'], content).trim() !== blob) return SKIPPED.dirty;
   const executable = (stat.mode & 0o100) !== 0;
-  if (executable !== (mode === '100755') && git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() === 'true') return SKIPPED.dirty;
+  if (executable !== (mode === '100755') && git(entryPath, ['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() === 'true') return SKIPPED.dirty;
   return null;
 }
 
@@ -180,7 +202,7 @@ function stageFile(filePath, { check = () => null, ...options } = {}) {
   return retryWhileLocked((beforeAdd) => {
     if (!isInGitRepo(filePath)) return { success: false, skipped: 'not in git repo' };
     refuseDirectory(filePath);
-    const skipped = check((args, input) => runGit(path.dirname(filePath), args, input));
+    const skipped = check((file, args, input) => runGit(folderOf(file), args, input));
     if (skipped) return { success: false, skipped };
     beforeAdd();
     // No shell: the path is passed as an argv element, so quotes, $(), and
@@ -232,5 +254,5 @@ async function main(clock) {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { LOCK_WAIT_MS, SKIPPED, gitEnv, isInGitRepo, isLockHeld, log, main, refuseDirectory, retryWhileLocked, stageFile, whyNotStaged };
+  module.exports = { LOCK_WAIT_MS, SKIPPED, folderOf, gitEnv, indexEntry, isInGitRepo, isLockHeld, log, main, refuseDirectory, retryWhileLocked, stageFile, whyNotStaged };
 }

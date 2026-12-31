@@ -41,11 +41,11 @@ If the lock is still there after 2 seconds, this edit is not staged (a version s
 | Changed line endings that Git would store, or a changed executable bit | Left alone, for the same reason |
 | The file was there and Git did not track it (Codex: updated by the patch) | Left alone |
 | The file was in the index but not on disk | Left alone |
-| A merge conflict, a link, mixed line endings, or text that is not UTF-8 | Left alone |
+| A merge conflict, a file in place of a tracked folder, a link, mixed line endings, or text that is not UTF-8 | Left alone |
 | The event does not say what a file in the index held before | Left alone |
 | Codex: a file the patch adds | Staged when the index has no file at that path. All of its text is Codex's, also when it replaced an untracked file |
 | Codex: a file the patch deletes | Staged when the index has the version of the last commit. Left alone when it has anything else, or when there is no commit yet |
-| Codex: a file the patch moves | Both paths are staged when the old one had no changes since the last commit and the index has no file at the new one. Otherwise both are left alone |
+| Codex: a file the patch moves | Both paths are staged in one step, when the old one had no changes since the last commit and the index has no file at the new one. Otherwise both are left alone, also when Git filters or ignores one of them |
 
 - **After a skip.** The file keeps its unstaged changes, so later edits of it are skipped too. Run `git add` on it, or commit it, and the next edit is staged again. Changes that Claude makes with a shell command, or that another formatter makes, count as unstaged changes as well.
 - **Lines you staged yourself.** In a file without unstaged changes they stay staged, unless the edit changes them. Then the index gets the edited version, as the file has.
@@ -53,7 +53,7 @@ If the lock is still there after 2 seconds, this edit is not staged (a version s
 
 ### With `format-code`
 
-Both plugins react to the same edit, and Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks), so either can be first. With `format-code` 1.2.0 or later the formatted version is staged both ways. When `format-code` is first, this hook stages the formatted file. When this hook is first, `format-code` runs `git add` once more, and only if the index still holds exactly what was on disk before formatting.
+Both plugins react to the same edit, and Claude Code [runs matching hooks in parallel](https://code.claude.com/docs/en/hooks), so either can be first. With `format-code` 1.2.0 or later the formatted version is staged both ways. When `format-code` is first, this hook stages the formatted file. When this hook is first, `format-code` runs `git add` once more, and only if the index still holds exactly what was on disk before formatting. The same happens when an edit brings a file back to the text you had staged yourself, see [the format-code README](../format-code/README.md#what-it-does).
 
 ## Configuration
 

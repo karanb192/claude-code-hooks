@@ -5,7 +5,7 @@ const os = require('os');
 const { execFileSync } = require('child_process');
 const { record, run } = require('./lib/codex-workflow');
 const { parsePatch } = require('./lib/host');
-const { LOCK_WAIT_MS, SKIPPED, gitEnv, refuseDirectory, retryWhileLocked, whyNotStaged } = require('./auto-stage');
+const { LOCK_WAIT_MS, SKIPPED, folderOf, gitEnv, indexEntry, refuseDirectory, retryWhileLocked, whyNotStaged } = require('./auto-stage');
 
 const gitArgs = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${os.devNull}`, '--literal-pathspecs'];
 function git(dir, args, input) {
@@ -24,23 +24,23 @@ function filterOverrides(root) {
   return keys.split('\0').filter(Boolean).flatMap((key) => ['-c', `${key}=`]);
 }
 
-// `check` gives the reason not to stage the file, or null.
-function stage(cwd, file, check, options) {
+// Stages the files with one command, after every check of each of them has
+// passed. `check` gives the reason not to stage them, or null.
+function stage(cwd, files, check, options) {
   return retryWhileLocked((beforeAdd) => {
     const root = fs.realpathSync(git(cwd, ['rev-parse', '--show-toplevel']).trim());
-    // Deleting the last file can also remove its parent directory.
-    let dir = path.dirname(file);
-    while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
-    if (fs.realpathSync(git(dir, ['rev-parse', '--show-toplevel']).trim()) !== root) throw new Error('Refusing to stage a different repository');
-    const filter = git(root, ['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
-    if (filter !== 'unspecified' && filter !== 'unset') throw new Error('Filtered files require manual staging');
+    for (const file of files) {
+      if (fs.realpathSync(git(folderOf(file), ['rev-parse', '--show-toplevel']).trim()) !== root) throw new Error('Refusing to stage a different repository');
+      const filter = git(root, ['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
+      if (filter !== 'unspecified' && filter !== 'unset') throw new Error('Filtered files require manual staging');
+      refuseDirectory(file);
+    }
     // Disable configured drivers too: attributes can change between inspection and add.
     const filters = filterOverrides(root);
-    refuseDirectory(file);
-    const skipped = check((args, input) => git(root, [...filters, ...args], input));
+    const skipped = check((file, args, input) => git(folderOf(file), [...filters, ...args], input));
     if (skipped) return { success: false, skipped };
     beforeAdd();
-    git(root, [...filters, 'add', '--', file]);
+    git(root, [...filters, 'add', '--', ...files]);
   }, options);
 }
 
@@ -76,69 +76,72 @@ function undoHunks(text, hunks) {
     const found = [];
     for (let i = 0; i + now.length <= lines.length; i++) if (now.every((line, k) => lines[i + k] === line)) found.push(i);
     if (found.length !== 1 || found[0] < done) return undefined;
-    before.push(...lines.slice(done, found[0]), ...old);
+    // One at a time: a long file has more lines than a call can take arguments.
+    for (let i = done; i < found[0]; i++) before.push(lines[i]);
+    for (const line of old) before.push(line);
     done = found[0] + now.length;
   }
-  return [...before, ...lines.slice(done)].join('\n');
+  return before.concat(lines.slice(done)).join('\n');
 }
 
 // null when the index has nothing for this path but what the last commit has, so
 // that staging the deletion drops no work. What was on disk is not known.
 function whyDeletionStays(run, file) {
   if (fs.lstatSync(file, { throwIfNoEntry: false })) return 'the file is there again';
-  const entry = run(['ls-files', '--stage', '-z', '--', file]).split('\0').filter(Boolean);
-  const [, mode, blob, name] = /^(\d+) (\S+) 0\t([\s\S]*)$/.exec(entry[0]) || [];
-  if (entry.length !== 1 || !name) return 'the index has no plain entry for this file';
+  const entry = indexEntry(run, file);
+  if (!entry) return 'Git does not track the file';
+  if (entry.skipped) return entry.skipped;
+  const { mode, blob, name } = entry;
   let committed;
   try {
-    committed = run(['ls-tree', '-z', 'HEAD', '--', name]);
+    committed = run(file, ['ls-tree', '-z', 'HEAD', '--', name]);
   } catch {
     return 'there is no commit to compare the index with';
   }
   return committed === `${mode} blob ${blob}\t${name}\0` ? null : 'the index has changes to this file that are not committed';
 }
 
-// Each file of the patch, with its check. The event does not say what an added
-// or a deleted file held before.
+const isIgnored = (run, file) => !run(file, ['ls-files', '--others', '--exclude-standard', '-z', '--', file]);
+
+// The changes of the patch, each with its files and its check. The event does
+// not say what an added or a deleted file held before.
 function plan(cwd, text) {
   const patch = parsePatch(text);
   if (!patch.ok) return [];
   const updates = updateHunks(text);
-  return patch.ops.flatMap((op) => {
+  return patch.ops.map((op) => {
     const file = path.resolve(cwd, op.path);
     // An added file is all Codex's text, also when it replaced a file of yours.
-    if (op.kind === 'add') return [{ file, check: (run) => whyNotStaged(run, file, null) }];
-    if (op.kind === 'delete') return [{ file, check: (run) => whyDeletionStays(run, file) }];
+    if (op.kind === 'add') return { files: [file], check: (run) => whyNotStaged(run, file, null) };
+    if (op.kind === 'delete') return { files: [file], check: (run) => whyDeletionStays(run, file) };
     const hunks = updates.shift();
     const before = (now) => (fs.existsSync(now) ? undoHunks(fs.readFileSync(now, 'utf8'), hunks) : undefined);
-    if (op.moveTo === undefined) return [{ file, check: (run) => whyNotStaged(run, file, before(file)) }];
+    if (op.moveTo === undefined) return { files: [file], check: (run) => whyNotStaged(run, file, before(file)) };
     const to = path.resolve(cwd, op.moveTo);
-    // The new path first: the old one goes only when its content is staged there.
-    let moved = false;
-    return [{
-      file: to,
-      check: (run) => whyNotStaged(run, to, null) || whyDeletionStays(run, file) || whyNotStaged(run, to, before(to), file),
-      done: () => { moved = true; },
-    }, {
-      file,
-      check: (run) => (moved ? whyDeletionStays(run, file) : 'the new path of this file was not staged'),
-    }];
+    return {
+      files: [to, file],
+      check: (run) => whyNotStaged(run, to, null) || whyDeletionStays(run, file) || whyNotStaged(run, to, before(to), file)
+        // `git add` would skip the new path and still stage the deletion.
+        || (isIgnored(run, to) ? 'Git ignores the new path of this file' : null),
+    };
   });
 }
 
 const main = (clock) => run('auto-stage', (data) => {
   if (data.hook_event_name !== 'PostToolUse' || data.tool_name !== 'apply_patch') return;
-  const files = plan(data.cwd, data.tool_input?.command ?? data.tool_input?.input);
+  const changes = plan(data.cwd, data.tool_input?.command ?? data.tool_input?.input);
+  const all = changes.flatMap((change) => change.files);
   // One allowance for the whole patch: the hook is stopped after 10 seconds.
   let waitMs = LOCK_WAIT_MS;
-  for (const { file, check, done } of files) {
-    const once = files.filter((f) => f.file === file).length === 1;
-    const { success, skipped, error, attempts, waitedMs } = stage(data.cwd, file, once ? check : () => SKIPPED.unknown, { waitMs, clock });
+  for (const { files, check } of changes) {
+    const once = files.every((file) => all.indexOf(file) === all.lastIndexOf(file));
+    const { success, skipped, error, attempts, waitedMs } = stage(data.cwd, files, once ? check : () => SKIPPED.unknown, { waitMs, clock });
     waitMs -= waitedMs;
-    if (success) done?.();
-    record('auto-stage', skipped
-      ? { level: 'SKIP', file, reason: skipped, session_id: data.session_id }
-      : { level: success ? 'STAGED' : 'ERROR', file, error, attempts, session_id: data.session_id });
+    for (const file of files) {
+      record('auto-stage', skipped
+        ? { level: 'SKIP', file, reason: skipped, session_id: data.session_id }
+        : { level: success ? 'STAGED' : 'ERROR', file, error, attempts, session_id: data.session_id });
+    }
   }
 });
 
