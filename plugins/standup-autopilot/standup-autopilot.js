@@ -97,21 +97,29 @@ function log(data) {
 }
 
 /**
- * The folder that the records of an event in cwd are kept for: the nearest folder at or
- * above it with a .git entry, which is the top of its repo, and cwd itself without one.
- * Slashes that change nothing (/repo/, /a//b) and "." are dropped. All else is kept as it
- * is: a space at the end is part of a name, and after a link ".." can lead elsewhere.
+ * Where an event in cwd belongs.
+ *   top:    the folder its records are kept for: the nearest folder at or above it with a
+ *           .git entry, which is the top of its repo, and cwd itself without one
+ *   folder: cwd as seen from there
+ * The folders above cwd are those of the real folder, with links and ".." followed: the
+ * written path can lead through a repo that the folder is not in. Outside a repo, and for
+ * a folder that cannot be resolved, cwd stays as it is written, but for slashes that
+ * change nothing (/a/, /a//b).
  */
-function repoTop(cwd) {
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
-  const folder = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
-  for (let dir = folder; ; dir = path.dirname(dir)) {
-    try {
-      const entry = fs.statSync(path.join(dir, '.git'));
-      if (entry.isDirectory() || entry.isFile()) return dir;
-    } catch {} // no .git here
-    if (path.dirname(dir) === dir) return folder;
-  }
+function locate(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { top: cwd, folder: cwd };
+  try {
+    const folder = fs.realpathSync.native(cwd);
+    for (let dir = folder; ; dir = path.dirname(dir)) {
+      try {
+        const entry = fs.statSync(path.join(dir, '.git'));
+        if (entry.isDirectory() || entry.isFile()) return { top: dir, folder };
+      } catch {} // no .git here
+      if (path.dirname(dir) === dir) break;
+    }
+  } catch {} // no such folder
+  const same = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  return { top: same, folder: same };
 }
 
 /** Opening a named pipe waits until something answers, so only an ordinary file is opened. */
@@ -875,7 +883,7 @@ function handleStopOrEnd(data) {
   const digest = buildDigest(messages, {
     session_id: data.session_id,
     cwd: data.cwd,
-    top: repoTop(data.cwd),
+    top: locate(data.cwd).top,
     reason: data.reason,
     branch: git.branch,
     diffstat: git.diffstat,
@@ -1004,7 +1012,7 @@ if (require.main === module) {
     redactSecrets,
     gitContext,
     buildDigest,
-    repoTop,
+    locate,
     readLedger,
     upsertLedger,
     ledgerPath,

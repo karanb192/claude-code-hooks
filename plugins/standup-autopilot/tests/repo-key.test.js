@@ -28,8 +28,15 @@ const put = (name, text = 'x') => {
 };
 const folder = (name) => path.dirname(put(`${name}/file.txt`));
 
+/** src, written in every way that leads to it. */
+const sameFolders = () => {
+  const [all, one] = [path.join(dir, 'all'), path.join(dir, 'one')];
+  if (!fs.existsSync(all)) { fs.symlinkSync(dir, all); fs.symlinkSync(src, one); }
+  return [src, `${src}/`, `${dir}//mono/./src`, `${dir}/other/../mono/src`, `${src}/../../mono/src/.`, one, `${one}/`, `${all}/mono/src`, `${all}/other/../mono//src/`];
+};
+
 beforeEach(() => {
-  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-repo-key-')));
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-repo-key-')));
   home = folder('home');
   mono = folder('mono');
   put('mono/.git/HEAD', 'ref: refs/heads/main\n');
@@ -62,6 +69,16 @@ it('sessions that ended at the top and in subfolders of a repo share its line', 
   stop('four', `${mono}${path.sep}`);
   assert.deepStrictEqual(lines(), ['mono']);
   for (const id of ['one', 'two', 'three', 'four']) assert.ok(card().includes(`- the work of session ${id}`));
+});
+
+it('one folder is one repo however its path is written, and not one the path only passes through', { skip: process.platform === 'win32' }, () => {
+  const app = folder('other/app');
+  for (const at of sameFolders()) stop('s', at);
+  assert.deepStrictEqual([...new Set(rows().map((r) => r.repo))], ['mono']);
+  fs.symlinkSync(app, path.join(mono, 'link'));
+  stop('a', `${mono}/../other/app`);
+  stop('b', path.join(mono, 'link'));
+  assert.deepStrictEqual(rows().slice(-2).map((r) => r.repo), ['app', 'link']);
 });
 
 it('a folder in no repo, a linked worktree, a submodule and a nested repo have their own', () => {

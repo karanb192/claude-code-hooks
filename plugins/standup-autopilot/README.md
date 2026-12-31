@@ -29,7 +29,7 @@ The card appears once per local calendar day, the first time a session starts th
 
 ### What counts as one repo
 
-A session is recorded under the repo it ended in: the nearest folder with a `.git` entry, at or above the folder Claude was in. A linked worktree, a submodule and a repo inside another one count as their own. Outside git it is the folder itself. Repos are told apart by folder name, so two with the same name share a line.
+A session is recorded under the repo it ended in: the nearest folder with a `.git` entry, at or above the folder Claude was in, with links followed. A linked worktree, a submodule and a repo inside another one count as their own. Outside git it is the folder itself. Repos are told apart by folder name, so two with the same name share a line.
 
 Sessions recorded by 1.0.6 or earlier keep the name they were recorded under, which can be that of a subfolder.
 
