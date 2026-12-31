@@ -306,6 +306,28 @@ describe('the git the guard starts in the folder', { skip: process.platform === 
       assert.ok(!ran(), first);
     }
   });
+  for (const [name, hook] of [['git-safety', GUARD], ['guard-pack', PACK]]) {
+    for (const [entry, found] of [['link/..', true], ['missing/..', false]]) {
+      it(`is the one the file system finds for a PATH entry that ends in ${entry} (${name})`, () => {
+        const at = dir(`path-${name}-${found}`);
+        const [flat, real, planted, used] = ['flat', 'real', 'planted', 'used'].map((n) => path.join(at, n));
+        // By its text the entry is flat, whose git answers with another branch.
+        script(path.join(flat, 'git'), `echo ran >> '${planted}'; echo refs/heads/feat`);
+        script(path.join(real, 'git'), `echo "$*" >> '${used}'; PATH='${env.PATH}' exec git "$@"`);
+        fs.mkdirSync(path.join(real, 'sub'));
+        fs.symlinkSync(path.join(real, 'sub'), path.join(flat, 'link'));
+        const extra = { PATH: `${flat}/${entry}:${env.PATH}` };
+        const calls = () => { const text = fs.existsSync(used) ? fs.readFileSync(used, 'utf8') : ''; fs.rmSync(used, { force: true }); return text; };
+        // The control: a shell takes the git beside the linked folder, or passes the entry over.
+        spawnSync('/bin/sh', ['-c', 'git --version'], { cwd: session, env: { ...env, ...extra } });
+        assert.strictEqual(calls(), found ? '--version\n' : '');
+        refuses('git -C ../other-main commit -m x', COMMIT, { script: hook, extra });
+        assert.strictEqual(/^-C \.\.\/other-main symbolic-ref --quiet HEAD$/m.test(calls()), found);
+        allows('git -C ../worktree commit -m x', { script: hook, extra });
+        assert.ok(!fs.existsSync(planted), 'the git of the flattened path ran');
+      });
+    }
+  }
   it('is a regular executable file, or the refusal stays', () => {
     fs.mkdirSync(dir('path-folder', 'git'), { recursive: true });
     fs.mkdirSync(dir('path-text'));

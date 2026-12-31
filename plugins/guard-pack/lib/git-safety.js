@@ -1128,16 +1128,27 @@ function commitInFolder(typed) {
   return { folder: folder.value, call: 'git' + typed.slice(sub.start) };
 }
 
-// The git this guard starts for such a line: a regular executable file in an absolute PATH entry. A
-// relative or empty entry could name a program inside a folder the command names.
-function gitProgram() {
-  for (const d of (process.env.PATH || '').split(path.delimiter)) {
-    if (!path.isAbsolute(d)) continue;
-    const file = path.join(d, process.platform === 'win32' ? 'git.exe' : 'git');
+// Where the file system says a path leads. `path.join`, `path.resolve` and plain
+// `fs.realpathSync` drop `link/..` as text, which can name a different file.
+const realPath = fs.realpathSync.native;
+
+function isProgram(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The git this guard starts for such a line. A relative entry of PATH could name a program inside a
+// folder the command names. findRuff in format-code looks its program up the same way.
+function findGit() {
+  const name = process.platform === 'win32' ? 'git.exe' : 'git';
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)) {
     try {
-      if (!fs.statSync(file).isFile()) continue;
-      fs.accessSync(file, fs.constants.X_OK);
-      return file;
+      const program = path.join(realPath(dir), name);
+      if (isProgram(program)) return program;
     } catch {}
   }
   return null;
@@ -1150,7 +1161,7 @@ function gitProgram() {
 // has other letter case, is left in doubt: a link or the disk can make it the same ref file.
 const ASK_LIMIT_MS = 3000;
 function branchInFolder(folder, cwd) {
-  const git = gitProgram();
+  const git = findGit();
   if (!git) return '';
   let ref;
   try {

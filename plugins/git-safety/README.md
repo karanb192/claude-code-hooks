@@ -76,7 +76,7 @@ git -C ../feature commit -m "Add a thing"
 ```
 
 - The line is exactly `git -C <folder> commit ...`. No other command, option before `commit`, variable, substitution, unquoted glob or `~`, line break, or redirect other than `2>&1`, `>&2` and those to `/dev/null`. On Codex the folder is a full path, because Codex reports the folder of the session and a command can run in another one.
-- For this one form the guard starts git once in the folder the command names: `git -C <folder> symbolic-ref --quiet HEAD`, which only reads, with a limit of 3 seconds. It uses the first `git` in an absolute entry of `PATH`.
+- For this one form the guard starts git once in the folder the command names: `git -C <folder> symbolic-ref --quiet HEAD`, which only reads, with a limit of 3 seconds. It uses the first `git` in an absolute entry of `PATH`, with links in the entry followed on disk.
 - The refusal stays when git gives no branch or no answer in time: a folder that is missing or not a repository, a detached `HEAD`, a repository git refuses to read. It also stays for a branch such as `feature/main` or `Main`, whose name ends in `main` or `master` but is not exactly that.
 
 These stay refused from a session on `main`:
