@@ -682,9 +682,10 @@ const COMMIT_FLAG = /^(?:-[aqs]+|--all|--quiet|--signoff|--allow-empty)$/;
 const CAT_TEXT = /^(?!.*<<)[A-Za-z0-9 \n.,:;\/_+=@#%&*?![\]<>-]{0,4000}$/s;
 const CAT_DELIMITER = /^(?:EOF|EOT|EOM|END|MSG|COMMIT_MSG)$/;
 
-// false, or { onStdin } for a line of the form above. onStdin is empty when the line is allowed. When the
-// cat form is refused for its message or delimiter alone, it is the same line with the message on
-// standard input, which the refusal can suggest.
+// false, or { onStdin, flag } for a line of the form above. onStdin is empty when the line is allowed.
+// When the cat form is refused for its message or delimiter alone, it is the same line with the message
+// on standard input, which the refusal can suggest. flag is the option that carries the message, -m or
+// a cluster such as -asm.
 function commitsOnNewBranch(typed) {
   const open = /^([\w \t\n\\.\/@+,&-]+)("\$\(cat[ \t]+)?<<[ \t]*(['"])([A-Za-z_]\w*)\3([^\n]*)\n/.exec(typed);
   if (!open || /[\x00-\x08\x0b-\x1f\x7f]/.test(typed)) return false;
@@ -696,6 +697,7 @@ function commitsOnNewBranch(typed) {
   const after = lines.slice(end + 1).join('\n');
   const message = lines.slice(0, end).join('\n');
   let onStdin = '';
+  let flag = '';
   // The line with " or < where the message was: neither can be typed in the rest of it.
   let line;
   if (cat) {
@@ -727,12 +729,13 @@ function commitsOnNewBranch(typed) {
       const given = args.splice(-value.length);
       if (!created || committed || given.length !== value.length || !given.every((w, k) => (k ? w === value[k] : value[0].test(w)))) return false;
       if (!args.every((w) => COMMIT_FLAG.test(w))) return false;
+      flag = given[0];
       committed = true;
     } else if (!Object.hasOwn(CALL_WORDS, sub || '') || !args.every(CALL_WORDS[sub])) {
       return false;
     }
   }
-  return committed && { onStdin };
+  return committed && { onStdin, flag };
 }
 
 const BRANCH_RULES = { commit: 'commit-on-protected', merge: 'merge-on-protected', rebase: 'rebase-on-protected', reset: 'reset-on-protected', push: 'push-on-protected', 'cherry-pick': 'cherry-pick-on-protected', revert: 'revert-on-protected', am: 'am-on-protected', pull: 'pull-merge-on-protected' };
@@ -1160,14 +1163,13 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
-    let onStdin = '';
+    let heredoc = false;
     if (p.branchOnly) {
       if (!branch) branch = getCurrentBranch(cwd);
       if (!isProtectedBranch(branch)) continue;
       if (!writesCommit(p, views, branch)) continue;
-      const heredoc = p.sub === 'commit' && commitsOnNewBranch(asTyped);
+      heredoc = p.sub === 'commit' && commitsOnNewBranch(asTyped);
       if (heredoc && !heredoc.onStdin) continue;
-      onStdin = heredoc ? heredoc.onStdin : '';
       // The session is on a protected branch, but every such call in the line
       // runs only after a switch to a branch that is not protected.
       const r = resolve();
@@ -1180,7 +1182,8 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     }
 
     const reason = p.reason.replace('{branch}', branch || '');
-    const hint = onStdin && !checkCommand(onStdin, branch, safetyLevel, cwd).blocked ? ". The same commit works with git commit -F - <<'EOF'" : '';
+    const hint = heredoc && !checkCommand(heredoc.onStdin, branch, safetyLevel, cwd).blocked
+      ? `. The same commit works with ${heredoc.flag.replace(/m$/, 'F')} - <<'EOF' in place of ${heredoc.flag} and its value; keep the other options` : '';
     return { blocked: true, pattern: p, reason: reason + hint };
   }
 
