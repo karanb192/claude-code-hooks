@@ -97,103 +97,6 @@ function log(data) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Which repo a folder is in. This block is the same in context-hogs, dead-end-registry
-// and standup-autopilot, so that each script still works as one copied file.
-//
-// It reads git's own files and never runs git: a repository's settings can make git
-// start a program, and a hook has a time limit.
-// ─────────────────────────────────────────────────────────────────────────────
-
-// .git, commondir and gitdir files hold one path, and a config is small.
-const MAX_GIT_FILE_BYTES = 64 * 1024;
-
-/** The one spelling of a path, also when its last parts do not exist any more. */
-function realPath(p) {
-  const full = path.resolve(p);
-  let tail = '';
-  for (let dir = full; ; dir = path.dirname(dir)) {
-    try { return path.join(fs.realpathSync.native(dir), tail); } catch {}
-    if (path.dirname(dir) === dir) return full;
-    tail = path.join(path.basename(dir), tail);
-  }
-}
-
-/** Only an ordinary file is read: opening a named pipe would wait forever. */
-function readGitFile(file) {
-  const st = fs.statSync(file);
-  if (!st.isFile() || st.size > MAX_GIT_FILE_BYTES) throw new Error('not a git file');
-  return fs.readFileSync(file, 'utf8').trim();
-}
-
-/**
- * The git directory a .git entry leads to, or null. All worktrees of a repo share it.
- * linked: the entry is that of a linked worktree.
- */
-function gitDirOf(dotGit) {
-  try {
-    let git = dotGit;
-    let linked = false;
-    if (!fs.statSync(dotGit).isDirectory()) {
-      git = path.resolve(path.dirname(dotGit), /^gitdir:\s*(.+)$/m.exec(readGitFile(dotGit))[1]);
-      linked = fs.existsSync(path.join(git, 'commondir'));
-      if (linked) git = path.resolve(git, readGitFile(path.join(git, 'commondir')));
-    }
-    fs.lstatSync(path.join(git, 'HEAD')); // git does not accept one without it either
-    return { git: realPath(git), linked };
-  } catch {
-    return null;
-  }
-}
-
-/** The main checkout of a git directory: the folder around it, or for a submodule the one its config names. */
-function mainCheckout(git) {
-  const uses = (folder) => (gitDirOf(path.join(folder, '.git')) || {}).git === git;
-  if (uses(path.dirname(git))) return path.dirname(git);
-  try {
-    const folder = realPath(path.resolve(git, /^\s*worktree\s*=\s*"?([^"\n]+)/m.exec(readGitFile(path.join(git, 'config')))[1].trim()));
-    if (uses(folder)) return folder;
-  } catch {}
-  return null;
-}
-
-const userHome = () => realPath(process.env.HOME || process.env.USERPROFILE || require('os').homedir());
-
-/**
- * The repo a folder is in, or null. A home folder kept in git is a repo for itself only:
- * the folders in it are projects of their own.
- *   git:  its git directory
- *   root: the folder that stands for the repo, the same from all its folders and worktrees
- *   top:  the checkout this folder is in
- */
-function repoAt(folder) {
-  const real = realPath(folder);
-  for (let top = real; ; top = path.dirname(top)) {
-    const found = gitDirOf(path.join(top, '.git'));
-    if (found) {
-      if (top !== real && top === userHome()) return null;
-      const root = mainCheckout(found.git) || (found.linked ? found.git : top);
-      return { git: found.git, root, top, folder, name: nameOf(root) };
-    }
-    if (path.dirname(top) === top) return null;
-  }
-}
-
-/** A folder name for display. It is shown to the model too, so it cannot add lines. */
-function nameOf(root) {
-  return path.basename(root).replace(/(?<=.)\.git$/, '').replace(/[\x00-\x1f\x7f]/g, '');
-}
-
-/**
- * What a session's records belong to: the repo of the folder Claude is in. A folder in no
- * repo counts for the folder the session started in, and without that for itself.
- */
-function projectOf(cwd, start) {
-  const own = (folder) => ({ git: null, root: folder, top: realPath(folder), folder, name: nameOf(folder) });
-  if (!cwd || typeof cwd !== 'string') return { git: null, root: cwd, top: cwd, folder: cwd, name: '' };
-  return repoAt(cwd) || (start ? repoAt(start) || own(start) : own(cwd));
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Transcript parsing (pure): extract standup-worthy signal from a session.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -675,8 +578,7 @@ function buildDigest(messages, ctx = {}) {
   return {
     session_id: ctx.session_id || '',
     cwd: ctx.cwd || '',
-    repo: ctx.repo || (ctx.cwd ? path.basename(ctx.cwd) : ''),
-    root: ctx.root || '', // two repos can have one name
+    repo: ctx.cwd ? path.basename(ctx.cwd) : '',
     branch: ctx.branch || '',
     diffstat: ctx.diffstat || '',
     task: taskSummary,
@@ -788,33 +690,12 @@ function testSummary(tests) {
   return `tests ${passed}/${total}${anyFail ? ' (failing)' : ''}`;
 }
 
-/**
- * Which repo a row is about. Rows of earlier versions have the folder the session ended
- * in as their repo, which can be a subfolder or a worktree: their cwd tells the repo.
- */
-function repoOfRow(r) {
-  const [root, cwd] = [r.root, r.cwd].map((folder) => (typeof folder === 'string' ? folder : ''));
-  if (root) return { root, name: r.repo || nameOf(root) };
-  return (cwd && repoAt(cwd)) || { root: cwd, name: r.repo || cwd || 'unknown' };
-}
-
-// Repos with one name are told apart by the folders above them: work/api, oss/api.
-function repoLabel(group, groups) {
-  const tail = (g, parts) => g.root.split(/[\\/]/).filter(Boolean).slice(-parts).join('/').replace(/[\x00-\x1f\x7f]/g, '');
-  const twins = groups.filter((g) => g !== group && g.repo === group.repo && g.root !== group.root);
-  if (!twins.length || !group.root) return group.repo;
-  let parts = 2;
-  while (parts < group.root.length && twins.some((g) => tail(g, parts) === tail(group, parts))) parts++;
-  return tail(group, parts);
-}
-
 // One-line-per-repo standup summary from a day's rows.
 function summarizeDay(rows) {
   const byRepo = new Map();
   for (const r of rows) {
-    const { root, name } = repoOfRow(r);
-    const key = root || name;
-    if (!byRepo.has(key)) byRepo.set(key, { repo: name, root, tasks: [], prs: new Set(), blockers: new Set(), tests: [], diffstat: '' });
+    const key = r.repo || r.cwd || 'unknown';
+    if (!byRepo.has(key)) byRepo.set(key, { repo: key, tasks: [], prs: new Set(), blockers: new Set(), tests: [], diffstat: '' });
     const g = byRepo.get(key);
     if (r.task) g.tasks.push(redactSecrets(r.task));
     if (r.diffstat) g.diffstat = r.diffstat; // latest snapshot wins
@@ -822,8 +703,8 @@ function summarizeDay(rows) {
     (r.blockers || []).forEach((b) => g.blockers.add(redactSecrets(b)));
     (r.tests || []).forEach((t) => g.tests.push(t));
   }
-  return [...byRepo.values()].map((g, _, groups) => ({
-    repo: repoLabel(g, groups),
+  return [...byRepo.values()].map((g) => ({
+    repo: g.repo,
     task: g.tasks[g.tasks.length - 1] || '',
     tasks: g.tasks,
     prs: [...g.prs],
@@ -965,13 +846,10 @@ function claimDailyCard(date = today()) {
 
 function handleStopOrEnd(data) {
   const messages = readTranscript(data.transcript_path);
-  const project = projectOf(data.cwd, process.env.CLAUDE_PROJECT_DIR);
-  const git = gitContext(project.folder); // where the repo was found
+  const git = gitContext(data.cwd);
   const digest = buildDigest(messages, {
     session_id: data.session_id,
     cwd: data.cwd,
-    repo: project.name,
-    root: project.root,
     reason: data.reason,
     branch: git.branch,
     diffstat: git.diffstat,
@@ -1105,8 +983,6 @@ if (require.main === module) {
     ledgerPath,
     testSummary,
     summarizeDay,
-    repoAt,
-    projectOf,
     renderCard,
     renderSlack,
     renderResumeContext,

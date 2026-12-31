@@ -17,8 +17,8 @@
  *   SessionStart (startup, resume, clear) - shows the card and writes nothing.
  *     Claude Code discards the SessionEnd one.
  *
- * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl, one folder for each
- * repo wherever in it Claude is working, with the repo's own folder in folder.txt.
+ * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl, the key being that
+ * of the repo's top folder wherever in the repo Claude is.
  * Meaningful events also log to ~/.claude/hooks-logs/<date>.jsonl
  *
  * COST DATA CAVEAT (verified, GitHub issue #11008): hooks do NOT receive
@@ -95,205 +95,6 @@ function log(data) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Which repo a folder is in. This block is the same in context-hogs, dead-end-registry
-// and standup-autopilot, so that each script still works as one copied file.
-//
-// It reads git's own files and never runs git: a repository's settings can make git
-// start a program, and a hook has a time limit.
-// ─────────────────────────────────────────────────────────────────────────────
-
-// .git, commondir and gitdir files hold one path, and a config is small.
-const MAX_GIT_FILE_BYTES = 64 * 1024;
-
-/** The one spelling of a path, also when its last parts do not exist any more. */
-function realPath(p) {
-  const full = path.resolve(p);
-  let tail = '';
-  for (let dir = full; ; dir = path.dirname(dir)) {
-    try { return path.join(fs.realpathSync.native(dir), tail); } catch {}
-    if (path.dirname(dir) === dir) return full;
-    tail = path.join(path.basename(dir), tail);
-  }
-}
-
-/** Only an ordinary file is read: opening a named pipe would wait forever. */
-function readGitFile(file) {
-  const st = fs.statSync(file);
-  if (!st.isFile() || st.size > MAX_GIT_FILE_BYTES) throw new Error('not a git file');
-  return fs.readFileSync(file, 'utf8').trim();
-}
-
-/**
- * The git directory a .git entry leads to, or null. All worktrees of a repo share it.
- * linked: the entry is that of a linked worktree.
- */
-function gitDirOf(dotGit) {
-  try {
-    let git = dotGit;
-    let linked = false;
-    if (!fs.statSync(dotGit).isDirectory()) {
-      git = path.resolve(path.dirname(dotGit), /^gitdir:\s*(.+)$/m.exec(readGitFile(dotGit))[1]);
-      linked = fs.existsSync(path.join(git, 'commondir'));
-      if (linked) git = path.resolve(git, readGitFile(path.join(git, 'commondir')));
-    }
-    fs.lstatSync(path.join(git, 'HEAD')); // git does not accept one without it either
-    return { git: realPath(git), linked };
-  } catch {
-    return null;
-  }
-}
-
-/** The main checkout of a git directory: the folder around it, or for a submodule the one its config names. */
-function mainCheckout(git) {
-  const uses = (folder) => (gitDirOf(path.join(folder, '.git')) || {}).git === git;
-  if (uses(path.dirname(git))) return path.dirname(git);
-  try {
-    const folder = realPath(path.resolve(git, /^\s*worktree\s*=\s*"?([^"\n]+)/m.exec(readGitFile(path.join(git, 'config')))[1].trim()));
-    if (uses(folder)) return folder;
-  } catch {}
-  return null;
-}
-
-const userHome = () => realPath(process.env.HOME || process.env.USERPROFILE || require('os').homedir());
-
-/**
- * The repo a folder is in, or null. A home folder kept in git is a repo for itself only:
- * the folders in it are projects of their own.
- *   git:  its git directory
- *   root: the folder that stands for the repo, the same from all its folders and worktrees
- *   top:  the checkout this folder is in
- */
-function repoAt(folder) {
-  const real = realPath(folder);
-  for (let top = real; ; top = path.dirname(top)) {
-    const found = gitDirOf(path.join(top, '.git'));
-    if (found) {
-      if (top !== real && top === userHome()) return null;
-      const root = mainCheckout(found.git) || (found.linked ? found.git : top);
-      return { git: found.git, root, top, folder, name: nameOf(root) };
-    }
-    if (path.dirname(top) === top) return null;
-  }
-}
-
-/** A folder name for display. It is shown to the model too, so it cannot add lines. */
-function nameOf(root) {
-  return path.basename(root).replace(/(?<=.)\.git$/, '').replace(/[\x00-\x1f\x7f]/g, '');
-}
-
-/**
- * What a session's records belong to: the repo of the folder Claude is in. A folder in no
- * repo counts for the folder the session started in, and without that for itself.
- */
-function projectOf(cwd, start) {
-  const own = (folder) => ({ git: null, root: folder, top: realPath(folder), folder, name: nameOf(folder) });
-  if (!cwd || typeof cwd !== 'string') return { git: null, root: cwd, top: cwd, folder: cwd, name: '' };
-  return repoAt(cwd) || (start ? repoAt(start) || own(start) : own(cwd));
-}
-
-/**
- * The folder this session started in, for a slash command: it gets no CLAUDE_PROJECT_DIR,
- * but the session's transcript begins with that folder. '' when it cannot be told.
- */
-function startFolder(env = process.env) {
-  const id = env.CLAUDE_CODE_SESSION_ID || '';
-  if (env.CLAUDE_PROJECT_DIR || !/^[\w-]+$/.test(id)) return env.CLAUDE_PROJECT_DIR || '';
-  try {
-    const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
-    const file = fs.readdirSync(projects).map((dir) => path.join(projects, dir, id + '.jsonl')).find((f) => fs.existsSync(f));
-    const buf = Buffer.alloc(256 * 1024);
-    const fd = fs.openSync(file, 'r');
-    let size;
-    try { size = fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
-    for (const line of buf.toString('utf8', 0, size).split('\n')) {
-      try {
-        const { cwd } = JSON.parse(line);
-        if (cwd && typeof cwd === 'string') return cwd;
-      } catch {} // the last line is cut
-    }
-  } catch {}
-  return '';
-}
-
-// Limits of the search below. It runs while a session waits.
-const MAX_SEARCHED_FOLDERS = 5000;
-const MAX_SEARCH_MS = 200;
-
-/**
- * The records that earlier versions kept under other folders of this repo: they took
- * every folder Claude was in for a project of its own. Those names hold a hash of the
- * folder's path and not the path, so the repo's folders are tried one by one.
- *
- * names:   record name to the folder it is for, '' where that is not known
- * keyOf:   the name a folder's records have
- * spelled: the project's folders as Claude Code wrote them, links unresolved
- *
- * Returns found, record name to { folder, top }, and cut, true when the search stopped
- * early with names left. Outside git nothing says that two folders belong together.
- */
-function olderRecords(project, names, keyOf, spelled, limit = MAX_SEARCHED_FOLDERS) {
-  const found = new Map();
-  const left = new Map(names);
-  left.delete(keyOf(project.root));
-  if (!project.git || !left.size) return { found, cut: false };
-  const claim = (folder, top) => {
-    const key = keyOf(folder);
-    if (left.delete(key)) found.set(key, { folder, top });
-  };
-
-  for (const [key, folder] of names) {
-    if (!folder || !left.delete(key)) continue;
-    const repo = repoAt(folder);
-    if (repo && repo.root === project.root) found.set(key, { folder, top: repo.top });
-  }
-  for (const start of spelled.filter(Boolean)) {
-    for (let folder = start; ; folder = path.dirname(folder)) {
-      const repo = repoAt(folder);
-      if (!repo || repo.root !== project.root) break;
-      claim(folder, repo.top);
-      if (path.dirname(folder) === folder) break;
-    }
-  }
-
-  const queue = [project.root, project.top].map((folder) => ({ folder, top: folder }));
-  try {
-    const worktrees = path.join(project.git, 'worktrees');
-    for (const name of fs.readdirSync(worktrees)) {
-      try {
-        const folder = realPath(path.dirname(path.resolve(worktrees, name, readGitFile(path.join(worktrees, name, 'gitdir')))));
-        queue.push({ folder, top: folder });
-      } catch {}
-    }
-  } catch {} // no linked worktrees
-
-  const seen = new Set([project.git]); // its folders are git's own
-  const home = userHome();
-  const until = Date.now() + MAX_SEARCH_MS;
-  for (let i = 0; i < queue.length && left.size; i++) {
-    if (seen.size > limit || (i % 50 === 49 && Date.now() > until)) return { found, cut: true };
-    const { folder } = queue[i];
-    let { top } = queue[i];
-    if (seen.has(folder)) continue;
-    seen.add(folder);
-    let entries = [];
-    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch {}
-    if (entries.some((e) => e.name === '.git')) {
-      const inner = gitDirOf(path.join(folder, '.git'));
-      if (inner && inner.git !== project.git) continue; // another repo inside this one
-      if (inner) top = folder;
-    }
-    claim(folder, top);
-    // The home folder is not searched: it holds everything else too.
-    const toHome = path.relative(folder, home);
-    if (toHome.split(path.sep)[0] !== '..' && !path.isAbsolute(toHome)) continue;
-    for (const e of entries) {
-      if (e.isDirectory() && e.name !== '.git' && e.name !== 'node_modules') queue.push({ folder: path.join(folder, e.name), top });
-    }
-  }
-  return { found, cut: false };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Pure helpers (exported for tests)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -307,7 +108,22 @@ function estimateDollars(tokens, usdPerMTok = DOLLARS_PER_MTOK) {
   return (tokens * usdPerMTok) / 1e6; // one rounding, so whole cents stay whole
 }
 
-/** A stable, filesystem-safe name for the records of a folder. */
+/**
+ * The folder that the records of an event in cwd are kept for: the nearest folder at or
+ * above it with a .git entry, which is the top of its repo, and cwd itself without one.
+ */
+function repoTop(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    try {
+      const entry = fs.statSync(path.join(dir, '.git'));
+      if (entry.isDirectory() || entry.isFile()) return dir;
+    } catch {} // no .git here
+    if (path.dirname(dir) === dir) return cwd;
+  }
+}
+
+/** A stable, filesystem-safe key for a folder so ledgers are per-project. */
 function repoKey(cwd) {
   const base = (cwd && String(cwd)) || 'unknown';
   const name = path.basename(base) || 'root';
@@ -317,23 +133,8 @@ function repoKey(cwd) {
   return `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}-${h.toString(16)}`;
 }
 
-/**
- * A relative path that Claude used, from the folder it was in. A hook only learns the
- * folder a command ended in, so for `cat a.js && cd src` that is one too deep: take the
- * nearest folder up to top that has the file.
- */
-function fromFolder(p, cwd, top) {
-  for (let dir = cwd; ; dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, p))) return path.join(dir, p);
-    if (dir === top || path.dirname(dir) === dir) return path.join(cwd, p);
-  }
-}
-
-/**
- * Normalize a path relative to the checkout's top for readable, groupable leaderboard
- * rows. cwd is the folder Claude was in, and the top itself when there is no other.
- */
-function normalizePath(p, cwd, top = cwd) {
+/** Normalize a path relative to cwd for readable, groupable leaderboard rows. */
+function normalizePath(p, cwd) {
   if (!p) return null;
   let s = String(p).trim();
   if (!s) return null;
@@ -344,20 +145,12 @@ function normalizePath(p, cwd, top = cwd) {
   // filename must not be able to inject extra lines/directives there.
   s = s.replace(/[\x00-\x1f\x7f]/g, '');
   if (!s) return null;
-  if (!cwd) return s;
-  // only relativize if it stays inside the repo (no leading ..)
-  const inside = (full) => {
-    const rel = path.relative(top, full);
-    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : null;
-  };
-  if (path.isAbsolute(s)) {
-    // the second try is for a folder spelled another way, such as /tmp and /private/tmp
-    return inside(s) || (top !== cwd && inside(path.join(realPath(path.dirname(s)), path.basename(s)))) || s;
+  if (cwd && path.isAbsolute(s)) {
+    const rel = path.relative(cwd, s);
+    // only relativize if it stays inside the repo (no leading ..)
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel;
   }
-  const folder = top === cwd ? top : realPath(cwd);
-  if (folder === top || s.startsWith('~')) return s;
-  const full = fromFolder(s, folder, inside(folder) ? top : folder);
-  return inside(full) || full;
+  return s;
 }
 
 // The model ids from Claude 3 to 4.6. Only these get the lower image limits: an id
@@ -539,10 +332,10 @@ function measureResponse(toolResponse, model) {
  * caller SPLITS the response bytes evenly across them: bytes are never
  * double-counted by attributing the full total to every path.
  */
-function attributePaths(toolName, toolInput, cwd, top = cwd) {
+function attributePaths(toolName, toolInput, cwd) {
   const ti = toolInput || {};
   const out = [];
-  const push = (p) => { const n = normalizePath(p, cwd, top); if (n) out.push(n); };
+  const push = (p) => { const n = normalizePath(p, cwd); if (n) out.push(n); };
 
   switch (toolName) {
     case 'Read':
@@ -628,8 +421,9 @@ function aggregate(rows, opts = {}) {
     totalBytes += bytes;
     if (unknown) unknownResults.add(r.result_id ? `${r.session_id}:${r.result_id}` : totalReads);
     if (r.upper_bound) anyUpperBound = true;
-    let e = byPath.get(r.path);
-    if (!e) { e = { path: r.path, reads: 0, bytes: 0, tokens: 0, unknownReads: 0, upperBound: false, tools: {} }; byPath.set(r.path, e); }
+    const file = r.folder ? `${r.folder}\0${r.path}` : r.path; // see handlePostToolUse()
+    let e = byPath.get(file);
+    if (!e) { e = { path: r.path, reads: 0, bytes: 0, tokens: 0, unknownReads: 0, upperBound: false, tools: {} }; byPath.set(file, e); }
     e.reads += 1;
     e.bytes += bytes;
     e.tokens += tokens;
@@ -700,8 +494,6 @@ function fmtCost(e, unit, suffix = '', noun = 'read') {
 }
 
 /** Render the shareable leaderboard card as plain text. */
-const CUT_NOTE = '   Older records of some subfolders may be missing: the search for them was cut short.';
-
 function renderCard(agg, meta = {}) {
   const lines = [];
   lines.push('🐷 Context Hogs: most expensive files' + (meta.repo ? ` · ${meta.repo}` : ''));
@@ -710,7 +502,6 @@ function renderCard(agg, meta = {}) {
   lines.push('');
   if (agg.rows.length === 0) {
     lines.push('   (no attributable reads recorded yet)');
-    if (meta.cut) lines.push(CUT_NOTE);
     return lines.join('\n');
   }
   const rank = (i) => String(i + 1).padStart(2, ' ');
@@ -723,7 +514,6 @@ function renderCard(agg, meta = {}) {
     lines.push('');
     lines.push('   Image cost unknown: width and height were not recorded, so those images are not in the totals.');
   }
-  if (meta.cut) lines.push('', CUT_NOTE);
   return lines.join('\n');
 }
 
@@ -761,24 +551,28 @@ function suggestClaudeMdBlock(agg) {
 // Ledger IO
 // ─────────────────────────────────────────────────────────────────────────────
 
-function stateDir(folder) {
-  return path.join(STATE_ROOT, repoKey(folder));
+/** Opening a named pipe waits until something answers, so only an ordinary file is opened. */
+function isFileOrMissing(file) {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return !st || st.isFile();
 }
 
-function appendLedger(folder, row) {
-  const dir = stateDir(folder);
-  // The folder's path, which the name of dir does not hold. See olderRecords().
-  if (!fs.existsSync(path.join(dir, 'folder.txt'))) {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'folder.txt'), `${folder || ''}\n`);
-  }
-  fs.appendFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify(row) + '\n');
+function stateDir(cwd) {
+  return path.join(STATE_ROOT, repoKey(cwd));
 }
 
-function readLedger(folder) {
-  const file = path.join(stateDir(folder), 'ledger.jsonl');
+function appendLedger(cwd, row) {
+  const dir = stateDir(cwd);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'ledger.jsonl');
+  if (!isFileOrMissing(file)) throw new Error('the ledger is not a regular file');
+  fs.appendFileSync(file, JSON.stringify(row) + '\n');
+}
+
+function readLedger(cwd) {
+  const file = path.join(stateDir(cwd), 'ledger.jsonl');
   let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { return []; }
+  try { raw = isFileOrMissing(file) ? fs.readFileSync(file, 'utf8') : ''; } catch { return []; }
   const rows = [];
   const lines = raw.split('\n').filter(Boolean);
   // read only the most recent LEDGER_CAP rows to bound latency
@@ -791,36 +585,18 @@ function readLedger(folder) {
 }
 
 /**
- * All rows of a project: its own ledger and the ones earlier versions kept for other
- * folders of the repo. Those stay where they are and are only read, so a row is in one
- * file and counts once. Their paths are from their own folder and are turned here.
+ * What a card for cwd shows: the repo's own rows, then the ones that 1.0.7 and earlier,
+ * which took every folder for a repo, kept for cwd. That older ledger is only read.
  */
-function readProject(project, spelled = []) {
-  const own = readLedger(project.root);
-  const names = new Map();
-  try {
-    for (const name of fs.readdirSync(STATE_ROOT)) {
-      let folder = '';
-      try { folder = fs.readFileSync(path.join(STATE_ROOT, name, 'folder.txt'), 'utf8').replace(/\n$/, ''); } catch {}
-      names.set(name, folder);
-    }
-  } catch {} // nothing recorded yet
-  const { found, cut } = olderRecords(project, names, repoKey, spelled);
-  let rows = own;
-  if (found.size) {
-    rows = [...own];
-    for (const { folder, top } of found.values()) {
-      const turned = new Map();
-      for (const r of readLedger(folder)) {
-        if (!r || !r.path) continue;
-        if (!turned.has(r.path)) turned.set(r.path, normalizePath(r.path, folder, top));
-        rows.push({ ...r, path: turned.get(r.path) || r.path });
-      }
-    }
-    const at = (r) => String((r && r.ts) || '');
-    rows = rows.sort((a, b) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0)).slice(-LEDGER_CAP);
-  }
-  return { own, rows, cut };
+function readRepo(cwd) {
+  const top = repoTop(cwd);
+  const own = readLedger(top);
+  if (top === cwd) return { top, own, rows: own };
+  const have = new Set(own.map((r) => JSON.stringify(r)));
+  const older = readLedger(cwd)
+    .filter((r) => r && !have.has(JSON.stringify(r)))
+    .map((r) => (path.isAbsolute(String(r.path)) ? r : { ...r, folder: cwd }));
+  return { top, own, rows: [...own, ...older] };
 }
 
 /**
@@ -830,9 +606,9 @@ function readProject(project, spelled = []) {
  * concurrent session during the rewrite may be lost, which is acceptable
  * for an estimates ledger.
  */
-function compactLedger(folder, rows) {
+function compactLedger(cwd, rows) {
   try {
-    const file = path.join(stateDir(folder), 'ledger.jsonl');
+    const file = path.join(stateDir(cwd), 'ledger.jsonl');
     fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
   } catch {}
 }
@@ -843,8 +619,8 @@ function compactLedger(folder, rows) {
 
 function handlePostToolUse(data) {
   const { tool_name, tool_input, tool_response, tool_use_id, cwd, session_id, model } = data;
-  const project = projectOf(cwd, process.env.CLAUDE_PROJECT_DIR);
-  const paths = attributePaths(tool_name, tool_input, cwd, project.top);
+  const top = repoTop(cwd);
+  const paths = attributePaths(tool_name, tool_input, top);
   if (paths.length === 0) return {}; // nothing attributable → no-op
 
   const { bytes, tokens, images, unknownImages, upperBound } = measureResponse(tool_response, model);
@@ -857,10 +633,13 @@ function handlePostToolUse(data) {
     ...(upperBound ? { upper_bound: true } : {}),
   };
   const shared = paths.length > 1 ? { result_id: tool_use_id || `${Date.now()}-${process.pid}` } : {};
+  // A relative path is stored as it was typed. In a subfolder it is not the file of that
+  // name at the top, so the row says which folder it is from.
+  const typed = top === cwd ? [] : attributePaths(tool_name, tool_input).filter((p) => !path.isAbsolute(p));
   const share = (total) => splitEvenly(total, paths.length);
   const [perBytes, perTokens, perImages, perUnknown] = [bytes, tokens, images, unknownImages].map(share);
   paths.forEach((p, i) => {
-    appendLedger(project.root, {
+    appendLedger(top, {
       ts: new Date().toISOString(),
       path: p,
       tool: tool_name,
@@ -870,6 +649,7 @@ function handlePostToolUse(data) {
       ...(unknownImages ? { unknown_images: perUnknown[i] } : {}),
       ...flags,
       ...shared,
+      ...(typed.includes(p) ? { folder: cwd } : {}),
       session_id: session_id || null,
     });
   });
@@ -879,20 +659,19 @@ function handlePostToolUse(data) {
 
 function handleSessionEnd(data) {
   const { cwd, session_id } = data;
-  const start = process.env.CLAUDE_PROJECT_DIR;
-  const project = projectOf(cwd, start);
-  const { own, rows, cut } = readProject(project, [cwd, start]);
+  const { top, own, rows } = readRepo(cwd);
   if (rows.length === 0) return {};
-  if (own.overCap) compactLedger(project.root, own); // bound on-disk growth
+  if (own.overCap) compactLedger(top, own); // bound on-disk growth
 
   const agg = aggregate(rows);
-  const card = renderCard(agg, { repo: project.name, cut });
+  const meta = { repo: path.basename(top || '') || undefined };
+  const card = renderCard(agg, meta);
 
   // Persist the suggested CLAUDE.md block for this repo.
   try {
     const block = suggestClaudeMdBlock(agg);
-    const file = path.join(stateDir(project.root), 'suggested-claude-md.txt');
-    fs.mkdirSync(path.dirname(file), { recursive: true }); // all rows can be older ones
+    const file = path.join(stateDir(top), 'suggested-claude-md.txt');
+    if (block) fs.mkdirSync(path.dirname(file), { recursive: true }); // all rows can be older ones
     if (block) fs.writeFileSync(file, block + '\n');
     else fs.rmSync(file, { force: true }); // an earlier suggestion that no longer holds
   } catch {}
@@ -935,11 +714,9 @@ function isForPerson(data, env = process.env) {
 /** Shows the card /context-hogs:leaderboard prints for this repo. */
 function handleSessionStart(data) {
   if (!isForPerson(data)) return {};
-  const start = process.env.CLAUDE_PROJECT_DIR;
-  const project = projectOf(data.cwd, start);
-  const { rows, cut } = readProject(project, [data.cwd, start]);
+  const { top, rows } = readRepo(data.cwd);
   if (!rows.length) return {};
-  return { systemMessage: renderCard(aggregate(rows), { repo: project.name, cut }) };
+  return { systemMessage: renderCard(aggregate(rows), { repo: path.basename(top || '') || undefined }) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -983,20 +760,17 @@ async function main() {
 // hook renders, straight to stdout, so you never have to wait for session end.
 function renderCli() {
   try {
-    const cwd = process.cwd();
-    const start = startFolder();
-    const project = projectOf(cwd, start);
-    const { rows, cut } = readProject(project, [cwd, start]);
+    const { top, rows } = readRepo(process.cwd());
     if (!rows.length) {
       process.stdout.write(
         'No context-cost data recorded yet for this repo.\n' +
-        'Keep using Claude Code here (the PostToolUse hook records as you go), then run /context-hogs:leaderboard again.\n' +
-        (cut ? CUT_NOTE + '\n' : '')
+        'Keep using Claude Code here (the PostToolUse hook records as you go), then run /context-hogs:leaderboard again.\n'
       );
       return;
     }
     const agg = aggregate(rows);
-    process.stdout.write(renderCard(agg, { repo: project.name, cut }) + '\n');
+    const meta = { repo: path.basename(top || '') || undefined };
+    process.stdout.write(renderCard(agg, meta) + '\n');
   } catch (e) {
     process.stdout.write('context-hogs: could not render leaderboard (' + e.message + ')\n');
   }
@@ -1013,10 +787,7 @@ if (require.main === module) {
     estimateTokens,
     estimateDollars,
     repoKey,
-    repoAt,
-    projectOf,
-    startFolder,
-    olderRecords,
+    repoTop,
     normalizePath,
     responseBytes,
     measureResponse,
@@ -1037,7 +808,6 @@ if (require.main === module) {
     renderCli,
     stateDir,
     readLedger,
-    readProject,
     compactLedger,
   };
 }

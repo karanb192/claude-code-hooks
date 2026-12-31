@@ -36,7 +36,7 @@ SessionStart:startup says: 🐷 Context Hogs: most expensive files · shop
 
 - The totals are for everything recorded in the repo. If nothing was recorded since the last session, you see the same totals again.
 - The card is on your screen and is not sent to the model, so it costs no tokens. Claude cannot see it: run the slash command when you want to discuss it.
-- Each repo has its own ledger, [wherever in it Claude is working](#one-ledger-per-repo). What Claude read after it moved to another repo is on the card, and on the leaderboard, of that repo.
+- Each repo has [its own ledger](#one-ledger-per-repo). What Claude read after it moved to another repo is on the card, and on the leaderboard, of that repo.
 - `claude -p` does not display the card.
 - Showing it writes nothing.
 
@@ -44,12 +44,11 @@ There is no setting that turns only the card off. If you copied the script inste
 
 ## One ledger per repo
 
-- A session that starts in a subfolder or moves to one, and a session in a linked worktree, all count for the same repo. The card carries the repo's name and file paths are from its top folder. A submodule, or another repo inside this one, is a repo of its own.
-- A folder in no git repo counts for the folder the session started in. If your home folder is itself kept in git, the folders in it do not count for it.
-- For `Bash`, a relative path is looked for in the folder the command ended in and then in the folders above it. A command that reads a file and then changes to a folder elsewhere can still be put under the wrong folder.
-- The repo is found by reading git's files. The plugin never runs git.
+The repo is the nearest folder with a `.git` entry, at or above the folder Claude is in, so a session that starts in a subfolder or moves to one adds to the repo's ledger. A linked worktree, a submodule and a repo inside another one each have their own. Outside git, every folder has its own.
 
-**Upgrading from 1.0.7 or earlier.** Those versions kept a ledger for every folder Claude was in. The ledgers of a repo's folders and worktrees are now read together, each row once, and nothing on disk is moved or changed. A ledger's name does not tell which folder it was for, so the repo's folders are tried against it. That search leaves out `node_modules`, and it stops after 5,000 folders or 0.2 seconds; the card then says that older records may be missing. The ledger of a subfolder that no longer exists is not found. Outside git, older ledgers stay with their own folder.
+A file read by its full path is listed from the repo's top folder (`src/a.js`). A relative path in a `Bash` command is listed as it was typed. After a `cd`, two lines with the same name are files in different folders, and one file can have a line for each way its path was written.
+
+**Upgrading from 1.0.7 or earlier.** Those versions kept a ledger for every folder Claude was in. In a subfolder the card shows the repo's ledger together with the older one of that subfolder; at the top it shows the repo's only. Older ledgers are read and never changed.
 
 ## Images
 
@@ -61,7 +60,7 @@ Claude counts an image by its width and height, not its file size: [one token pe
 | `up to ~1.6K tok` | The image is over the model's limits (1,568 px and 1,568 tokens; 2,576 px and 4,784 tokens from Claude 4.7 on), or over the smaller limits when the model id is not one the plugin knows (the larger limits then apply). The API shrinks a larger image before counting it, so this is the most it can cost, rounded up. |
 | `image cost unknown in 1 read` | The width and height could not be found. The image adds nothing to the totals, so a figure next to this text covers only what could be measured. The image is not suggested for an ignore rule because of its cost. The totals line says `in 1 result`: a result shared by several files counts once there. |
 
-**Upgrading from 1.0.5 or earlier.** Those versions counted an image's encoded file as text, which could be hundreds of times too high. The width and height were not recorded, so the old count cannot be corrected: `Read` rows for `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files now show as `image cost unknown`, and the ignore block rebuilt at the next SessionEnd no longer lists them because of that count. Old rows for images in notebooks, PDF pages or `Bash` output look like any other row and keep their old count. To drop them too, delete the repo's `ledger.jsonl` (path below); that clears the leaderboard for the repo. Ledgers that 1.0.7 or earlier kept for its subfolders are in folders named after those.
+**Upgrading from 1.0.5 or earlier.** Those versions counted an image's encoded file as text, which could be hundreds of times too high. The width and height were not recorded, so the old count cannot be corrected: `Read` rows for `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files now show as `image cost unknown`, and the ignore block rebuilt at the next SessionEnd no longer lists them because of that count. Old rows for images in notebooks, PDF pages or `Bash` output look like any other row and keep their old count. To drop them too, delete the repo's `ledger.jsonl` (path below); that clears the leaderboard for the repo. A ledger that 1.0.7 or earlier kept for a subfolder is in a folder named after the subfolder.
 
 A whole PDF read in one go is still counted as text from its encoded bytes, so do not rely on that number.
 
@@ -76,7 +75,7 @@ All optional, set via environment variables:
 | `CONTEXT_HOGS_TOP_N` | `10` | Number of files shown on the leaderboard. |
 | `CONTEXT_HOGS_LEDGER_CAP` | `50000` | Max ledger rows kept; older rows are compacted at SessionEnd. |
 
-State is stored under `~/.claude/context-hogs/<repo-key>/ledger.jsonl`. `folder.txt` next to it holds the path of the folder it is for.
+State is stored under `~/.claude/context-hogs/<repo-key>/ledger.jsonl`.
 
 ## Data & privacy
 
