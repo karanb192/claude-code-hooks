@@ -12,7 +12,10 @@ allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/dead-rules-audit.js" --render)
 The card above is a worst-first audit of the CLAUDE.md rules of the project it
 names, aggregated across that project's sessions: how often each rule was relevant
 to an edit, how often it was violated, its heuristic compliance %, and a
-`⚠ promote→hook` flag for rules Claude chronically ignores. A rule marked
+`⚠ promote→hook` flag for rules Claude chronically ignores. A violation is counted
+only when the forbidden code itself was added. `n/a` and `· advisory` mean that the
+rule came up but no edit could show whether it was followed: say nothing about how
+well Claude follows it. A rule marked
 `not in CLAUDE.md now` was removed or reworded since. It is produced by the
 `dead-rules-audit` hook, which records as you work.
 
