@@ -5,6 +5,7 @@
  * USERPROFILE points at a temp dir: with both unset, the fallback is
  * os.homedir(), which would write logs into the real home.
  */
+require('./isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');

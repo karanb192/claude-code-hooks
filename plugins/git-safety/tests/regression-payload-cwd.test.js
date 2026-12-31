@@ -7,6 +7,7 @@
  * Run: node --test plugins/git-safety/tests/regression-payload-cwd.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');

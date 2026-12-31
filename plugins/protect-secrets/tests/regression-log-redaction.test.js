@@ -6,6 +6,7 @@
  * Run: node --test plugins/protect-secrets/tests/regression-log-redaction.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');

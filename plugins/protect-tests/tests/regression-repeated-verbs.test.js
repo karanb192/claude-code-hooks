@@ -5,6 +5,7 @@
  * Run: node --test plugins/protect-tests/tests/regression-repeated-verbs.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
