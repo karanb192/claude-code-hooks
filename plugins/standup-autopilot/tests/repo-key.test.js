@@ -59,7 +59,9 @@ it('sessions that ended at the top and in subfolders of a repo share its line', 
   stop('three', folder('mono/docs/deep'));
   assert.deepStrictEqual(rows().map((r) => [r.repo, r.cwd]), [['mono', src], ['mono', mono], ['mono', path.join(mono, 'docs', 'deep')]]);
   assert.deepStrictEqual(lines(), ['mono']);
-  for (const id of ['one', 'two', 'three']) assert.ok(card().includes(`- the work of session ${id}`));
+  stop('four', `${mono}${path.sep}`);
+  assert.deepStrictEqual(lines(), ['mono']);
+  for (const id of ['one', 'two', 'three', 'four']) assert.ok(card().includes(`- the work of session ${id}`));
 });
 
 it('a folder in no repo, a linked worktree, a submodule and a nested repo have their own', () => {

@@ -99,15 +99,18 @@ function log(data) {
 /**
  * The folder that the records of an event in cwd are kept for: the nearest folder at or
  * above it with a .git entry, which is the top of its repo, and cwd itself without one.
+ * Slashes that change nothing (/repo/, /a//b) and "." are dropped. All else is kept as it
+ * is: a space at the end is part of a name, and after a link ".." can lead elsewhere.
  */
 function repoTop(cwd) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
-  for (let dir = cwd; ; dir = path.dirname(dir)) {
+  const folder = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  for (let dir = folder; ; dir = path.dirname(dir)) {
     try {
       const entry = fs.statSync(path.join(dir, '.git'));
       if (entry.isDirectory() || entry.isFile()) return dir;
     } catch {} // no .git here
-    if (path.dirname(dir) === dir) return cwd;
+    if (path.dirname(dir) === dir) return folder;
   }
 }
 
