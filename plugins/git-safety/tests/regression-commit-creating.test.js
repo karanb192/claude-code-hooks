@@ -130,6 +130,17 @@ describe('commands whose names only start with merge or commit', () => {
     for (const c of ['$(echo git commit-graph | cut -d- -f1) -m test', 'echo git commit-graph write | sh'])
       shouldBlock(c, 'commit-on-protected');
   });
+  it('keeps a line with a command it does not know, which could run a merge unseen', () => {
+    for (const c of ['git merge-base a b; git $(echo mer)ge topic', 'git -C $(echo . merge -m) merge-base topic', 'git merge-base a b; make', 'git merge-base a b | sh', 'git merge-base a b; git lg', 'git -c alias.x=merge merge-base a b', 'GIT_DIR=x git merge-base a b', 'git merge --abort; npm test', 'echo mer,ge topic | tr -d , | xargs git; git merge-base a b'])
+      shouldBlock(c, 'merge-on-protected');
+    shouldBlock('git -C $(echo . commit -m) commit-graph', 'commit-on-protected');
+    shouldBlock('git commit-graph write; ./release.sh', 'commit-on-protected');
+    shouldBlock('git rebase --quit; make', 'rebase-on-protected');
+  });
+  it('allows them next to commands that run nothing and to other plain git calls', () => {
+    for (const c of ['cd app && git merge --abort', 'git merge --abort && git status', 'git merge --abort; git stash pop', 'git merge-base --is-ancestor a b && echo yes', 'git log $(git merge-base main HEAD)..HEAD --oneline | head -5', 'git fetch && git merge-base main HEAD', 'git -C . --no-pager merge-base a b | cat'])
+      shouldAllow(c);
+  });
   it('still allows them with a quiet redirect', () => {
     for (const c of ['git merge --abort 2>&1 | tail -3', 'git merge --abort 2>/dev/null', 'git merge-base main HEAD 2>/dev/null', 'git rebase --quit >/dev/null 2>&1', 'git commit-graph write 2>&1'])
       shouldAllow(c);

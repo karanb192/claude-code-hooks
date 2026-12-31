@@ -536,6 +536,41 @@ function lineIsPlain(read) {
   return !(writes && (git || moves));
 }
 
+// The allowances for a call that ends a merge or a rebase and for merge-base, merge-tree and
+// commit-graph hold only on a line where every command is known: a command that runs nothing it is
+// handed (INERT, DATA_READERS), or a git call typed out in full up to its subcommand, with no
+// global option but -C, -P or --no-pager, whose subcommand is in GIT_INERT, one of those above, or
+// another command with a rule of its own here. Anything else (a variable, xargs, sh, make, an alias,
+// a substitution used as a command or before the subcommand) could run a merge or a commit that the
+// line does not show.
+const GIT_JUDGED = /^(?:merge|rebase|merge-base|merge-tree|commit-graph|reset|cherry-pick|revert|am)$/;
+function everyCommandKnown(read) {
+  if (!read.sure) return false;
+  for (const f of read.frames) {
+    if (f.kind === 'proc') return false;
+    for (const cmd of f.cmds) {
+      const words = argv(cmd);
+      const k = commandIndex(words);
+      const w = words[k];
+      if (words.slice(0, k).some(x => x.dynamic || /^[A-Za-z_]\w*\+?=/.test(x.lead || ''))) return false;
+      if (!w) continue;
+      if (w.dynamic || w.spans.length) return false;
+      if (INERT.has(w.value) || DATA_READERS.has(w.value)) continue;
+      if (w.value !== 'git') return false;
+      let j = k + 1;
+      while (j < words.length && words[j].value.startsWith('-')) {
+        if (words[j].dynamic || !GIT_INERT_GLOBALS.has(words[j].value)) return false;
+        if (words[j].value === '-C' && (!words[j + 1] || words[j + 1].dynamic)) return false;
+        j += words[j].value === '-C' ? 2 : 1;
+      }
+      const sub = words[j];
+      if (!sub || sub.dynamic || sub.spans.length || !(GIT_INERT.test(sub.value) || GIT_JUDGED.test(sub.value))) return false;
+      if (words.slice(j + 1).some(x => GIT_RUNS.test(x.value))) return false;
+    }
+  }
+  return true;
+}
+
 // The command with text that only mentions commands taken out: the body of a
 // heredoc fed to a reader that never runs it, and the quoted text of echo,
 // printf, git commit and gh pr/issue create|edit|comment, on a line where no
@@ -1049,7 +1084,7 @@ function plusIsPushOption(cmd) {
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const threshold = LEVELS[safetyLevel] || LEVELS.high;
-  plain = isPlain(cmd);
+  plain = isPlain(cmd) && everyCommandKnown(readShell(cmd));
   // bash removes a backslash-newline outright, joining the two lines.
   cmd = cmd.replace(/\\\r?\n/g, '');
   const views = shellViews(cmd).map(v => ({ ...v, ref: maskQuotedOperators(v.masked) }));
