@@ -6,6 +6,8 @@ On SessionStart it scans your git-tracked files, matches comment markers (TODO/F
 
 ## Install
 
+Claude Code only. It relies on Claude Code's edit and Bash events to verify and pay out bounties. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install bounty-board@claude-code-hooks

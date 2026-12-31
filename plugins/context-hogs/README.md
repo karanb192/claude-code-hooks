@@ -6,6 +6,8 @@ A `PostToolUse` hook fires after every `Read`, `Grep`, `Glob`, and `Bash` call, 
 
 ## Install
 
+Claude Code only. It measures the results of Claude Code's `Read`, `Grep`, `Glob` and `Bash` tools, and Codex has no Read or Grep tool. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install context-hogs@claude-code-hooks

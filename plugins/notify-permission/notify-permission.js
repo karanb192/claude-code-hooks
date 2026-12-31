@@ -11,7 +11,7 @@
  *   "hooks": {
  *     "Notification": [{
  *       "matcher": "permission_prompt|idle_prompt|elicitation_dialog",
- *       "hooks": [{ "type": "command", "command": "node /path/to/notify-permission.js" }]
+ *       "hooks": [{ "type": "command", "command": "node /path/to/notify-permission.js", "timeout": 10 }]
  *     }]
  *   }
  * }
@@ -19,11 +19,18 @@
  * Environment: CCH_SLA_WEBHOOK (Slack webhook URL)
  */
 
+const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 
 // Channel webhooks (Discord/Telegram coming soon)
 const SLACK_WEBHOOK = process.env.CCH_SLA_WEBHOOK || '';
+
+// Covers everything from the name lookup to the status of the answer. Keep it below the
+// timeout in hooks/hooks.json, or the host stops the hook before it can log.
+const WEBHOOK_DEADLINE_MS = 5000;
+const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
 const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require('os').homedir(), '.claude', 'hooks-logs');
 
@@ -33,6 +40,68 @@ function log(data) {
     const file = path.join(LOG_DIR, `${new Date().toISOString().slice(0, 10)}.jsonl`);
     fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), hook: 'notify-permission', ...data }) + '\n');
   } catch {}
+}
+
+// Long enough not to occur in ordinary text, short enough that what is left of a cut
+// off token is of no use.
+const FRAGMENT = 16;
+
+// Only A to Z: toLowerCase() can change the length of other text, and positions in the
+// result have to match the original.
+const lowerCase = (text) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
+function describeWebhook(address) {
+  const [, authority, tail] = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)(.*)$/s.exec(lowerCase(address.trim()));
+  const fragments = new Set();
+  for (let i = 0; i + FRAGMENT <= tail.length; i++) fragments.add(tail.slice(i, i + FRAGMENT));
+  return { host: authority.slice(authority.lastIndexOf('@') + 1).replace(/:[^:\]]*$/, ''), fragments };
+}
+
+const WEBHOOK = describeWebhook(SLACK_WEBHOOK);
+
+function hostSpans(text, host) {
+  const spans = [];
+  let previousEnd = 0;
+  for (let at = text.indexOf(host); host && at !== -1; at = text.indexOf(host, at + host.length)) {
+    let start = at;
+    let end = at + host.length;
+    // A one-word host such as "localhost" or "chat" can also be a word or a folder name.
+    if (!/[.:]/.test(host) && !/(?:\/\/|@)$/.test(text.slice(Math.max(0, at - 2), at))) continue;
+    if (/[:/?#]/.test(text.charAt(end))) {
+      while (end < text.length && !/[\s"'<>]/.test(text[end])) end++;
+    } else if (/[\w-]/.test(text.charAt(end)) || /[\w.-]/.test(text.charAt(at - 1))) {
+      continue;
+    }
+    if (text[at - 1] === '@') {
+      while (start > previousEnd && !/[\s/]/.test(text[start - 1])) start--;
+    }
+    spans.push([start, end]);
+    previousEnd = end;
+    at = end - host.length;
+  }
+  return spans;
+}
+
+// For every value that comes from the notification: a notification can quote the webhook
+// address, which must not reach the log or the alert.
+function redact(value) {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== 'string') return `[${typeof value}]`;
+
+  const text = lowerCase(value);
+  const spans = hostSpans(text, WEBHOOK.host);
+  for (let i = 0; WEBHOOK.fragments.size && i + FRAGMENT <= text.length; i++) {
+    if (WEBHOOK.fragments.has(text.slice(i, i + FRAGMENT))) spans.push([i, i + FRAGMENT]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+
+  let result = '';
+  let done = 0;
+  for (const [start, end] of spans) {
+    if (start >= done) result += `${value.slice(done, start)}[webhook]`;
+    done = Math.max(done, end);
+  }
+  return result + value.slice(done);
 }
 
 function getNotificationType(data) {
@@ -78,8 +147,123 @@ function formatMessage(message) {
   return message.length > 200 ? message.slice(0, 200) + '...' : message;
 }
 
+function isWebhookAddress(address) {
+  try {
+    const url = new URL(address);
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+const LOOKUP_NOT_RUN = 'LOOKUP_NOT_RUN';
+
+// The webhook address is a secret and Node puts it, or its host name, in error
+// messages. Only the error code, a fixed word such as ENOTFOUND, is safe to log.
+function describeFailure(error) {
+  if (error.name === 'TimeoutError') return TIMED_OUT;
+  const code = String(error.cause?.code || error.code || '');
+  if (code === 'ECONNREFUSED') return 'connection refused';
+  if (code === LOOKUP_NOT_RUN) return 'could not run the name lookup';
+  return /^[A-Z0-9_]+$/.test(code) ? `request failed (${code})` : 'request failed';
+}
+
+async function readStdin() {
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  return input;
+}
+
+// Node cannot cancel a name lookup, and even process.exit() waits for one that is stuck.
+// Killing a process works, so Node's own lookup runs in one. The answer depends on the
+// arguments and on the order of addresses in effect here. The other process gets both, and no
+// further option: it must not work them out from the environment, which code can change after
+// Node has read it.
+function lookupInOwnProcess(hostname, options, callback) {
+  if (typeof options === 'function') return lookupInOwnProcess(hostname, {}, options);
+
+  let child;
+  let stdout = '';
+  const kill = () => child?.kill('SIGKILL');
+  const finish = () => {
+    process.off('exit', kill);
+    let answer;
+    try {
+      answer = JSON.parse(stdout);
+    } catch {
+      answer = { code: LOOKUP_NOT_RUN };
+    }
+    if (answer.code) callback(Object.assign(new Error('name lookup failed'), { code: answer.code }));
+    else callback(null, ...answer.result);
+  };
+
+  const { CCH_SLA_WEBHOOK, ...env } = process.env;
+  try {
+    child = spawn(process.execPath, [`--dns-result-order=${dns.getDefaultResultOrder()}`, __filename, '--lookup'], {
+      env: { ...env, NODE_OPTIONS: '' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    child.on('error', () => {});
+    // Writing to a process that already ended fails here; 'close' reports the outcome.
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ hostname, options }));
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.on('close', finish);
+    process.on('exit', kill);
+  } catch {
+    process.nextTick(finish);
+  }
+}
+
+// Runs in the process that lookupInOwnProcess starts.
+async function answerLookup() {
+  const { hostname, options } = JSON.parse(await readStdin());
+  dns.lookup(hostname, options, (error, ...result) => {
+    const answer = JSON.stringify(error ? { code: error.code || LOOKUP_NOT_RUN } : { result });
+    process.stdout.write(answer, () => process.exit(0));
+  });
+}
+
+// Code loaded at start can replace the lookup, and only this process has that code. It stays
+// in place and is asked once: a check in another process first would be a second question,
+// and a resolver may answer that one differently. Such a lookup cannot be stopped.
+function canRunInOwnProcess(lookup) {
+  // Node's lookup uses this internal class, which other code cannot reach.
+  const isNodesOwn = /\bGetAddrInfoReqWrap\b/.test(Function.prototype.toString.call(lookup));
+  return isNodesOwn && typeof dns.getDefaultResultOrder === 'function';
+}
+
+// The request is made in this process and by plain fetch, so Node alone decides whether it
+// goes through a proxy, from the command line, NODE_OPTIONS and the environment. Do not move
+// it to another process or work out the proxy here: both can differ from what Node does.
+async function post(payload) {
+  try {
+    const signal = AbortSignal.timeout(WEBHOOK_DEADLINE_MS);
+    // Preloaded code can replace fetch with one that ignores the signal.
+    const deadline = new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const res = await Promise.race([deadline, fetch(SLACK_WEBHOOK, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    })]);
+    return res.ok ? { sent: true } : { sent: false, error: `HTTP ${res.status}` };
+  } catch (e) {
+    return { sent: false, error: describeFailure(e) };
+  }
+}
+
 async function sendSlack(data, type) {
   if (!SLACK_WEBHOOK) return { channel: 'slack', sent: false, reason: 'no webhook' };
+  if (!isWebhookAddress(SLACK_WEBHOOK)) return { channel: 'slack', sent: false, error: 'bad webhook address' };
+
+  // Before anything is cut to length, so that no part of an address is left at the cut.
+  const message = redact(data.message);
+  const cwd = redact(data.cwd);
+  const sessionId = redact(data.session_id);
 
   const payload = {
     blocks: [
@@ -90,34 +274,25 @@ async function sendSlack(data, type) {
       {
         type: 'section',
         fields: [
-          { type: 'mrkdwn', text: `*Project:*\n\`${getProjectName(data.cwd)}\`` },
-          { type: 'mrkdwn', text: `*Session:*\n\`${getShortSessionId(data.session_id)}\`` },
+          { type: 'mrkdwn', text: `*Project:*\n\`${getProjectName(cwd)}\`` },
+          { type: 'mrkdwn', text: `*Session:*\n\`${getShortSessionId(sessionId)}\`` },
         ],
       },
       {
         type: 'section',
-        text: { type: 'mrkdwn', text: `*Details:*\n${formatMessage(data.message)}` },
+        text: { type: 'mrkdwn', text: `*Details:*\n${formatMessage(message)}` },
       },
       {
         type: 'context',
         elements: [
-          { type: 'mrkdwn', text: `📁 \`${data.cwd || 'unknown'}\`` },
+          { type: 'mrkdwn', text: `📁 \`${cwd || 'unknown'}\`` },
           { type: 'mrkdwn', text: `🕐 ${new Date().toLocaleTimeString()}` },
         ],
       },
     ],
   };
 
-  try {
-    const res = await fetch(SLACK_WEBHOOK, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return res.ok ? { channel: 'slack', sent: true } : { channel: 'slack', sent: false, error: `HTTP ${res.status}` };
-  } catch (e) {
-    return { channel: 'slack', sent: false, error: e.message };
-  }
+  return { channel: 'slack', ...(await post(payload)) };
 }
 
 async function sendAll(data, type) {
@@ -125,14 +300,18 @@ async function sendAll(data, type) {
 }
 
 async function main() {
-  let input = '';
-  for await (const chunk of process.stdin) input += chunk;
+  // Under NODE_DEBUG, Node prints request addresses and the environment of child processes.
+  process.stderr.write = () => true;
+  if (canRunInOwnProcess(dns.lookup)) dns.lookup = lookupInOwnProcess;
+
+  const input = await readStdin();
 
   try {
     const data = JSON.parse(input);
     if (data.hook_event_name !== 'Notification') return console.log('{}');
 
-    log({ level: 'INPUT', notification_type: data.notification_type, message: data.message, session_id: data.session_id });
+    const session_id = redact(data.session_id);
+    log({ level: 'INPUT', notification_type: redact(data.notification_type), message: redact(data.message), session_id });
 
     const type = getNotificationType(data);
     const results = await sendAll(data, type);
@@ -140,19 +319,23 @@ async function main() {
     const sent = results.filter(r => r.sent).map(r => r.channel);
     const failed = results.filter(r => !r.sent && r.error);
 
-    log({ level: sent.length ? 'SENT' : 'NONE', type, sent, failed, session_id: data.session_id });
+    log({ level: sent.length ? 'SENT' : 'NONE', type: redact(type), sent, failed, session_id });
     console.log('{}');
   } catch (e) {
-    log({ level: 'ERROR', error: e.message });
+    // The message of an error can quote the input, so only its kind is logged.
+    log({ level: 'ERROR', error: e instanceof SyntaxError ? 'input is not valid JSON' : `could not handle the notification (${e.name})` });
     console.log('{}');
   }
 }
 
 if (require.main === module) {
-  main();
+  if (process.argv.includes('--lookup')) answerLookup();
+  // The status is the server's answer. Exiting drops a body that may never end.
+  else main().then(() => process.stdout.write('', () => process.exit(0)));
 } else {
   module.exports = {
     SLACK_WEBHOOK,
+    WEBHOOK_DEADLINE_MS,
     getNotificationType,
     getProjectName,
     getShortSessionId,

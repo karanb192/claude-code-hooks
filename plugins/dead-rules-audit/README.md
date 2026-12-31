@@ -6,6 +6,8 @@ At SessionStart it finds the nearest CLAUDE.md, reads it with [the files it impo
 
 ## Install
 
+Claude Code only. It scores Claude Code's `Edit`, `MultiEdit` and `Write` events against your CLAUDE.md. Codex CLI will install this plugin, but it is not supported there.
+
 ```
 /plugin marketplace add karanb192/claude-code-hooks   # once per machine
 /plugin install dead-rules-audit@claude-code-hooks
