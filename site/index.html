@@ -569,7 +569,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">PostToolUse</span><span class="tag">Write·Edit</span><span class="tag rt">Node</span></div>
         <h3><span class="no">05</span>format-code</h3>
-        <p>Formats edited files with <em>ruff format</em> for Python and <em>prettier</em> for JS/TS/HTML/JSON/Markdown/YAML. Python needs <em>ruff</em> on your PATH; the hook never downloads it and applies no lint fixes. On Codex, files with project formatter settings are left unchanged. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/format-code#codex-cli">Codex setup and limits</a>.</p>
+        <p>Formats edited files with <em>ruff format</em> for Python and <em>prettier</em> for JS/TS/HTML/JSON/Markdown/YAML. It applies no lint fixes. You install <em>ruff</em> yourself; <em>prettier</em> runs through <em>npx</em>, which downloads it if it is missing. On Codex you install both, and files with project formatter settings are left unchanged. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/format-code#codex-cli">Codex setup and limits</a>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">format-code</div></div>
@@ -585,9 +585,9 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 06 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">Notification</span><span class="tag">permission · idle</span><span class="tag rt">Node · webhook</span></div>
+        <div class="entry-meta"><span class="tag evt">Notification</span><span class="tag">permission · idle · choice</span><span class="tag rt">Node · webhook</span></div>
         <h3><span class="no">06</span>notify-permission</h3>
-        <p>Pings a Slack channel when Claude is stuck on a permission prompt or has gone idle waiting on you. The alert says that Claude needs you, not what it wants to run. Start a long agentic run, switch tabs, and trust you'll be pulled back when it actually needs a human.</p>
+        <p>Pings a Slack channel when Claude is stuck on a permission prompt, needs a choice, or has gone idle waiting on you. The alert says that Claude needs you, not what it wants to run. It sends nothing until you set <em>CCH_SLA_WEBHOOK</em> to a Slack webhook URL: <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/notify-permission#configuration" style="color:var(--pass)">setup</a>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">notify-permission</div></div>
@@ -736,6 +736,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
         <span class="l comment"># 2 · install any of the twenty-two by name</span>
         <span class="l prompt">/plugin install block-dangerous-commands@claude-code-hooks</span>
         <span class="l verdict pass"><span class="badge">✓ ready</span><span class="code">22 plugins available</span></span>
+        <span class="l comment"># 3 · restart Claude Code (notify-permission also needs its Slack webhook set)</span>
         <span class="l comment"># or from your shell: claude plugin marketplace add · claude plugin install</span>
       </div>
     </div>
