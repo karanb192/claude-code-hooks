@@ -50,13 +50,11 @@ const ALLOWED = [
   "grep -rnE '\\$\\{?[A-Z_]+_ENV|process.env' src",
   'grep -n .env$ .gitignore',
   "rg -g'*.vue' process.env src",
-  'grep -rn process.env src 2>&1 | tail -5',
   'grep -rn process.env src | head -n20',
   "rg -g '!dist/**' process.env src",
   'ls -la | grep .env | head -5',
   'ls -a app | grep -c .env',
   'grep --context=2 process.env src/a.ts',
-  'grep -rn process.env src 2>/dev/null',
 ];
 
 const REFUSED = [
@@ -202,6 +200,15 @@ const REFUSED = [
   'grep -rn process.env src --include=*.ts',
   'grep -rn process.env src --exclude-dir={dist,build}',
   'grep -v -- --exclude={process.env,demo.key}',
+  // Any redirect: shells differ on where one begins, and a number left over is a word of the search.
+  'grep -rn process.env src 2>/dev/null',
+  'grep -rn process.env src 2>&1 | tail -5',
+  'grep -e process.env -e 2&>/dev/null .env',
+  'grep -e process.env -e 12>&1 .env',
+  'grep -rn process.env src >/dev/null',
+  'grep -rn process.env src 2>&1',
+  'grep -rn process.env src >&2',
+  'grep -rn process.env src < input.txt',
   // head or tail with a word that is a file, and a redirect into a file.
   'grep process.env README.md | head 1',
   'grep process.env README.md | tail 2',

@@ -1068,9 +1068,6 @@ function onlyCuts(c) {
   }
   return true;
 }
-// A redirect that writes no file: to /dev/null, or of one output stream into the other.
-const quietRedirect = (x) => !x.spans.length && !x.dynamic
-  && (x.target === '>&' ? /^[12]$/.test(x.value) : /^(?:>|>>|&>)$/.test(x.target) && x.value === '/dev/null');
 // ls with options and plain paths: it prints names, which a search may filter.
 function onlyLists(c, src) {
   const args = argv(c);
@@ -1144,6 +1141,7 @@ function onlySearchedFor(cmd, safetyLevel) {
   const read = readShell(cmd);
   const words = read.top.cmds.flatMap(c => c.words).filter(w => !w.op);
   if (!read.sure || read.frames.length > 1 || !words.every(w => plainWord(w, cmd))) return false;
+  if (read.top.cmds.some(c => c.words.some(w => w.target))) return false;
   // The line is one search, alone, after an ls whose names it filters, or piped into head, tail or wc
   // that only cut or count its lines. The refusal also covers what the rest of a longer line does
   // (grep process.env src; cat id_*), so next to any other command it stays.
@@ -1167,7 +1165,9 @@ function onlySearchedFor(cmd, safetyLevel) {
       if (c.words.some(x => !x.op && (x.target || !prints) && (/\.env\b/i.test(x.value) || checkFilePath(x.value.replace(/^[^=]*=/, ''), 'strict').blocked))) return false;
       continue;
     }
-    if (c.words.some(x => x.target && !quietRedirect(x))) return false;
+    // No redirect: shells do not agree with each other on where 2&>x or 12>&1 begins, and a
+    // number left over would be a word of the search.
+    if (c.words.some(x => x.target)) return false;
     const found = patternWords(SEARCH_TOOLS[w.value], args.slice(k + 1), cmd);
     // A pattern that is a path to .env (grep "/tmp/.env") is a file name with the pattern left out.
     if (!found || found.some(f => /\/\.env\b/i.test(f.word.value))) return false;
