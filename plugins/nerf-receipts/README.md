@@ -31,9 +31,19 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipt
 | `Stop` | async (zero added latency) | Counts turn-end events |
 | `SubagentStop` | async (zero added latency) | Counts subagent turn-end events |
 | `SessionEnd` | sync | Parses transcript tokens, finalizes the session, appends the record to the ledger |
-| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. That text goes to the model, not to your screen: run `/nerf-receipts:receipts` to see the card |
+| `SessionStart` | sync | Gives Claude the trend card and any model-change shift via `additionalContext`. Shows you the same card on your screen |
 
 `/nerf-receipts:receipts` renders the model-quality trend card on demand (failure rate, edit churn, tokens/task by model version, each with a sparkline).
+
+### When you see the card
+
+Each time a session starts, resumes or is cleared, you see what `/nerf-receipts:receipts` prints, from the sixth session that measured the same signal on.
+
+- The card covers your recorded sessions in all projects. If none was recorded since you last saw it, you see the same card again.
+- `claude -p` does not display the card.
+- Showing it writes nothing to the ledger.
+
+There is no setting that turns only the card off.
 
 ### What counts as a failed tool call
 
