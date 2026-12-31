@@ -38,6 +38,16 @@ It shares its command reader with [block-dangerous-commands](../block-dangerous-
 
 A word whose quotes hold a space keeps its quotes for the patterns, but the file check reads each operand as bash passes it, so `cat "my dir/.e"nv` is refused as a read of `.env`.
 
+## Variable names in `echo` and `printf`
+
+The rules for `echo` and `printf` look for a secret word anywhere in a variable's name, so `$AUTHOR` (AUTH) and `$monkey` (KEY) match too. Such a refusal is lifted, at every level, when the whole line is one `echo` or `printf` and every expansion on it is one of these:
+
+- A name made only of ordinary words: `$AUTHOR`, `$GIT_AUTHOR_NAME`, `$KEYWORDS`, `$monkey`, or `TOKENS` beside a counting word, as in `$TOKENS_USED` and `$MAX_TOKENS`. The words are a short fixed list in the script.
+- `${API_KEY:+yes}` or `${API_KEY+yes}` with a typed word, which prints the word and never the value. `${API_KEY:-none}` and `${API_KEY:+$API_KEY}` print the value and stay refused.
+- The variable of a `for` loop around that one command, when its name is lowercase and every word after `in` is typed out: `for key in a b; do echo "$key"; done`.
+
+A `printf` format must be quoted text with no conversion but `%s`. A second command, a pipe, a redirect, an assignment, a substitution, a glob or any other variable on the line keeps the refusal, and so does a line over 4,096 characters. A name in which a secret word stands as a part of its own (`$key`, `$CACHE_KEY`, `$AUTH_HEADER`) or is joined to a word that is not on the list (`$GITHUBTOKEN`, `$apiKey`) stays refused.
+
 ## `xargs` and `find -exec`
 
 The guard does not see which files `git ls-files | xargs cat` or `find src -name '*.ts' -exec cat {} +` will print, and one may be a secret file, so both are refused at `high`, and the reason says so. The same rules refuse any line with `cat` after `xargs` or `find -exec` (or `less` after `find -exec`), unless the guard understands the whole line and no listed file can reach that `cat`:
