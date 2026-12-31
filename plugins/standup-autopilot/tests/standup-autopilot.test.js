@@ -656,11 +656,96 @@ describe('Unit: PRs are listed only when a call created them', () => {
   });
 
   it('without a record, wants exactly one address in the output', () => {
-    for (const text of [`${url(31)}\n${url(32)}`, `${url(31)} ${url(31)}`, `${url(31)}/files`, `see:${url(31)}`, `${url(31)}\nhttps://git.example.com/a/b/pull/4`, 'PR #31', '']) {
+    const other = 'https://github.com/acme/other/pull/31';
+    for (const text of [`${url(31)}\n${url(32)}`, `${url(31)}\n${other}`, `${url(31)}\n${url(32)}/files`, `${url(31)}\nhttps://git.example.com/a/b/pull/4`, `${url(31)}a`, 'fix/pull/31', 'PR #31', '']) {
       assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', text), userMsg(url(31))), [], text);
     }
     assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: `already exists: ${url(31)}` } })), []);
     assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: url(32) } })), []);
+  });
+
+  it('takes no branch or path for an address, and one address printed twice for one', () => {
+    for (const text of [`Creating pull request for fix/pull/12 into main in acme/app\n\n${url(31)}`, `/pull/12 pull/13 ${url(31)}`, `${url(31)}\n${url(31)}`]) {
+      assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', text)), ['#31'], text);
+    }
+  });
+
+  it('keeps the rest of the digest when a create printed 150,000 fragments', () => {
+    const rows = [
+      ...call('f', 'npm test', '9 passing\n1 failing', { error: true }),
+      ...call('x', 'gh pr create --fill', url(31), { details: { stdout: url(31), stderr: '/pull/1 '.repeat(150000) } }),
+    ];
+    const d = buildDigest(rows, { session_id: 'big' });
+    assert.deepStrictEqual(d.blockers, ['tests failing: npm test (1 failed)']);
+    assert.strictEqual(testSummary(d.tests), 'tests 9/10 (failing)');
+    assert.deepStrictEqual(d.prs, []); // longer than what is read
+  });
+
+  it('stays fast and quiet on long output', () => {
+    const N = 120000;
+    const big = [`${url(31)} `.repeat(N / 20), url(31) + ' https://'.repeat(N / 10), 'https://' + 'a'.repeat(N), 'https://a/'.repeat(N / 10), 'https://github.com/a/b/pull/' + '1'.repeat(N), ' '.repeat(N)];
+    for (const text of big) {
+      const started = Date.now();
+      const errors = [];
+      createdOnly(text, errors);
+      assert.ok(Date.now() - started < 2000, text.slice(0, 40));
+      assert.deepStrictEqual(errors, []);
+    }
+    function createdOnly(text, errors) {
+      const details = { stdout: url(31), stderr: text };
+      buildDigest(call('x', 'gh pr create --fill', url(31), { details }), { onError: (e) => errors.push(e) });
+      buildDigest(call('m', '', url(31), { name: 'mcp__github__create_pull_request', input: {}, details: { gitOperation: { pr: { action: 'created', url: text } } } }), { onError: (e) => errors.push(e) });
+    }
+  });
+
+  describe('an error while the list is built', () => {
+    const rows = () => [
+      ...call('f', 'npm test', '9 passing\n1 failing', { error: true }),
+      ...call('x', 'gh pr create --fill', url(31)),
+      assistantText('Opened the pull request.'),
+    ];
+    // Only the list step reads this field, so only that step fails.
+    const breakList = (row) => Object.defineProperty(row, 'toolUseResult', { get() { throw new RangeError('secret text'); } });
+
+    it('leaves the list empty and everything else as it was', () => {
+      const good = buildDigest(rows(), { session_id: 'e', cwd: '/work/api' });
+      const broken = rows();
+      broken.forEach(breakList);
+      const errors = [];
+      const d = buildDigest(broken, { session_id: 'e', cwd: '/work/api', onError: (e) => errors.push(e) });
+      assert.deepStrictEqual(good.prs, ['#31']);
+      assert.deepStrictEqual({ ...d, updated_at: 0 }, { ...good, prs: [], updated_at: 0 });
+      assert.strictEqual(renderResumeContext([d]), renderResumeContext([good]));
+      assert.deepStrictEqual(errors, ['PR list not built']);
+      assert.deepStrictEqual(buildDigest(broken, {}).prs, []);
+    });
+
+    it('still saves the session, with one fixed line in the log', () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-prlist-'));
+      const saved = { HOME: process.env.HOME, parse: JSON.parse };
+      try {
+        const tp = path.join(home, 'transcript.jsonl');
+        fs.writeFileSync(tp, rows().map((m) => JSON.stringify(m)).join('\n') + '\n');
+        process.env.HOME = home;
+        JSON.parse = (text) => {
+          const row = saved.parse(text);
+          return row && row.message ? breakList(row) : row;
+        };
+        mod.handleStopOrEnd({ hook_event_name: 'Stop', session_id: 'e', cwd: home, transcript_path: tp });
+        JSON.parse = saved.parse;
+        const [row] = mod.readLedger();
+        assert.deepStrictEqual(row.blockers, ['tests failing: npm test (1 failed)']);
+        assert.deepStrictEqual(row.prs, []);
+        const logs = path.join(home, '.claude', 'hooks-logs');
+        const lines = fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n')).map((l) => JSON.parse(l));
+        assert.deepStrictEqual(lines.filter((l) => l.level === 'ERROR').map((l) => l.error), ['PR list not built']);
+        assert.ok(!JSON.stringify(lines).includes('secret text'));
+      } finally {
+        JSON.parse = saved.parse;
+        process.env.HOME = saved.HOME;
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
   });
 
   it('gives the same answer whatever the order of repeated rows', () => {
