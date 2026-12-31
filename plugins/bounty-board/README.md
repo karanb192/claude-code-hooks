@@ -27,17 +27,19 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install bounty-board
 
 ## When a payout is held back
 
-A marker can leave its file without the debt being cleared. The payout is then held back, and the bounty stays open:
+A marker can leave its file without the debt being cleared. The payout is held back, and the bounty stays open, when the hook finds the marker elsewhere:
 
 | Where the marker is now | Example |
 | --- | --- |
 | On the local branch that was left | `git switch main` |
 | In a new, untracked file, when its own file is gone | `mv new.js renamed.js` |
 | In a stash made during the session | `git stash` of a marker that was not committed |
-| Still in its file: on a line over 400 characters, below 50 other markers, or with the same words under another keyword | `// FIXME x` becomes `// TODO x` |
-| Unknown, because its file cannot be checked | A link to nowhere in its place |
 
 Once the marker is gone from there too, the bounty is paid at the same price. A bounty that was held back is on the board again when a scan finds its marker in the same file. A fix that is committed before you leave the branch is paid as usual.
+
+Holding back takes proof. The marker is compared as a complete line, and each line found holds back one payout. A branch, stash or untracked file that had the line before the session began does not count. Nor does a further copy of the line that was added during the session and is on the branch or in the stash.
+
+The search is bounded: one second per event, session start included, and 100 new untracked files. It does not look for lines of 160 characters or more, nor for a renamed file when more than 1,000 untracked files were there at session start. Without proof, or past a limit, the bounty is paid. One that is already held back waits for the next event.
 
 ## Configuration
 
@@ -45,7 +47,7 @@ No configuration needed. State is stored under `~/.claude/bounty-board/` (one JS
 
 ## Data & privacy
 
-For each bounty it records the marker text, file path, line, git-blame age, and XP in a local JSON ledger. Everything stays on your machine: the hook makes no network calls (Node built-ins only, zero dependencies).
+For each bounty it records the marker text, file path, line, git-blame age, and XP in a local JSON ledger. For the check above it also notes the current commit, the stashes and the names of up to 1,000 untracked files at session start. The ledger is deleted when the session ends. Everything stays on your machine: the hook makes no network calls (Node built-ins only, zero dependencies).
 
 ## Uninstall
 

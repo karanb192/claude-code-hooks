@@ -13,8 +13,8 @@
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
  *     marker text is gone from ALL tracked files (a rename never pays). A payout
- *     is held back while its marker is still there: in the file, in an untracked
- *     file after a rename, on the branch that was left, or in a stash.
+ *     is held back only when its marker is shown to exist elsewhere: on the branch
+ *     that was left, in the file it was renamed to, or in a stash.
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -75,7 +75,10 @@ const MAX_BOUNTIES_PER_FILE = 50; // pathological files can't flood the board
 const MAX_TOTAL_BOUNTIES = 1000; // hard cap on ledger size
 const RECONCILE_TIME_BUDGET_MS = 700; // PostToolUse re-read budget (Bash rescans)
 const MAX_DELETED_FILE_GREPS = 8; // repo-wide verifications per PostToolUse event
-const GIT_CHECK_TIMEOUT_MS = 1000; // per git call that looks for a marker outside its file
+const HOLD_TIME_BUDGET_MS = 1000; // for looking, per event, whether a cleared marker is elsewhere
+const HOLD_MAX_NEW_FILES = 100; // untracked files read for that
+const START_TIME_BUDGET_MS = 1000; // for noting, at session start, what is already there
+const START_MAX_UNTRACKED = 1000; // untracked files noted; with more, a rename is not looked for
 const TOP_QUESTS = 3; // side quests injected via additionalContext
 const BOARD_RENDER_LIMIT = 12; // rows shown in the rendered board card
 
@@ -511,262 +514,269 @@ function reconcileFile(openBounties, relPath, content) {
 
 // ── Payouts held back ─────────────────────────────────────────────────────────
 //
-// A marker that left its file is not always cleared. These functions only ever
-// hold back a bounty the code above would pay; they never pay, price or list one.
-// A bounty that is held back is paid, at its price, once its marker is gone.
+// A marker that left its file is not always cleared: it can be on the branch that
+// was left, in the file its own was renamed to, or in a stash. These functions hold
+// back a bounty the code above would pay, and do nothing else: they never pay,
+// price or list one.
+//
+// Holding back takes proof. A marker is compared as a complete line, one line that
+// is found holds back one payout, and what was there before the session proves
+// nothing. Without proof, or when the time is up, the payout stands.
 
-/** Run git in `cwd`: its output, '' when it exits with 1 (nothing found), null when it failed. */
-function gitOutput(cwd, args) {
-  try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: GIT_CHECK_TIMEOUT_MS,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-  } catch (e) {
-    return e && e.status === 1 ? '' : null;
-  }
+/** A git runner that shares one time budget: output, '' for exit code 1, null when it failed or time is up. */
+function timedGit(budget) {
+  const deadline = Date.now() + budget;
+  const git = (cwd, args) => {
+    const timeout = deadline - Date.now();
+    if (timeout > 0) {
+      try {
+        return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout, maxBuffer: 8 * 1024 * 1024 });
+      } catch (e) {
+        if (e && e.status === 1) return '';
+      }
+    }
+    git.failed = true;
+    return null;
+  };
+  git.failed = false;
+  git.timeIsUp = () => Date.now() >= deadline;
+  return git;
 }
 
-/** Search for marker lines: [{ place, text }], place being a path, or commit:path in a commit. */
-function gitGrep(cwd, texts, args) {
-  const out = gitOutput(cwd, ['grep', '-zIF', ...[...new Set(texts)].flatMap((t) => ['-e', t]), ...args]);
-  return (out || '').split('\n').filter((l) => l.includes('\0')).map((l) => {
-    const at = l.indexOf('\0');
-    return { place: l.slice(0, at), text: l.slice(at + 1).trim().slice(0, 160) };
-  });
+const listOf = (out, separator = '\n') => (out || '').split(separator).filter(Boolean);
+
+function groupBy(list, keyOf) {
+  const groups = new Map();
+  for (const x of list) {
+    const key = keyOf(x);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(x);
+  }
+  return groups;
 }
 
-/** Content of a file; '' when there is none, null when it cannot be checked. */
-function contentOf(abs) {
+/** What the repository has when the session starts, so that only later changes count as proof. Null when unknown. */
+function noteStart(cwd) {
+  const git = timedGit(START_TIME_BUDGET_MS);
+  const [top, head] = listOf(git(cwd, ['rev-parse', '--show-toplevel', 'HEAD']));
+  if (!head) return null;
+  const stashes = git(top, ['for-each-ref', '--format=%(objectname)', 'refs/stash']) ? listOf(git(top, ['log', '-g', '--format=%H', 'refs/stash', '--'])) : [];
+  if (git.failed) return null;
+  const untracked = listOf(git(top, ['ls-files', '-oz', '--exclude-standard']), '\0');
+  return { top, head, time: Math.floor(Date.now() / 1000), stashes, untracked: git.failed || untracked.length > START_MAX_UNTRACKED ? null : untracked };
+}
+
+/** How often each of `texts` is a complete line of a file; {} for one that is missing or cannot be read. */
+function countLines(abs, texts) {
+  const counts = new Map();
   try {
-    const stat = fs.statSync(abs);
-    return stat.isFile() && stat.size <= MAX_FILE_BYTES ? fs.readFileSync(abs, 'utf-8') : null;
-  } catch (e) {
-    if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return null;
+    const stat = fs.lstatSync(abs);
+    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return counts;
+    for (const l of fs.readFileSync(abs, 'utf-8').split('\n')) {
+      const text = l.trim();
+      if (texts.has(text)) counts.set(text, (counts.get(text) || 0) + 1);
+    }
+  } catch {}
+  return counts;
+}
+
+/** How often each of `texts` is a complete line of a file in a commit: (commit, file, text) → number. Null when git failed. */
+function countInCommits(git, top, commits, files, texts) {
+  const counts = new Map();
+  if (commits.length && files.length) {
+    const out = git(top, ['grep', '-zIF', ...[...texts].flatMap((t) => ['-e', t]), ...new Set(commits), '--', ...[...new Set(files)].map((f) => `:(literal)${f}`)]);
+    if (out === null) return null;
+    for (const l of listOf(out)) {
+      const at = l.indexOf('\0');
+      const key = `${l.slice(0, at)}\0${l.slice(at + 1).trim()}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
   }
+  return (commit, file, text) => counts.get(`${commit}:${file}\0${text}`) || 0;
+}
+
+/** Where HEAD was in this session, the latest first: [{ commit, left }], `left` when a checkout went from the commit before to this one. */
+function headMoves(git, top, start) {
+  const moves = [];
+  for (const entry of listOf(git(top, ['log', '-g', '-n', '50', '--date=unix', '--format=%H %gd %gs', 'HEAD', '--']))) {
+    const [, commit, time, what] = entry.match(/^(\w+) \S*@\{(\d+)\} (.*)$/) || [];
+    if (!commit) return [];
+    moves.push({ commit, left: what.startsWith('checkout: moving from') });
+    if (Number(time) < start.time || (Number(time) === start.time && commit === start.head)) return moves;
+  }
+  return []; // more than were read: the start is not among them
+}
+
+/**
+ * Bounties whose marker is on a local branch that was left in this session. The
+ * marker was in a commit HEAD was at, a checkout then went to a commit without it
+ * and not based on that one, and a branch still has it.
+ */
+function onBranchLeft(git, start, bounties, texts) {
+  const { top } = start;
+  const held = new Set();
+  const moves = headMoves(git, top, start);
+  if (!moves.slice(0, -1).some((m) => m.left)) return held;
+  const commits = moves.map((m) => m.commit);
+  // One trace per file and line, with the latest position it was seen at before the marker went.
+  let traces = [...groupBy(bounties, (b) => `${b.path}\0${b.text}`).values()].map((group) => ({ group, text: group[0].text, file: group[0].path, end: commits.length }));
+
+  // The second round is for files that a commit renamed before the branch was left.
+  for (let round = 0; round < 2 && traces.length; round++) {
+    const seen = countInCommits(git, top, commits, traces.map((t) => t.file), texts);
+    if (!seen) return held;
+    for (const t of traces) {
+      t.here = seen(commits[0], t.file, t.text);
+      t.at = 1;
+      while (t.at < t.end && seen(commits[t.at], t.file, t.text) <= t.here) t.at++;
+    }
+    const renamed = [];
+    for (const [at, gone] of groupBy(traces.filter((t) => t.at < t.end), (t) => t.at)) {
+      const [from, to] = [commits[at], commits[at - 1]];
+      if (moves[at - 1].left) {
+        const base = git(top, ['merge-base', from, to]);
+        if (base === null || base.trim() === from) continue;
+        const tips = listOf(git(top, ['for-each-ref', `--contains=${from}`, '--format=%(objectname)', 'refs/heads']));
+        const there = countInCommits(git, top, tips, gone.map((t) => t.file), texts);
+        if (!there) return held;
+        for (const t of gone) {
+          const left = Math.max(0, ...tips.map((tip) => Math.min(there(tip, t.file, t.text), t.group[0].board) - t.here));
+          for (const b of t.group.slice(0, left)) held.add(b);
+        }
+      } else if (moves.slice(0, at - 1).some((m) => m.left)) {
+        const parts = listOf(git(top, ['diff-tree', '-r', '-M', '-z', '--diff-filter=R', '--name-status', from, to]), '\0');
+        const names = new Map();
+        for (let n = 0; n + 2 < parts.length; n += 3) names.set(parts[n + 1], parts[n + 2]);
+        for (const t of gone) if (names.has(t.file)) renamed.push({ ...t, file: names.get(t.file), end: at });
+      }
+    }
+    traces = renamed;
+  }
+  return held;
+}
+
+/** Bounties whose marker is in a stash made in this session, and not in the commit under that stash. */
+function inStash(git, start, bounties, texts) {
+  const held = new Set();
+  const entries = listOf(git(start.top, ['log', '-g', '-n', '20', '--format=%H %P', 'refs/stash', '--'])).map((l) => l.split(' '));
+  const made = entries.filter(([stash]) => !start.stashes.includes(stash));
+  const seen = countInCommits(git, start.top, made.flatMap(([stash, base]) => [stash, base]), bounties.map((b) => b.path), texts);
+  if (!seen) return held;
+  for (const group of groupBy(bounties, (b) => `${b.path}\0${b.text}`).values()) {
+    const [{ path: file, text }] = group;
+    const kept = Math.max(0, ...made.map(([stash, base]) => Math.min(seen(stash, file, text), group[0].board) - seen(base, file, text)));
+    for (const b of group.slice(0, kept)) held.add(b);
+  }
+  return held;
+}
+
+/**
+ * How each bounty is held back whose marker is shown to exist: Map(bounty → hold).
+ * A hold is {} for its own file (it is back there), { file } it was renamed to, or
+ * { refs } while HEAD, the branches and the stash stay as they are. `last` is the
+ * end of the session: before that, one that is held back stays so when the time is up.
+ */
+function findHolds(from, ledger, held, fresh, last) {
+  const holds = new Map();
+  const start = ledger.start;
+  if (!start) return holds;
+  let prefix;
+  try {
+    prefix = path.relative(start.top, fs.realpathSync(from)).split(path.sep).join('/');
+  } catch {
+    return holds;
+  }
+  if (prefix.startsWith('..') || path.isAbsolute(prefix)) return holds;
+
+  // The ledger keeps 160 characters of a line: one of that length may be cut off.
+  const bounties = [...held, ...fresh]
+    .filter((b) => b.text.length < 160)
+    .map((b) => ({ b, held: Boolean(b.hold), file: b.hold && b.hold.file, text: b.text, xp: b.xp, path: prefix ? `${prefix}/${b.file}` : b.file }))
+    // When fewer markers are found than were cleared, the cheapest are held back.
+    .sort((x, y) => y.held - x.held || x.xp - y.xp);
+  const texts = new Set(bounties.map((x) => x.text));
+  // How often the board has had each line: a copy added later in the session is none of its markers.
+  const board = groupBy([...bounties.map((x) => x.b), ...(from === ledger.cwd ? ledger.open || [] : []), ...(ledger.cleared || [])], (b) => `${b.file}\0${b.text}`);
+  for (const x of bounties) x.board = board.get(`${x.b.file}\0${x.text}`).length;
+  const git = timedGit(HOLD_TIME_BUDGET_MS);
+  const rest = () => bounties.filter((x) => !holds.has(x.b));
+  const abs = (file) => path.join(start.top, file);
+
+  // One that is held back can be in its file again, or still in the file it was renamed to.
+  const open = groupBy(from === ledger.cwd ? ledger.open || [] : [], (b) => b.file);
+  const taken = new Map();
+  const take = (file, claimed) => {
+    if (!taken.has(file)) {
+      const counts = countLines(abs(file), texts);
+      for (const b of claimed) if (counts.get(b.text)) counts.set(b.text, counts.get(b.text) - 1);
+      taken.set(file, counts);
+    }
+    return (text) => {
+      const n = taken.get(file).get(text) || 0;
+      if (n) taken.get(file).set(text, n - 1);
+      return n > 0;
+    };
+  };
+  for (const x of bounties.filter((y) => y.held)) {
+    if (git.timeIsUp()) break;
+    if (take(x.path, open.get(x.b.file) || [])(x.text)) holds.set(x.b, {});
+    else if (x.file && take(x.file, [])(x.text)) holds.set(x.b, { file: x.file });
+  }
+
+  // Renamed: its own file is gone, and a file that is new since the session began has the line.
+  const missing = rest().filter((x) => !fs.existsSync(abs(x.path)) && !countsAsPresent(abs(x.path)));
+  if (missing.length && start.untracked) {
+    const known = new Set(start.untracked);
+    const added = listOf(git(start.top, ['ls-files', '-oz', '--exclude-standard']), '\0').filter((f) => !known.has(f));
+    if (added.length <= HOLD_MAX_NEW_FILES) {
+      // A bounty that was dropped unpaid with its file may be the one that moved: its line comes first.
+      const dropped = (ledger.dropped || []).map((b) => ({ ...b })).filter((b) => texts.has(b.text) && !fs.existsSync(path.resolve(b.from, b.file)));
+      for (const file of added) {
+        if (git.timeIsUp()) break;
+        const found = take(file, []);
+        for (const b of dropped) if (!b.found && found(b.text)) b.found = true;
+        for (const x of missing) if (!holds.has(x.b) && found(x.text)) holds.set(x.b, { file });
+      }
+    }
+  }
+
+  if (rest().length) {
+    const lines = git(start.top, ['show-ref', '--head']);
+    const refs = listOf(lines).filter((l) => / (?:HEAD$|refs\/heads\/|refs\/stash$)/.test(l));
+    const stamp = lines === null ? null : crypto.createHash('sha1').update(refs.join('\n')).digest('hex');
+    if (fresh.length === 0 && !last) for (const x of rest()) if (stamp && x.b.hold.refs === stamp) holds.set(x.b, { refs: stamp });
+    if (stamp && rest().length) for (const x of onBranchLeft(git, start, rest(), texts)) holds.set(x.b, { refs: stamp });
+    if (stamp && rest().length && refs.some((l) => l.endsWith(' refs/stash'))) for (const x of inStash(git, start, rest(), texts)) holds.set(x.b, { refs: stamp });
+  }
+
+  if (!last && (git.failed || git.timeIsUp())) for (const b of held) if (!holds.has(b)) holds.set(b, b.hold);
+  return holds;
+}
+
+/** Whether something is at a path that existsSync() calls missing: a link that leads nowhere, or one it may not look at. */
+function countsAsPresent(abs) {
   try {
     fs.lstatSync(abs);
-    return null; // a link that leads nowhere
-  } catch {
-    return '';
-  }
-}
-
-const lineText = (line) => line.trim().slice(0, 160);
-
-/** The marker in a line, from its keyword on, without the code before it. */
-function markerPart(text, ruleId) {
-  const rule = RULES.find((x) => x.id === ruleId);
-  const from = rule && rule.kind === 'comment' ? Math.max(0, commentStart(text)) : 0;
-  const at = rule ? text.slice(from).search(rule.re) : -1;
-  return at === -1 ? text : text.slice(from + at);
-}
-
-/** What a comment marker says: '// FIXME: check input' and '// TODO check input' say the same. */
-function markerWords(text, ruleId) {
-  const rule = RULES.find((x) => x.id === ruleId);
-  if (!rule || rule.kind !== 'comment') return '';
-  return markerPart(text, ruleId).slice(ruleId.length).replace(/^[\s:]+/, '').replace(/\s+/g, ' ');
-}
-
-/**
- * The bounties of one file whose marker is still in it, with the line that shows it:
- * Map(bounty → text). That is its own line, an overlong line with the same marker, or
- * a line that says the same under another keyword. A line counts once, and lines
- * of open bounties do not count.
- */
-function stillInFile(content, held, open, fresh) {
-  // A bounty keeps 160 characters of its line, which can be all code: the line needs a keyword too.
-  const lines = content.split('\n').filter((l) => RULES.some((rule) => rule.re.test(l)));
-  const left = new Map();
-  for (const l of lines) left.set(lineText(l), (left.get(lineText(l)) || 0) + 1);
-  const take = (text) => {
-    if (!left.get(text)) return false;
-    left.set(text, left.get(text) - 1);
     return true;
-  };
-  const found = new Map();
-  for (const b of held) {
-    if (take(b.text)) found.set(b, b.text);
-    else if (b.hold.line && take(b.hold.line)) found.set(b, b.hold.line);
+  } catch (e) {
+    return e.code !== 'ENOENT' && e.code !== 'ENOTDIR';
   }
-  for (const b of open) take(b.text);
-
-  const rest = [...held, ...fresh].filter((b) => !found.has(b));
-  if (rest.length === 0) return found;
-  const long = lines.filter((l) => l.length > MAX_LINE_LEN);
-  const said = new Map();
-  for (const l of lines) {
-    const rule = classifyLine(l);
-    const words = rule && markerWords(lineText(l), rule.id);
-    if (words) said.set(words, [...(said.get(words) || []), lineText(l)]);
-  }
-  for (const b of rest) {
-    const same = [b.text, ...(said.get(markerWords(b.text, b.rule)) || [])];
-    // `# noqa` is in many lines, so there the code before it has to match, and a
-    // bare `// TODO` cannot be told from another one.
-    const own = markerWords(b.text, b.rule) ? markerPart(b.text, b.rule) : '';
-    const kept = (l) => {
-      if (!own) return commentStart(b.text) !== 0 && l.includes(b.text);
-      const part = markerPart(l.trim(), b.rule);
-      return b.text.length < 160 ? part === own : part.startsWith(own);
-    };
-    const line = same.find(take) || long.filter(kept).map(lineText).find(take);
-    if (line) found.set(b, line);
-  }
-  return found;
-}
-
-/** Commits HEAD was at in this session, the latest first and the one it began with last. */
-function headPositions(cwd, since) {
-  const positions = [];
-  for (const entry of (gitOutput(cwd, ['log', '-g', '-n', '50', '--date=unix', '--format=%H %gd', 'HEAD', '--']) || '').split('\n')) {
-    const [, commit, time] = entry.match(/^(\w+) .*@\{(\d+)\}$/) || [];
-    if (!commit) continue;
-    if (commit !== positions[positions.length - 1]) positions.push(commit);
-    if (Number(time) < since) break;
-  }
-  return positions;
-}
-
-/**
- * The bounties whose marker stayed on a branch that was left in this session, or went
- * into a stash made in it. A marker that a commit removed on the way is not among them.
- */
-function leftInGit(cwd, startedAt, bounties) {
-  const found = new Set();
-  const since = Math.floor(Date.parse(startedAt) / 1000);
-  if (!Number.isFinite(since)) return found;
-  const files = [...new Set(bounties.map((b) => `:(literal)${b.file}`))];
-  const texts = bounties.map((b) => b.text);
-  /** Where the markers are in some commits, as "commit:path\0text". */
-  const holding = (commits, paths) =>
-    new Set(commits.length ? gitGrep(cwd, texts, [...new Set(commits), '--', ...paths]).map((m) => `${m.place}\0${m.text}`) : []);
-  const has = (set, commit, file, b) => set.has(`${commit}:${file}\0${b.text}`);
-
-  const positions = headPositions(cwd, since);
-  if (positions.length > 1) {
-    const seen = holding(positions, files);
-    const kept = new Map();
-    /** Tips of the local branches that still have `from`, when HEAD went from there to a commit without it. */
-    const branchesLeft = (from, to) => {
-      const key = `${from} ${to}`;
-      if (!kept.has(key)) {
-        const base = gitOutput(cwd, ['merge-base', from, to]);
-        const tips = base === null || base.trim() === from ? '' : gitOutput(cwd, ['for-each-ref', `--contains=${from}`, '--format=%(objectname)', 'refs/heads']);
-        kept.set(key, (tips || '').split('\n').filter(Boolean));
-      }
-      return kept.get(key);
-    };
-    const traced = bounties.map((b) => {
-      const i = positions.findIndex((commit) => has(seen, commit, b.file, b));
-      return { b, i, last: i === -1 ? positions.length - 1 : i, tips: i > 0 ? branchesLeft(positions[i], positions[i - 1]) : [] };
-    });
-    const onBranch = holding(traced.flatMap((t) => t.tips), files);
-    for (const { b, tips } of traced) if (tips.some((tip) => has(onBranch, tip, b.file, b))) found.add(b);
-    const others = traced.filter((t) => t.i !== 0 && !found.has(t.b));
-    // Renamed and committed before the branch was left: there the file has another name.
-    const jump = others.length ? positions.findIndex((from, i) => i > 0 && branchesLeft(from, positions[i - 1]).length > 0) : -1;
-    if (jump > 0) {
-      const from = positions[jump];
-      const listed = new Set((gitOutput(cwd, ['ls-tree', '-z', '--name-only', from, '--', ...others.map((o) => o.b.file)]) || '').split('\0'));
-      const at = (m) => m.slice(m.indexOf(':') + 1);
-      const there = new Set([...holding(branchesLeft(from, positions[jump - 1]), [':/'])].map(at));
-      const renamed = others.filter((o) => !listed.has(o.b.file) && jump <= o.last && [...there].some((m) => m.endsWith(`\0${o.b.text}`)));
-      const old = holding(renamed.map((o) => positions[o.last]), [':/']);
-      for (const { b, last } of renamed) {
-        if ([...there].some((m) => m.endsWith(`\0${b.text}`) && !old.has(`${positions[last]}:${m}`))) found.add(b);
-      }
-    }
-  }
-
-  const stashes = (gitOutput(cwd, ['log', '-g', '-n', '20', '--date=unix', '--format=%H %P %gd', 'refs/stash', '--']) || '')
-    .split('\n')
-    .map((l) => l.match(/^(\w+) (\w+) .*@\{(\d+)\}$/))
-    .filter((m) => m && Number(m[3]) >= since);
-  if (stashes.length) {
-    const seen = holding(stashes.flatMap((m) => [m[1], m[2]]), files);
-    for (const b of bounties) {
-      if (stashes.some((m) => has(seen, m[1], b.file, b) && !has(seen, m[2], b.file, b))) found.add(b);
-    }
-  }
-  return found;
-}
-
-/** Changes when HEAD, a local branch or the latest stash does. */
-function gitStamp(cwd) {
-  const refs = (gitOutput(cwd, ['show-ref', '--head']) || '').split('\n').filter((l) => / (?:HEAD$|refs\/heads\/|refs\/stash$)/.test(l));
-  return crypto.createHash('sha1').update(refs.join('\n')).digest('hex');
-}
-
-/** Files outside `gone` that hold these markers and did not at the last commit: Map(text → path). */
-function movedTo(cwd, gone) {
-  const texts = gone.map((b) => b.text);
-  const now = gitGrep(cwd, texts, ['--untracked', '--', ':/']);
-  if (now.length === 0) return new Map();
-  const old = new Set(gitGrep(cwd, texts, ['HEAD', '--', ':/']).map((m) => `${m.place}\0${m.text}`));
-  return new Map(now.filter((m) => !old.has(`HEAD:${m.place}\0${m.text}`)).map((m) => [m.text, m.place]));
-}
-
-/**
- * How each bounty is held back whose marker is still there: Map(bounty → hold).
- * `cwd` is the folder its path starts from. A hold is { line } in its file, { file }
- * it was renamed to, { stamp } in git, or {} when its file cannot be checked.
- * `thorough` looks into git again also when nothing moved there.
- */
-function findHolds(cwd, startedAt, { held, open, fresh }, thorough) {
-  const all = [...held, ...fresh];
-  const contents = new Map();
-  const look = (file) => {
-    if (!contents.has(file)) contents.set(file, contentOf(path.resolve(cwd, file)));
-    return contents.get(file);
-  };
-  const holds = new Map();
-  for (const file of new Set(all.map((b) => b.file))) {
-    const here = (list) => list.filter((b) => b.file === file);
-    const content = look(file);
-    if (content === null) for (const b of here(all)) holds.set(b, {});
-    else for (const [b, line] of stillInFile(content, here(held), here(open), here(fresh))) holds.set(b, { line });
-  }
-  const others = () => all.filter((b) => !holds.has(b));
-
-  let refs;
-  const stampNow = () => (refs = refs || gitStamp(cwd));
-  for (const b of others()) {
-    const { file, stamp } = b.hold || {};
-    if (file && (look(file) || '').split('\n').some((l) => lineText(l) === b.text)) holds.set(b, { file });
-    else if (stamp && !thorough && stampNow() === stamp) holds.set(b, { stamp });
-  }
-
-  const gone = others().filter((b) => look(b.file) === '' && !fs.existsSync(path.resolve(cwd, b.file)));
-  if (gone.length) {
-    const moved = movedTo(cwd, gone);
-    for (const b of gone) if (moved.has(b.text)) holds.set(b, { file: moved.get(b.text) });
-  }
-
-  const rest = others();
-  if (rest.length) for (const b of leftInGit(cwd, startedAt, rest)) holds.set(b, { stamp: stampNow() });
-  return holds;
 }
 
 /**
  * Split the bounties that were held back, and the `fresh` ones about to be paid, into
- * those whose marker is still there and those that are cleared: { held, cleared }.
+ * those whose marker is shown to exist and those that are paid: { held, cleared }.
  */
-function holdBack(ledger, fresh, thorough = false) {
-  const before = ledger.heldBack || [];
-  const open = ledger.open || [];
+function holdBack(ledger, fresh, last = false) {
   const held = [];
   const cleared = [];
+  const before = groupBy(ledger.heldBack || [], (b) => b.hold.from);
+  if (fresh.length && !before.has(ledger.cwd)) before.set(ledger.cwd, []);
   // A session can be resumed in another folder; a bounty keeps the one its path starts from.
-  for (const from of new Set([...before.map((b) => b.hold.from), ...(fresh.length ? [ledger.cwd] : [])])) {
-    const here = from === ledger.cwd;
-    const group = { held: before.filter((b) => b.hold.from === from), open: here ? open : [], fresh: here ? fresh : [] };
-    const holds = findHolds(from, ledger.startedAt, group, thorough);
-    for (const b of [...group.held, ...group.fresh]) {
+  for (const [from, waiting] of before) {
+    const now = from === ledger.cwd ? fresh : [];
+    const holds = findHolds(from, ledger, waiting, now, last);
+    for (const b of [...waiting, ...now]) {
       const { hold, ...bounty } = b;
       if (holds.has(b)) held.push({ ...bounty, hold: { ...holds.get(b), from } });
       else cleared.push(bounty);
@@ -802,7 +812,10 @@ function handleSessionStart(data) {
     cleared: (prev && prev.cleared) || [],
     earnedXp: (prev && prev.earnedXp) || 0,
   };
-  if (prev && prev.heldBack) settle(state, holdBack(prev, [], true));
+  const start = (prev && prev.start) || noteStart(cwd);
+  if (start) state.start = start;
+  if (prev && prev.dropped) state.dropped = prev.dropped;
+  if (prev && prev.heldBack) settle(state, holdBack(prev, []));
   const paidIds = new Set(state.cleared.map((c) => c.id));
   const heldById = new Map((state.heldBack || []).map((b) => [b.id, b]));
   // One that is held back is shown as open, at its price, where the scan finds it.
@@ -935,6 +948,9 @@ function handlePostToolUse(data) {
   }
 
   const changed = open !== state.open;
+  const stay = new Set([...open, ...clearedNow]);
+  const dropped = state.open.filter((b) => !stay.has(b)).map((b) => ({ from: cwd, file: b.file, text: b.text }));
+  if (dropped.length) state.dropped = (state.dropped || []).concat(dropped);
   const outcome = holdBack({ ...state, cwd, open }, clearedNow);
   const paid = outcome.cleared;
   if (paid.length === 0) {
