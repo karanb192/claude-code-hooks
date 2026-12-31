@@ -1088,6 +1088,11 @@ function plainWord(word, src) {
   // --exclude={a,b} becomes two words, and * can become a file named like an option.
   for (let p = word.start; p < word.end; p++) {
     if (/[*?[{]/.test(src[p]) && !word.spans.some(s => p >= s.start && p < s.end)) return false;
+    // A $ or a backtick outside single quotes starts an expansion in some form ($x, $(..), ${..},
+    // $[..], $'..'), unless the $ ends the word or the quoted text, as in "^.env$".
+    if (src[p] !== '$' && src[p] !== '`') continue;
+    if (word.spans.some(s => s.kind === 'sq' && p >= s.start && p < s.end)) continue;
+    if (src[p] === '`' || !(p + 1 >= word.end || src[p + 1] === '"')) return false;
   }
   return true;
 }
