@@ -581,12 +581,14 @@ function compactLedger(cwd, rows) {
   } catch {}
 }
 
-const folderId = (cwd) => sha256(String(cwd || ''));
+const folderId = (cwd) => sha256(realFolder(String(cwd || '')));
 
 /**
  * The rows of this folder. Two folders can have the same repoKey and so share a
- * ledger file; rows from before 1.0.7 do not say which folder they are from.
+ * ledger file. Rows from before 1.0.7 do not say which folder they are from: the
+ * leaderboard someone asks for has them, a card that appears by itself does not.
  */
+const ownRows = (cwd, rows) => rows.filter((r) => r && r.folder_id === folderId(cwd));
 const rowsOf = (cwd, rows) => rows.filter((r) => r && (r.folder_id === undefined || r.folder_id === folderId(cwd)));
 
 // >>> waiting-cards
@@ -599,9 +601,9 @@ const rowsOf = (cwd, rows) => rows.filter((r) => r && (r.folder_id === undefined
 // (tests/waiting-cards.test.js); each plugin installs alone.
 
 const MAX_WAITING = 20; // a setup without the SessionStart entry must not pile up files
-const CLAIM_MS = 10 * 60 * 1000; // no hook runs longer: Claude Code stops it at 600 seconds
-// The second half is there while a session start is showing the card.
-const WAITING_NAME = /^(waiting-card-(\d{13})-([0-9a-f]{32})\.json)(?:\.claim-(\d+)-(\d{13}))?$/;
+const LOCK_MS = 10 * 60 * 1000; // no hook runs longer: Claude Code stops it at 600 seconds
+const WAITING_NAME = /^waiting-card-\d{13}-([0-9a-f]{32})\.json$/;
+const LOCK_NAME = /^showing-(\d{13})-[0-9a-f]{32}\.lock$/;
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
@@ -627,26 +629,33 @@ function realFolder(dir) {
 /** The folder the session started in. `cwd` follows Claude's `cd`, so it is only the fallback. */
 const projectOf = (data) => realFolder(process.env.CLAUDE_PROJECT_DIR || data.cwd);
 
+/**
+ * Names the folder that is at this path now, so that another one put in its place, or
+ * a link that leads elsewhere since, does not pass for it. Throws when there is none.
+ * The device number is left out: it can change with a restart.
+ */
+const folderKey = (dir) => sha256(`${realFolder(dir)}\n${fs.statSync(dir, { bigint: true }).ino}`);
+
 // lstat, so that a link is not taken for the folder or file it points to
 const isFolder = (dir) => { try { return fs.lstatSync(dir).isDirectory(); } catch { return false; } };
 const namesIn = (dir) => { try { return isFolder(dir) ? fs.readdirSync(dir) : []; } catch { return []; } };
 
 /**
  * A waiting card, or null for anything this plugin did not write for this project
- * and for a file that cannot be read now. Nothing else may be renamed or deleted.
+ * and for a file that cannot be read now. Nothing else may be deleted.
  */
 function readCard(dir, name, plugin, project) {
-  const [, base, savedAt, id, pid, claimedAt] = WAITING_NAME.exec(name) || [];
-  if (!base) return null;
+  const [, id] = WAITING_NAME.exec(name) || [];
+  if (!id) return null;
   const file = path.join(dir, name);
   let fd;
   try {
     if (!fs.lstatSync(file).isFile()) return null;
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     const c = JSON.parse(fs.readFileSync(fd, 'utf8'));
-    const own = c && c.waiting_card === 1 && c.id === id && c.plugin === plugin && c.project === sha256(project) &&
+    const own = c && c.waiting_card === 1 && c.id === id && c.plugin === plugin && c.project === folderKey(project) &&
       typeof c.ended_at === 'string' && c.data && typeof c.data === 'object';
-    return own ? { ...c, file, base, savedAt, claim: pid ? { pid: Number(pid), at: Number(claimedAt) } : null } : null;
+    return own ? { ...c, name } : null;
   } catch {
     return null;
   } finally {
@@ -667,7 +676,7 @@ function saveCard(dir, plugin, data, own) {
     const fd = fs.openSync(`${file}.tmp`, 'wx');
     try {
       fs.writeFileSync(fd, JSON.stringify({
-        waiting_card: 1, id, plugin, project: sha256(project),
+        waiting_card: 1, id, plugin, project: folderKey(project),
         session_id: data.session_id || null, folder: path.basename(project), ended_at: new Date(now).toISOString(), data: own,
       }));
       fs.closeSync(fd);
@@ -677,36 +686,45 @@ function saveCard(dir, plugin, data, own) {
       return false;
     }
   } catch { return false; }
-  const waiting = namesIn(dir).filter((n) => n.endsWith('.json')).sort()
-    .map((n) => readCard(dir, n, plugin, project)).filter(Boolean);
-  for (const old of waiting.slice(0, -MAX_WAITING)) try { fs.unlinkSync(old.file); } catch {}
+  const waiting = namesIn(dir).sort().map((n) => readCard(dir, n, plugin, project)).filter(Boolean);
+  for (const old of waiting.slice(0, -MAX_WAITING)) try { fs.unlinkSync(path.join(dir, old.name)); } catch {}
   return true;
 }
 
 /**
- * Claim the waiting cards, oldest first. A rename has one winner, so two sessions
- * that start together do not both show a card. The caller ends with settle(true)
- * once the text is printed, or settle(false) to leave the cards waiting. A claim
- * whose process is gone was never settled, so its card is still waiting.
+ * The waiting cards, oldest first, for one session start at a time. Each start adds
+ * a lock file of its own and then looks for others: of two starts at least the later
+ * one sees the other, and a start that sees one takes nothing. Both may, and then the
+ * cards wait. The caller ends with settle(true) once the text is printed, which
+ * removes the cards, or settle(false), which leaves them. A killed start leaves its
+ * lock, and the cards wait until that has expired. `usable` says of a card whether
+ * the plugin can still show it; any other is left where it is.
  */
-function takeCards(dir, plugin, data) {
-  const cards = [];
-  const settle = (shown) => {
-    for (const c of cards.splice(0)) {
-      try { if (shown) fs.unlinkSync(c.file); else fs.renameSync(c.file, path.join(dir, c.base)); } catch {}
-    }
-  };
+function takeCards(dir, plugin, data, usable = () => true) {
+  const none = { cards: [], settle: () => {} };
   // compact and fork do not start a new session in front of the person
-  if (!isAttended() || !['startup', 'resume', 'clear'].includes(data.source)) return { cards, settle };
-  const running = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  if (!isAttended() || !['startup', 'resume', 'clear'].includes(data.source)) return none;
+  if (!namesIn(dir).some((n) => WAITING_NAME.test(n))) return none;
+
+  const lock = `showing-${Date.now()}-${crypto.randomBytes(16).toString('hex')}.lock`;
+  try { fs.closeSync(fs.openSync(path.join(dir, lock), 'wx')); } catch { return none; }
   const project = projectOf(data);
-  for (const name of namesIn(dir).sort()) {
-    const card = readCard(dir, name, plugin, project);
-    if (!card || (card.claim && running(card.claim.pid) && Date.now() - card.claim.at < CLAIM_MS)) continue;
-    const file = path.join(dir, `${card.base}.claim-${process.pid}-${Date.now()}`);
-    try { fs.renameSync(card.file, file); } catch { continue; } // another session has it
-    cards.push({ ...card, file });
+  const cards = [];
+  let open = true;
+  const settle = (shown) => {
+    if (!open) return;
+    open = false;
+    for (const c of shown ? cards : []) {
+      try { if (readCard(dir, c.name, plugin, project)) fs.unlinkSync(path.join(dir, c.name)); } catch {}
+    }
+    try { fs.unlinkSync(path.join(dir, lock)); } catch {}
+  };
+  const names = namesIn(dir).sort();
+  const held = names.some((n) => n !== lock && LOCK_NAME.test(n) && Date.now() - Number(LOCK_NAME.exec(n)[1]) < LOCK_MS);
+  if (names.includes(lock) && !held) {
+    cards.push(...names.map((n) => readCard(dir, n, plugin, project)).filter((c) => c && usable(c)));
   }
+  if (!cards.length) settle(false);
   return { cards, settle };
 }
 
@@ -754,36 +772,41 @@ function readActivity(data) {
   try {
     const file = activityFile(data);
     if (!fs.lstatSync(file).isFile()) return [];
-    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)
-      .map((l) => { try { return JSON.parse(l); } catch { return null; } });
-    return lines[0] && lines[0].active === 1 ? [...new Set(lines.filter((l) => l && typeof l.folder === 'string').map((l) => l.folder))] : [];
+    return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+      .filter((l) => l && l.active === 1 && typeof l.cwd === 'string').map(({ cwd, key }) => ({ cwd, key }));
   } catch { return []; }
 }
 
 function noteActivity(data) {
-  const folder = String(data.cwd || '');
-  if (!isAttended() || readActivity(data).includes(folder)) return;
+  if (!isAttended()) return;
   try {
+    const cwd = String(data.cwd || '');
+    const key = folderKey(cwd);
+    if (readActivity(data).some((f) => f.cwd === cwd && f.key === key)) return;
     const file = activityFile(data);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW = 0 } = fs.constants;
     const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o644);
-    try { fs.writeSync(fd, JSON.stringify({ active: 1, folder }) + '\n'); } finally { fs.closeSync(fd); }
+    try { fs.writeSync(fd, JSON.stringify({ active: 1, cwd, key }) + '\n'); } finally { fs.closeSync(fd); }
   } catch {}
+}
+
+/** Those of the folders that are still the ones read in, and lie in the project. */
+function foldersOf(data, folders) {
+  const project = projectOf(data);
+  return folders.filter(({ cwd, key }) => {
+    try {
+      const rel = path.relative(project, realFolder(cwd));
+      return folderKey(cwd) === key && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    } catch { return false; }
+  });
 }
 
 /** Leave a waiting card if the session read something in its project. */
 function saveActivity(data) {
-  const project = projectOf(data);
-  const read = readActivity(data);
-  if (!read.length) return;
-  // a card is shown in its own project, so it does not carry another folder's files there
-  const folders = read.filter((f) => {
-    const rel = path.relative(project, realFolder(f));
-    return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-  });
-  const saved = folders.length > 0 && saveCard(waitingDir(data), PLUGIN, data, { folders });
-  if (saved || !folders.length || !isAttended()) try { fs.unlinkSync(activityFile(data)); } catch {}
+  const folders = foldersOf(data, readActivity(data));
+  if (!folders.length || !saveCard(waitingDir(data), PLUGIN, data, { folders })) return;
+  try { fs.unlinkSync(activityFile(data)); } catch {}
 }
 
 const MAX_BOARDS = 3;
@@ -791,18 +814,20 @@ const MAX_BOARDS = 3;
 /** The current leaderboard of each folder the waiting sessions read in, the most expensive first. */
 function buildCard(data, cards) {
   const project = projectOf(data);
-  const folders = [...new Set(cards.flatMap((c) => c.data.folders || []))];
-  const boards = folders.map((cwd) => {
-    const agg = aggregate(rowsOf(cwd, readLedger(cwd, true)));
-    return { agg, name: path.join(path.basename(project), path.relative(project, realFolder(cwd))) };
+  let older = false;
+  const boards = [...new Set(cards.flatMap((c) => c.data.folders.map((f) => f.cwd)))].map((cwd) => {
+    const rows = readLedger(cwd, true);
+    older = older || rows.some((r) => r && r.folder_id === undefined);
+    return { agg: aggregate(ownRows(cwd, rows)), name: path.join(path.basename(project), path.relative(project, realFolder(cwd))) };
   }).filter((b) => b.agg.totals.reads).sort((a, b) => b.agg.totals.tokens - a.agg.totals.tokens);
-  if (!boards.length) return null; // the ledger was deleted since
+  if (!boards.length) return null;
   const rest = boards.slice(MAX_BOARDS).map((b) => b.name);
   return printable([
     cardsHeading(PLUGIN, cards),
     'Totals as of now:',
     boards.slice(0, MAX_BOARDS).map((b) => renderCard(b.agg, { repo: b.name })).join('\n\n'),
     ...(rest.length ? [`Also read in, run /context-hogs:leaderboard there: ${rest.join(', ')}`] : []),
+    ...(older ? ['Not counted here: reads recorded before 1.0.7. /context-hogs:leaderboard has them.'] : []),
   ].join('\n'));
 }
 
@@ -883,19 +908,26 @@ function handleSessionEnd(data) {
   return {};
 }
 
-/** Returns the hook's answer, and the call that says whether it reached Claude Code. */
+/**
+ * Returns the hook's answer, and the call that says whether it reached Claude Code.
+ * Without a text to show, the cards stay where they are.
+ */
 function handleSessionStart(data) {
-  const { cards, settle } = takeCards(waitingDir(data), PLUGIN, data);
-  if (!cards.length) return { output: {}, settle };
+  const { cards, settle } = takeCards(waitingDir(data), PLUGIN, data, (c) => foldersOf(data, c.data.folders).length === c.data.folders.length);
+  let card = null;
   try {
-    const card = buildCard(data, cards);
-    if (!card) return { output: {}, settle };
-    log({ level: 'CARD_SHOWN', session_id: data.session_id, from: cards.map((c) => c.session_id) });
-    return { output: { systemMessage: card }, settle };
-  } catch (e) {
-    settle(false);
-    throw e;
+    if (cards.length) card = buildCard(data, cards);
+  } finally {
+    if (!card) settle(false);
   }
+  if (!card) return { output: {}, settle };
+  return {
+    output: { systemMessage: card },
+    settle: (shown) => {
+      settle(shown);
+      if (shown) log({ level: 'CARD_SHOWN', session_id: data.session_id, from: cards.map((c) => c.session_id) });
+    },
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

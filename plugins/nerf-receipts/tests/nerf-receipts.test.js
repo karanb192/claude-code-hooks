@@ -1333,10 +1333,10 @@ describe('Integration: the trend card reaches the screen', () => {
 
     const sid = 'se-card';
     await runHook({ hook_event_name: 'PostToolUse', session_id: sid, tool_name: 'Bash', tool_input: { command: 'x' }, tool_response: { exit_code: 0 } }, home);
-    const { code, output } = await runHook({ hook_event_name: 'SessionEnd', session_id: sid }, home);
+    const { code, output } = await runHook({ hook_event_name: 'SessionEnd', session_id: sid, cwd: home }, home);
     assert.strictEqual(code, 0);
     assert.deepStrictEqual(output, {}, 'Claude Code discards what a hook returns at SessionEnd');
-    const next = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'after' }, home);
+    const next = await runHook({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'after', cwd: home }, home);
     assert.deepStrictEqual(Object.keys(next.output), ['systemMessage'], 'shown to the person and to nobody else');
     assert.ok(next.output.systemMessage.includes('NERF RECEIPTS'));
     // and the crossing session really landed in the ledger

@@ -938,7 +938,7 @@ describe('Integration: hook flow', () => {
     await read('odd.png', { type: 'image', file: { base64: 'AAAA' } }, HIGH);
     const ledger = path.join(home, '.claude', 'context-hogs', repoKey(iCwd), 'ledger.jsonl');
     const rows = fs.readFileSync(ledger, 'utf8').trim().split('\n').map((l) => { const { ts, ...r } = JSON.parse(l); return r; });
-    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4', folder_id: createHash('sha256').update(iCwd).digest('hex') };
+    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4', folder_id: createHash('sha256').update(fs.realpathSync(iCwd)).digest('hex') };
     assert.deepStrictEqual(rows, [
       { ...row, path: 'shot.png', tokens: 625 },
       { ...row, path: 'big.png', tokens: 1568, upper_bound: true },

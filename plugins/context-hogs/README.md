@@ -36,12 +36,12 @@ Totals as of now:
    2 files · 3 reads · ~24.0K tokens · ~$0.07 est
 ```
 
-- **Current.** The totals are read from the ledger when the card is shown, so they include everything recorded by then.
-- **Once.** A card is removed when it has been shown. If the hook fails before that, the card waits for the next start. `/context-hogs:leaderboard` shows the current numbers at any time.
+- **Current.** The totals are read from the ledger when the card is shown, so they include everything recorded by then. Reads recorded before 1.0.7 are left out, because those rows do not say which folder they are from; the card says so, and `/context-hogs:leaderboard` has them.
+- **Once.** A card is removed when it has been shown. If the answer cannot be written, it stays for the next start. If the hook was killed while showing it, the card waits at least ten minutes. When two sessions start at the same moment, at most one shows it. `/context-hogs:leaderboard` shows the current numbers at any time.
 - **No tokens.** The card is a `systemMessage`: it is on your screen and is not sent to the model. Claude cannot see it, so run the slash command when you want to discuss it.
 - **Several sessions.** When several sessions ended since the last card, you get one leaderboard, with the newest session on the first line and up to five earlier ones named below it.
 - **No card** for a session that read nothing since it started or last ended, so resuming a session and leaving it again does not repeat its card. And none for a session nobody is watching, such as `claude -p`, which does not display it. Such a session does not use up a waiting card either. What it read is in the totals.
-- **Folders.** A card is shown only in the project it is from: the folder the session started in. If you never start a session there again, for example in a deleted worktree, it is not shown. Each folder Claude worked in has its own leaderboard. The card prints those of the project's folders the session read in, at most three, and names the rest. Folders outside the project are left out.
+- **Folders.** A card is shown only in the project it is from: the folder the session started in. If another folder has taken its place since, or a folder that was read in, the card is not shown. If you never start a session there again, for example in a deleted worktree, it is not shown. Each folder Claude worked in has its own leaderboard. The card prints those of the project's folders the session read in, at most three, and names the rest. Folders outside the project are left out.
 
 At most 20 cards wait per project; beyond that the oldest is dropped. Its reads stay in the totals.
 

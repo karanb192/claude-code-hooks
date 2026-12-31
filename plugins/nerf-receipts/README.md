@@ -46,8 +46,9 @@ Totals as of now:
 
 - **From the sixth measured session on.** Until then there is no card.
 - **Current.** The card is built from the ledger when it is shown. It covers your sessions in all projects.
-- **Once.** A card is removed when it has been shown. If the hook fails before that, the card waits for the next start. `/nerf-receipts:receipts` shows the current numbers at any time.
+- **Once.** A card is removed when it has been shown. If the answer cannot be written, it stays for the next start. If the hook was killed while showing it, the card waits at least ten minutes. When two sessions start at the same moment, at most one shows it. `/nerf-receipts:receipts` shows the current numbers at any time.
 - **No tokens.** The card is a `systemMessage`: it is on your screen and is not sent to the model. Claude cannot see it, so run the slash command when you want to discuss it. Versions up to 1.0.5 did the opposite: they put the card into Claude's context at every session start and showed you nothing.
+- **Project.** A card is shown only in the project it is from. If another folder has taken the project's place since, it is not shown.
 - **Several sessions.** When several sessions of the project ended since the last card, you get one card, with the newest session on the first line and up to five earlier ones named below it.
 - **No card** for a session that measured nothing, or that was resumed and left again without doing anything. And none for a session nobody is watching, such as `claude -p`, which does not display it. Such a session does not use up a waiting card either. What it measured is in the ledger.
 

@@ -119,7 +119,11 @@ the event to save state. To show a card, copy the block between `// >>> waiting-
   those before the card is shown.
 - At a synchronous `SessionStart`, call `takeCards`, build the text from the current state
   under `cardsHeading`, and return it as `systemMessage` through `printAndSettle`, which
-  removes the cards only once the answer is written. Call `settle(false)` when building fails.
+  removes the cards only once the answer is written. Call `settle(false)` when there is no
+  text: the cards stay. Log a card as shown only after `settle(true)`.
+- When in doubt, show nothing and leave the files: a card can wait, a wrong one cannot be
+  taken back. `takeCards` works that way for a lock it does not get, a file it cannot prove
+  is its own and a project folder that is not the same one any more.
 - Keep the cards in a folder named after `sha256(projectOf(data))`. The block touches only
   files it can prove it wrote for that plugin and project.
 - Add the plugin to `PLUGINS` in [`tests/waiting-cards.test.js`](tests/waiting-cards.test.js),
