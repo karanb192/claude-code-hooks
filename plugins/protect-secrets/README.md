@@ -48,7 +48,7 @@ When the line would pass without that text, the reason says that the script is t
 🔐 [cat-env] Cannot execute: The text of the script this command writes matched this rule: Sourcing .env loads secrets; Loading a secret file into the shell (.env file contains secrets). Text written to a script, hook, shell profile or system file is checked, because it can run later.
 ```
 
-The reason names the script for `cat > file`, `tee file` and `cat | tee file` with a quoted heredoc, or one that holds no `$`, backtick or backslash. The pattern id, the level and the verdict do not depend on it.
+The reason names the script for `cat > file`, `tee file` and `cat | tee file` with a quoted heredoc, or one that holds no `$`, backtick or backslash, on a command of at most 8,192 characters. The pattern id, the level and the verdict do not depend on it.
 
 ## Variable names in `echo` and `printf`
 

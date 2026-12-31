@@ -1418,6 +1418,8 @@ function onlyAddressMatches(line, safetyLevel, cwd) {
 // and no rule sees its text again. The patterns then name what the text does as if this command did it. The
 // functions below change the reason of such a refusal and nothing else: never the verdict, id or level.
 const SCRIPT_NAME = /\.(?:sh|bash|zsh|ksh|command)$/;
+// The cost of the rules grows faster than the text, and a reason is not worth a guard that runs out of time.
+const MAX_SCRIPT_LENGTH = 8192;
 const OTHER_NUMBER = /(?:^|\s)\d+[<>]+[|-]?\s*$/;
 
 // The path a heredoc's text is written to by cat > file, tee file or cat | tee file, when it is one that
@@ -1440,6 +1442,7 @@ function writtenScript(h, src) {
 
 // The verdict with a reason that names the text of the script, when the same line without that text passes.
 function namesScriptText(cmd, safetyLevel, verdict) {
+  if (cmd.length > MAX_SCRIPT_LENGTH) return verdict;
   const read = readShell(cmd);
   if (!read.sure) return verdict;
   const scripts = [];

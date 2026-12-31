@@ -59,6 +59,7 @@ const FROM_THE_COMMAND = [
   [heredoc('cat > deploy.sh < notes.txt', 'source .env'), 'cat-env', READS],
   [heredoc('cat > deploy.sh > notes.txt', 'source .env'), 'cat-env', READS],
   ["cat > deploy.sh <<'EOF'\nsource .env", 'cat-env', READS],
+  [heredoc('cat > deploy.sh', `source .env\n${'# note\n'.repeat(1200)}`), 'cat-env', READS],
   ["cat <<'EOF' | sh > deploy.sh\nsource .env\nEOF", 'source-env', 'Sourcing .env loads secrets'],
 ];
 
@@ -71,7 +72,7 @@ for (const [name, guard] of Object.entries(GUARDS)) {
       });
     }
     for (const [cmd, id, start] of FROM_THE_COMMAND) {
-      it(`refuses, and keeps the reason of the rule: ${JSON.stringify(cmd)}`, () => {
+      it(`refuses, and keeps the reason of the rule: ${JSON.stringify(cmd).slice(0, 120)}`, () => {
         const { blocked, pattern } = guard.checkBashCommand(cmd, 'high');
         assert.deepStrictEqual([blocked, pattern?.id], [true, id]);
         assert.ok(pattern.reason.startsWith(start), pattern.reason);
