@@ -22,7 +22,7 @@ const {
   parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition,
   isRelevant, judge, scoreDiff, ruleKey, extractAddedText, extractFilePath,
   findClaudeMd, emptyLedger, compliancePct, shouldPromote, rankRules,
-  renderScorecard, stripComments, containsToken, renderCli, resolveProject,
+  renderScorecard, containsToken, renderCli, resolveProject,
 } = mod;
 
 const SCRIPT_PATH = path.join(__dirname, '../dead-rules-audit.js');
@@ -220,30 +220,8 @@ describe('Unit: isRelevant() + judge()', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Unit: stripComments / containsToken (narrowed violation matching)
+// Unit: containsToken (relevance matching)
 // ─────────────────────────────────────────────────────────────────────────────
-
-describe('Unit: stripComments()', () => {
-  it('strips // line comments', () => {
-    assert.ok(!stripComments('logger.info(); // replaced console.log').includes('console.log'));
-  });
-  it('strips # line comments', () => {
-    assert.ok(!stripComments('logger.info()  # no more console here').includes('console'));
-  });
-  it('strips /* block */ comments', () => {
-    assert.ok(!stripComments('x = 1; /* never use var here */ y = 2;').includes('var'));
-  });
-  it('preserves live code', () => {
-    assert.ok(stripComments('const x: any = 1;').includes('any'));
-  });
-  it('does not eat :// inside a URL', () => {
-    assert.ok(stripComments('const u = "https://example.com/x";').includes('example.com'));
-  });
-  it('returns empty for falsy input', () => {
-    assert.strictEqual(stripComments(''), '');
-    assert.strictEqual(stripComments(null), '');
-  });
-});
 
 describe('Unit: containsToken()', () => {
   it('matches a whole word', () => {
@@ -396,8 +374,8 @@ describe('Unit: a rule written more than once in CLAUDE.md', () => {
 });
 
 describe('Unit: long rules that start the same', () => {
-  const start = 'Never let this happen in any module of the code base ' + 'whatever the reason may be '.repeat(8);
-  const rules = parseRules(`- ${start} so no \`eval\`\n- ${start} so no \`alert\``);
+  const start = 'Never use ' + Array.from({ length: 20 }, (_, i) => `\`legacyCall${i}\`, `).join('');
+  const rules = parseRules(`- ${start}or \`eval\`\n- ${start}or \`alert\``);
 
   it('are shortened to the same text for display', () => {
     assert.strictEqual(rules[0].text, rules[1].text);
@@ -407,7 +385,7 @@ describe('Unit: long rules that start the same', () => {
     const led = emptyLedger();
     for (const f of ['a.js', 'b.js', 'c.js']) scoreDiff(led, rules, f, 'alert(x)');
     assert.deepStrictEqual(Object.keys(led.rules), [ruleKey(rules[1])]);
-    assert.match(renderScorecard(led, { rules }), /#2 "Never let this happen[^\n]*violated 3\/3/);
+    assert.match(renderScorecard(led, { rules }), /#2 "Never use legacyCall0[^\n]*violated 3\/3/);
     const card = renderScorecard(led, { rules: [rules[0]] });
     assert.match(card, /│ - .*not in CLAUDE\.md now/);
     assert.doesNotMatch(card, /promot/);
@@ -823,8 +801,8 @@ describe('Integration: --render CLI (renderCli)', () => {
 // Projects: every card, total and promotion comes from one project
 // ─────────────────────────────────────────────────────────────────────────────
 
-const EVAL_RULE = '- Never use `eval` in handlers\n';
-const PRINT_RULE = '- Never use `print` in library code\n';
+const EVAL_RULE = '- Never use `eval` in our code\n';
+const PRINT_RULE = '- Never use `print` in this project\n';
 
 describe('Projects', () => {
   let tmp; let home; let web; let py;
@@ -883,10 +861,10 @@ describe('Projects', () => {
     await write('w', web, path.join(web, 'b.js'), 'eval(x)');
     await write('p', py, path.join(py, 'a.py'), 'eval(x)');
     const webCard = await end('w', web);
-    assert.match(webCard, /│ 1 {3}Never use eval in handlers +2 +2 /);
+    assert.match(webCard, /│ 1 {3}Never use eval in our code +2 +2 /);
     assert.doesNotMatch(webCard, /promote/);
     const pyCard = await end('p', py);
-    assert.match(pyCard, /│ 2 {3}Never use eval in handlers +1 +1 /);
+    assert.match(pyCard, /│ 2 {3}Never use eval in our code +1 +1 /);
     assert.doesNotMatch(pyCard, /promote/);
     await write('w2', web, path.join(web, 'c.js'), 'eval(x)');
     assert.match(await render(web), /violated 3\/3/);
@@ -1055,7 +1033,7 @@ describe('Projects', () => {
       await start('w', web);
       await write('w', py, path.join(py, 'a.py'), 'print(x)');
       await write('w', py, path.join(web, 'a.js'), 'eval(x)');
-      assert.deepStrictEqual(Object.values(readLedgerOf(home, py).rules).map(r => r.text), ['Never use print in library code']);
+      assert.deepStrictEqual(Object.values(readLedgerOf(home, py).rules).map(r => r.text), ['Never use print in this project']);
       assert.strictEqual(readLedgerOf(home, web).diffs, 1);
     });
 
@@ -1264,11 +1242,11 @@ describe('Projects', () => {
       rules(web, EVAL_RULE);
       for (const f of ['a.js', 'b.js', 'c.js']) await write('w', web, path.join(web, f), 'eval(x)');
       assert.match(await render(web), /promote→hook/);
-      rules(web, '- Never use `alert` in handlers\n');
+      rules(web, '- Never use `alert` in our code\n');
       await write('w', web, path.join(web, 'd.js'), 'alert(x)');
       for (const card of [await render(web), await manual(web), await end('w', web)]) {
-        assert.match(card, /│ - {3}Never use eval in handlers +3 +3 +0% +· not in CLAUDE\.md now/);
-        assert.match(card, /│ 1 {3}Never use alert in handlers +1 +1 /);
+        assert.match(card, /│ - {3}Never use eval in our code +3 +3 +0% +· not in CLAUDE\.md now/);
+        assert.match(card, /│ 1 {3}Never use alert in our code +1 +1 /);
         assert.doesNotMatch(card, /promot/);
       }
     });
@@ -1277,15 +1255,15 @@ describe('Projects', () => {
       rules(web, EVAL_RULE);
       await write('w', web, path.join(web, 'a.js'), 'eval(x)');
       rules(web, '- Always run the linter first\n' + EVAL_RULE);
-      assert.match(await render(web), /│ 2 {3}Never use eval in handlers/);
+      assert.match(await render(web), /│ 2 {3}Never use eval in our code/);
     });
   });
 
   describe('records from before 1.0.5', () => {
     const OLD = {
       rules: {
-        aaa: { id: 1, text: 'Never use eval in handlers', prohibition: true, relevant: 9, violated: 9, judged: 9 },
-        bbb: { id: 1, text: 'Never use print in library code', prohibition: true, relevant: 2, violated: 1, judged: 2 },
+        aaa: { id: 1, text: 'Never use eval in our code', prohibition: true, relevant: 9, violated: 9, judged: 9 },
+        bbb: { id: 1, text: 'Never use print in this project', prohibition: true, relevant: 2, violated: 1, judged: 2 },
       },
       diffs: 11, sessions: 4, updated: '2026-01-01T00:00:00.000Z',
     };
@@ -1321,8 +1299,8 @@ describe('Projects', () => {
       const card = await render(web, '--unattributed');
       assert.match(card, /recorded before 1\.0\.5: all projects together/);
       assert.match(card, /2 rules tracked · 11 diffs observed · 4 sessions/);
-      assert.match(card, /│ - {3}Never use eval in handlers +9 +9 +0% /);
-      assert.match(card, /│ - {3}Never use print in library code/);
+      assert.match(card, /│ - {3}Never use eval in our code +9 +9 +0% /);
+      assert.match(card, /│ - {3}Never use print in this project/);
       assert.doesNotMatch(card, /promot|not in CLAUDE\.md|Not counted here/);
     });
 
@@ -1498,6 +1476,7 @@ describe('Project identity in every layout', { skip: process.platform === 'win32
     fs.rmSync(ledgers(), { recursive: true, force: true });
     mod.handlePostToolUse({
       hook_event_name: 'PostToolUse', tool_name: 'Write', session_id: session, cwd: from.dir, tool_input: { file_path: file, content: 'x' },
+      tool_response: { type: 'create', filePath: file, content: 'x', originalFile: null },
     });
     const files = fs.existsSync(ledgers()) ? fs.readdirSync(ledgers()) : [];
     assert.ok(files.length <= 1, `one edit wrote ${files.length} ledgers`);

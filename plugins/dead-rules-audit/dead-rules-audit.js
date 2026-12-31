@@ -29,9 +29,10 @@
  *
  * COST CAVEAT (verified, issue #11008): hooks do NOT receive token/cost data.
  * The "relevant vs violated" judgement here is a deterministic keyword/pattern
- * heuristic: no model call, no network. An optional Haiku prompt-hook can be
- * layered on top for fuzzier judgement (documented below) but is NOT required
- * and tests never touch the network.
+ * heuristic: no model call, no network. A rule counts as violated only when the
+ * code it forbids was added; one that cannot be judged is shown as seen. An
+ * optional Haiku prompt-hook can be layered on top for fuzzier judgement
+ * (documented below) but is NOT required and tests never touch the network.
  *
  * Setup in .claude/settings.json:
  * {
@@ -57,6 +58,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { readLines, banOf, plainText } = require('./lib/bans.js');
+const { verdict } = require('./lib/evidence.js');
 
 function home() {
   return process.env.HOME || os.homedir();
@@ -69,6 +72,9 @@ const STATE_DIR = () => path.join(home(), '.claude', 'dead-rules-audit');
 // AND its violation rate crosses PROMOTE_RATE.
 const PROMOTE_MIN_VIOLATIONS = 3;
 const PROMOTE_RATE = 0.5;
+// Which way of judging a ledger's verdicts come from. Raise it when lib/ judges
+// differently enough that old and new verdicts must not be added up.
+const JUDGEMENT = 2;
 // Cost/latency guard: never read a CLAUDE.md bigger than this many bytes,
 // never keep more than this many rules.
 const MAX_CLAUDE_MD_BYTES = 256 * 1024;
@@ -154,9 +160,10 @@ function parseRules(mdText) {
   const rules = [];
   if (!mdText || typeof mdText !== 'string') return rules;
   const lines = mdText.split(/\r?\n/);
+  const read = readLines(lines);
   let inFence = false;
   let n = 0;
-  for (const rawLine of lines) {
+  for (const [index, rawLine] of lines.entries()) {
     const fence = /^\s*(?:```|~~~)/.test(rawLine);
     if (fence) { inFence = !inFence; continue; }
     if (inFence) continue;
@@ -181,7 +188,8 @@ function parseRules(mdText) {
       key: ruleKey({ text: display }),          // from the whole text, not the shortened one
       text: display.length > 240 ? display.slice(0, 237) + '...' : display,
       prohibition: isProhibition(display),
-      keywords: ruleKeywords(cleaned),          // parse tokens from ticked text
+      keywords: ruleKeywords(plainText(rawLine)), // code spans as written, `snake_case` too
+      ban: isProhibition(display) ? banOf(read.get(index)) : null,
     });
   }
   return rules;
@@ -352,23 +360,10 @@ function isRelevant(rule, filePath, addedText) {
   return false;
 }
 
-// Strip source comments so a prohibited token that is only *mentioned* in a
-// comment ("// replaced console.log with logger") does not read as a violation.
-// Deliberately conservative: handles the common //, #, and /* */ comment forms
-// that cover JS/TS/Py/sh/CSS. Non-comment code is preserved verbatim.
-function stripComments(text) {
-  if (!text) return '';
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')     // /* block */
-    .replace(/(^|[^:])\/\/[^\n]*/g, '$1')  // // line (skip :// in URLs)
-    .replace(/(^|\s)#[^\n]*/g, '$1')       // # line (shell/py/yaml)
-    .replace(/<!--[\s\S]*?-->/g, ' ');     // <!-- html -->
-}
-
-// Match a token as a *whole word* rather than a substring, so the prohibition
-// `log` does not fire on `logger` and `any` does not fire on `company`. Token
-// boundaries respect code punctuation (a dot counts as a boundary so that
-// `console.log` still matches both `console` and `log`).
+// Match a token as a *whole word* rather than a substring, so `log` does not fire
+// on `logger` and `any` does not fire on `company`. A dot counts as a boundary, so
+// `console.error` makes a rule about `console.log` relevant. This only says that a
+// rule has to do with an edit: whether it was broken is decided in lib/evidence.js.
 function containsToken(hay, token) {
   if (!hay || !token) return false;
   const esc = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -377,38 +372,54 @@ function containsToken(hay, token) {
   return re.test(hay);
 }
 
-// For a RELEVANT prohibition rule, decide FOLLOWED vs VIOLATED by checking
-// whether the prohibited token was actually introduced as live code (comments
-// are stripped first, matching is whole-word).
-//
-// Only prohibitions that name a concrete code token (backticked `identifier` or
-// `.ext`) are judgeable. Everything else is UN-JUDGEABLE and counted as
-// relevant-only (judged=false, never violated):
-//   - non-prohibitions ("Always run tests", "Prefer X over Y"): a diff can't
-//     prove they were followed or broken;
-//   - word-only prohibitions ("Never leave debugging statements"): their
-//     violation tokens would be the same generic words that made them relevant,
-//     so "relevant" would collapse into "violated" and manufacture false
-//     violations. They still surface as "seen" (advisory) on the scorecard.
-//
-// NOTE: this remains a HEURISTIC upper bound on violations: it counts a
-// prohibited token appearing in newly-added live code, which usually but not
-// always means the rule was broken. The scorecard labels the figure accordingly.
-function judge(rule, filePath, addedText) {
-  const relevant = isRelevant(rule, filePath, addedText);
-  if (!relevant) return { relevant: false, violated: false };
-  const kw = rule.keywords || { words: [], codey: [] };
-  if (!rule.prohibition || !kw.codey.length) {
-    return { relevant: true, violated: false, judged: false };
+// Decide FOLLOWED vs VIOLATED for a RELEVANT rule, or neither: `judged` is false
+// when the rule or the edit leaves room for doubt, and the scorecard then shows the
+// rule as seen, never as broken. That is the case for
+//   - rules that forbid nothing ("Always run tests", "Prefer X over Y");
+//   - prohibitions without a code token ("Never leave debugging statements");
+//   - prohibitions that lib/bans.js cannot read to the last word, such as one about
+//     an action ("Never commit to `main`") or with an exception;
+//   - edits in which the token is there, but not clearly as the forbidden thing.
+// `change` is what changeOf() returns; without it the text is taken for an edit.
+function judge(rule, filePath, addedText, change = { added: addedText || '', before: '', after: addedText || '', kind: 'edit' }) {
+  const result = verdict(rule.ban, filePath, change);
+  if (result === 'violated') return { relevant: true, violated: true, judged: true };
+  if (!isRelevant(rule, filePath, addedText)) return { relevant: false, violated: false };
+  return { relevant: true, violated: false, judged: result === 'followed' };
+}
+
+// The file before and after an edit. Claude Code sends the earlier content with the
+// tool's result, so text that an edit only repeats, moves or takes away is not taken
+// for an addition. Without it, the replaced and the new text are compared.
+function changeOf(data, folder) {
+  const input = data.tool_input || {};
+  const response = data.tool_response && typeof data.tool_response === 'object' ? data.tool_response : {};
+  const original = typeof response.originalFile === 'string' ? response.originalFile : null;
+  const added = extractAddedText(input);
+  const change = { added, before: '', after: added, kind: 'edit', folder };
+  if (data.tool_name === 'Write') {
+    change.kind = response.type === 'create' ? 'create' : response.type === 'update' || original ? 'overwrite' : undefined;
+    if (change.kind === 'overwrite') {
+      change.before = original;
+      if (original === null) change.after = null;
+    }
+    return change;
   }
-  const codeText = stripComments(addedText || '');
-  const hayFile = (filePath || '').toLowerCase();
-  // Violated if a prohibited code token / extension shows up in live code.
-  for (const c of kw.codey) {
-    if (c.startsWith('.') && hayFile.endsWith(c)) return { relevant: true, violated: true, judged: true };
-    if (containsToken(codeText, c)) return { relevant: true, violated: true, judged: true };
+  const edits = [input, ...(Array.isArray(input.edits) ? input.edits : [])]
+    .filter(e => e && typeof e.new_string === 'string');
+  // An empty old_string makes a new file, or fills an empty one.
+  if (edits.some(e => e.old_string === '')) change.kind = undefined;
+  change.before = edits.map(e => (typeof e.old_string === 'string' ? e.old_string : '')).join('\n');
+  let whole = original;
+  for (const e of edits) {
+    if (whole === null || !e.old_string || !whole.includes(e.old_string)) { whole = null; break; }
+    whole = e.replace_all ? whole.split(e.old_string).join(e.new_string) : whole.replace(e.old_string, () => e.new_string);
   }
-  return { relevant: true, violated: false, judged: true };
+  if (whole !== null && edits.length) {
+    change.before = original;
+    change.after = whole;
+  }
+  return change;
 }
 
 // Ledger entries are keyed by a stable hash of the full rule TEXT, not the rule's
@@ -421,10 +432,10 @@ function ruleKey(rule) {
 // Apply one diff to a ledger object (in place) and return the touched rule ids.
 // A rule written several times in CLAUDE.md is still one rule: its copies count
 // once, with the strongest verdict among them.
-function scoreDiff(ledger, rules, filePath, addedText) {
+function scoreDiff(ledger, rules, filePath, addedText, change) {
   const hits = new Map();
   for (const rule of rules) {
-    const verdict = judge(rule, filePath, addedText);
+    const verdict = judge(rule, filePath, addedText, change);
     if (!verdict.relevant) continue;
     const key = ruleKey(rule);
     const hit = hits.get(key) || { rule, judged: false, violated: false };
@@ -476,8 +487,20 @@ function readLedger(file) {
   return emptyLedger();
 }
 
+// Up to 1.0.5 a rule counted as violated when any code named in it was added, its
+// replacement too. Those verdicts cannot be judged again, so they are set aside in
+// the file as `earlier` and the counting of verdicts starts over.
 function loadLedger(project) {
-  return readLedger(ledgerPath(project));
+  const ledger = readLedger(ledgerPath(project));
+  if (ledger.judgement === JUDGEMENT) return ledger;
+  for (const entry of Object.values(ledger.rules)) {
+    if (!entry.judged && !entry.violated) continue;
+    entry.earlier = { judged: entry.judged, violated: entry.violated };
+    entry.judged = 0;
+    entry.violated = 0;
+  }
+  ledger.judgement = JUDGEMENT;
+  return ledger;
 }
 
 // Write-temp-then-rename so a concurrent reader never sees a torn file. This
@@ -697,10 +720,10 @@ function handlePostToolUse(data) {
   // its target, for both.
   const cwd = data.cwd || process.cwd();
   const filePath = named && realPath(path.resolve(cwd, named));
-  const { project, rules } = readProject(filePath ? path.dirname(filePath) : cwd);
+  const { project, source, rules } = readProject(filePath ? path.dirname(filePath) : cwd);
   if (!rules.length) return {};
   const ledger = loadLedger(project);
-  const touched = scoreDiff(ledger, rules, filePath, addedText);
+  const touched = scoreDiff(ledger, rules, filePath, addedText, changeOf(data, configFolder(source)));
   saveLedger(project, ledger);
   const violations = touched.filter(t => t.violated);
   if (touched.length) {
@@ -812,7 +835,7 @@ if (require.main === module) {
 } else {
   module.exports = {
     parseRules, stripMarkdown, displayText, ruleKeywords, isProhibition, isRelevant, judge,
-    stripComments, containsToken,
+    containsToken, changeOf,
     scoreDiff, ruleKey, extractAddedText, extractFilePath, findClaudeMd,
     realPath, resolveProject, ledgerPath,
     emptyLedger, compliancePct, shouldPromote, rankRules, renderScorecard,

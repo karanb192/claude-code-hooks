@@ -2,7 +2,7 @@
 
 > A CLAUDE.md compliance scorecard that tallies which rules Claude actually follows vs ignores as you edit, and flags chronically-ignored rules to promote into a deterministic hook.
 
-At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand.
+At SessionStart it finds the nearest CLAUDE.md, parses it into numbered atomic rules and remembers which project the session started in. On every Edit/MultiEdit/Write a PostToolUse hook scores the change against each rule of the project that has the file and tallies, per rule, how often it was relevant and, where the edit can show it, whether it was followed or violated, in a local ledger kept for that project alone. The judgement is a deterministic keyword/pattern heuristic: no model call, no network. At SessionEnd it renders the worst-first compliance scorecard of the project the session started in (rule text, times relevant, times violated, compliance %, and a `⚠ promote→hook` flag for chronically-ignored rules) and persists it. You can also re-render on demand.
 
 ## Install
 
@@ -22,6 +22,31 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 | SessionEnd | sync | Render the worst-first compliance scorecard and persist it. Claude Code discards a hook's output at SessionEnd, so it is not shown then: run `/dead-rules-audit:scorecard` to see it. |
 
 `/dead-rules-audit:scorecard` renders the current project's worst-first compliance scorecard on demand, highlighting the worst offenders and any `promote→hook` rules.
+
+## When a rule counts as violated
+
+A rule is counted as violated only when the edit added the very code it forbids. When the rule or the edit leaves doubt, the rule is counted as relevant (`rel`) and not judged, so `viol` and `comp` do not change. A real violation may be missed. A rule that was never judged shows `n/a` and `· advisory`.
+
+| Rule | Counted as violated by | Not by |
+|------|------------------------|--------|
+| ``Never use `var`, use `const` instead`` | `var x = 1` | `const x = 1` |
+| ``Never use `console.log` in src`` | `console.log(x)` in a file under `src/` | `console.error(x)`, or `console.log(x)` elsewhere |
+| ``Never use `any` in TypeScript`` | `let v: any`, `x as any` | `expect.any(String)`, the word in a page or comment |
+| ``Never edit `.min.js` files`` | an edit of `app.min.js` | code that names the file |
+
+**Rules that can be judged** say never, do not, avoid (or the like) with use, add, write, introduce, call, import or edit, and the forbidden code in backticks: a call, a name with dots, a keyword such as `var` or `enum`, the types `any` and `unknown`, a module, a JSX tag, `==`, `export default` and similar. They may name a replacement, a short reason, and a place that the file path shows: a language, `.ts` files, a folder such as `src/`, tests, or production code.
+
+**Rules that are not judged:**
+
+- Rules that forbid nothing: ``Always run `npm test` ``, ``Prefer `const` over `let` ``.
+- Rules without code in backticks: `Never leave debugging statements`.
+- Rules about an action that the text of an edit cannot show: ``Never commit to `main` ``, ``Never run `npm install` ``, ``Never log `password` ``.
+- Rules with a condition, an exception, or a place that the path cannot confirm: `unless`, `except in tests`, `directly`, `in handlers`. This includes text on the next line, items under the rule, and a section title that may be a place, such as `Backend`.
+- Rules that forbid a combination (``Never use `a` and `b` ``), or whose replacement contains the forbidden code (``use `api.fetch` `` for `fetch`).
+
+**Edits that are not judged:** the name is there, but in a string, as a property (`redis.eval()`), or as something the file defines or imports itself; the code was there before the edit; the file is a document, data, a shell script, or in a language other than JavaScript, TypeScript, Python, Go, Java, Kotlin, Swift, Rust, C, C++, C#, CSS, SCSS or Less.
+
+The rule text is all the plugin knows. It cannot see an exception that is written elsewhere in CLAUDE.md, and it can mistake a sentence on a page that looks exactly like code.
 
 ## One scorecard per project
 
@@ -51,6 +76,10 @@ node ~/.claude/plugins/marketplaces/claude-code-hooks/plugins/dead-rules-audit/d
 ```
 
 Delete the file when you no longer want it, and the line goes away.
+
+### Verdicts from before 1.0.6
+
+Versions up to 1.0.5 could count a rule as violated when its replacement was added. Those verdicts cannot be judged again, so they are not counted any more: `viol` and `comp` start over, and `rel`, diffs and sessions go on. The old numbers stay in the project's ledger file, under `earlier`.
 
 ## Configuration
 
