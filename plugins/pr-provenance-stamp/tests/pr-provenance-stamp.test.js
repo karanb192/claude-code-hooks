@@ -10,9 +10,9 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -642,7 +642,6 @@ describe('Unit: buildProvenance() + render', () => {
   function sampleLedger() {
     const l = emptyLedger('s');
     l.agent_lines = 92;
-    l.human_lines = 8;
     l.tests = [
       { cmd: 'npm test', exit: 0, ok: true },
       { cmd: 'npm run typecheck', exit: 0, ok: true },
@@ -650,9 +649,9 @@ describe('Unit: buildProvenance() + render', () => {
     return l;
   }
 
-  it('computes agent percentage', () => {
+  it('counts the agent lines and the test runs', () => {
     const p = buildProvenance(sampleLedger(), parseTranscript(''));
-    assert.strictEqual(p.agentPct, 92);
+    assert.strictEqual(p.agentLines, 92);
     assert.strictEqual(p.testsPassed, 2);
     assert.strictEqual(p.testsTotal, 2);
   });
@@ -663,9 +662,9 @@ describe('Unit: buildProvenance() + render', () => {
     assert.strictEqual(p.prompts, 1);
   });
 
-  it('null agentPct when no lines', () => {
-    const p = buildProvenance(emptyLedger('s'), parseTranscript(''));
-    assert.strictEqual(p.agentPct, null);
+  it('says nothing about lines when there are none to count', () => {
+    const stamp = renderStamp(buildProvenance(emptyLedger('s'), parseTranscript('')));
+    assert.doesNotMatch(stamp, /tracked|branch/i);
   });
 
   it('summary line contains signals', () => {
@@ -677,7 +676,7 @@ describe('Unit: buildProvenance() + render', () => {
     const line = renderSummaryLine(p);
     assert.ok(line.includes('2 prompts'), line);
     assert.ok(line.includes('tests 2/2 green'), line);
-    assert.ok(line.includes('92% agent-authored'), line);
+    assert.ok(line.includes('92 lines tracked as agent edits this session'), line);
   });
 
   it('summary shows failing count', () => {
@@ -1136,7 +1135,7 @@ describe('Unit: handlePreToolUse() defers on heredoc bodies', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// must-fix #2: real human/agent line split via git numstat
+// Line counts: what the hook saw, and what git says the branch adds
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('Unit: sumNumstatAdditions()', () => {
@@ -1153,17 +1152,16 @@ describe('Unit: sumNumstatAdditions()', () => {
 });
 
 describe('Unit: totalBranchAddedLines() with injected git', () => {
-  it('computes committed + staged + unstaged additions', () => {
+  it('asks for one diff from the merge base, so no line is summed twice', () => {
+    const diffs = [];
     const fakeGit = (args) => {
-      const j = args.join(' ');
-      if (j.startsWith('symbolic-ref')) return 'refs/remotes/origin/main\n';
-      if (j.startsWith('merge-base')) return 'abc123\n';
-      if (j === 'diff --numstat abc123...HEAD') return '40\t3\tsrc.js\n';
-      if (j === 'diff --numstat HEAD') return '5\t0\twork.js\n';
-      if (j === 'diff --numstat --cached') return '5\t0\tstaged.js\n';
-      return '';
+      if (args[0] === 'symbolic-ref') return 'refs/remotes/origin/main\n';
+      if (args[0] === 'merge-base') return 'abc123\n';
+      diffs.push(args.join(' '));
+      return '40\t3\tsrc.js\n5\t0\twork.js\n';
     };
-    assert.strictEqual(totalBranchAddedLines('/repo', fakeGit), 50);
+    assert.strictEqual(totalBranchAddedLines('/repo', fakeGit), 45);
+    assert.deepStrictEqual(diffs, ['diff --numstat abc123']);
   });
 
   it('falls back to origin/master when origin/HEAD is missing', () => {
@@ -1172,7 +1170,7 @@ describe('Unit: totalBranchAddedLines() with injected git', () => {
       if (j.startsWith('symbolic-ref')) throw new Error('no head');
       if (j === 'merge-base origin/main HEAD') throw new Error('no branch');
       if (j === 'merge-base origin/master HEAD') return 'base\n';
-      if (j === 'diff --numstat base...HEAD') return '12\t0\tx.js\n';
+      if (j === 'diff --numstat base') return '12\t0\tx.js\n';
       return '';
     };
     assert.strictEqual(totalBranchAddedLines('/repo', fakeGit), 12);
@@ -1184,39 +1182,118 @@ describe('Unit: totalBranchAddedLines() with injected git', () => {
   });
 });
 
-describe('Unit: buildProvenance() honest agent percentage', () => {
-  it('suppresses percentage when only agent lines are known (no fake 100%)', () => {
-    const l = emptyLedger('s'); l.agent_lines = 42;
-    const p = buildProvenance(l, parseTranscript('')); // no git total
-    assert.strictEqual(p.agentPct, null, 'must not claim 100%');
-    assert.strictEqual(p.agentLines, 42);
+describe('The receipt states two line counts and no split', () => {
+  const stampFor = (agentLines, branchLines) => {
+    const l = emptyLedger('s'); l.agent_lines = agentLines;
+    return renderStamp(buildProvenance(l, parseTranscript(''), branchLines));
+  };
+  const noSplit = (stamp) => assert.doesNotMatch(stamp, /%|human|authored|\d+ of \d+/i);
+
+  it('shows both counts side by side', () => {
+    const stamp = stampFor(60, 75);
+    assert.ok(stamp.includes('60 lines tracked as agent edits this session (branch adds 75)'), stamp);
+    assert.ok(stamp.includes('| Tracked as agent edits | 60 non-blank lines in the Edit and Write calls of this session |'), stamp);
+    assert.ok(stamp.includes('| Added on the branch | 75 lines, whoever wrote them |'), stamp);
+    noSplit(stamp);
   });
 
-  it('computes a real split from a git total', () => {
-    const l = emptyLedger('s'); l.agent_lines = 80;
-    const p = buildProvenance(l, parseTranscript(''), 100); // 20 human lines
-    assert.strictEqual(p.humanLines, 20);
-    assert.strictEqual(p.agentPct, 80);
+  it('keeps both counts when more lines were tracked than the branch adds', () => {
+    const stamp = stampFor(90, 50);
+    assert.ok(stamp.includes('90 lines tracked as agent edits this session (branch adds 50)'), stamp);
+    noSplit(stamp);
   });
 
-  it('git total below agent lines does not go negative or exceed 100', () => {
-    const l = emptyLedger('s'); l.agent_lines = 90;
-    const p = buildProvenance(l, parseTranscript(''), 50); // stale/smaller total
-    // totalAdded < agent → ignored, percentage suppressed rather than >100.
-    assert.strictEqual(p.agentPct, null);
+  it('says the branch count is not known when git gives none', () => {
+    const stamp = stampFor(7, null);
+    assert.ok(stamp.includes('7 lines tracked as agent edits this session**'), stamp);
+    assert.ok(stamp.includes('| Added on the branch | not known |'), stamp);
+    noSplit(stamp);
   });
 
-  it('summary shows absolute agent lines when percentage unknown', () => {
-    const l = emptyLedger('s'); l.agent_lines = 7;
-    const line = renderSummaryLine(buildProvenance(l, parseTranscript('')));
-    assert.ok(line.includes('7 agent-authored lines'), line);
-    assert.ok(!line.includes('100%'), line);
+  it('writes one line in the singular', () => {
+    const stamp = stampFor(1, 1);
+    assert.ok(stamp.includes('1 line tracked'), stamp);
+    assert.ok(stamp.includes('| 1 non-blank line in '), stamp);
+    assert.ok(stamp.includes('| 1 line, whoever'), stamp);
+  });
+});
+
+describe('Integration: line counts on a real branch, through the hook', () => {
+  let root;
+  let home;
+  let repo;
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args],
+    { cwd: repo, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const commitAll = () => { git('add', '.'); git('commit', '-qm', 'work'); };
+  const put = (name, content) => fs.writeFileSync(path.join(repo, name), content);
+  const tenLines = (word) => Array.from({ length: 10 }, (_, i) => `${word} ${i}\n`).join('');
+  const runHook = (payload) => JSON.parse(execFileSync('node', [SCRIPT_PATH],
+    { env: { ...process.env, HOME: home }, input: JSON.stringify({ cwd: repo, ...payload }), encoding: 'utf-8' }));
+
+  function write(session_id, name, content) {
+    put(name, content);
+    runHook({ hook_event_name: 'PostToolUse', session_id, tool_name: 'Write', tool_input: { file_path: name, content }, tool_response: {} });
+  }
+  function assertReceipt(session_id, tracked, added) {
+    const out = runHook({
+      hook_event_name: 'PreToolUse', session_id, tool_name: 'Bash',
+      tool_input: { command: 'gh pr create --title t --body "b"' },
+    });
+    const body = out.hookSpecificOutput.updatedInput.command;
+    assert.ok(body.includes(`${tracked} lines tracked as agent edits this session (branch adds ${added})`), body);
+    assert.doesNotMatch(body, /%|human|authored|\d+ of \d+/i);
+  }
+
+  before(() => {
+    root = fs.realpathSync(freshDir());
+    home = path.join(root, 'home');
+    repo = path.join(root, 'repo');
+    fs.mkdirSync(home);
+    fs.mkdirSync(repo);
+    git('init', '-q');
+    git('checkout', '-qb', 'main');
+    put('base.txt', 'base\n');
+    commitAll();
+  });
+  beforeEach(() => { git('checkout', '-qf', 'main'); git('checkout', '-qB', 'feature'); });
+  after(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+  it('counts a staged line once, before and after the commit', () => {
+    write('staged', 'a.txt', tenLines('a'));
+    git('add', '.');
+    assertReceipt('staged', 10, 10);
+    git('commit', '-qm', 'a');
+    assertReceipt('staged', 10, 10);
   });
 
-  it('renderStamp shows real denominator when git total present', () => {
-    const l = emptyLedger('s'); l.agent_lines = 60;
-    const stamp = renderStamp(buildProvenance(l, parseTranscript(''), 75));
-    assert.ok(stamp.includes('80% (60 of 75 added lines)'), stamp);
+  it('counts a committed line that is changed again once', () => {
+    write('changed', 'a.txt', tenLines('a'));
+    commitAll();
+    put('a.txt', tenLines('b'));
+    assertReceipt('changed', 10, 10);
+    git('add', '.');
+    assertReceipt('changed', 10, 10);
+  });
+
+  it('does not say who wrote lines from a Bash command or an earlier session', () => {
+    write('bash', 'a.txt', tenLines('a'));
+    put('c.txt', tenLines('c'));
+    runHook({ hook_event_name: 'PostToolUse', session_id: 'bash', tool_name: 'Bash', tool_input: { command: 'make c.txt' }, tool_response: { stdout: '', stderr: '' } });
+    commitAll();
+    assertReceipt('bash', 10, 20);
+    assertReceipt('a-new-session', 0, 20);
+  });
+
+  it('reads a ledger an earlier version left, and drops its human count', () => {
+    const dir = path.join(home, '.claude', 'pr-provenance-stamp');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'upgraded.json'), JSON.stringify({
+      session_id: 'upgraded', tool_calls: 2, edits: 1, writes: 1, agent_lines: 6, human_lines: 4, tests: [], models: [],
+    }));
+    fs.writeFileSync(path.join(dir, 'upgraded.jsonl'), '{"tool_calls":1,"writes":1,"agent_lines":3}\n{"tool_calls":1,"edits":1,"agent_lines":2}\n');
+    write('upgraded', 'a.txt', tenLines('a'));
+    commitAll();
+    assertReceipt('upgraded', 21, 10);
   });
 });
 
@@ -1241,7 +1318,7 @@ describe('Unit: handlePreToolUse()', () => {
     // Seed a ledger for this session.
     const sid = 'pre-1';
     const l = emptyLedger(sid);
-    l.agent_lines = 90; l.human_lines = 10;
+    l.agent_lines = 90;
     l.tests = [{ cmd: 'npm test', exit: 0, ok: true }];
     seedSnapshot(l, dir);
 
@@ -1262,7 +1339,7 @@ describe('Unit: handlePreToolUse()', () => {
     const cmd = out.hookSpecificOutput.updatedInput.command;
     assert.ok(cmd.includes('hello'), 'preserves original body');
     assert.ok(cmd.includes('Provenance'), 'includes stamp');
-    assert.ok(cmd.includes('90% agent-authored') || cmd.includes('90%'), cmd);
+    assert.ok(cmd.includes('90 lines tracked as agent edits this session'), cmd);
     // Documented schema: updatedInput under hookSpecificOutput with "ask",
     // which shows the rewritten command instead of auto-approving it.
     assert.strictEqual(out.hookSpecificOutput.permissionDecision, 'ask');
