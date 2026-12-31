@@ -34,9 +34,21 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 
 ## How it reads a Bash command
 
-It shares its command reader with [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command). Quotes and escapes do not change the verdict: `cat ./.e"nv"`, `c''at .env` and `cat .\env` are refused like `cat .env`, as is a read inside a substitution such as `echo "$(c'a't .env)"`. Quoted `echo`, `printf`, commit and heredoc text that only mentions a secret file is not matched, so `echo 'never cat .env'` is allowed. A double-quoted string that expands is not a message: `echo "$API_KEY"` is still refused. A `;`, `|`, `&` or newline inside quotes does not end a command, so `echo "user=$USER; token=$GITHUB_TOKEN"` and a multi-line `gemini -p` prompt that names `$OPENAI_API_KEY` are refused too. Such a separator still ends a variable name, so `echo "$USER;TOKEN"` prints `$USER` and the word `TOKEN` and is allowed.
+It shares its command reader with [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command). Quotes and escapes do not change the verdict: `cat ./.e"nv"`, `c''at .env` and `cat .\env` are refused like `cat .env`, as is a read inside a substitution such as `echo "$(c'a't .env)"`. Quoted `echo`, `printf`, commit and heredoc text that only mentions a secret file is not matched on a line where no command can run it, so `echo 'never cat .env'` is allowed. Two kinds of text are still checked: `echo` or `printf` text that goes into a file or a pipe, and heredoc text [written to a script file](#text-written-to-a-script-file). A double-quoted string that expands is not a message: `echo "$API_KEY"` is still refused. A `;`, `|`, `&` or newline inside quotes does not end a command, so `echo "user=$USER; token=$GITHUB_TOKEN"` and a multi-line `gemini -p` prompt that names `$OPENAI_API_KEY` are refused too. Such a separator still ends a variable name, so `echo "$USER;TOKEN"` prints `$USER` and the word `TOKEN` and is allowed.
 
 A word whose quotes hold a space keeps its quotes for the patterns, but the file check reads each operand as bash passes it, so `cat "my dir/.e"nv` is refused as a read of `.env`.
+
+## Text written to a script file
+
+`cat > deploy.sh <<'EOF'` with `source .env` in its text is refused, also when no command on the line runs `deploy.sh`. A later call can run the script, so its text is checked when it is written. Heredoc text written to a script, a shell profile, a git hook or git's config, or a cron, launchd, systemd or `/etc` file is checked like a command. The rules for `cat` read the whole line as text, so after `cat >` a comment that names `.env` is refused too.
+
+When the line would pass without that text, the reason says that the script is the cause:
+
+```
+🔐 [cat-env] Cannot execute: The text of the script this command writes matched this rule: Sourcing .env loads secrets; Loading a secret file into the shell (.env file contains secrets). Text written to a script, hook, shell profile or system file is checked, because it can run later.
+```
+
+The reason names the script for `cat > file`, `tee file` and `cat | tee file` with a quoted heredoc, or one that holds no `$`, backtick or backslash. The pattern id, the level and the verdict do not depend on it.
 
 ## Variable names in `echo` and `printf`
 

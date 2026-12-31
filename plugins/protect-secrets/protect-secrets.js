@@ -1414,6 +1414,53 @@ function onlyAddressMatches(line, safetyLevel, cwd) {
   return values.every(v => v.kind !== 'd' || !v.value.startsWith('@') || isPlainBodyFile(v.value.slice(1), cwd));
 }
 
+// Text a heredoc writes to a script stays on the line for the rules, because a later call can run the script
+// and no rule sees its text again. The patterns then name what the text does as if this command did it. The
+// functions below change the reason of such a refusal and nothing else: never the verdict, id or level.
+const SCRIPT_NAME = /\.(?:sh|bash|zsh|ksh|command)$/;
+const OTHER_NUMBER = /(?:^|\s)\d+[<>]+[|-]?\s*$/;
+
+// The path a heredoc's text is written to by cat > file, tee file or cat | tee file, when it is one that
+// lineIsPlain calls a script. '' in every other form, and when the shell expands the text as it is written.
+function writtenScript(h, src) {
+  if (h.frame.parent || (!h.quoted && /[$`\\]/.test(src.slice(h.bodyStart, h.bodyEnd)))) return '';
+  for (let cmd = h.cmd; cmd; cmd = cmd.op === '|' ? h.frame.cmds[cmd.index + 1] : null) {
+    const targets = cmd.words.filter(w => w.target);
+    const inputs = targets.filter(w => !WRITE_REDIRECT.has(w.target));
+    if (cmd.group || inputs.length !== (cmd === h.cmd ? 1 : 0) || targets.some(w => OTHER_NUMBER.test(src.slice(cmd.words[0].start, w.start)))) return '';
+    const args = argv(cmd).slice(1);
+    const name = bareWord(cmd.words[0]);
+    const outputs = targets.filter(w => /^>[>|]?$/.test(w.target));
+    if (name === 'tee') return args.map(w => w.value).find(v => !v.startsWith('-') && scriptPath(v)) || '';
+    if (name !== 'cat' || args.length || outputs.length > 1) return '';
+    if (outputs.length) return scriptPath(outputs[0].value) ? outputs[0].value : '';
+  }
+  return '';
+}
+
+// The verdict with a reason that names the text of the script, when the same line without that text passes.
+function namesScriptText(cmd, safetyLevel, verdict) {
+  const read = readShell(cmd);
+  if (!read.sure) return verdict;
+  const scripts = [];
+  let rest = '';
+  let at = 0;
+  for (const h of read.heredocs) {
+    const file = writtenScript(h, cmd);
+    if (!file) continue;
+    scripts.push({ file, text: cmd.slice(h.bodyStart, h.bodyEnd) });
+    rest += cmd.slice(at, h.bodyStart);
+    at = h.bodyEnd;
+  }
+  if (!scripts.length || judgeBashCommand(rest + cmd.slice(at), safetyLevel).blocked) return verdict;
+  // Judged alone, the text says what it does. When it passes alone, a rule for the cat in front of it found a
+  // name in it, in a comment for example.
+  const own = scripts.map(s => judgeBashCommand(s.text, safetyLevel)).find(v => v.blocked);
+  const matched = own ? `matched this rule: ${own.pattern.reason}` : `holds a name this rule covers: ${verdict.pattern.reason}`;
+  const kind = scripts.every(s => SCRIPT_NAME.test(s.file)) ? 'script' : 'file';
+  return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
+}
+
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const verdict = judgeBashCommand(cmd, safetyLevel);
@@ -1422,7 +1469,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   const lifted = unseen ? listReachesNoCat(cmd, safetyLevel, cwd)
     : PRINT_RULES.has(id) ? printsNoSecret(cmd)
       : CURL_RULES.has(id) ? onlyAddressMatches(cmd, safetyLevel, cwd) : NAME_RULES.has(id) && passesInParts(cmd, cwd);
-  return lifted ? { blocked: false, pattern: null } : verdict;
+  return lifted ? { blocked: false, pattern: null } : namesScriptText(cmd, safetyLevel, verdict);
 }
 
 function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
