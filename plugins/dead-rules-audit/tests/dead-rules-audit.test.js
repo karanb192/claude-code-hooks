@@ -761,7 +761,8 @@ describe('Integration: --render CLI (renderCli)', () => {
   it('empty state: prints the friendly empty-state card and exits 0', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dra-render-empty-'));
     try {
-      const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false });
+      fs.writeFileSync(path.join(home, 'CLAUDE.md'), EVAL_RULE);
+      const { code, raw } = await runHook(undefined, home, { args: ['--render'], expectJson: false, cwd: home });
       assert.strictEqual(code, 0);
       assert.ok(raw.includes('Dead-Rules Audit'), 'expected the scorecard header');
       assert.ok(raw.includes('No rules have been exercised'), 'expected the empty-state line');
