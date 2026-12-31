@@ -357,16 +357,9 @@ function parseTestCounts(text) {
 // "2 errors", "1 failing", "Errors: 2", "# fail 1", "not ok 3".
 const FAILURE_COUNT_RE = /[1-9][\d,]{0,12}\s{1,9}(?:\w{1,30}\s{1,9})?(?:fail(?:ing|ed|ures?)|errors?)\b|\b(?:fail(?:ing|ed|ures?)?|errors?)\b\s{0,9}[:=]?\s{0,9}0{0,9}[1-9]|^[ \t]{0,40}not ok\b/im;
 
-function isCleanRun(result) {
-  const counts = parseTestCounts(result.text);
+function isCleanRun(result, counts) {
   return result.succeeded && !!counts && counts.passed > 0 && counts.failed === 0 &&
     ![STRONG_ERROR_RE, ERROR_RE, FAILURE_COUNT_RE].some((re) => re.test(result.text));
-}
-
-// The same reading that makes buildDigest report "tests failing".
-function isFailedRun(result) {
-  const counts = parseTestCounts(result.text);
-  return result.is_error || (!!counts && counts.failed > 0);
 }
 
 const commandOf = (use) => (use.input && (use.input.command || use.input.cmd)) || '';
@@ -374,9 +367,10 @@ const commandOf = (use) => (use.input && (use.input.command || use.input.cmd)) |
 /**
  * Ids of the failed test calls that the same command, byte for byte, later passed
  * in the same recorded folder. Used only to remove what buildDigest reports, so
- * anything the transcript leaves open keeps the failure.
+ * anything the transcript leaves open keeps the failure. countsOf holds what
+ * buildDigest read from the result of each test call, by id.
  */
-function fixedTestCalls(toolEvents) {
+function fixedTestCalls(toolEvents, countsOf) {
   const calls = new Map();
   toolEvents.forEach((ev, at) => {
     if (!ev.id) return;
@@ -399,10 +393,9 @@ function fixedTestCalls(toolEvents) {
   // The folder is recorded with the call and again with its result. When the two
   // differ, the run changed folder or ran beside something that did.
   const testRuns = [...calls.values()].filter(({ use, result, unclear }) =>
-    use && result && !unclear && use.at < result.at && use.cwd && use.cwd === result.cwd &&
-    typeof commandOf(use) === 'string' && TEST_CMD_RE.test(commandOf(use)));
-  const failed = testRuns.filter(({ result }) => isFailedRun(result));
-  const clean = failed.length ? testRuns.filter(({ result }) => isCleanRun(result)) : [];
+    use && result && !unclear && use.at < result.at && use.cwd && use.cwd === result.cwd && countsOf.has(use.id));
+  const failed = testRuns.filter(({ use, result }) => result.is_error || (countsOf.get(use.id) || {}).failed > 0);
+  const clean = failed.length ? testRuns.filter(({ use, result }) => isCleanRun(result, countsOf.get(use.id))) : [];
 
   return new Set(failed.filter((run) => clean.some((later) =>
     later.use.at > run.result.at &&
@@ -463,6 +456,7 @@ function buildDigest(messages, ctx = {}) {
   // falling back to the next result in sequence.
   const tests = [];
   const testCalls = []; // the call id of each entry in tests
+  const countsOf = new Map();
   for (let i = 0; i < toolEvents.length; i++) {
     const ev = toolEvents[i];
     if (ev.kind !== 'use') continue;
@@ -498,6 +492,7 @@ function buildDigest(messages, ctx = {}) {
       failed: counts ? counts.failed : null,
     });
     testCalls.push(ev.id);
+    countsOf.set(ev.id, counts);
   }
 
   // PRs: scan all text for PR urls / #numbers, then keep the ones created here.
@@ -542,7 +537,7 @@ function buildDigest(messages, ctx = {}) {
   // Dedup + cap, and only then drop what was fixed: a blocker the cap hid stays
   // hidden, and a text that an open failure shares stays shown.
   const found = [...new Set(blockers.map((b) => b.text))].slice(0, 5);
-  const fixed = fixedTestCalls(toolEvents);
+  const fixed = fixedTestCalls(toolEvents, countsOf);
   const open = new Set(blockers.filter((b) => !fixed.has(b.call)).map((b) => b.text));
   const blockerSet = found.filter((text) => open.has(text));
   // A failed run leaves the test totals together with its blocker, never without it.
