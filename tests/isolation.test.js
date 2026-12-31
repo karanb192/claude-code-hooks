@@ -97,8 +97,8 @@ describe('tests/isolate.js', () => {
   it('clears every setting the shipped scripts read', () => {
     const scripts = ['', 'lib'].flatMap((sub) => inPlugins(sub, (name) => name.endsWith('.js')));
     const names = new Set(scripts.flatMap((file) => [...read(file).matchAll(/\benv\.([A-Z][A-Z0-9_]+)|\benvBool\('([A-Z0-9_]+)'/g)].map((m) => m[1] || m[2])));
-    // PATH, PWD and LC_ALL belong to the system, not to the scripts: a run needs the first, the shell keeps the second at its own folder, and the scripts set the locale of the git they start.
-    for (const name of ['HOME', 'USERPROFILE', 'PATH', 'PWD', 'LC_ALL']) names.delete(name);
+    // PATH and LC_ALL belong to the system, not to the scripts: a run needs the first, and the scripts set the locale of the git they start.
+    for (const name of ['HOME', 'USERPROFILE', 'PATH', 'LC_ALL']) names.delete(name);
     assert.ok(names.has('HOOK_SAFETY_LEVEL') && names.has('CONTEXT_HOGS_BYTES_PER_TOKEN'), [...names].join(' '));
     const { env } = machine(Object.fromEntries([...names].map((name) => [name, '8'])));
     const left = JSON.parse(isolated(env, 'JSON.stringify(Object.keys(process.env))')).filter((name) => names.has(name));

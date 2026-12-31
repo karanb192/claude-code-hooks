@@ -1092,16 +1092,15 @@ function resolveBranches(cmd, sessionBranch, cwd) {
   return out;
 }
 
-// From a session on a protected branch, one commit that runs in another folder gets the verdict the
-// same call gets when it is sent from that folder. The line must be exactly one of
+// From a session on a protected branch, one commit that git runs in another folder gets the verdict of
+// the branch it lands on. The line must be exactly
 //
 //   git -C <folder> commit ...
-//   cd <folder> && git commit ...
 //
 // with every word typed out, so nothing on it can change what the folder is or run anything else.
-// Any other line, and any folder in doubt, is judged without this. A push is not here: which branch it
-// updates depends on the configuration there. As for every other repository a command names, the branch
-// is read from files and nothing is started.
+// Any other line, and any branch in doubt, is judged without this. A cd is not here: where it leads
+// depends on CDPATH, links and the shell's own idea of its folder. Nor is a push: which branch it
+// updates depends on the configuration there.
 //
 // One word: plain characters, or a quoted string with at most plain characters before it. Outside
 // quotes that leaves out every character a shell could act on, and = at the start (zsh reads =git
@@ -1119,96 +1118,64 @@ function literalWords(text) {
   return { words, rest: text.slice(end) };
 }
 
-// { folder, byCd, call } for a line of the form above, or null. call is the git call as it would be
-// typed in the folder.
+// { folder, call } for a line of the form above, or null. call is the git call without -C <folder>.
 function commitInFolder(typed) {
   const is = (w, name) => !!w && w.typed && w.value === name;
-  let text = typed;
-  let { words, rest } = literalWords(text);
-  let folder;
-  let at = 1;
-  const byCd = is(words[0], 'cd');
-  if (byCd) {
-    const and = /^[ \t]+&&(?=[ \t])/.exec(rest);
-    if (words.length !== 2 || !and) return null;
-    folder = words[1].value;
-    text = rest.slice(and[0].length);
-    ({ words, rest } = literalWords(text));
-  } else {
-    if (!is(words[1], '-C') || !words[2]) return null;
-    folder = words[2].value;
-    at = 3;
-  }
-  const sub = words[at];
-  if (!is(words[0], 'git') || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
-  // cd looks a bare name up in CDPATH first, and reads - and +1 as earlier folders.
-  if (!folder || folder.startsWith('-') || folder.length > 4096 || (byCd && !/^(?:\/|\.\.?(?:\/|$))/.test(folder))) return null;
-  return { folder, byCd, call: 'git' + text.slice(sub.start) };
+  const { words, rest } = literalWords(typed);
+  const [git, dashC, folder, sub] = words;
+  if (!is(git, 'git') || !is(dashC, '-C') || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
+  if (!folder.value || folder.value.startsWith('-') || folder.value.length > 4096) return null;
+  return { folder: folder.value, call: 'git' + typed.slice(sub.start) };
 }
 
-// The full path of the folder, or null when it is missing or a link is on the way to it: after a link,
-// .. is one folder to cd and another to git -C. The shell may have come to the session folder through a
-// link, which PWD then names.
-function plainFolder({ folder, byCd }, cwd) {
-  const linkFree = (p) => {
-    let at = '';
+// The git this guard starts for such a line: a regular executable file in an absolute PATH entry. A
+// relative or empty entry could name a program inside a folder the command names.
+function gitProgram() {
+  for (const d of (process.env.PATH || '').split(path.delimiter)) {
+    if (!path.isAbsolute(d)) continue;
+    const file = path.join(d, process.platform === 'win32' ? 'git.exe' : 'git');
     try {
-      return p.split('/').filter(Boolean).every((part) => !fs.lstatSync(at += '/' + part).isSymbolicLink()) && fs.statSync(at || '/').isDirectory();
-    } catch { return false; }
-  };
-  const sameFolder = (a, b) => {
-    try { const [x, y] = [fs.statSync(a), fs.statSync(b)]; return x.dev === y.dev && x.ino === y.ino; } catch { return false; }
-  };
-  if (path.isAbsolute(folder)) return linkFree(folder) ? path.resolve(folder) : null;
-  const pwd = process.env.PWD;
-  if (byCd && pwd && path.isAbsolute(pwd) && sameFolder(pwd, cwd) && !linkFree(pwd + '/' + folder)) return null;
-  return linkFree(cwd + '/' + folder) ? path.resolve(cwd, folder) : null;
+      if (!fs.statSync(file).isFile()) continue;
+      fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch {}
+  }
+  return null;
 }
 
-// The branch a folder is on, or '' when the files leave a doubt. HEAD names the branch, and the branch
-// is there as a ref file that holds a commit id, or as a packed ref. That leaves out a detached HEAD, a
-// symbolic ref to another branch, a repository that keeps its refs in another format and a branch with
-// no commit yet. A name that ends in main, master or HEAD in any letter case is left out too: git or the
-// disk can read some of those as another ref.
-function branchInFolder(dir) {
-  const gitDir = findGitDir(dir);
-  const named = headBranch(gitDir);
-  if (PROTECTED_BRANCHES.includes(named)) return named;
-  if (!hasBranch(gitDir, named) || /(?:^|\/)(?:main|master|head)$/i.test(named)) return '';
-  const has = (d, ...names) => names.every((n) => fs.existsSync(path.join(d, n)));
-  // git passes over a .git that is not a repository, and stops at a bare repository on the way up.
-  const common = path.resolve(gitDir, (readSmall(path.join(gitDir, 'commondir')) || '').trim());
-  if (!has(common, 'objects', 'refs')) return '';
-  for (let d = dir; ; d = path.dirname(d)) {
-    if (has(d, 'HEAD', 'objects', 'refs')) return '';
-    if (has(d, '.git')) break;
-  }
-  const heads = path.join(common, 'refs', 'heads');
+// The branch a commit in the folder lands on, or '' when it is in doubt. git answers it, asked from the
+// same folder and with the same words as the call itself, so it finds the repository the call will find.
+// It follows a symbolic ref to the end, and fails on a detached HEAD. The full ref name is read, because
+// --short prints heads/main when a tag is named main too. A name that only ends in main or master, or
+// has other letter case, is left in doubt: a link or the disk can make it the same ref file.
+const ASK_LIMIT_MS = 3000;
+function branchInFolder(folder, cwd) {
+  const git = gitProgram();
+  if (!git) return '';
+  let ref;
   try {
-    const ref = path.join(heads, named);
-    try { fs.lstatSync(ref); } catch (e) { return e.code === 'ENOENT' ? named : ''; }
-    // The real path also shows a link, and a name the disk only matches in another letter case.
-    const real = path.relative(fs.realpathSync.native(heads), fs.realpathSync.native(ref));
-    return real === named && /^[0-9a-f]{40,64}\s*$/.test(readSmall(ref) || '') ? named : '';
-  } catch { return ''; }
+    ref = execFileSync(git, ['-C', folder, 'symbolic-ref', '--quiet', 'HEAD'], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: ASK_LIMIT_MS, killSignal: 'SIGKILL', maxBuffer: 4096, windowsHide: true });
+  } catch {
+    return '';
+  }
+  const branch = (/^refs\/heads\/([\x21-\x7e]+)\r?\n$/.exec(ref) || [])[1] || '';
+  return PROTECTED_BRANCHES.includes(branch) || !/(?:^|\/)(?:main|master)$/i.test(branch) ? branch : '';
 }
 
 // Codex reports the session's folder, and a command can run in another one, so there only a full path
 // says which folder a line reaches. codex.js runs this guard alone, --host codex runs it in guard-pack.
 const ON_CODEX = path.basename(process.argv[1] || '') === 'codex.js' || /(?:^| )--host[ =]codex(?: |$)/.test(process.argv.slice(2).join(' '));
 
-// The verdict for such a line, or null when it is not one or its folder is in doubt.
+// The verdict for such a line, or null when it is not one or its branch is in doubt.
 const GIT_ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND'];
 function verdictInFolder(typed, safetyLevel, cwd) {
   if (!cwd || !path.isAbsolute(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
   const line = commitInFolder(typed);
   if (!line || (ON_CODEX && !path.isAbsolute(line.folder))) return null;
-  const dir = plainFolder(line, cwd);
-  const branch = dir && branchInFolder(dir);
+  const branch = branchInFolder(line.folder, cwd);
   if (!branch) return null;
   const outer = plain;
-  // With the branch given, the check starts no git of its own.
-  const verdict = checkCommand(line.call, branch, safetyLevel, dir);
+  const verdict = checkCommand(line.call, branch, safetyLevel, cwd);
   plain = outer;
   return verdict;
 }

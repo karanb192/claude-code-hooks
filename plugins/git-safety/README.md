@@ -2,7 +2,7 @@
 
 > Branch-aware git guardrails plus destructive gh CLI protection: denies the operations that rewrite shared history or close things you didn't mean to close.
 
-A `PreToolUse` hook fires before every `Bash` call and checks the command against a tiered pattern list. On a match it returns `permissionDecision: "deny"` with the pattern id and reason, so Claude sees exactly why the command was refused. Branch-aware rules (`git commit`, `merge`, `rebase`, `reset`, `push` while on a protected branch) resolve the branch at check time in the repository the command reaches (`git branch --show-current` for the session's repository, the `HEAD` file for any other); everything else matches on the command text alone. The session's repository is the folder the command runs in, taken from the payload's `cwd` (the hook's own folder only when the payload has none), and `cd` or `-C` in the command resolve from it. A `cwd` whose branch cannot be read (a missing folder, git failing) refuses the branch rules; a folder outside any git repository has no branch to protect. Protected branches are `main` and `master`.
+A `PreToolUse` hook fires before every `Bash` call and checks the command against a tiered pattern list. On a match it returns `permissionDecision: "deny"` with the pattern id and reason, so Claude sees exactly why the command was refused. Branch-aware rules (`git commit`, `merge`, `rebase`, `reset`, `push` while on a protected branch) resolve the branch at check time in the repository the command reaches (`git branch --show-current` for the session's repository, the `HEAD` file for any other, and git itself for a [commit in another folder](#commit-in-another-folder)); everything else matches on the command text alone. The session's repository is the folder the command runs in, taken from the payload's `cwd` (the hook's own folder only when the payload has none), and `cd` or `-C` in the command resolve from it. A `cwd` whose branch cannot be read (a missing folder, git failing) refuses the branch rules; a folder outside any git repository has no branch to protect. Protected branches are `main` and `master`.
 
 ## Install
 
@@ -69,18 +69,21 @@ Any other line with a heredoc commit is refused on `main`, including one with a 
 
 ### Commit in another folder
 
-From a session on `main`, a commit that runs in a linked worktree or another repository gets the verdict it would get if the session were in that folder. On a feature branch there, these are allowed:
+From a session on `main`, a commit that git runs in a linked worktree or another repository is judged by the branch it lands on. On a feature branch there, this is allowed:
 
 ```sh
 git -C ../feature commit -m "Add a thing"
-cd ../feature && git commit -m "Add a thing"
 ```
 
-- The line is exactly `git -C <folder> commit ...` or `cd <folder> && git commit ...`. No other command, option before `commit`, variable, substitution, unquoted glob or `~`, line break, or redirect other than `2>&1`, `>&2` and those to `/dev/null`.
-- After `cd`, the folder starts with `/`, `./` or `../` (or is `.` or `..`), because `cd` looks a bare name up in `CDPATH` first. On Codex the folder is a full path in both forms, because Codex reports the folder of the session and a command can run in another one.
-- The branch is read from the files of the repository there. The refusal stays when they leave a doubt: a folder that is missing, not a repository or bare, a link anywhere in its path, a detached `HEAD`, a branch that is a symbolic ref or has no commit yet, a repository with reftable refs, and a branch name that ends in `main` or `master`.
+- The line is exactly `git -C <folder> commit ...`. No other command, option before `commit`, variable, substitution, unquoted glob or `~`, line break, or redirect other than `2>&1`, `>&2` and those to `/dev/null`. On Codex the folder is a full path, because Codex reports the folder of the session and a command can run in another one.
+- For this one form the guard starts git once in the folder the command names: `git -C <folder> symbolic-ref --quiet HEAD`, which only reads, with a limit of 3 seconds. It uses the first `git` in an absolute entry of `PATH`.
+- The refusal stays when git gives no branch or no answer in time: a folder that is missing or not a repository, a detached `HEAD`, a repository git refuses to read. It also stays for a branch such as `feature/main` or `Main`, whose name ends in `main` or `master` but is not exactly that.
 
-A push in another folder stays refused from a session on `main`, because where a push lands depends on configuration the guard does not work out. So does every other subcommand (`merge`, `rebase`, `reset` and so on), and a longer line, such as `git -C ../feature add -A && git -C ../feature commit -m x`. Run the calls one at a time.
+These stay refused from a session on `main`:
+
+- `cd ../feature && git commit ...`, because where a `cd` leads depends on `CDPATH`, links and the shell. Use `git -C ../feature commit ...`.
+- A push in another folder, because where a push lands depends on configuration the guard does not work out.
+- Every other subcommand (`merge`, `rebase`, `reset` and so on), and a longer line, such as `git -C ../feature add -A && git -C ../feature commit -m x`. Run the calls one at a time.
 
 ### What it does not catch
 
@@ -111,7 +114,7 @@ From 1.2.0, a guard that cannot finish its check refuses the call instead of all
 
 ## Data & privacy
 
-Blocked commands are logged (with timestamp, pattern id, session id, cwd, and permission mode) to `~/.claude/hooks-logs/<date>.jsonl`. The only command it runs is `git branch --show-current`, locally, in the folder the command runs in. For another repository the command names it runs nothing: it reads that repository's `HEAD` and ref files. It makes no network calls.
+Blocked commands are logged (with timestamp, pattern id, session id, cwd, and permission mode) to `~/.claude/hooks-logs/<date>.jsonl`. It runs `git branch --show-current`, locally, in the folder the command runs in. For another repository the command names it runs nothing and reads that repository's `HEAD` and ref files, with one exception: from a session on `main`, for a line that is one [commit in another folder](#commit-in-another-folder), it starts `git -C <folder> symbolic-ref --quiet HEAD` once, which only reads, with a limit of 3 seconds. It makes no network calls.
 
 ## Uninstall
 
