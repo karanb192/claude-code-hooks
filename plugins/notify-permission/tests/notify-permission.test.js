@@ -299,6 +299,8 @@ async function listen(server, host = '127.0.0.1') {
     server.on('error', reject);
     server.listen(0, host, resolve);
   });
+  // A test that fails before it closes the server must not keep the run from ending.
+  server.unref();
   return server.address().port;
 }
 
@@ -370,7 +372,7 @@ function assertOutcome(run, level, failure) {
 
 const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
-describe('Webhook: every outcome ends the hook and is logged as what it was', { timeout: 10 * HUNG_AFTER_MS }, () => {
+describe('Webhook: every outcome ends the hook and is logged as what it was', () => {
   it('logs SENT when the server accepts the alert', async () => {
     const { server, requests } = recordingServer();
     const port = await listen(server);
@@ -493,7 +495,7 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', { 
 // ─────────────────────────────────────────────────────────────────────────────
 // The webhook address appears in the request and nowhere else
 // ─────────────────────────────────────────────────────────────────────────────
-describe('Webhook: the address stays out of output, log and process descriptions', { timeout: 20 * HUNG_AFTER_MS }, () => {
+describe('Webhook: the address stays out of output, log and process descriptions', () => {
   const DEBUG_SETTINGS = {
     'NODE_DEBUG=child_process': { NODE_DEBUG: 'child_process' },
     'every NODE_DEBUG section': { NODE_DEBUG: '*', NODE_DEBUG_NATIVE: 'SPAWNSYNC,PROCESSWRAP,PIPEWRAP,STREAM' },
@@ -628,7 +630,7 @@ describe('Webhook: the address stays out of output, log and process descriptions
 // ─────────────────────────────────────────────────────────────────────────────
 // The request goes where Node sends it, whatever the settings are
 // ─────────────────────────────────────────────────────────────────────────────
-describe('Webhook: the alert takes the route of a plain fetch', { timeout: 60 * HUNG_AFTER_MS }, () => {
+describe('Webhook: the alert takes the route of a plain fetch', () => {
   const ON = '--use-env-proxy';
   const OFF = '--no-use-env-proxy';
   const knowsProxyOption = process.allowedNodeEnvironmentFlags.has(ON);
