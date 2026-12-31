@@ -38,11 +38,12 @@ const isProse = (file) => ['', '.md', '.markdown', '.mdx', '.txt'].includes(path
  *   options.root      imports from outside this folder are not read; null for no limit
  *   options.home      what `~/` stands for
  *   options.maxBytes  for the CLAUDE.md and all imports together
+ *   options.check     called before every step, throws when the time is up
  *
  * Returns { files, unread }: the lines of each file as in lib/markdown.js, and
  * { target, why } for every other import that names a text file.
  */
-function readImports(source, text, { root, home, maxBytes }) {
+function readImports(source, text, { root, home, maxBytes, check = () => {} }) {
   const files = [];
   const unread = new Map(); // by the whole path
   const real = fs.realpathSync.native(source);
@@ -52,6 +53,7 @@ function readImports(source, text, { root, home, maxBytes }) {
 
   function follow(imports, folder, hops) {
     for (const target of imports) {
+      check();
       const file = path.resolve(folder, /^~(?=\/|$)/.test(target) ? path.join(home, target.slice(1)) : target);
       if (!isProse(file)) continue;
       const why = target ? read(file, hops) : 'path too long';
@@ -99,6 +101,7 @@ function readImports(source, text, { root, home, maxBytes }) {
     return null;
   }
 
+  check();
   follow(readMarkdown(text).imports, path.dirname(real), 1);
   // Another import may have led to it since.
   return { files, unread: [...unread].filter(([file]) => !seen.has(file)).map(([, skipped]) => skipped) };

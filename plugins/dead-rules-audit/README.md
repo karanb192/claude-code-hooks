@@ -27,15 +27,19 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install dead-rules-a
 
 ## Rules in imported files
 
-Only rules written in CLAUDE.md itself are judged. Rules in files that it imports with `@path` are listed below them on the card, marked `@` and `imported`:
+Only rules written in CLAUDE.md itself are judged. Rules in files that it imports with `@path` are listed on a second card below, marked `@` and `imported`:
 
 ```
-│ From imported files: 2 rules, listed and not judged · 1 diffs observed
+┌─ Rules from imported files ─────────────────────────────────────────
+│ 2 rules, listed and not judged · 1 diffs observed
 │ @   Never use eval in handlers         1    -     -     · imported
 │ @   Never use any in types             1    -     -     · imported
+└────────────────────────────────────────────────────────────────────
 ```
 
-`rel` says how many edits had to do with the rule. There is no violation, no compliance and no `promote→hook` flag for an imported rule. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md. Imports change nothing about how the rules of CLAUDE.md are judged or counted.
+`rel` says how many edits had to do with the rule. There is no violation, no compliance and no `promote→hook` flag for an imported rule. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md. Imports change nothing about how the rules of CLAUDE.md are judged or counted: that work is done and saved first, and what goes wrong with imports afterwards costs only their list. The second card then says "The list could not be updated", and counting starts again with the next edit that works.
+
+The work on imports has limits, for each edit and each card: it stops after 500 ms, looks at the first 2,000 characters of a line and the first 256 KB of an edit, and leaves out keywords of more than 100 characters and more than 50 of a kind in one rule.
 
 Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. In an imported file, comments, code blocks and the path of an import are no rules.
 
@@ -49,7 +53,7 @@ These imports are not read, and the card names them:
 
 A file with another ending than `.md`, `.markdown`, `.mdx` or `.txt`, such as `@package.json`, is not read and not named. Neither is a name without an ending, such as `@someone`, unless it is written as a path (`@../NOTES`).
 
-**A card without rules says why:** there is no CLAUDE.md, the nearest one is empty, larger than 256 KB or cannot be read, or there is no rule in it and its imports. `AGENTS.md` is read only when a CLAUDE.md imports it. `CLAUDE.local.md` and `.claude/rules/` are not read.
+**A card without rules says why:** there is no CLAUDE.md, the nearest one is empty, larger than 256 KB or cannot be read, or it has no rules of its own. `AGENTS.md` is read only when a CLAUDE.md imports it. `CLAUDE.local.md` and `.claude/rules/` are not read.
 
 ## Which rules it judges
 

@@ -19,7 +19,7 @@ well Claude follows it. A rule marked
 `not in CLAUDE.md now` was removed or reworded since. It is produced by the
 `dead-rules-audit` hook, which records as you work.
 
-Rows marked `@` and `imported` are rules of files that CLAUDE.md imports. They are
+A second card has the rules of files that CLAUDE.md imports, marked `@`. They are
 listed and not judged: say nothing about how well Claude follows them, and do not
 suggest a hook for them. Moving a rule into CLAUDE.md itself gets it judged.
 
@@ -27,4 +27,5 @@ Briefly call out the 1-3 worst offenders and, for any rule flagged
 `promote→hook`, suggest making it deterministic (a PreToolUse/PostToolUse hook or
 a lint rule) instead of relying on Claude to remember it. Keep it short; do not
 re-run any commands. If the card says that older records are not counted, why
-there are no rules, or that imports were not read, mention it in one line.
+there are no rules, that imports were not read or that their list could not be
+updated, mention it in one line.

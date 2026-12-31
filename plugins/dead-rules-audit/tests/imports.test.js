@@ -16,7 +16,7 @@ const path = require('node:path');
 
 require('../../../tests/isolate.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
-const { renderScorecard, emptyLedger, handleSessionStart } = require(SCRIPT);
+const { renderScorecard, emptyLedger, handlePostToolUse, handleSessionEnd } = require(SCRIPT);
 const { readImports } = require('../lib/imports.js');
 const { readMarkdown } = require('../lib/markdown.js');
 
@@ -187,7 +187,7 @@ describe('through the hook', () => {
   });
   const card = (cwd) => node(['--render'], undefined, cwd);
   const listed = (out) => out.split('\n').filter(l => l.startsWith('│ @ ')).map(l => l.slice(6).replace(/ {2,}/g, ' '));
-  const own = (out) => out.split('\n').filter(l => /^│ (?:\d|- |  #|⚠)/.test(l));
+  const own = (out) => out.split('└')[0].split('\n').filter(l => /^│ (?:\d|- |  #|⚠)/.test(l));
   const ledger = (kind = 'projects') => {
     const dir = path.join(home, '.claude', 'dead-rules-audit', kind);
     return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf-8'));
@@ -200,7 +200,7 @@ describe('through the hook', () => {
     event('SessionStart');
     write('src/a.ts', 'const y: any = eval("1");\n');
     for (const out of [card(), JSON.parse(event('SessionEnd')).systemMessage]) {
-      assert.match(out, /From imported files: 2 rules, listed and not judged · 1 diffs observed/);
+      assert.match(out, /Rules from imported files[^]*2 rules, listed and not judged · 1 diffs observed/);
       assert.deepStrictEqual(listed(out), ['Never use eval in handlers 1 - - · imported', 'Never use any in types 1 - - · imported']);
       assert.doesNotMatch(out, MORE);
     }
@@ -212,7 +212,7 @@ describe('through the hook', () => {
     assert.match(card(), /overall compliance on judgeable rules: n\/a/);
     assert.doesNotMatch(card(), /promot|violated|\d%/);
     assert.throws(() => ledger(), /ENOENT/);
-    assert.deepStrictEqual(Object.values(ledger('imported').rules), [{ text: 'Never use eval', relevant: 4 }, { text: 'Never use var', relevant: 4 }]);
+    assert.deepStrictEqual([ledger('imported').diffs, ...Object.values(ledger('imported').rules)], [4, 4, 4]);
   });
   it('an edit counts for them only when it has to do with them, and once', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n', 'a.md': '- Never use `eval`\n- Never use `eval`\n', 'b.md': '* Never use **`eval`**\n- Always test the `parser`\n' });
@@ -280,11 +280,11 @@ describe('through the hook', () => {
     const out = card();
     assert.strictEqual(listed(out).length, 20);
     assert.match(out, /and 180 more/);
-    assert.match(out, /Only the first 200 rules from imported files are listed/);
+    assert.match(out, /Only the first 200 rules are listed/);
   });
   it('inside a repository a package may import from its root, outside git only from its own folder', () => {
     put({ 'pkg/CLAUDE.md': '@../shared.md\n', 'shared.md': '- Never use `eval`\n' });
-    assert.match(card(path.join(app, 'pkg')), /No rules found.*\n.*@\.\.\/shared\.md \(outside the project\)/);
+    assert.match(card(path.join(app, 'pkg')), /CLAUDE\.md has no rules of its own[^]*@\.\.\/shared\.md \(outside the project\)/);
     execFileSync('git', ['init', '-q'], { cwd: app });
     assert.deepStrictEqual(listed(card(path.join(app, 'pkg'))), ['Never use eval 0 - - · imported']);
   });
@@ -305,6 +305,64 @@ describe('through the hook', () => {
     assert.match(JSON.parse(event('SessionEnd')).systemMessage, /1 sessions/);
   });
 
+  describe('a failure with imports costs only their list', () => {
+    const CLAUDE = '# Rules\n\n- Never use `var`, use `const` instead\n\n## Reference\n\n@style.md\n';
+    const FAILED = /The list could not be updated, so it is not shown/;
+    const folder = () => path.join(home, '.claude', 'dead-rules-audit', 'imported');
+    const noRoot = { skip: process.platform === 'win32' || process.getuid() === 0 };
+    // Three edits that break the rule, the fault, four edits that follow it.
+    const run = (fault, undo = () => {}) => {
+      put({ 'CLAUDE.md': CLAUDE, 'style.md': '- Always write short functions\n' });
+      for (let i = 0; i < 3; i += 1) write(`a${i}.js`, 'var x = 1;\n');
+      fault();
+      for (let i = 0; i < 4; i += 1) write(`b${i}.js`, 'const x = 1;\n');
+      const out = card();
+      const { updated, ...rest } = ledger();
+      undo();
+      return { out, own: own(out), rest };
+    };
+    // The rule was followed in four edits of seven: 57%, and no promotion.
+    const check = ({ own: rows, rest }) => {
+      assert.deepStrictEqual(rows, ['│ 1 rules tracked · 7 diffs observed · 0 sessions', '│ 1   Never use var, use const instead   7    3     57%   ']);
+      assert.strictEqual(rest.diffs, 7);
+      assert.deepStrictEqual(Object.values(rest.rules).map(e => [e.relevant, e.judged, e.violated]), [[7, 7, 3]]);
+    };
+
+    it('an image of 40,000 characters in a rule', () => {
+      const { out, ...result } = run(() => put({ 'style.md': `- Use this icon: ![icon](data:image/png;base64,${'iVBORw0KGgo'.repeat(3700)})\n` }));
+      check(result);
+      assert.match(listed(out)[0], /^Use this icon: .* 0 - - · imported$/);
+    });
+    it('a folder of counts that cannot be written to', noRoot, () => {
+      const { out, ...result } = run(() => fs.chmodSync(folder(), 0o500), () => fs.chmodSync(folder(), 0o700));
+      check(result);
+      assert.match(out, FAILED);
+      assert.deepStrictEqual(listed(out), []);
+      // The counts miss four edits, so they begin again with the next one.
+      assert.match(card(), FAILED);
+      write('c.js', 'const y = 1; // short functions\n');
+      assert.match(card(), /1 rules, listed and not judged · 1 diffs observed/);
+      assert.strictEqual(listed(card()).length, 1);
+    });
+    it('a file in the place of that folder', () => {
+      const { out, ...result } = run(() => { fs.rmSync(folder(), { recursive: true }); fs.writeFileSync(folder(), 'x'); });
+      check(result);
+      assert.match(out, FAILED);
+    });
+    it('damaged counts are not shown, and begin again with the next edit', () => {
+      for (const text of ['{', '', '[]', 'null', '{"diffs":-1,"rules":{}}', '{"diffs":1,"rules":{"a":"b"}}', '{"diffs":1}']) {
+        const damage = () => fs.writeFileSync(path.join(folder(), fs.readdirSync(folder())[0]), text);
+        const { out, ...result } = run(damage);
+        check(result);
+        assert.match(out, /1 rules, listed and not judged · 4 diffs observed/, text);
+        damage();
+        assert.match(card(), FAILED, text);
+        assert.deepStrictEqual(own(card()), result.own);
+        forget();
+      }
+    });
+  });
+
   describe('a card without rules says why, and does not ask for more edits', () => {
     it('no CLAUDE.md', () => {
       assert.match(card(), /No CLAUDE\.md found for this folder/);
@@ -315,7 +373,7 @@ describe('through the hook', () => {
         put({ 'pkg/CLAUDE.md': text });
         const at = path.join(app, 'pkg');
         assert.ok(card(at).includes(`The nearest CLAUDE.md ${why}, so there are no rules to score.`), card(at));
-        assert.doesNotMatch(card(at), /edit some files|No CLAUDE\.md|No rules found/);
+        assert.doesNotMatch(card(at), /edit some files|No CLAUDE\.md|no rules of its own/);
         put({ 'CLAUDE.md': '- Never use `eval`\n' });
         write('pkg/a.js', 'eval("1");\n');
         assert.ok(card(at).includes(`The nearest CLAUDE.md ${why}. The rules are those of the next one found.`), card(at));
@@ -327,14 +385,14 @@ describe('through the hook', () => {
       put({ 'CLAUDE.md': '- Never use `eval`\n' });
       fs.chmodSync(path.join(app, 'CLAUDE.md'), 0);
       assert.match(card(), /CLAUDE\.md cannot be read/);
-      assert.doesNotMatch(card(), /edit some files|No CLAUDE\.md|No rules found/);
+      assert.doesNotMatch(card(), /edit some files|No CLAUDE\.md|no rules of its own/);
     });
     it('one without rules, also at the end of a session', () => {
       put({ 'CLAUDE.md': 'A web shop.\n\n@notes.md\n', 'notes.md': 'It sells shoes.\n' });
       event('SessionStart');
       write('a.js', 'eval("1");\n');
       for (const out of [card(), JSON.parse(event('SessionEnd')).systemMessage]) {
-        assert.match(out, /No rules found in CLAUDE\.md or its imports/);
+        assert.match(out, /CLAUDE\.md has no rules of its own/);
         assert.doesNotMatch(out, MORE);
       }
     });
@@ -342,7 +400,7 @@ describe('through the hook', () => {
       put({ 'CLAUDE.md': '- Never use `eval`\n' });
       write('a.js', 'eval("1");\n');
       put({ 'CLAUDE.md': 'A web shop.\n' });
-      assert.match(card(), /No rules found[^]*Never use eval.*not in CLAUDE\.md now/);
+      assert.match(card(), /CLAUDE\.md has no rules of its own[^]*Never use eval.*not in CLAUDE\.md now/);
     });
     it('with rules of its own that no edit has touched, it still asks for edits', () => {
       put({ 'CLAUDE.md': '- Never use `eval`\n\n@a.md', 'a.md': '- Never use `var`\n' });
@@ -369,18 +427,20 @@ describe('through the hook', () => {
 
 describe('long input', () => {
   it('is read in time that grows with the text, not with its square', () => {
-    // From the files to the finished lists of rules.
+    // An edit and the card, from the files to the finished lists.
     const ms = (text, main = '@big.md\n') => {
       put({ 'CLAUDE.md': main, 'big.md': text, 'a.md': '- Never use `eval`\n', a: 'a' });
       const began = process.hrtime.bigint();
-      handleSessionStart({ cwd: app, session_id: 'long' });
+      const content = 'eval(x);\n'.repeat(1000);
+      handlePostToolUse({ tool_name: 'Write', cwd: app, tool_input: { file_path: path.join(app, 'a.js'), content }, tool_response: { type: 'create', originalFile: null } });
+      handleSessionEnd({ cwd: app, session_id: 'long' });
       return Number(process.hrtime.bigint() - began) / 1e6;
     };
     const references = '@a.md '.repeat(32000);
     assert.ok(ms(references) < 1500);
     assert.ok(ms('', references) < 1500);
     let total = 0;
-    for (const seed of ['`', '` `` ', '<!--', '<!-- `', '@', '@a ', '@.', '@a\\ ', '[@a](', '    @a\n\n', '- `\n', '> ', '```\n', '-->', ' ', '#', '<a ', '<a>\n', '@a.md\n', '- @a.md\n', 'a <!--\n@a.md\n-->\n', 'a <!--\n', '* * * ', '- a\n  - b\n', '- Never use `eval`\n', '- Use it\n', 'use ']) {
+    for (const seed of ['`', '` `` ', '<!--', '<!-- `', '@', '@a ', '@.', '@a\\ ', '[@a](', '    @a\n\n', '- `\n', '> ', '```\n', '-->', ' ', '#', '<a ', '<a>\n', '@a.md\n', '- @a.md\n', 'a <!--\n@a.md\n-->\n', 'a <!--\n', '* * * ', '- a\n  - b\n', '- Never use `eval`\n', '- Use it\n', 'use ', '- Use `.a.a.a', '- Use $$$(((', '- Use a b c d ', `- Use ${'x'.repeat(150)}\n`]) {
       total += ms(`@${seed.repeat(Math.ceil(MAX / seed.length))}`.slice(0, MAX - 2000));
     }
     assert.ok(total < 20000, String(total));
