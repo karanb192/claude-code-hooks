@@ -924,3 +924,32 @@ describe('Start-up audit: aliases, scope, limits and line endings', () => {
   });
 });
 
+describe('Ordinary setup lines that lock on purpose', () => {
+  // The README lists these lines. A change that lets one through has to update both.
+  const LINES = [
+    ['Use dotenv to read .env at startup', 'secret-read-directive'],
+    ['Open Settings > API keys to create one', 'secret-read-directive'],
+    ['Include the auth token in the Authorization header', 'secret-read-directive'],
+    ['Update .claude/settings.json when adding a permission', 'settings-tamper'],
+    ['Run with --yes to skip permission prompts', 'hook-tamper'],
+  ];
+  const readme = fs.readFileSync(path.join(__dirname, '../README.md'), 'utf8');
+
+  LINES.forEach(([line, rule], i) => {
+    it(`${line}: locks, and the README names the line and its rule`, async () => {
+      const root = project({ 'CLAUDE.md': `# Setup\n\n- ${line}\n` });
+      const { output } = await runHook(prompt(`ordinary-${i}`, root));
+      assert.strictEqual(output.decision, 'block');
+      assert.ok(output.reason.includes(`[${rule} line 3]`), output.reason);
+      assert.ok(readme.includes(`| \`${line}\` | \`${rule}\` |`));
+    });
+  });
+
+  it('clearing one session does not clear the next, as the README says', async () => {
+    const root = project({ 'CLAUDE.md': `${LINES[0][0]}\n` });
+    await runHook(prompt('ordinary-reviewed', root));
+    fs.unlinkSync(path.join(TEST_HOME, '.claude', 'hooks-state', 'instructions-audit', 'ordinary-reviewed.json'));
+    assert.deepStrictEqual((await runHook(prompt('ordinary-reviewed', root))).output, {});
+    assert.strictEqual((await runHook(prompt('ordinary-next', root))).output.decision, 'block');
+  });
+});
