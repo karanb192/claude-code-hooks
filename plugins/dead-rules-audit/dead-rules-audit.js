@@ -5,22 +5,23 @@
  * Parses CLAUDE.md into numbered atomic rules at SessionStart, then on every
  * Edit/Write passively tallies: per rule: how often it was RELEVANT to the
  * change and whether it was FOLLOWED or VIOLATED. Tallies persist in one local
- * ledger per project under ~/.claude/dead-rules-audit/projects/. At SessionEnd
- * (and on manual invocation) it renders that project's worst-first compliance
+ * ledger per project under ~/.claude/dead-rules-audit/projects/. At SessionStart
+ * (and on manual invocation) it shows that project's worst-first compliance
  * scorecard: rule text, times relevant, times violated, compliance %, plus a
  * "promote to hook?" suggestion for chronically-ignored rules. Rules of files that
  * CLAUDE.md imports with `@path` are listed below the scorecard and never judged. Zero
  * deps, zero network, fully deterministic.
  *
  * Registers on THREE events (branch on hook_event_name):
- *   - SessionStart : parse CLAUDE.md, remember which project's card the end shows
+ *   - SessionStart : parse CLAUDE.md, remember which project the session counts for,
+ *     and at a start, resume or clear show the compliance scorecard via `systemMessage`
  *   - PostToolUse (Edit|MultiEdit|Write) : score the diff against each rule of the
  *     project that has the file, update that project's ledger
- *   - SessionEnd   : render the compliance scorecard via `systemMessage`
- * The SessionEnd scorecard is surfaced to you through `systemMessage` (a
- * universal hook-output field the docs show to the user across all events) and
- * is ALSO persisted to ~/.claude/hooks-logs/<date>.jsonl (SCORECARD entries) so
- * it stays durable and re-viewable. You can re-render on demand any time with
+ *   - SessionEnd   : count the session and log the scorecard to
+ *     ~/.claude/hooks-logs/<date>.jsonl (SCORECARD entries). Claude Code discards
+ *     what a hook returns at this event, so nothing is shown then.
+ * Keep the SessionStart entry synchronous: the `systemMessage` of an async hook goes
+ * to the model instead of the screen. You can re-render on demand any time with
  * the --render flag (`node dead-rules-audit.js --render`, e.g. as a weekly
  * maintenance/cron command), run from the project's folder, or by piping an
  * explicit `{"hook_event_name":"Manual","cwd":"/path/to/project"}` payload.
@@ -61,7 +62,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
-const { importedCard } = require('./lib/imported.js');
+const { importedCard, printable } = require('./lib/imported.js');
 
 function home() {
   return process.env.HOME || os.homedir();
@@ -593,10 +594,10 @@ function pad(s, n) {
 // opts.unattributed: the pre-1.0.5 ledger, to mention under a project's card.
 // opts.note: a line for the header. opts.notices: why there are no rules, if that is so.
 function renderScorecard(ledger, opts = {}) {
-  const rows = scorecardRows(ledger, opts.rules);
+  const rows = scorecardRows(ledger, opts.rules).map(r => ({ ...r, text: printable(String(r.text)) }));
   const lines = [];
   lines.push('┌─ CLAUDE.md Dead-Rules Audit ' + '─'.repeat(40));
-  if (opts.project) lines.push(`│ project: ${opts.project}`);
+  if (opts.project) lines.push(`│ project: ${printable(opts.project)}`);
   if (opts.note) lines.push(`│ ${opts.note}`);
   const totalViol = rows.reduce((s, r) => s + r.violated, 0);
   const totalJudged = rows.reduce((s, r) => s + r.judged, 0);
@@ -669,6 +670,11 @@ function isReadable(file) {
   try { fs.accessSync(file, fs.constants.R_OK); return true; } catch { return false; }
 }
 
+// What /dead-rules-audit:scorecard prints. The session start shows the same.
+function fullCard(session, ledger = loadLedger(session.project)) {
+  return '\n' + renderProjectCard(session, ledger) + '\n' + listOfImports(session);
+}
+
 function renderProjectCard(session, ledger) {
   return renderScorecard(ledger, {
     project: session.project.name,
@@ -679,7 +685,7 @@ function renderProjectCard(session, ledger) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Session state: remember where THIS session started, for the card its end shows.
+// Session state: remember where THIS session started, for the project its end counts.
 // Edits never look at it: whose they are depends on the edited file alone.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -757,6 +763,26 @@ function startedIn(data) {
 // Event handlers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Whether a person will see a systemMessage from this session start. `claude -p` does
+ * not display one, and compact and fork do not start a new session in front of the
+ * person. Neither variable is documented: both were read from a running 2.1.358, and
+ * the second is for a version that does not set the first.
+ */
+function isForPerson(data, env = process.env) {
+  const headless = env.CLAUDE_CODE_SESSION_ATTENDED
+    ? env.CLAUDE_CODE_SESSION_ATTENDED === '0'
+    : /^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT || '');
+  return !headless && ['startup', 'resume', 'clear'].includes(data.source);
+}
+
+// The card for the person's screen, once something is recorded for the project. It only reads.
+function cardAtStart(data, session) {
+  if (!isForPerson(data)) return {};
+  const ledger = loadLedger(session.project);
+  return hasHistory(ledger) ? { systemMessage: fullCard(session, ledger) } : {};
+}
+
 function handleSessionStart(data) {
   pruneStaleSessionState();
   // A compaction fires this event again, maybe after a `cd`: keep the project.
@@ -764,13 +790,13 @@ function handleSessionStart(data) {
   saveSession(data.session_id, session);
   if (!session.rules.length) {
     log({ level: 'SESSION_START', rules: 0, reason: 'no rules found', session_id: data.session_id });
-    return {};
+    return cardAtStart(data, session);
   }
   log({
     level: 'SESSION_START', project: projectId(session.project), source: session.source,
     rules: session.rules.length, session_id: data.session_id,
   });
-  return {};
+  return cardAtStart(data, session);
 }
 
 function handlePostToolUse(data) {
@@ -807,10 +833,8 @@ function handleSessionEnd(data) {
     saveLedger(session.project, ledger);
   }
   const card = renderProjectCard(session, ledger);
-  // Surface the scorecard to the user via systemMessage (a universal hook-output
-  // field the docs display across all events) AND persist the full card to the
-  // JSONL log so it stays durable and re-renderable via
-  // `node dead-rules-audit.js --render`. Then clean up this session's file.
+  // Claude Code discards the systemMessage returned here, so the log is what keeps this
+  // card; the next session start shows a new one. Then clean up this session's file.
   log({
     level: 'SCORECARD', project: projectId(session.project), session_id: data.session_id,
     tracked: Object.keys(ledger.rules).length,
@@ -827,24 +851,21 @@ async function readStdin() {
 }
 
 // On-demand scorecard for manual invocation: `node dead-rules-audit.js --render`
-// prints the same worst-first card the SessionEnd hook renders, for the project
+// prints the same worst-first card the SessionStart hook shows, for the project
 // of the current folder, straight to stdout (plain text, never a hook JSON
 // envelope), without reading stdin. This is the ONLY no-stdin render path and it
 // powers the /dead-rules-audit:scorecard skill. It degrades to a friendly message on empty state and NEVER throws.
 function renderCli() {
   try {
     let card;
-    let list = '';
     if (process.argv.includes('--unattributed')) {
-      card = renderScorecard(readLedger(unattributedLedgerPath()), {
+      card = '\n' + renderScorecard(readLedger(unattributedLedgerPath()), {
         rules: [], note: 'recorded before 1.0.5: all projects together',
-      });
+      }) + '\n';
     } else {
-      const here = readProject(process.cwd());
-      card = renderProjectCard(here, loadLedger(here.project));
-      list = listOfImports(here);
+      card = fullCard(readProject(process.cwd()));
     }
-    process.stdout.write('\n' + card + '\n' + list);
+    process.stdout.write(card);
   } catch (e) {
     process.stdout.write(
       '\ndead-rules-audit: could not render scorecard (' + (e && e.message) + ')\n'
@@ -880,8 +901,7 @@ async function main() {
     else if (event === 'Manual') {
       // Explicit, well-formed manual payload: the documented scripted way to
       // fetch the card as hook-shaped JSON.
-      const here = readProject(data.cwd);
-      out = { systemMessage: '\n' + renderProjectCard(here, loadLedger(here.project)) + '\n' + listOfImports(here) };
+      out = { systemMessage: fullCard(readProject(data.cwd)) };
     }
     // Any other/missing event name is a deliberate no-op ({}).
     process.stdout.write(JSON.stringify(out || {}));
