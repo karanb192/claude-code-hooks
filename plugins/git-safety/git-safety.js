@@ -877,14 +877,12 @@ function headBranch(gitDir) {
   return m ? m[1] : '';
 }
 
-// Where a repository keeps its branches: the git dir or, for a linked worktree, its common dir.
-const commonDir = (gitDir) => path.resolve(gitDir, (readSmall(path.join(gitDir, 'commondir')) || '').trim());
-
 // A local branch of that name exists: a loose ref or a packed-refs line, in
 // the git dir or, for a linked worktree, its common dir.
 function hasBranch(gitDir, name) {
   if (!gitDir || !/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
-  for (const d of new Set([gitDir, commonDir(gitDir)])) {
+  const common = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
+  for (const d of new Set([gitDir, common ? path.resolve(gitDir, common) : gitDir])) {
     try { if (fs.statSync(path.join(d, 'refs', 'heads', name)).isFile()) return true; } catch {}
     const packed = readSmall(path.join(d, 'packed-refs'), 1 << 20) || '';
     if (packed.split('\n').some(l => l.endsWith(' refs/heads/' + name))) return true;
@@ -1094,14 +1092,16 @@ function resolveBranches(cmd, sessionBranch, cwd) {
   return out;
 }
 
-// From a session on a protected branch, one commit or push that runs in another folder gets the
-// verdict the same call gets when it is sent from that folder. The line must be exactly one of
+// From a session on a protected branch, one commit that runs in another folder gets the verdict the
+// same call gets when it is sent from that folder. The line must be exactly one of
 //
-//   git -C <folder> commit|push ...
-//   cd <folder> && git commit|push ...
+//   git -C <folder> commit ...
+//   cd <folder> && git commit ...
 //
 // with every word typed out, so nothing on it can change what the folder is or run anything else.
-// Any other line, and any folder or push in doubt, is judged without this.
+// Any other line, and any folder in doubt, is judged without this. A push is not here: which branch it
+// updates depends on the configuration there. As for every other repository a command names, the branch
+// is read from files and nothing is started.
 //
 // One word: plain characters, or a quoted string with at most plain characters before it. Outside
 // quotes that leaves out every character a shell could act on, and = at the start (zsh reads =git
@@ -1119,9 +1119,9 @@ function literalWords(text) {
   return { words, rest: text.slice(end) };
 }
 
-// { folder, byCd, sub, args, call } for a line of the form above, or null. call is the git call as it
-// would be typed in the folder.
-function callInFolder(typed) {
+// { folder, byCd, call } for a line of the form above, or null. call is the git call as it would be
+// typed in the folder.
+function commitInFolder(typed) {
   const is = (w, name) => !!w && w.typed && w.value === name;
   let text = typed;
   let { words, rest } = literalWords(text);
@@ -1140,86 +1140,77 @@ function callInFolder(typed) {
     at = 3;
   }
   const sub = words[at];
-  if (!is(words[0], 'git') || !(is(sub, 'commit') || is(sub, 'push')) || !QUIET_END.test(rest)) return null;
+  if (!is(words[0], 'git') || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
   // cd looks a bare name up in CDPATH first, and reads - and +1 as earlier folders.
   if (!folder || folder.startsWith('-') || folder.length > 4096 || (byCd && !/^(?:\/|\.\.?(?:\/|$))/.test(folder))) return null;
-  return { folder, byCd, sub: sub.value, args: words.slice(at + 1).map((w) => w.value), call: 'git' + text.slice(sub.start) };
+  return { folder, byCd, call: 'git' + text.slice(sub.start) };
 }
 
-// The real path of the folder, or null when it is missing or its name can be read two ways: after a
-// link, .. is the folder that holds the link to cd and the parent of the link's target to git -C. The
-// shell may also have come to the session folder through a link, which PWD then names.
-function realFolder({ folder, byCd }, cwd) {
-  const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
-  const found = real(path.resolve(cwd, folder));
-  const from = [cwd];
+// The full path of the folder, or null when it is missing or a link is on the way to it: after a link,
+// .. is one folder to cd and another to git -C. The shell may have come to the session folder through a
+// link, which PWD then names.
+function plainFolder({ folder, byCd }, cwd) {
+  const linkFree = (p) => {
+    let at = '';
+    try {
+      return p.split('/').filter(Boolean).every((part) => !fs.lstatSync(at += '/' + part).isSymbolicLink()) && fs.statSync(at || '/').isDirectory();
+    } catch { return false; }
+  };
+  const sameFolder = (a, b) => {
+    try { const [x, y] = [fs.statSync(a), fs.statSync(b)]; return x.dev === y.dev && x.ino === y.ino; } catch { return false; }
+  };
+  if (path.isAbsolute(folder)) return linkFree(folder) ? path.resolve(folder) : null;
   const pwd = process.env.PWD;
-  if (byCd && pwd && path.isAbsolute(pwd) && real(pwd) === real(cwd)) from.push(pwd);
-  const same = from.every((d) => real(path.resolve(d, folder)) === found && real(path.isAbsolute(folder) ? folder : d + '/' + folder) === found);
-  return found && same ? found : null;
+  if (byCd && pwd && path.isAbsolute(pwd) && sameFolder(pwd, cwd) && !linkFree(pwd + '/' + folder)) return null;
+  return linkFree(cwd + '/' + folder) ? path.resolve(cwd, folder) : null;
 }
 
-// The branch a folder is on when its HEAD file and git agree, or ''. They differ when HEAD leads to
-// another branch through a symbolic ref, and in a repository that keeps its refs in another format.
-// A name that ends in main, master or HEAD in any letter case is left in doubt: git or the disk can
-// read some of those as another ref.
-function branchInFolder(dir, gitDir) {
+// The branch a folder is on, or '' when the files leave a doubt. HEAD names the branch, and the branch
+// is there as a ref file that holds a commit id, or as a packed ref. That leaves out a detached HEAD, a
+// symbolic ref to another branch, a repository that keeps its refs in another format and a branch with
+// no commit yet. A name that ends in main, master or HEAD in any letter case is left out too: git or the
+// disk can read some of those as another ref.
+function branchInFolder(dir) {
+  const gitDir = findGitDir(dir);
   const named = headBranch(gitDir);
   if (PROTECTED_BRANCHES.includes(named)) return named;
-  if (!/^[\x21-\x7e]+$/.test(named) || /(?:^|\/)(?:main|master|head)$/i.test(named)) return '';
-  return getCurrentBranch(dir) === named ? named : '';
-}
-
-// Why a push from a folder on an unprotected branch may still update main or master, or ''. Each word
-// must be a known option, the remote, HEAD, the folder's own branch or <src>:<dst>. A push that does
-// not say where the branch goes also depends on the configuration and on the older remotes and
-// branches files.
-const PUSH_MANY = new Set(['--all', '--branches', '--mirror', '--prune']);
-const PUSH_PAIR = /^\+?(?:\w[\w.-]*(?:\/[\w.-]+)*)?:\w[\w.-]*(?:\/[\w.-]+)*$/;
-const PUSH_CONFIG = '^(push\\.(default|recursesubmodules)|submodule\\.recurse|remote\\..*\\.(push|mirror))$';
-function pushInDoubt(args, branch, dir, gitDir) {
-  const options = args.filter((a) => a.startsWith('-'));
-  const [remote, ...refs] = args.filter((a) => !a.startsWith('-'));
-  const plainOption = (a) => (PUSH_FLAGS.has(a) && !PUSH_MANY.has(a)) || /^-[vqnfdu46]+$/.test(a);
-  const deletes = options.some((a) => /^(?:--delete$|-[a-z0-9]*d)/.test(a));
-  const plainRef = (r) => (/^\+?HEAD$/.test(r) && !deletes) || r.replace(/^\+/, '') === branch
-    || (PUSH_PAIR.test(r) && !r.split(':').some((side) => /(?:^\+?|\/)(?:main|master)$/i.test(side)) && !/[:\/]HEAD$/i.test(r));
-  if (!options.every(plainOption) || remote === '' || /::/.test(remote || '') || !refs.every(plainRef)) {
-    return `its words may name another branch. Allowed from here are a remote with HEAD, ${branch} or <src>:<dst>, and options that do not push other branches`;
+  if (!hasBranch(gitDir, named) || /(?:^|\/)(?:main|master|head)$/i.test(named)) return '';
+  const has = (d, ...names) => names.every((n) => fs.existsSync(path.join(d, n)));
+  // git passes over a .git that is not a repository, and stops at a bare repository on the way up.
+  const common = path.resolve(gitDir, (readSmall(path.join(gitDir, 'commondir')) || '').trim());
+  if (!has(common, 'objects', 'refs')) return '';
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (has(d, 'HEAD', 'objects', 'refs')) return '';
+    if (has(d, '.git')) break;
   }
-  let config = '';
+  const heads = path.join(common, 'refs', 'heads');
   try {
-    config = execFileSync('git', ['config', '--null', '--get-regexp', PUSH_CONFIG], { cwd: dir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
-  } catch (e) {
-    if (e.status !== 1 || e.stdout) config = 'unreadable';
-  }
-  const files = ['remotes', 'branches'].some((d) => { try { return fs.readdirSync(path.join(commonDir(gitDir), d)).length > 0; } catch (e) { return e.code !== 'ENOENT'; } });
-  if (files || !config.split('\0').every((c) => !c || /^push\.default\n(?:simple|current|nothing)$/.test(c))) {
-    return 'the git configuration there (push.default, remote.*.push, remote.*.mirror, submodule recursion, or a file in .git/remotes or .git/branches) may send it to another branch';
-  }
-  return '';
+    const ref = path.join(heads, named);
+    try { fs.lstatSync(ref); } catch (e) { return e.code === 'ENOENT' ? named : ''; }
+    // The real path also shows a link, and a name the disk only matches in another letter case.
+    const real = path.relative(fs.realpathSync.native(heads), fs.realpathSync.native(ref));
+    return real === named && /^[0-9a-f]{40,64}\s*$/.test(readSmall(ref) || '') ? named : '';
+  } catch { return ''; }
 }
 
 // Codex reports the session's folder, and a command can run in another one, so there only a full path
 // says which folder a line reaches. codex.js runs this guard alone, --host codex runs it in guard-pack.
 const ON_CODEX = path.basename(process.argv[1] || '') === 'codex.js' || /(?:^| )--host[ =]codex(?: |$)/.test(process.argv.slice(2).join(' '));
 
-// The verdict for such a line, or null when it is not one, or its folder is in doubt. Only the rule for
-// its own subcommand asks.
-function verdictInFolder(typed, rule, safetyLevel, cwd) {
-  if (!cwd || !path.isAbsolute(cwd) || ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE'].some((k) => process.env[k] !== undefined)) return null;
-  const line = callInFolder(typed);
-  if (!line || BRANCH_RULES[line.sub] !== rule.id || (ON_CODEX && !path.isAbsolute(line.folder))) return null;
-  const dir = realFolder(line, cwd);
-  const gitDir = dir && findGitDir(dir);
-  const branch = gitDir ? branchInFolder(dir, gitDir) : '';
+// The verdict for such a line, or null when it is not one or its folder is in doubt.
+const GIT_ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND'];
+function verdictInFolder(typed, safetyLevel, cwd) {
+  if (!cwd || !path.isAbsolute(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
+  const line = commitInFolder(typed);
+  if (!line || (ON_CODEX && !path.isAbsolute(line.folder))) return null;
+  const dir = plainFolder(line, cwd);
+  const branch = dir && branchInFolder(dir);
   if (!branch) return null;
   const outer = plain;
+  // With the branch given, the check starts no git of its own.
   const verdict = checkCommand(line.call, branch, safetyLevel, dir);
   plain = outer;
-  if (verdict.blocked || line.sub !== 'push') return verdict;
-  const doubt = pushInDoubt(line.args, branch, dir, gitDir);
-  return doubt ? { blocked: true, pattern: rule, reason: `This push runs in a folder on ${branch}, but ${doubt}` } : verdict;
+  return verdict;
 }
 
 // Inside quotes, ( ) < > are part of the ref, not shell operators: git accepts
@@ -1309,7 +1300,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
       // origin master): the line was read with certainty, every mention of pull
       // is a plain git pull the reader judged, and none merges there.
       if (p.sub === 'pull' && r.known && !mine.length && r.pulls && r.pulls === (cmd.match(/(?<![\w-])pull(?![\w-])/g) || []).length) continue;
-      const there = PROTECTED_BRANCHES.includes(branch) && verdictInFolder(asTyped, p, safetyLevel, cwd);
+      const there = p.sub === 'commit' && PROTECTED_BRANCHES.includes(branch) && verdictInFolder(asTyped, safetyLevel, cwd);
       if (there && there.blocked) return there;
       if (there) continue;
     }

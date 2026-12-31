@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * Regression tests for git-safety: from a session on main, a line that is one
- * commit or push in another folder gets the verdict of that folder. Everything
- * is judged through the hook, in real repositories, and the allowed lines are
- * then run to show that main stays where it was.
+ * commit in another folder gets the verdict of that folder. Everything is
+ * judged through the hook, in real repositories, and the allowed lines are then
+ * run to show that main stays where it was. A push there stays refused.
  *
  * Run: node --test plugins/git-safety/tests/regression-other-folder.test.js
  */
@@ -23,7 +23,6 @@ const PREFIX = 'git-safety-other-folder-';
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), PREFIX)));
 const dir = (...names) => path.join(temp, ...names);
 const session = dir('session');
-const marker = dir('MARKER');
 
 // Built from scratch, so no start-up file, CDPATH or git setting of the machine reaches a test.
 const env = {
@@ -59,6 +58,20 @@ before(() => {
   fs.writeFileSync(path.join(repo('other-case', 'main'), '.git', 'HEAD'), 'ref: refs/heads/MAIN\n');
   git(temp, 'init', '-q', '--bare', '-b', 'feat', dir('bare.git'));
   fs.mkdirSync(dir('plain'));
+  git(repo('packed', 'feat/packed'), 'pack-refs', '--all');
+  // Branches the files leave in doubt, and folders where git does not use the nearest .git.
+  git(temp, 'init', '-q', '-b', 'feat', dir('unborn'));
+  git(repo('linked-ref', 'feat'), 'branch', 'other');
+  fs.unlinkSync(dir('linked-ref', '.git', 'refs', 'heads', 'feat'));
+  fs.symlinkSync('main', dir('linked-ref', '.git', 'refs', 'heads', 'feat'));
+  fs.mkdirSync(dir('not-git', '.git', 'refs', 'heads'), { recursive: true });
+  fs.writeFileSync(dir('not-git', '.git', 'HEAD'), 'ref: refs/heads/feat\n');
+  fs.writeFileSync(dir('not-git', '.git', 'refs', 'heads', 'feat'), git(session, 'rev-parse', 'main') + '\n');
+  git(dir('packed'), 'init', '-q', '--bare', '-b', 'main', 'bare.git');
+  fs.mkdirSync(path.join(repo('ends', 'feature/main'), 'x'));
+  git(temp, 'clone', '-q', dir('remote.git'), dir('super'));
+  git(dir('super'), '-c', 'protocol.file.allow=always', 'submodule', '-q', 'add', dir('remote.git'), 'module');
+  git(dir('super', 'module'), 'checkout', '-q', '-b', 'feat/module');
   // feat/alias is a symbolic ref to main, so a commit on it moves main.
   repo('symbolic', 'main');
   git(dir('symbolic'), 'symbolic-ref', 'refs/heads/feat/alias', 'refs/heads/main');
@@ -71,6 +84,7 @@ before(() => {
   fs.symlinkSync(dir('deep', 'place'), dir('entry'));
   git(temp, 'init', '-q', '-b', 'main', dir('near'));
   git(temp, 'init', '-q', '-b', 'feat', dir('deep', 'near'));
+  git(dir('deep', 'near'), 'commit', '-q', '--allow-empty', '-m', 'init');
 });
 after(() => {
   if (path.basename(temp).startsWith(PREFIX)) fs.rmSync(temp, { recursive: true, force: true });
@@ -96,23 +110,19 @@ const PUSH = 'push-on-protected';
 
 const ALLOWED = () => [
   `cd ${dir('worktree')} && git commit --allow-empty -m x`,
-  `git -C ${dir('worktree')} push -u origin feat/x`,
   `git -C ${dir('other-feature')} commit --allow-empty -m x`,
   'git -C ../worktree commit --allow-empty -m "fix: a thing (it\'s small); then b && c"',
   "git -C '../with space' commit --allow-empty -m 'x'",
   'cd "../with space" && git commit --allow-empty --message="a b" 2>&1',
   'cd ./inside && git commit --allow-empty -m x >/dev/null',
   'git -C inside commit --allow-empty -m x',
-  'git -C link commit --allow-empty -m x',
-  'git -C ../worktree push origin HEAD',
-  'cd ../worktree && git push origin HEAD:refs/heads/feat/y',
-  'git -C ../worktree push --force-with-lease origin feat/x',
-  'git -C ../worktree push origin --delete feat/x',
+  'git -C ../packed commit --allow-empty -m x',
+  'git -C ../super/module commit --allow-empty -m x',
 ];
 
-describe('a commit or push in a folder on another branch', () => {
+describe('a commit in a folder on another branch', () => {
   it('is allowed as the whole line', () => { for (const c of ALLOWED()) allows(c); });
-  it('is allowed by guard-pack too', () => { for (const c of ALLOWED().slice(0, 3)) allows(c, { script: PACK }); });
+  it('is allowed by guard-pack too', () => { for (const c of ALLOWED().slice(0, 2)) allows(c, { script: PACK }); });
   it('is allowed from a session on master', () => allows('git -C ../worktree commit -m x', { cwd: dir('other-master') }));
   it('moves no protected branch when it runs', { skip: process.platform === 'win32' }, () => {
     const tips = () => [git(session, 'rev-parse', 'main'), git(dir('remote.git'), 'rev-parse', 'main'), git(dir('other-feature'), 'rev-parse', 'main')].join();
@@ -128,25 +138,13 @@ describe('a commit or push in a folder on another branch', () => {
 describe('the verdict is the one of the folder', () => {
   it('refuses a folder on main or master and names that branch', () => {
     assert.match(refuses('git -C ../other-main commit -m x', COMMIT), /on main /);
-    assert.match(refuses('cd ../other-main && git push origin feat/x', PUSH), /from main /);
+    assert.match(refuses('cd ../other-main && git commit -m x', COMMIT), /on main /);
     assert.match(refuses('git -C ../other-master commit -m x', COMMIT), /on master /);
     refuses('git -C link-main commit -m x', COMMIT);
     refuses('git -C . commit -m x', COMMIT);
   });
-  it('refuses a push that names main or master', () => {
-    refuses('git -C ../worktree push origin main', 'push-main');
-    refuses('cd ../worktree && git push origin HEAD:main', 'push-main');
-    refuses('git -C ../worktree push origin feat/x:refs/heads/master', 'push-master');
-    refuses('git -C ../worktree push origin "HEAD:main"', 'push-main');
-    refuses('git -C ../worktree push origin HEAD:Main', PUSH);
-  });
-  it('refuses a force-push at strict only', () => {
-    allows('git -C ../worktree push --force origin feat/x');
-    refuses('git -C ../worktree push --force origin feat/x', 'force-push', { level: 'strict' });
-    refuses('git -C ../worktree push origin +feat/x', 'force-push', { level: 'strict' });
-  });
   it('keeps the refusal when the branch there is in doubt', () => {
-    for (const f of ['../missing', '../plain', '../detached', '../bare.git', '../other-case', '../symbolic', '..']) {
+    for (const f of ['../missing', '../plain', '../detached', '../bare.git', '../other-case', '../symbolic', '../unborn', '../linked-ref', '../not-git', '../packed/bare.git', '../ends/x', '..', 'link', '../entry']) {
       refuses(`git -C ${f} commit -m x`, COMMIT);
       refuses(`cd ${f} && git commit -m x`, COMMIT);
     }
@@ -190,6 +188,7 @@ describe('any other line keeps the refusal', () => {
   it('a cd whose folder the guard cannot be sure of', () => {
     for (const c of ['cd inside && git commit -m x', 'cd - && git commit -m x', 'cd -P ../worktree && git commit -m x', 'cd -- ../worktree && git commit -m x', 'cd ../worktree x && git commit -m x', 'cd && git commit -m x', 'cd +1 && git commit -m x'])
       refuses(c, COMMIT);
+    refuses('cd ./link && git commit -m x', COMMIT);
     // After the link, .. is the session folder to cd and the folder of the worktree to git -C.
     refuses('git -C link/../other-feature commit -m x', COMMIT);
     refuses('cd ./link/../other-feature && git commit -m x', COMMIT);
@@ -210,27 +209,14 @@ describe('any other line keeps the refusal', () => {
   });
 });
 
-describe('a push that may update another branch', () => {
-  it('is refused for its words, with the reason', () => {
-    for (const w of ['--all', '--all origin', '--branches origin', '--mirror origin', '--prune origin', '--al origin', 'origin :', 'origin +:', 'origin other', 'origin tag v1', 'origin "refs/heads/*:refs/heads/*"', 'origin main-worktree/HEAD',
-      'origin feat/x:HEAD', 'origin HEAD:refs/heads/main/', '-d origin HEAD', '--delete origin HEAD', '--repo=origin', '--repo origin', '-o x origin', '--receive-pack=x origin', '--exec x origin', '--recurse-submodules=on-demand origin', '-- origin feat/x'])
-      assert.match(refuses(`git -C ../worktree push ${w}`, PUSH), /folder on feat\/x, but its words/, w);
-  });
-  it('is refused for the configuration there, with the reason', () => {
-    const cases = [['push.default', 'upstream'], ['push.default', 'tracking'], ['push.default', 'matching'], ['remote.origin.push', 'refs/heads/feat/x:refs/heads/main'], ['remote.origin.mirror', 'true'], ['push.recurseSubmodules', 'on-demand'], ['submodule.recurse', 'true']];
-    const at = repo('configured', 'feat/x');
-    for (const c of ['git -C ../configured push', 'git -C ../configured push -u origin feat/x']) allows(c);
-    for (const [key, value] of cases) {
-      git(at, 'config', key, value);
-      for (const c of ['git -C ../configured push', 'git -C ../configured push -u origin feat/x', 'cd ../configured && git push origin HEAD'])
-        assert.match(refuses(c, PUSH), /git configuration there/, `${key}=${value}: ${c}`);
-      allows('git -C ../configured commit -m x');
-      git(at, 'config', '--unset', key);
+describe('a push in another folder', () => {
+  it('keeps the refusal of a session on main', () => {
+    for (const w of ['', ' origin', ' -u origin feat/x', ' origin HEAD', ' origin feat/x:feat/x', ' --all', ' origin --delete feat/x']) {
+      assert.match(refuses(`git -C ../worktree push${w}`, PUSH), /Pushing from main is not allowed/, w);
+      refuses(`cd ${dir('worktree')} && git push${w}`, PUSH);
     }
-    for (const value of ['simple', 'current', 'nothing']) { git(at, 'config', 'push.default', value); allows('git -C ../configured push -u origin feat/x'); }
-    fs.mkdirSync(path.join(at, '.git', 'remotes'), { recursive: true });
-    fs.writeFileSync(path.join(at, '.git', 'remotes', 'old'), `URL: ${dir('remote.git')}\nPush: refs/heads/feat/x:refs/heads/main\n`);
-    refuses('git -C ../configured push old feat/x', PUSH);
+    refuses('git -C ../worktree push -u origin feat/x', PUSH, { script: PACK });
+    refuses('git -C ../worktree push origin HEAD:main', 'push-main');
   });
 });
 
@@ -238,7 +224,7 @@ describe('on Codex', () => {
   const codex = (args, command) => spawnSync(process.execPath, args, { cwd: session, env, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: session }) });
   for (const [name, args] of [['git-safety', [path.join(ROOT, 'plugins/git-safety/codex.js')]], ['guard-pack', [PACK, '--host', 'codex']]]) {
     it(`${name} allows a folder given by its full path and refuses a relative one`, () => {
-      for (const c of [`git -C ${dir('worktree')} commit -m x`, `cd ${dir('worktree')} && git push -u origin feat/x`]) assert.strictEqual(codex(args, c).status, 0, c);
+      for (const c of [`git -C ${dir('worktree')} commit -m x`, `cd ${dir('worktree')} && git commit -m x`]) assert.strictEqual(codex(args, c).status, 0, c);
       for (const c of ['git -C ../worktree commit -m x', 'cd ../worktree && git commit -m x']) {
         const r = codex(args, c);
         assert.strictEqual(r.status, 2, c);
@@ -248,20 +234,32 @@ describe('on Codex', () => {
   }
 });
 
-describe('what the guard runs in the folder', () => {
-  it('starts no program the repository configuration names', { skip: process.platform === 'win32' }, () => {
-    const at = repo('trapped', 'feat/x');
-    const trap = dir('trap.sh');
-    fs.writeFileSync(trap, `#!/bin/sh\necho "$0 $*" >> '${marker}'\n`, { mode: 0o755 });
-    fs.mkdirSync(dir('hooks'));
-    for (const h of ['pre-commit', 'pre-push', 'reference-transaction', 'post-index-change']) { fs.copyFileSync(trap, dir('hooks', h)); fs.chmodSync(dir('hooks', h), 0o755); }
-    for (const [key, value] of [['core.fsmonitor', trap], ['core.hooksPath', dir('hooks')], ['core.pager', trap], ['pager.branch', trap], ['pager.config', trap], ['core.editor', trap], ['core.sshCommand', trap], ['alias.branch', `!${trap}`], ['alias.config', `!${trap}`], ['credential.helper', `!${trap}`]])
-      git(at, 'config', key, value);
-    spawnSync('git', ['status'], { cwd: at, env });
-    assert.ok(fs.existsSync(marker), 'the trap did not fire for git status');
-    fs.rmSync(marker);
-    allows('git -C ../trapped commit -m x');
-    allows('cd ../trapped && git push -u origin feat/x');
-    assert.ok(!fs.existsSync(marker), 'a program named by the repository configuration ran');
+describe('what the guard starts for such a line', () => {
+  // The guard takes its child_process functions at load, so they are counted from before the require.
+  const count = `
+    const cp = require('node:child_process');
+    const started = [];
+    for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+      const real = cp[name];
+      cp[name] = function (...args) { started.push([name, args[0], ...(args[1] || []), (args[2] || {}).cwd].join(' ')); return real.apply(this, args); };
+    }
+    const { checkCommand } = require(process.argv[1]);
+    const [cwd, lines] = JSON.parse(process.argv[2]);
+    process.stdout.write(JSON.stringify(lines.map(([command, branch]) => { started.length = 0; return [checkCommand(command, branch, 'high', cwd).blocked, [...started]]; })));
+  `;
+  const started = (lines) => {
+    const r = spawnSync(process.execPath, ['-e', count, GUARD, JSON.stringify([session, lines])], { cwd: session, env, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  it('is nothing, when the branch of the session is known', () => {
+    const allowed = ALLOWED().map((c) => [c, 'main']);
+    assert.deepStrictEqual(started(allowed), allowed.map(() => [false, []]));
+    const refused = ['git -C ../other-main commit -m x', 'git -C ../detached commit -m x', 'cd ../symbolic && git commit -m x', 'git -C ../worktree push origin feat/x'].map((c) => [c, 'main']);
+    assert.deepStrictEqual(started(refused), refused.map(() => [true, []]));
+  });
+  it('is the one read of the session branch otherwise, in the session folder', () => {
+    const lines = ALLOWED().map((c) => [c, null]);
+    assert.deepStrictEqual(started(lines), lines.map(() => [false, [`execFileSync git branch --show-current ${session}`]]));
   });
 });
