@@ -75,8 +75,26 @@ describe('git clean reads option values and dry runs', () => {
   it('allows an exclude pattern that looks like a flag, and a dry run', () => {
     for (const c of ['git clean -e -foo', 'git clean --exclude -f', 'git clean -n -f', 'git clean --dry-run --force', 'git clean -d -- -f']) shouldAllow(c);
   });
-  it('still blocks force after an exclude pattern, a cancelled dry run and a force flag first', () => {
-    for (const c of ['git clean -e -foo -f', 'git clean -n --no-dry-run -f', 'git clean -nf', 'git clean -f -n']) shouldBlock(c, 'git-clean-f');
+  it('still blocks force after an exclude pattern and a cancelled dry run', () => {
+    for (const c of ['git clean -e -foo -f', 'git clean -n --no-dry-run -f']) shouldBlock(c, 'git-clean-f');
+  });
+  it('allows a dry run however its flags are grouped', () => {
+    for (const c of [
+      'git clean -nfd', 'git clean -fdn', 'git clean -nf', 'git clean -f -n', 'git clean -f --dry-run', 'git clean -fd -q --dry-run', 'git clean -nfdx', 'git clean -nfdX',
+      'git clean -fd build -n', 'git clean -nfd -e node_modules', 'git clean -nfd --exclude=dist', 'git -C app clean -nfd', 'cd app && git clean -nfd 2>&1',
+    ]) shouldAllow(c, 'strict');
+  });
+  it('still blocks a line on which one clean deletes', () => {
+    for (const c of [
+      'git clean -fd', 'git clean -nfd && git clean -fd', 'git clean -fd; git clean -nfd', 'git clean -nfd --no-dry-run', 'git clean -nfd --no-dry',
+      'git clean -fden', 'git clean -fd -e -n', 'git clean -fd -e n', 'git clean -fd -- -n',
+    ]) shouldBlock(c, 'git-clean-f');
+  });
+  it('leaves a grouped dry run on a line it does not understand whole to the rule', () => {
+    for (const c of [
+      'git clean -nfd | head', 'git clean -nfd > list.txt', 'git clean -nfd $x', 'git clean "-nfd"', 'git clean -nfd *.o', 'git clean -nfdi', 'git clean -nfd -- build',
+      'git -c a.b=c clean -nfd', 'sudo git clean -nfd', 'git status && git clean -nfd', '(git clean -nfd)', 'X=1 git clean -nfd', 'git clean -fd \\\r\n-n',
+    ]) shouldBlock(c, 'git-clean-f');
   });
 });
 
@@ -90,8 +108,8 @@ describe('git clean with a redirect between its operands', () => {
   it('still sees a force flag after a redirect', () => {
     for (const c of ['git clean 2>/dev/null -f', 'git clean -d >log -f', 'git clean 2>&1 -f']) shouldBlock(c, 'git-clean-f');
   });
-  it('still refuses these dry runs, which main or the earlier reading refused', () => {
-    for (const c of ['git clean -efoo', 'git clean -f --dry-run', 'git clean --force 2>/dev/null -n']) shouldBlock(c, 'git-clean-f');
+  it('still refuses an exclude pattern with an f and a dry run after a redirect', () => {
+    for (const c of ['git clean -efoo', 'git clean --force 2>/dev/null -n']) shouldBlock(c, 'git-clean-f');
   });
   it('still allows a dry run before any redirect', () => shouldAllow('git clean -n 2>/dev/null -f'));
 });
