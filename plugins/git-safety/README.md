@@ -47,6 +47,8 @@ Blocked at the default `high` level:
 
 It shares its command reader with [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command), so quotes, escapes and variables do not change the verdict. `git 'push' origin main` and `g=git; $g push origin main` are refused, and so is `git "push" origin HEAD` while on main. Global options before the subcommand do not hide it either, including values with quotes or escapes inside the word: `git -c user.name="Ada Lovelace" commit`, `git -C my\ repo commit` and `git --attr-source HEAD commit` are read as commits. Quoted commit messages, PR bodies and heredoc text that only mention a command are not matched, so `git commit -m "run gh pr merge after review"` is allowed on a feature branch.
 
+The quoted text given to a search is not matched: `rg 'gh pr merge' .github`, `grep -rn "git commit" docs | head` and `git log --grep="git reset"` are allowed, on `main` too. This holds for `grep`, `egrep`, `fgrep`, `rg`, `git grep`, and for `--grep=<text>`, `-S<text>` and `-G<text>` of `git log`, `git show` and `git diff` with the text in the same word, on a line where nothing can run the text: every word is typed out, the options start no program, and only commands that read stand beside the search. `grep "$(gh pr merge 12)" f`, `grep -h 'gh pr merge 12' f | sh` and `rg --pre sh 'gh pr merge' .` are refused as before, and so is `git log --grep "git reset"`, with the text in a word of its own. [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command) has the full list.
+
 ### Heredoc commit messages
 
 On `main`, this line is allowed, and so is the same line with `git commit -F - <<'EOF'`:
