@@ -24,8 +24,13 @@ plugins/<name>/
 ├── README.md                       # what it does, config, env vars
 ├── .claude-plugin/
 │   └── plugin.json                 # metadata ONLY (see below)
+├── .codex-plugin/                  # OPTIONAL: only if the plugin also runs in Codex CLI
+│   └── plugin.json                 # same version; its `hooks` key names codex-hooks.json
+├── codex.js                        # OPTIONAL: the Codex entry point
 ├── hooks/
-│   └── hooks.json                  # event → command wiring
+│   ├── hooks.json                  # event → command wiring
+│   └── codex-hooks.json            # OPTIONAL: the same for Codex, with .codex-plugin/
+├── lib/                            # OPTIONAL: files the scripts load
 ├── skills/                         # OPTIONAL: only if the plugin has an on-demand card
 │   └── <skill>/
 │       └── SKILL.md                # the /<name>:<skill> command
@@ -62,7 +67,7 @@ guard plugins read `HOOK_SAFETY_LEVEL` (validated against `critical`/`high`/`str
 falling back to the default on anything else); follow that pattern, validate the
 value, and keep a sane default.
 
-### `plugin.json` is metadata-only
+### `.claude-plugin/plugin.json` is metadata-only
 
 It carries **only** these keys: `name`, `description`, `version`, `author`
 (`{ name, url }`), `homepage`, `license`, `keywords`. Nothing else.
@@ -145,7 +150,8 @@ any commands.
 - Read the event JSON from **stdin**, `JSON.parse` it, and branch on
   `data.hook_event_name`.
 - **Never crash the agent loop**: on any error (bad JSON included) print `{}` and
-  `exit 0`. Wrap `main()` in try/catch.
+  `exit 0`. Wrap `main()` in try/catch. (`cache-tax` is the one plugin that prints
+  nothing on bad input; it also exits 0.)
 - **Guards are the exception.** A plugin that returns a `permissionDecision` must
   refuse the call when its check throws after the input parsed: print a deny with a
   `[guard-error]` reason (Codex: exit 2 with the reason on stderr), or `{}` only when
@@ -223,7 +229,8 @@ npm test
 - Keep it concise: no over-engineering
 - Use Node.js built-in modules where possible
 - Log to `~/.claude/hooks-logs/` using JSONL format
-- Handle errors gracefully: always output `{}` on failure
+- Handle errors gracefully: output `{}` on failure, except in a guard, which refuses
+  the call (see [the contract](#the-hook-script-contract))
 - Export core functions for testability
 - Tunables are env vars with validated values and sane defaults, never
   edit-this-constant knobs
