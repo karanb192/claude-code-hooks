@@ -211,6 +211,8 @@ describe('how imported rules are judged', () => {
     assert.deepStrictEqual(evalRules({ 'CLAUDE.md': `${NEVER}\n@my-notes.md` }), [true]);
     assert.deepStrictEqual(evalRules({ 'CLAUDE.md': `${NEVER}\n@backend` }), [false]);
     assert.deepStrictEqual(evalRules({ 'CLAUDE.md': `${NEVER}\n@~/limits.md` }), [false]);
+    assert.deepStrictEqual(evalRules({ 'CLAUDE.md': `${NEVER}\n@~/NOTES` }), [false]);
+    assert.deepStrictEqual(evalRules({ 'CLAUDE.md': `${NEVER}\n@../rules.md` }), [false]);
   });
   it('a path is no rule, whatever words are in it', () => {
     put({ 'docs/never-use.md': NEVER, 'docs/run.md': 'text', 'Design Docs/never.md': 'text' });

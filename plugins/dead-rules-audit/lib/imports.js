@@ -19,6 +19,8 @@ const MAX_HOPS = 4;
 const MAX_LOOKUPS = 100;
 const OUTSIDE = 'outside the project';
 const MISSING = 'not found';
+const NO_FILE = 'not a file';
+const TOO_DEEP = `more than ${MAX_HOPS} imports deep`;
 const TOO_MANY = `more than ${MAX_LOOKUPS} imports`;
 // Where a look at a path can reach another computer.
 const NETWORK_RE = /^(?:[\\/]{2}|\/net\/|\/Network\/)/;
@@ -39,9 +41,9 @@ const isProse = (file) => ['', '.md', '.markdown', '.mdx', '.txt'].includes(path
  *   options.home      what `~/` stands for
  *   options.maxBytes  for all files together
  *
- * Returns { files, unread }. A file is { lines, imports, under }: the lines as in
- * lib/markdown.js, the imports of which nothing is unknown, and the one that brought
- * this file in, or null. `unread` has { target, why } for every other import that names
+ * Returns { files, unread }. A file is { lines, imports, under }: the lines and imports
+ * as in lib/markdown.js, with `known` for an import of which nothing is unknown, and the
+ * import that brought this file in, or null. `unread` has { target, why } for every other import that names
  * a file: one that is not in `files` is there.
  */
 function loadInstructions(source, { root, home, maxBytes }) {
@@ -59,22 +61,25 @@ function loadInstructions(source, { root, home, maxBytes }) {
     const { lines, imports } = readMarkdown(text);
     const file = { lines, imports: [], under };
     files.push(file);
-    for (const found of imports) if (follow(found, path.dirname(real), hops + 1)) file.imports.push(found);
+    for (const found of imports) {
+      const known = follow(found, path.dirname(real), hops + 1);
+      if (known !== null) file.imports.push(Object.assign(found, { known }));
+    }
     return null;
   }
 
   // Whether everything that an import adds is known: its file has been read, now or
-  // before, or there is none.
+  // before, or Claude Code loads none. Null when it may be no import at all.
   function follow(found, folder, hops) {
     const { target } = found;
     const file = target && path.resolve(folder, /^~(?=\/|$)/.test(target) ? path.join(home, target.slice(1)) : target);
-    if (!file || !isProse(file)) return false;
+    if (!file || !isProse(file)) return null;
     const why = lookAt(file, found, hops);
     if (!why) return true;
     const named = namesFile(target, file, why);
     if (named && why === TOO_MANY) unread.set('', { target: '', why });
     else if (named && !unread.has(file) && unread.size < MAX_LOOKUPS) unread.set(file, { target, why });
-    return named && why === MISSING;
+    return named ? [MISSING, NO_FILE, TOO_DEEP].includes(why) : null;
   }
 
   // Without an ending or a "./" it may be no path at all, but "@someone" or "@/components".
@@ -87,7 +92,7 @@ function loadInstructions(source, { root, home, maxBytes }) {
   // Reads the file of an import. Returns why not, or null.
   function lookAt(file, under, hops) {
     if (seen.has(file)) return null;
-    if (hops > MAX_HOPS) return `more than ${MAX_HOPS} imports deep`;
+    if (hops > MAX_HOPS) return TOO_DEEP;
     if (lookups >= MAX_LOOKUPS) return TOO_MANY;
     lookups += 1;
     // Told by the path alone where possible: a look at it could already reach another computer.
@@ -97,7 +102,7 @@ function loadInstructions(source, { root, home, maxBytes }) {
       if (seen.has(real)) return null;
       if (root && !isInside(root, real)) return OUTSIDE;
       const st = fs.statSync(real);
-      if (!st.isFile()) return 'not a file';
+      if (!st.isFile()) return NO_FILE;
       if (st.size > left) return 'too large';
       return read(real, under, hops);
     } catch (e) {

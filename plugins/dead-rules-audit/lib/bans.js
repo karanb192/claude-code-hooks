@@ -338,8 +338,8 @@ const indentOf = (line) => /^\s*/.exec(line)[0].replace(/\t/g, '    ').length;
 // All of these can change what the rule says: "- Never use `x`" may go on with "unless"
 // on the next line, or after an empty one.
 //
-// `imports` has the "@path" marks whose files are read too, or do not exist. Each gets the
-// entry it stands in. A file is read `under` that entry, in the sections open there.
+// `imports` has the "@path" marks of lib/imports.js. Each gets the entry it stands in. A
+// file is read `under` that entry, in the sections open there.
 //
 // `lines` is what lib/markdown.js returns. A code block that is only indented and a
 // comment that Claude reads are text here: they give no rule, but may limit one.
@@ -414,11 +414,11 @@ function readLines(lines, { imports = [], under = null } = {}) {
 }
 
 // The words around an import: "See @notes.md for the project's rules" says no more than
-// "@notes.md". A mark whose file is there but was not read stays, and leaves the line unclear.
+// "@notes.md". A file that is there but was not read leaves the line unclear, whatever its name.
 function withoutImports(line, imports) {
   let out = '';
   let from = 0;
-  for (const { start, end } of imports) { out += line.slice(from, start); from = end; }
+  for (const { start, end, known } of imports) { out += line.slice(from, start) + (known ? '' : 'unread import'); from = end; }
   return (out + line.slice(from)).replace(/^([^\w]*)(?:see|read|also|load|import|include)\b/i, '$1');
 }
 
