@@ -10,6 +10,7 @@ require('../../../tests/isolate.js');
 const { after, describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn, execFileSync } = require('node:child_process');
+const dns = require('node:dns');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
@@ -348,16 +349,18 @@ async function ends(pid) {
   return false;
 }
 
-async function notify(webhook, deadline, { env, fields, args, onCommandLine, ...conditions } = {}) {
+// atStart: code that the hook's process runs before the hook, and no other process.
+async function notify(webhook, deadline, { env, fields, args, onCommandLine, nodeOptions = '', atStart = '', ...conditions } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
   const preload = path.join(dir, 'preload.js');
   const record = path.join(dir, 'processes.jsonl');
-  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, record, ...conditions })});`);
+  fs.writeFileSync(preload, `require(${JSON.stringify(CONDITIONS_PATH)})(${JSON.stringify({ deadline, record, ...conditions })}, __filename);
+if (!process.argv.includes('--lookup')) { ${atStart} }`);
   try {
     const run = await runScript(JSON.stringify({ ...NOTIFICATION, ...fields }), {
       CCH_SLA_WEBHOOK: webhook,
       OTHER_CREDENTIAL: 'made-up-credential',
-      ...(onCommandLine ? {} : { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }),
+      ...(onCommandLine ? {} : { NODE_OPTIONS: `--require ${JSON.stringify(preload)} ${nodeOptions}` }),
       ...env,
     }, onCommandLine ? ['--require', preload, SCRIPT_PATH] : args);
     // Missing when the process ended before it loaded the conditions.
@@ -456,15 +459,17 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     });
   }
 
-  for (const onCommandLine of [false, true]) {
-    const where = onCommandLine ? 'the command line' : 'NODE_OPTIONS';
-
-    it(`gives up on a name lookup that never returns, preloaded from ${where}`, { skip: process.platform === 'win32' && 'needs mkfifo' }, async () => {
+  for (const [what, conditions] of [
+    ["Node's own lookup", {}],
+    ['a replacement preloaded from NODE_OPTIONS', { replaced: true }],
+    ['a replacement preloaded from the command line', { replaced: true, onCommandLine: true }],
+  ]) {
+    it(`gives up on a name lookup that never returns: ${what}`, { skip: process.platform === 'win32' && 'needs mkfifo' }, async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-fifo-'));
       const fifo = path.join(dir, 'fifo');
       execFileSync('mkfifo', [fifo]);
       try {
-        const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo, onCommandLine });
+        const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo, ...conditions });
         assertOutcome(run, 'NONE', TIMED_OUT);
         assert.strictEqual(run.lookups.length, 1);
         assert.ok(await ends(run.lookups[0].pid), 'the lookup process was left behind');
@@ -472,6 +477,25 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
         fs.rmSync(dir, { recursive: true, force: true });
       }
     });
+  }
+
+  for (const [what, atStart, expected] of [
+    ['as Node was started', '', 'ipv6first'],
+    ['when NODE_OPTIONS is changed for other processes', "process.env.NODE_OPTIONS = '--dns-result-order=ipv4first';", 'ipv6first'],
+    ['when NODE_OPTIONS is removed for other processes', 'delete process.env.NODE_OPTIONS;', 'ipv6first'],
+    ['when code sets another order', "require('dns').setDefaultResultOrder('ipv4first');", 'ipv4first'],
+  ]) {
+    it(`looks up a name with the order of addresses in effect in the hook: ${what}`, async () => {
+      const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, {
+        failedLookup: 'ENOTFOUND', nodeOptions: '--dns-result-order=ipv6first', atStart,
+      });
+      assertOutcome(run, 'NONE', 'request failed (ENOTFOUND)');
+      assert.deepStrictEqual(run.lookups.map((p) => p.order), [expected]);
+    });
+  }
+
+  for (const onCommandLine of [false, true]) {
+    const where = onCommandLine ? 'the command line' : 'NODE_OPTIONS';
 
     it(`finds a name as code preloaded from ${where} finds it`, async () => {
       const { server, requests } = recordingServer();
@@ -483,6 +507,13 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
       assert.strictEqual(run.lookups.length, 1);
     });
   }
+
+  it('logs a failure when a replacement for the lookup throws', async () => {
+    const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, {
+      atStart: "require('dns').lookup = (name) => { throw new Error(name); };",
+    });
+    assertOutcome(run, 'NONE', 'request failed');
+  });
 
   it('finds a name when preloaded code prints to stdout', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-prints-'));
@@ -507,10 +538,12 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     assert.strictEqual(run.lookups.length, 1);
   });
 
-  it('logs the code of a name lookup that fails', async () => {
-    const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, { failedLookup: 'ENOTFOUND' });
-    assertOutcome(run, 'NONE', 'request failed (ENOTFOUND)');
-  });
+  for (const replaced of [false, true]) {
+    it(`logs the code of a name lookup that fails: ${replaced ? 'a replacement' : "Node's own lookup"}`, async () => {
+      const run = await notify(`http://hooks.example:49151/${SECRET}`, LONG_DEADLINE_MS, { failedLookup: 'ENOTFOUND', replaced });
+      assertOutcome(run, 'NONE', 'request failed (ENOTFOUND)');
+    });
+  }
 
   for (const [what, address] of [
     ['cannot be parsed', `hooks.example/${SECRET}`],
@@ -771,6 +804,89 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
   it('a proxy with a password gets the password', { skip: !knowsProxyOption && 'this Node cannot take its proxy from the environment' }, async () => {
     const { route } = await routeOf(SCRIPT_PATH, { env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY } }, 'user:made-up-credential@');
     assert.deepStrictEqual(route.proxied.map(([, login]) => login), [`Basic ${Buffer.from('user:made-up-credential').toString('base64')}`]);
+  });
+
+  // One receiver per address family on the same port: which one gets the request shows which
+  // address the name led to.
+  describe('localhost with an IPv4 and an IPv6 receiver', () => {
+    const order = (value) => `--dns-result-order=${value}`;
+    const forFamily = (family) => `const dns = require('dns'); const { lookup } = dns; dns.lookup = (name, options, callback) => lookup(name, { ...options, family: ${family} }, callback);`;
+    const forOthers = (value) => `process.env.NODE_OPTIONS = ${JSON.stringify(value)};`;
+    const started = (nodeOptions, name, code) => ({ env: { NODE_OPTIONS: `${nodeOptions} ${preload(name, code)}` } });
+
+    // Node tries the other address when the first does not connect in time. Both receivers
+    // are up, so on a busy machine that would only make the outcome depend on the load.
+    const PATIENCE = '--network-family-autoselection-attempt-timeout';
+    const patient = isKnown(PATIENCE) ? [`${PATIENCE}=${HUNG_AFTER_MS}`] : [];
+
+    const missing = (async () => {
+      const probe = net.createServer();
+      try {
+        await listen(probe, '::1');
+      } catch (e) {
+        return `this machine has no IPv6 loopback (${e.code})`;
+      }
+      await closed(probe);
+      const found = await dns.promises.lookup('localhost', { all: true, hints: dns.ADDRCONFIG });
+      return ['127.0.0.1', '::1'].every((address) => found.some((f) => f.address === address))
+        ? null
+        : `localhost is only ${found.map((f) => f.address).join(', ')} on this machine`;
+    })();
+
+    async function listenOnBoth(ipv4, ipv6) {
+      for (;;) {
+        const port = await listen(ipv6, '::1');
+        try {
+          await new Promise((resolve, reject) => {
+            ipv4.once('error', reject);
+            ipv4.listen(port, '127.0.0.1', resolve);
+          });
+          ipv4.unref();
+          return port;
+        } catch (e) {
+          if (e.code !== 'EADDRINUSE') throw e;
+          await closed(ipv6);
+        }
+      }
+    }
+
+    async function receiverOf(script, { env = {}, args = [] }) {
+      const ipv4 = recordingServer();
+      const ipv6 = recordingServer();
+      const port = await listenOnBoth(ipv4.server, ipv6.server);
+      const run = await runScript(JSON.stringify(NOTIFICATION), { CCH_SLA_WEBHOOK: `http://localhost:${port}/${SECRET}`, ...env }, [...patient, ...args, script]);
+      await Promise.all([closed(ipv4.server), closed(ipv6.server)]);
+      return { run, received: { code: run.code, '127.0.0.1': ipv4.requests.length, '::1': ipv6.requests.length } };
+    }
+
+    // expected: given where every Node agrees, so that both receivers occur.
+    for (const [name, settings, expected] of [
+      ['no setting', {}],
+      ...['ipv4first', 'ipv6first', 'verbatim'].flatMap((value) => [
+        [`NODE_OPTIONS ${value}`, { env: { NODE_OPTIONS: order(value) } }, value === 'ipv4first' && '127.0.0.1'],
+        [`command line ${value}`, { args: [order(value)] }, value === 'ipv4first' && '127.0.0.1'],
+      ]),
+      ['ipv6first, and code that sets ipv4first for other processes', started(order('ipv6first'), 'to4.js', forOthers(order('ipv4first')))],
+      ['ipv4first, and code that sets ipv6first for other processes', started(order('ipv4first'), 'to6.js', forOthers(order('ipv6first'))), '127.0.0.1'],
+      ['ipv4first, and code that removes NODE_OPTIONS for other processes', started(order('ipv4first'), 'clear.js', 'delete process.env.NODE_OPTIONS;'), '127.0.0.1'],
+      ['command line ipv4first, and code that sets ipv6first for other processes', { ...started('', 'to6-again.js', forOthers(order('ipv6first'))), args: [order('ipv4first')] }, '127.0.0.1'],
+      ['ipv4first, and code that replaces the lookup in other processes', started(order('ipv4first'), 'others6.js', forOthers(preload('six.js', forFamily(6)))), '127.0.0.1'],
+      ['code that sets the order', started('', 'set4.js', "require('dns').setDefaultResultOrder('ipv4first');"), '127.0.0.1'],
+      ['code that replaces the lookup, IPv4', started('', 'only4.js', forFamily(4)), '127.0.0.1'],
+      ['code that replaces the lookup, IPv6', started('', 'only6.js', forFamily(6)), '::1'],
+      ['code that replaces the lookup and removes NODE_OPTIONS, IPv4', started('', 'hidden4.js', `${forFamily(4)} delete process.env.NODE_OPTIONS;`), '127.0.0.1'],
+      ['code that replaces the lookup and removes NODE_OPTIONS, IPv6', started('', 'hidden6.js', `${forFamily(6)} delete process.env.NODE_OPTIONS;`), '::1'],
+    ]) {
+      it(name, async (t) => {
+        const reason = await missing;
+        if (reason) return t.skip(reason);
+        const plain = await receiverOf(PLAIN_FETCH_PATH, settings);
+        const hook = await receiverOf(SCRIPT_PATH, settings);
+        assert.deepStrictEqual(hook.received, plain.received);
+        assertOutcome(hook.run, 'SENT');
+        if (expected) assert.strictEqual(hook.received[expected], 1);
+      });
+    }
   });
 });
 
