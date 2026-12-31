@@ -161,6 +161,16 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       assert.equal(r.staged('abc.txt'), 'X\nY\nC\n');
     });
 
+    it('stages what the edit itself writes, also over a line you had staged or deleted', async () => {
+      const r = repository({ 'abc.txt': 'A\nB\nC\n' });
+      r.write('abc.txt', 'A\nMINE\n');
+      r.git('add', 'abc.txt');
+      await tool.edit(r, 'abc.txt', 'A', 'X\nB');
+      await tool.edit(r, 'abc.txt', 'MINE', 'agent');
+      assert.equal(r.staged('abc.txt'), 'X\nB\nagent\n');
+      assert.equal(r.staged('abc.txt'), r.read('abc.txt'));
+    });
+
     it('treats commits that a soft reset put back in the index like any other staged change', async () => {
       const r = repository({ 'n.txt': N });
       await tool.edit(r, 'n.txt', '9', 'agent');

@@ -21,7 +21,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 
 If a formatter is missing, the hook logs which one, leaves the file as it is and moves on without blocking.
 
-If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged, whichever of the two hooks is first. After it has changed a file, this hook runs `git add` on it when the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. Any other version in the index stays as it is, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. The log has a `STAGED` line for it.
+If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged, whichever of the two hooks is first. After it has changed a file, this hook runs `git add` on it when the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. That is also the case when you had staged that same version yourself. Any other version in the index stays as it is, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. The log has a `STAGED` line for it.
 
 ### Python
 
@@ -56,7 +56,7 @@ No configuration needed, and no environment variables to set. Logs go to `~/.cla
 
 ## Data & privacy
 
-Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. For Python the hook starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
+Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. After a change it asks Git whether the version from before formatting is staged, and only then runs `git add` on that file. For Python the hook otherwise starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
 
 ## Codex CLI
 
