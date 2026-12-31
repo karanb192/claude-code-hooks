@@ -91,11 +91,15 @@ function child() {
   const run = (0, eval)(`(${judge})`);
   const problem = ({ given, verdict, ...sizes }) => {
     try {
-      const slow = outOfStep((input) => run(guard, input, given), sizes, measure);
-      if (slow || verdict === undefined) return slow;
-      start();
-      const got = run(guard, sizes.long, given);
-      if (got !== verdict) return `gave ${got}, wanted ${verdict}`;
+      // Every run of the long input is judged, not one more at the end: a guard that is started
+      // for each call only ever gives its first verdict.
+      let wrong;
+      const judged = (input) => {
+        const got = run(guard, input, given);
+        if (input === sizes.long && verdict !== undefined && got !== verdict) wrong ??= `gave ${got}, wanted ${verdict}`;
+      };
+      const slow = outOfStep(judged, sizes, measure);
+      return wrong ?? slow;
     } catch (error) {
       return `threw ${String(error && error.stack).slice(0, 2000)}`;
     }
@@ -114,7 +118,7 @@ function child() {
  *
  * A case has an id, input(size) and size. It can also have
  *   given    a value for judge
- *   verdict  what judge must return for the long input
+ *   verdict  what judge must return for the long input, every time it runs
  *   limitMs  a limit on the CPU time of the long input, instead of the comparison
  */
 function assertInStep(script, judge, cases, limits = {}) {
