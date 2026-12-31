@@ -126,13 +126,26 @@ describe('a shell started by a test', { skip: process.platform === 'win32' }, ()
       const { repo, env, written } = machine();
       // With the socket node gives a child as standard input, bash would not read BASH_ENV.
       const stdio = ['ignore', 'pipe', 'pipe'];
-      const script = 'git rev-parse --absolute-git-dir; git init -q -b main work && cd work && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x';
+      const script = 'git rev-parse --absolute-git-dir; git init -q -b main ./work && git -C ./work -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x';
       if (shell !== '/bin/sh') assert.equal(spawnSync(shell, ['-c', 'echo "$GIT_WORK_TREE"'], { env: { ...env, GIT_WORK_TREE: '' }, stdio, encoding: 'utf8' }).stdout.trim(), repo);
       const out = isolated(env, `const r = child_process.spawnSync('${shell}', ['-c', ${JSON.stringify(script)}], { cwd: os.homedir(), stdio: ${JSON.stringify(stdio)}, encoding: 'utf8' }); r.status + r.stdout`);
       assert.equal(out, '0');
       assert.deepEqual(written(), []);
     });
   }
+});
+
+describe('a cd in a shell started by a test', { skip: process.platform === 'win32' }, () => {
+  it('cannot be sent to a folder of the caller through CDPATH', () => {
+    const { dir, env } = machine();
+    const decoy = path.join(dir, 'projects', 'work');
+    fs.mkdirSync(decoy, { recursive: true });
+    const out = isolated({ ...env, CDPATH: path.join(dir, 'projects') }, `String(process.env.CDPATH) + ' ' + child_process.spawnSync('/bin/sh', ['-c', 'mkdir -p work && cd work >/dev/null && pwd -P'], { cwd: os.homedir(), encoding: 'utf8' }).stdout.trim()`);
+    const [cdpath, landed] = out.split(' ');
+    assert.equal(cdpath, 'undefined');
+    assert.notEqual(landed, fs.realpathSync(decoy));
+    assert.ok(landed.endsWith(path.sep + 'work'), landed);
+  });
 });
 
 describe('test files', () => {
