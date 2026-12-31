@@ -111,7 +111,7 @@
     {
       "name": "bounty-board",
       "source": "./plugins/bounty-board",
-      "description": "Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and verifies + pays out bounties you genuinely clear. Claude Code only.",
+      "description": "Prices your repo's TODO/FIXME/HACK debt as aging XP bounties, injects the top 3 as opportunistic side quests, and pays a bounty when it finds the marker gone. Claude Code only.",
       "category": "productivity",
       "tags": [
         "tech-debt",
