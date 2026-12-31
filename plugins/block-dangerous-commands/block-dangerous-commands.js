@@ -1633,6 +1633,21 @@ function withoutMention(line, commands) {
 const RM_NAMED = /\b[gs]?rm\b/i;
 const OTHER_RULES = PATTERNS.filter((p) => !p.id.startsWith('rm-'));
 
+// A line that holds one of these commands is judged as a whole. The name counts
+// as any word of a command, by its path or in quoted text (sudo mv, sh -c "mv a b").
+const WHOLE_LINE_PROGRAM = /^g?(?:find|rsync|mv|shred|truncate|dd|xargs)$/i;
+const WHOLE_LINE_GIT = /^(?:checkout|restore|clean|reset)$/;
+const holdsWholeLineGit = (words) => {
+  const git = words.findIndex((w) => /^git$/i.test(base(w)));
+  return git >= 0 && words.slice(git + 1).some((w) => WHOLE_LINE_GIT.test(w));
+};
+function judgedWhole({ words }) {
+  return holdsWholeLineGit(words) || words.some((w) => {
+    const names = w.split(/[^\w.\/+-]+/);
+    return names.some((n) => WHOLE_LINE_PROGRAM.test(base(n))) || holdsWholeLineGit(names);
+  });
+}
+
 // True when a line that an rm rule refused passes in parts: no other rule
 // refuses the line, and every command passes every rule when it is sent alone.
 // A command that names rm anywhere is also read as the operands of an rm, so a
@@ -1643,7 +1658,7 @@ function passesInParts(line, safetyLevel) {
   const commands = literalCommands(line);
   const rest = withoutMention(line, commands);
   if (rest !== null) return passes(rest);
-  return commands !== null && commands.length > 1 && commands.every(({ text }) => passes(text));
+  return commands !== null && commands.length > 1 && !commands.some(judgedWhole) && commands.every(({ text }) => passes(text));
 }
 
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {

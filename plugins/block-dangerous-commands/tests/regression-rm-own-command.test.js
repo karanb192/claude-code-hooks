@@ -66,6 +66,20 @@ describe('a literal line is judged command by command', () => {
   });
 });
 
+describe('a line that holds a command judged as a whole', () => {
+  const COMMANDS = ['find . -name x', 'rsync -a a .', 'mv a .', 'shred ./', 'truncate -s 0 .', 'dd if=a of=b .', 'xargs ls .', 'git checkout -- .', 'git restore .', 'git clean -n .', 'git reset .'];
+  it('keeps the refusal, on either side of the rm', () => {
+    each(COMMANDS.flatMap((c) => [`rm -rf dist && ${c}`, `${c}; rm -rf dist && ls .`, `rm -rf dist || ${c} | head -1`]), 'rm-cwd');
+  });
+  it('knows the command by its path, behind another program and in quoted text', () => {
+    each(COMMANDS.flatMap((c) => [`rm -rf dist && sudo ${c}`, `rm -rf dist && env A=1 ${c}`, `rm -rf dist && ./bin/${c}`, `rm -rf dist && sh -c "cd a;${c}" .`, `rm -rf dist && "${c.split(' ')[0]}"${c.slice(c.indexOf(' '))}`]), 'rm-cwd');
+    each(['git -C web checkout .', 'git -c a.b=c reset .', 'git --work-tree x restore .', 'git "clean" -n .', `sh -c "'git' -C web reset" .`, 'gfind .', 'MV a .'].map((c) => `rm -rf dist && ${c}`), 'rm-cwd');
+  });
+  it('is not a line with the name inside a longer word', () => {
+    each(['git add src/find.js .', 'npx eslint remove-dd .', 'git add . && git commit -m "clean up the build"', 'git status .', 'npm run clean .'].map((c) => `rm -rf dist && ${c}`), 'allow');
+  });
+});
+
 describe('a pipe', () => {
   it('may lead into a filter that names no file', () => {
     each(['rm -f out.png 2>/dev/null; cat /etc/hosts | head -1', 'rm -rf fa2 && cp -r a fa2 && grep -c x fa2/index.html || true; ls / | head -1',
