@@ -240,12 +240,99 @@ describe('which files are read', () => {
       const file = path.join(docs(), 'a.md');
       const swap = toLink(docs(), path.join(tmp, 'other'));
       assert.match(replaced(file, swap, undo(docs())), /a\.md \(it was replaced\)/);
-      assert.match(replaced(file, swap), /a\.md \(it was replaced\)/);
+      assert.match(replaced(file, swap), /"files":\[\],.*outside the project/);
     });
     it('by another file of the project', () => {
       const file = path.join(docs(), 'a.md');
       put({ 'b.md': 'B' });
       assert.match(replaced(file, () => fs.renameSync(path.join(app, 'b.md'), file)), /it was replaced/);
+    });
+
+    // Every call by which the reader looks at the disk is a moment for a change.
+    describe('at any moment, and back at any later one', () => {
+      const CALLS = ['lstatSync', 'readlinkSync', 'openSync', 'fstatSync', 'readSync', 'closeSync', 'readFileSync', 'statSync'];
+      const away = () => path.join(tmp, 'away');
+      const exchange = (at) => () => {
+        const spare = path.join(tmp, 'spare');
+        fs.renameSync(at, spare);
+        fs.renameSync(away(), at);
+        fs.renameSync(spare, away());
+      };
+      // Runs the reader with a change before each of the calls in `when`. Returns what came
+      // out, how many calls there were, and the bytes that were read of a file with SECRET.
+      const run = (change, when) => {
+        const real = Object.fromEntries(CALLS.map(k => [k, fs[k]]));
+        let calls = 0; let busy = false; let secret = 0; let out;
+        const isSecret = (file) => real.readFileSync(file, 'utf-8').includes('SECRET');
+        for (const k of CALLS) {
+          fs[k] = (...args) => {
+            if (busy) return real[k](...args);
+            busy = true;
+            try {
+              if (when.includes(calls)) change();
+              calls += 1;
+              const got = real[k](...args);
+              if (k === 'readSync' && args[1].includes('SECRET')) secret += got;
+              if (k === 'readFileSync' && isSecret(args[0])) secret += got.length;
+              return got;
+            } finally { busy = false; }
+          };
+        }
+        try { out = JSON.stringify(readImports(path.join(app, 'CLAUDE.md'), '@docs/a.md\n', { root: app, home })); } catch (e) { out = e.message; } finally { Object.assign(fs, real); }
+        return { out, calls, secret };
+      };
+      const CHANGES = {
+        'the folder by another checkout': () => {
+          put({ 'a.md': 'SECRET', '.git/HEAD': 'x' }, away());
+          return exchange(docs());
+        },
+        'the folder by a submodule': () => {
+          put({ 'a.md': 'SECRET', '.git': 'gitdir: x' }, away());
+          return exchange(docs());
+        },
+        'the folder by a link out of the project': () => {
+          fs.symlinkSync(path.join(tmp, 'other'), away());
+          return exchange(docs());
+        },
+        'the file by a link out of the project': () => {
+          fs.symlinkSync(path.join(tmp, 'other', 'a.md'), away());
+          return exchange(path.join(docs(), 'a.md'));
+        },
+        'the file by a link to a file of another kind': () => {
+          put({ '.env': 'SECRET' });
+          fs.symlinkSync('../.env', away());
+          return exchange(path.join(docs(), 'a.md'));
+        },
+      };
+      for (const [name, make] of Object.entries(CHANGES)) {
+        it(name, () => {
+          const change = make();
+          const { out, calls } = run(change, []);
+          assert.strictEqual(out, '{"files":["mine"],"unread":[]}');
+          for (const start of [0, 1]) {
+            for (let i = 0; i <= calls + 2; i += 1) {
+              for (let j = i; j <= calls + 3; j += 1) {
+                const when = j === i ? [i] : [i, j];
+                const isAway = () => !fs.readFileSync(path.join(docs(), 'a.md'), 'utf-8').includes('SECRET');
+                if (isAway() !== (start === 0)) change();
+                const got = run(change, when);
+                assert.ok(got.secret === 0 && !got.out.includes('SECRET'), `${start} ${when}: ${got.secret} bytes, ${got.out}`);
+              }
+            }
+          }
+        });
+      }
+      it('a checkout that comes after the first look is named as one', () => {
+        const change = CHANGES['the folder by another checkout']();
+        const { calls } = run(change, []);
+        const results = [];
+        for (let i = 0; i < calls; i += 1) {
+          results.push(run(change, [i]).out);
+          if (fs.existsSync(path.join(docs(), '.git'))) change();
+        }
+        const named = '{"files":[],"unread":[{"target":"docs/a.md","why":"belongs to another checkout"}]}';
+        assert.ok(results.filter(out => out === named).length > 3, results.join('\n'));
+      });
     });
   });
   it('the same as instructions-audit reads', POSIX_ONLY, () => {

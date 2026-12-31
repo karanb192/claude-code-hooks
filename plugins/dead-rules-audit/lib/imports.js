@@ -120,18 +120,29 @@ function isInOtherCheckout(root, real) {
   return false;
 }
 
+// Where a file really is, and why it is left out, if it is.
+function placeOf(root, file) {
+  const real = realIn(root, file);
+  if (real === null) return { real, why: OUTSIDE };
+  if (!TEXT_RE.test(real)) return { real, why: NOT_TEXT };
+  return { real, why: isInOtherCheckout(root, real) ? OTHER_CHECKOUT : null };
+}
+
 const isSame = (a, b) => a.ino === b.ino && a.dev === b.dev;
 
 // Calls `use` with the descriptor of the file that was found at `real`. Something else can
-// be put in its place at any time, so what is open is compared with what is there after it.
+// be put in its place, or in that of a folder above it, at any time. So all that was looked
+// at before is looked at again, between two proofs that the open file is the one there.
 function withFile(root, file, real, found, use) {
   const { O_RDONLY, O_NONBLOCK = 0, O_NOFOLLOW = 0 } = fs.constants;
   const fd = fs.openSync(real, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || !isSame(st, found) || realIn(root, file) !== real || !isSame(st, fs.lstatSync(real))) {
-      throw new Error('it was replaced');
-    }
+    const isThere = () => isSame(st, fs.lstatSync(real));
+    const wasThere = st.isFile() && isThere();
+    const now = placeOf(root, file);
+    if (now.why) throw Object.assign(new Error(now.why), { leftOut: true });
+    if (!wasThere || !isSame(st, found) || now.real !== real || !isThere()) throw new Error('it was replaced');
     return use(fd, st);
   } finally {
     fs.closeSync(fd);
@@ -174,10 +185,9 @@ function readImports(source, text, { root, home, check = () => {} }) {
     let real;
     let st;
     try {
-      real = realIn(root, file);
-      if (real === null) return OUTSIDE;
-      if (!entries.has(real) && !TEXT_RE.test(real)) return NOT_TEXT;
-      if (isInOtherCheckout(root, real)) return OTHER_CHECKOUT;
+      const place = placeOf(root, file);
+      real = place.real;
+      if (place.why && !entries.has(real)) return place.why;
       st = fs.lstatSync(real);
     } catch (e) {
       if (ABSENT.has(e.code)) return null;
@@ -197,7 +207,10 @@ function readImports(source, text, { root, home, check = () => {} }) {
         return readText(fd, size);
       };
       let content;
-      try { content = withFile(root, file, real, st, charge); } catch (e) { throw new Error(`cannot read ${file} (${e.code || e.message})`); }
+      try { content = withFile(root, file, real, st, charge); } catch (e) {
+        if (e.leftOut) return e.message;
+        throw new Error(`cannot read ${file} (${e.code || e.message})`);
+      }
       total += Buffer.byteLength(content);
       if (total > MAX_TOTAL_BYTES) throw new Error(`imported files exceed ${MAX_TOTAL_BYTES} bytes`);
       entry = { content };
