@@ -788,6 +788,10 @@ function runHook(payload, extraArgs = [], home, nodeArgs = []) {
   });
 }
 
+// Code that fixes the time of a hook at 09:00 on the given day.
+const clockAt = (day) => `const D = Date; globalThis.Date = class extends D {
+  constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+
 describe('Integration: spawn with temp HOME', () => {
   let tmpHome;
   before(() => { tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-int-')); });
@@ -868,8 +872,7 @@ describe('Integration: spawn with temp HOME', () => {
     const prev = '2026-06-17';
     const RealDate = Date;
     // Every spawned hook sees 09:00 on `day`, so a run over midnight changes nothing.
-    const CLOCK = `const D = Date; globalThis.Date = class extends D {
-      constructor(...a) { if (a.length) super(...a); else super('${day}T09:00:00'); } };`;
+    const CLOCK = clockAt(day);
     const CARD_TOP = [
       '',
       '┌─────────────────────────────────────────────────────────┐',
@@ -1092,20 +1095,25 @@ describe('Integration: spawn with temp HOME', () => {
     try {
       const N = 6;
       const runs = [];
+      const clock = path.join(home, 'clock.js');
+      fs.writeFileSync(clock, clockAt('2026-06-18'));
       for (let i = 0; i < N; i++) {
         runs.push(runHook({
           hook_event_name: i % 2 ? 'Stop' : 'SessionEnd',
           session_id: `race-${i}`,
           cwd: `/work/repo-${i}`,
-        }, [], home));
+        }, [], home, ['--require', clock]));
       }
       const results = await Promise.all(runs);
       for (const r of results) assert.strictEqual(r.code, 0);
 
       const dir = path.join(home, '.claude', 'standup');
-      // A run over midnight writes two files.
-      const seen = new Set(fs.readdirSync(dir).flatMap((file) =>
-        fs.readFileSync(path.join(dir, file), 'utf-8').trim().split('\n').map((l) => JSON.parse(l).session_id)));
+      assert.deepStrictEqual(fs.readdirSync(dir), ['2026-06-18.jsonl']);
+      const seen = new Set(
+        fs.readFileSync(path.join(dir, '2026-06-18.jsonl'), 'utf-8')
+          .trim().split('\n')
+          .map((l) => JSON.parse(l).session_id)
+      );
       for (let i = 0; i < N; i++) {
         assert.ok(seen.has(`race-${i}`), `lost digest for race-${i}; saw ${[...seen]}`);
       }
