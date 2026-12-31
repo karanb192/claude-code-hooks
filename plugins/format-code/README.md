@@ -21,7 +21,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 
 If a formatter is missing, the hook logs which one, leaves the file as it is and moves on without blocking.
 
-If `auto-stage` 1.2.0 or later is also installed, the formatted version of an edit is what ends up staged, whichever of the two hooks is first. When `auto-stage` staged the version from before formatting, this hook puts the formatted one in its place in the index. It does that only for the version `auto-stage` staged for the same edit, and only with what the formatter makes of that version, so nothing you saved in the meantime is staged. To be sure of that it runs the formatter a second time, on the version from before, which adds the formatter's own time to an edit that it changes. The log has a `STAGED` line for it, or `SKIP` with the reason. [When neither version is staged](../auto-stage/README.md#what-is-staged-and-what-is-not) is described there. Without `auto-stage` this hook never touches the index.
+If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged, whichever of the two hooks is first. After it has changed a file, this hook runs `git add` on it when the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. Any other version in the index stays as it is, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. The log has a `STAGED` line for it.
 
 ### Python
 
@@ -56,7 +56,7 @@ No configuration needed, and no environment variables to set. Logs go to `~/.cla
 
 ## Data & privacy
 
-Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. When `auto-stage` is in use it also keeps hashes of the edited file under `~/.claude/auto-stage/formatted/`, for a day. For Python the hook starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
+Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. For Python the hook starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
 
 ## Codex CLI
 
@@ -77,7 +77,7 @@ After a successful native `apply_patch`, it formats added and updated files and 
 
 Formatting rewrites the whole file, including pre-existing edits. Shell writes, shell-invoked patches, MCP tools and remote environments are outside this port's scope. Missing formatters and formatting failures are logged without blocking Codex. Diagnostics go to `$CODEX_HOME/hooks-logs` (default `~/.codex/hooks-logs`).
 
-If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged [as in Claude Code](#what-it-does). Remove with `codex plugin remove format-code@claude-code-hooks`. See the [native patch event contract](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs) and [live checks](../../bench/codex-live/RESULTS.md).
+If `auto-stage` 1.2.0 or later is also installed, the formatted version is staged as in Claude Code, except for files with a Git filter and files outside the session's repository. When the formatter is done before `auto-stage` looks at an updated file, that file is [left unstaged](../auto-stage/README.md#codex-cli). Remove with `codex plugin remove format-code@claude-code-hooks`. See the [native patch event contract](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs) and [live checks](../../bench/codex-live/RESULTS.md).
 
 ## Uninstall from Claude Code
 

@@ -2,9 +2,9 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
-const { changes, home, record, run } = require('./lib/codex-workflow');
-const { fromStdin, withAutoStage } = require('./format-code');
+const { spawnSync, execFileSync } = require('child_process');
+const { changes, record, run } = require('./lib/codex-workflow');
+const { restage } = require('./format-code');
 
 const prettier = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
@@ -26,8 +26,22 @@ function projectSettings(file, python) {
   }
 }
 
-// Git, as auto-stage runs it here: no monitor, no hooks, no bare repository.
-const gitArgs = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${os.devNull}`];
+// Git for restage, with the limits auto-stage has in Codex: hooks run outside the
+// sandbox, so no filter, monitor or hook may start, and only the repository of the
+// session is touched. Throws for a file outside those limits.
+function gitFor(cwd, file) {
+  const options = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${os.devNull}`, '--literal-pathspecs'];
+  const dir = path.dirname(file);
+  const git = (from, args, input) => execFileSync('git', [...options, ...args], { cwd: from, input, encoding: 'utf8', stdio: 'pipe', timeout: 10000, maxBuffer: Infinity });
+  const root = (from) => fs.realpathSync(git(from, ['rev-parse', '--show-toplevel']).trim());
+  if (root(cwd) !== root(dir)) throw new Error('a different repository');
+  const filter = git(dir, ['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
+  if (filter !== 'unspecified' && filter !== 'unset') throw new Error('a filtered file');
+  let keys = '';
+  try { keys = git(dir, ['config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$']); } catch (e) { if (e.status !== 1) throw e; }
+  const off = keys.split('\0').filter(Boolean).flatMap((key) => ['-c', `${key}=`]);
+  return (args, input) => git(dir, [...off, ...args], input);
+}
 
 run('format-code', (data) => {
   const files = new Set(changes(data).filter((c) => c.kind !== 'delete').map((c) => path.resolve(data.cwd, c.path)));
@@ -53,13 +67,13 @@ run('format-code', (data) => {
       let staging;
       for (const [command, ...args] of commands) {
         const before = fs.readFileSync(file);
-        const finish = withAutoStage({
-          dir: path.join(home(), 'auto-stage'), data, file: fs.realpathSync.native(file), before, gitArgs,
-          rerun: (input) => fromStdin(command, args, file, { cwd: __dirname, input, timeout: 10000 }),
-        });
         const result = spawnSync(command, args, { cwd: __dirname, encoding: 'utf8', timeout: 10000 });
         if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr || `${command} exited ${result.status}`);
-        staging = finish(fs.readFileSync(file));
+        if (!before.equals(fs.readFileSync(file))) {
+          let git;
+          try { git = gitFor(data.cwd, file); } catch {}
+          staging = git && restage(file, before, git);
+        }
       }
       if (commands.length) record('format-code', { level: 'FORMATTED', file, session_id: data.session_id });
       if (staging) record('format-code', { ...staging, file, session_id: data.session_id });
