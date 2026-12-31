@@ -62,7 +62,7 @@ Optional environment variables:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `HOOK_SAFETY_LEVEL` | `high` | Safety level: `critical`, `high`, or `strict`. Any other value falls back to `high`. Set it via env (shell profile, or inline in a hook command), not by editing the installed script: plugin updates overwrite plugin files. |
+| `HOOK_SAFETY_LEVEL` | `high` | Safety level: `critical`, `high`, or `strict`. Any other value falls back to `high`. Set it in the `env` block of `settings.json` or your shell profile, not by editing the installed script or its hook command: plugin updates overwrite plugin files. Every guard that reads `HOOK_SAFETY_LEVEL` sees the same value. |
 | `HOOK_FAIL_OPEN` | unset (deny) | The literal string `true` lets the call through when the guard's own check throws, instead of denying it. See [When the guard fails](#when-the-guard-fails). |
 
 ## How it registers
