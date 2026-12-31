@@ -96,6 +96,38 @@ function log(data) {
   } catch {}
 }
 
+/**
+ * Where an event in cwd belongs.
+ *   top:    the folder its records are kept for: the nearest folder at or above it with a
+ *           .git entry, which is the top of its repo, and cwd itself without one
+ *   folder: cwd as seen from there
+ * The folders above cwd are those of the real folder, with links and ".." followed: the
+ * written path can lead through a repo that the folder is not in. Outside a repo, and for
+ * a folder that cannot be resolved, cwd stays as it is written, but for slashes that
+ * change nothing (/a/, /a//b).
+ */
+function locate(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { top: cwd, folder: cwd };
+  try {
+    const folder = fs.realpathSync.native(cwd);
+    for (let dir = folder; ; dir = path.dirname(dir)) {
+      try {
+        const entry = fs.statSync(path.join(dir, '.git'));
+        if (entry.isDirectory() || entry.isFile()) return { top: dir, folder };
+      } catch {} // no .git here
+      if (path.dirname(dir) === dir) break;
+    }
+  } catch {} // no such folder
+  const same = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  return { top: same, folder: same };
+}
+
+/** Opening a named pipe waits until something answers, so only an ordinary file is opened. */
+function isFileOrMissing(file) {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return !st || st.isFile();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Transcript parsing (pure): extract standup-worthy signal from a session.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -578,7 +610,7 @@ function buildDigest(messages, ctx = {}) {
   return {
     session_id: ctx.session_id || '',
     cwd: ctx.cwd || '',
-    repo: ctx.cwd ? path.basename(ctx.cwd) : '',
+    repo: ctx.cwd ? path.basename(ctx.top || ctx.cwd) : '',
     branch: ctx.branch || '',
     diffstat: ctx.diffstat || '',
     task: taskSummary,
@@ -628,7 +660,7 @@ function ledgerPath(date = today()) {
 function readLedger(date = today()) {
   try {
     const file = ledgerPath(date);
-    if (!fs.existsSync(file)) return [];
+    if (!fs.existsSync(file) || !isFileOrMissing(file)) return [];
     const stat = fs.statSync(file);
     let raw;
     if (stat.size > MAX_LEDGER_BYTES) {
@@ -665,6 +697,7 @@ function upsertLedger(digest, date = today()) {
   try {
     const dir = STANDUP_DIR();
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (!isFileOrMissing(ledgerPath(date))) return false;
     fs.appendFileSync(ledgerPath(date), JSON.stringify(digest) + '\n');
     return true;
   } catch {
@@ -850,6 +883,7 @@ function handleStopOrEnd(data) {
   const digest = buildDigest(messages, {
     session_id: data.session_id,
     cwd: data.cwd,
+    top: locate(data.cwd).top,
     reason: data.reason,
     branch: git.branch,
     diffstat: git.diffstat,
@@ -978,6 +1012,7 @@ if (require.main === module) {
     redactSecrets,
     gitContext,
     buildDigest,
+    locate,
     readLedger,
     upsertLedger,
     ledgerPath,

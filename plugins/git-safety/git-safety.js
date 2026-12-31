@@ -1092,6 +1092,122 @@ function resolveBranches(cmd, sessionBranch, cwd) {
   return out;
 }
 
+// From a session on a protected branch, one commit that git runs in another folder gets the verdict of
+// the branch it lands on. The line must be exactly
+//
+//   git -C '<folder>' commit ...
+//
+// with the folder in one pair of quotes, single or double, and every other word typed out. A shell can
+// rewrite a word without quotes before git sees it, and then git is in another folder than the one asked.
+// Any other line, and any branch in doubt, is judged without this. A cd is not here: where it leads
+// depends on CDPATH, links and the shell's own idea of its folder. Nor is a push: which branch it
+// updates depends on the configuration there.
+//
+// One word: plain characters, or a quoted string with at most plain characters before it. Outside
+// quotes that leaves out every character a shell could act on, and = at the start (zsh reads =git
+// as a path). Inside double quotes it leaves out $, ` and backslash. No line break or control character.
+const LITERAL_WORD = /[ \t]*(?=\S)([\w.\/:@%+,-][\w.\/:@%+,=-]*)?(?:'([^'\x00-\x1f\x7f]*)'|"([^"$`\\\x00-\x1f\x7f]*)")?(?=[ \t]|$)/y;
+const QUIET_END = /^(?:[ \t]+(?:2>&1|[12]?>\/dev\/null|>&2))*[ \t]*$/;
+function literalWords(text) {
+  const words = [];
+  let end = 0;
+  LITERAL_WORD.lastIndex = 0;
+  for (let m; (m = LITERAL_WORD.exec(text)); end = LITERAL_WORD.lastIndex) {
+    const quoted = m[2] ?? m[3];
+    words.push({ value: (m[1] || '') + (quoted ?? ''), typed: quoted === undefined, inQuotes: quoted !== undefined && m[1] === undefined, start: end });
+  }
+  return { words, rest: text.slice(end) };
+}
+
+// { folder, call } for a line of the form above, or null. call is the git call without -C <folder>.
+function commitInFolder(typed) {
+  const is = (w, name) => !!w && w.typed && w.value === name;
+  const { words, rest } = literalWords(typed);
+  const [git, dashC, folder, sub] = words;
+  if (!is(git, 'git') || !is(dashC, '-C') || !folder?.inQuotes || !is(sub, 'commit') || !QUIET_END.test(rest)) return null;
+  if (!folder.value || folder.value.startsWith('-') || folder.value.length > 4096) return null;
+  return { folder: folder.value, call: 'git' + typed.slice(sub.start) };
+}
+
+// Names one place, whatever folder it is read from. On Windows that takes a drive letter and a separator,
+// or a network share: \work is on the drive of the folder it is read from, though path.isAbsolute takes it.
+const onWindows = () => process.platform === 'win32';
+const isFullPath = (p) => (onWindows() ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\/?.])/.test(p) : path.isAbsolute(p));
+
+// The folders judged on Windows: a full path, or one relative to the session's folder, made of ASCII names
+// that end in neither a dot nor a space. Others can reach git as another folder than the guard asks about:
+// Git Bash turns /c/work into C:/work, a backslash at the end can take the closing quote with it, and
+// C:work and \work depend on more than the folder they are read from.
+const WINDOWS_FOLDER = /^(?:[A-Za-z]:[\\/]|\\\\\w[\w.-]*\\\w[\w$.-]*\\)?(?:\.\.?|(?! )[\w .+-]*[\w+-])(?:[\\/](?:\.\.?|(?! )[\w .+-]*[\w+-]))*\/?$/;
+
+// Where the file system says a path leads. `path.join`, `path.resolve` and plain
+// `fs.realpathSync` drop `link/..` as text, which can name a different file.
+const realPath = fs.realpathSync.native;
+
+function isProgram(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The git this guard starts for such a line. A relative entry of PATH could name a program inside a
+// folder the command names. findRuff in format-code looks its program up the same way.
+function findGit() {
+  const name = onWindows() ? 'git.exe' : 'git';
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(isFullPath)) {
+    try {
+      const program = path.join(realPath(dir), name);
+      if (isProgram(program)) return program;
+    } catch {}
+  }
+  return null;
+}
+
+// The branch a commit in the folder lands on, or '' when it is in doubt. git answers it, asked from the
+// same folder and with the same words as the call itself, so it finds the repository the call will find.
+// It follows a symbolic ref to the end, and fails on a detached HEAD. The full ref name is read, because
+// --short prints heads/main when a tag is named main too. A name that only ends in main or master, or
+// has other letter case, is left in doubt: a link or the disk can make it the same ref file.
+const ASK_LIMIT_MS = 3000;
+function branchInFolder(folder, cwd) {
+  const git = findGit();
+  if (!git) return '';
+  let ref;
+  try {
+    ref = execFileSync(git, ['-C', folder, 'symbolic-ref', '--quiet', 'HEAD'], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: ASK_LIMIT_MS, killSignal: 'SIGKILL', maxBuffer: 4096, windowsHide: true });
+  } catch {
+    return '';
+  }
+  const branch = (/^refs\/heads\/([\x21-\x7e]+)\r?\n$/.exec(ref) || [])[1] || '';
+  return PROTECTED_BRANCHES.includes(branch) || !/(?:^|\/)(?:main|master)$/i.test(branch) ? branch : '';
+}
+
+// Codex reports the session's folder, and a command can run in another one, so there only a full path
+// says which folder a line reaches. codex.js runs this guard alone, --host codex runs it in guard-pack.
+const ON_CODEX = path.basename(process.argv[1] || '') === 'codex.js' || /(?:^| )--host[ =]codex(?: |$)/.test(process.argv.slice(2).join(' '));
+
+// git has to be asked about the folder exactly as typed, and the guard vouches for that only when the
+// name is in printable ASCII.
+const isAscii = (name) => /^[\x20-\x7e]+$/.test(name);
+
+// The verdict for such a line, or null when it is not one or its branch is in doubt.
+const GIT_ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND'];
+function verdictInFolder(typed, safetyLevel, cwd) {
+  if (!cwd || !isFullPath(cwd) || GIT_ELSEWHERE.some((k) => process.env[k] !== undefined)) return null;
+  const line = commitInFolder(typed);
+  if (!line || (onWindows() && !WINDOWS_FOLDER.test(line.folder)) || (ON_CODEX && !isFullPath(line.folder))) return null;
+  if (!isAscii(line.folder) || (!isFullPath(line.folder) && !isAscii(cwd))) return null;
+  const branch = branchInFolder(line.folder, cwd);
+  if (!branch) return null;
+  const outer = plain;
+  const verdict = checkCommand(line.call, branch, safetyLevel, cwd);
+  plain = outer;
+  return verdict;
+}
+
 // Inside quotes, ( ) < > are part of the ref, not shell operators: git accepts
 // 'main)fix' and 'master<preview' as branch names, so they cannot end a ref.
 // Only the push rules read this copy, and each also runs without the paren and
@@ -1204,6 +1320,9 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
       // origin master): the line was read with certainty, every mention of pull
       // is a plain git pull the reader judged, and none merges there.
       if (p.sub === 'pull' && r.known && !mine.length && r.pulls && r.pulls === (cmd.match(/(?<![\w-])pull(?![\w-])/g) || []).length) continue;
+      const there = p.sub === 'commit' && PROTECTED_BRANCHES.includes(branch) && verdictInFolder(asTyped, safetyLevel, cwd);
+      if (there && there.blocked) return there;
+      if (there) continue;
     }
 
     const reason = p.reason.replace('{branch}', branch || '');

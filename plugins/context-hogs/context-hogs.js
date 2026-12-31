@@ -17,7 +17,8 @@
  *   SessionStart (startup, resume, clear) - shows the card and writes nothing.
  *     Claude Code discards the SessionEnd one.
  *
- * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl
+ * State lives under ~/.claude/context-hogs/<repo-key>/ledger.jsonl, the key being that
+ * of the repo's top folder wherever in the repo Claude is.
  * Meaningful events also log to ~/.claude/hooks-logs/<date>.jsonl
  *
  * COST DATA CAVEAT (verified, GitHub issue #11008): hooks do NOT receive
@@ -107,7 +108,33 @@ function estimateDollars(tokens, usdPerMTok = DOLLARS_PER_MTOK) {
   return (tokens * usdPerMTok) / 1e6; // one rounding, so whole cents stay whole
 }
 
-/** A stable, filesystem-safe key for a repo/cwd so ledgers are per-project. */
+/**
+ * Where an event in cwd belongs.
+ *   top:    the folder its records are kept for: the nearest folder at or above it with a
+ *           .git entry, which is the top of its repo, and cwd itself without one
+ *   folder: cwd as seen from there
+ * The folders above cwd are those of the real folder, with links and ".." followed: the
+ * written path can lead through a repo that the folder is not in. Outside a repo, and for
+ * a folder that cannot be resolved, cwd stays as it is written, but for slashes that
+ * change nothing (/a/, /a//b).
+ */
+function locate(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { top: cwd, folder: cwd };
+  try {
+    const folder = fs.realpathSync.native(cwd);
+    for (let dir = folder; ; dir = path.dirname(dir)) {
+      try {
+        const entry = fs.statSync(path.join(dir, '.git'));
+        if (entry.isDirectory() || entry.isFile()) return { top: dir, folder };
+      } catch {} // no .git here
+      if (path.dirname(dir) === dir) break;
+    }
+  } catch {} // no such folder
+  const same = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  return { top: same, folder: same };
+}
+
+/** A stable, filesystem-safe key for a folder so ledgers are per-project. */
 function repoKey(cwd) {
   const base = (cwd && String(cwd)) || 'unknown';
   const name = path.basename(base) || 'root';
@@ -117,24 +144,64 @@ function repoKey(cwd) {
   return `${name.replace(/[^a-zA-Z0-9._-]/g, '_')}-${h.toString(16)}`;
 }
 
-/** Normalize a path relative to cwd for readable, groupable leaderboard rows. */
-function normalizePath(p, cwd) {
-  if (!p) return null;
-  let s = String(p).trim();
-  if (!s) return null;
-  // strip surrounding quotes
-  s = s.replace(/^['"]|['"]$/g, '');
-  // strip control chars (incl. newlines): paths are rendered into the
-  // systemMessage card and the suggested CLAUDE.md block, so a hostile
-  // filename must not be able to inject extra lines/directives there.
-  s = s.replace(/[\x00-\x1f\x7f]/g, '');
-  if (!s) return null;
-  if (cwd && path.isAbsolute(s)) {
-    const rel = path.relative(cwd, s);
-    // only relativize if it stays inside the repo (no leading ..)
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel;
+const UP = /(?:^|[\\/])\.\.(?:[\\/]|$)/; // a ".." part
+
+/**
+ * A path with the links and ".." of its folder followed. The file's own name stays, and
+ * so do folders at the end that do not exist. null when a ".." comes after one of those:
+ * it may have been a link, so where it led is not known.
+ */
+function realFile(file) {
+  let rest = path.basename(file);
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    try { return path.join(fs.realpathSync.native(dir), rest); } catch {}
+    if (UP.test(rest) || path.basename(dir) === '..' || path.dirname(dir) === dir) return null;
+    rest = path.join(path.basename(dir), rest);
   }
-  return s;
+}
+
+// Control chars (incl. newlines) go: paths are rendered into the systemMessage card and
+// the suggested CLAUDE.md block, so a hostile filename must not be able to inject extra
+// lines/directives there.
+const withoutControls = (text) => text.replace(/[\x00-\x1f\x7f]/g, '');
+
+/** A path as an event gives it, cleaned once. A recorded path has been here before. */
+function cleanPath(p) {
+  const s = p ? String(p).trim().replace(/^['"]|['"]$/g, '') : ''; // surrounding quotes
+  return withoutControls(s) || null;
+}
+
+/**
+ * The one way from a cleaned path to what is stored and shown, for readable, groupable
+ * leaderboard rows. place is what locate() found for cwd. s is taken as it is: a space or
+ * quote it still has is part of a name.
+ *
+ * With Claude at the top, or in no repo, it is the path as written, relative when it is
+ * written as inside that folder. From a subfolder it is settled which file it is first:
+ * then a file in the repo is relative to the top, and any other a full path.
+ */
+function placePath(s, cwd, { top, folder }) {
+  // null when it leaves the folder (a leading ..)
+  const fromTop = (full) => {
+    const rel = path.relative(top, full);
+    return rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
+  };
+  if (top === folder && (cwd === top || path.resolve(cwd) === top)) {
+    return (top && path.isAbsolute(s) && fromTop(s)) || s;
+  }
+  if (/^~(?:[^\\/]*[\\/]|$)/.test(s)) return s; // ~/x and ~user/x, but a file can be named ~x
+  const written = path.isAbsolute(s) ? s : UP.test(s) ? `${folder}/${s}` : path.join(folder, s);
+  const real = realFile(written);
+  const rel = real && fromTop(real);
+  // the names of folders can have control chars too, so clean what they were added to
+  if (rel !== null) return withoutControls(rel) || '.';
+  return withoutControls(UP.test(written) ? real || written : path.normalize(written));
+}
+
+/** What is stored for a path of an event in cwd; null without one. */
+function normalizePath(p, cwd, place = { top: cwd, folder: cwd }) {
+  const s = cleanPath(p);
+  return s && placePath(s, cwd, place);
 }
 
 // The model ids from Claude 3 to 4.6. Only these get the lower image limits: an id
@@ -316,10 +383,10 @@ function measureResponse(toolResponse, model) {
  * caller SPLITS the response bytes evenly across them: bytes are never
  * double-counted by attributing the full total to every path.
  */
-function attributePaths(toolName, toolInput, cwd) {
+function attributePaths(toolName, toolInput, cwd, place) {
   const ti = toolInput || {};
   const out = [];
-  const push = (p) => { const n = normalizePath(p, cwd); if (n) out.push(n); };
+  const push = (p) => { const n = normalizePath(p, cwd, place); if (n) out.push(n); };
 
   switch (toolName) {
     case 'Read':
@@ -534,6 +601,12 @@ function suggestClaudeMdBlock(agg) {
 // Ledger IO
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Opening a named pipe waits until something answers, so only an ordinary file is opened. */
+function isFileOrMissing(file) {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return !st || st.isFile();
+}
+
 function stateDir(cwd) {
   return path.join(STATE_ROOT, repoKey(cwd));
 }
@@ -541,13 +614,15 @@ function stateDir(cwd) {
 function appendLedger(cwd, row) {
   const dir = stateDir(cwd);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify(row) + '\n');
+  const file = path.join(dir, 'ledger.jsonl');
+  if (!isFileOrMissing(file)) throw new Error('the ledger is not a regular file');
+  fs.appendFileSync(file, JSON.stringify(row) + '\n');
 }
 
 function readLedger(cwd) {
   const file = path.join(stateDir(cwd), 'ledger.jsonl');
   let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { return []; }
+  try { raw = isFileOrMissing(file) ? fs.readFileSync(file, 'utf8') : ''; } catch { return []; }
   const rows = [];
   const lines = raw.split('\n').filter(Boolean);
   // read only the most recent LEDGER_CAP rows to bound latency
@@ -557,6 +632,26 @@ function readLedger(cwd) {
   }
   rows.overCap = lines.length > LEDGER_CAP; // hint for compaction
   return rows;
+}
+
+/**
+ * What a card for cwd shows: the repo's own rows, then the ones that 1.0.7 and earlier,
+ * which took every folder for a repo, kept for cwd. That older ledger is only read, and
+ * its paths, which start from cwd, are turned to start from the top. Only then can a row
+ * be told to be in both: a.js of cwd is not the a.js of the top.
+ */
+function readRepo(cwd) {
+  const place = locate(cwd);
+  const { top } = place;
+  const own = readLedger(top);
+  if (top === cwd) return { top, own, rows: own };
+  const have = new Set(own.map((r) => JSON.stringify(r)));
+  const turned = new Map(); // SessionEnd has 1.5 seconds, and a path can have thousands of rows
+  const older = readLedger(cwd).filter((r) => r && r.path).map((r) => {
+    if (!turned.has(r.path)) turned.set(r.path, placePath(String(r.path), cwd, place));
+    return { ...r, path: turned.get(r.path) };
+  }).filter((r) => !have.size || !have.has(JSON.stringify(r)));
+  return { top, own, rows: [...own, ...older] };
 }
 
 /**
@@ -579,7 +674,8 @@ function compactLedger(cwd, rows) {
 
 function handlePostToolUse(data) {
   const { tool_name, tool_input, tool_response, tool_use_id, cwd, session_id, model } = data;
-  const paths = attributePaths(tool_name, tool_input, cwd);
+  const place = locate(cwd);
+  const paths = attributePaths(tool_name, tool_input, cwd, place);
   if (paths.length === 0) return {}; // nothing attributable → no-op
 
   const { bytes, tokens, images, unknownImages, upperBound } = measureResponse(tool_response, model);
@@ -595,7 +691,7 @@ function handlePostToolUse(data) {
   const share = (total) => splitEvenly(total, paths.length);
   const [perBytes, perTokens, perImages, perUnknown] = [bytes, tokens, images, unknownImages].map(share);
   paths.forEach((p, i) => {
-    appendLedger(cwd, {
+    appendLedger(place.top, {
       ts: new Date().toISOString(),
       path: p,
       tool: tool_name,
@@ -614,18 +710,19 @@ function handlePostToolUse(data) {
 
 function handleSessionEnd(data) {
   const { cwd, session_id } = data;
-  const rows = readLedger(cwd);
+  const { top, own, rows } = readRepo(cwd);
   if (rows.length === 0) return {};
-  if (rows.overCap) compactLedger(cwd, rows); // bound on-disk growth
+  if (own.overCap) compactLedger(top, own); // bound on-disk growth
 
   const agg = aggregate(rows);
-  const meta = { repo: path.basename(cwd || '') || undefined };
+  const meta = { repo: path.basename(top || '') || undefined };
   const card = renderCard(agg, meta);
 
   // Persist the suggested CLAUDE.md block for this repo.
   try {
     const block = suggestClaudeMdBlock(agg);
-    const file = path.join(stateDir(cwd), 'suggested-claude-md.txt');
+    const file = path.join(stateDir(top), 'suggested-claude-md.txt');
+    if (block) fs.mkdirSync(path.dirname(file), { recursive: true }); // all rows can be older ones
     if (block) fs.writeFileSync(file, block + '\n');
     else fs.rmSync(file, { force: true }); // an earlier suggestion that no longer holds
   } catch {}
@@ -665,12 +762,12 @@ function isForPerson(data, env = process.env) {
   return !headless && ['startup', 'resume', 'clear'].includes(data.source);
 }
 
-/** Shows the card /context-hogs:leaderboard prints for this folder. */
+/** Shows the card /context-hogs:leaderboard prints for this repo. */
 function handleSessionStart(data) {
   if (!isForPerson(data)) return {};
-  const rows = readLedger(data.cwd);
+  const { top, rows } = readRepo(data.cwd);
   if (!rows.length) return {};
-  return { systemMessage: renderCard(aggregate(rows), { repo: path.basename(data.cwd || '') || undefined }) };
+  return { systemMessage: renderCard(aggregate(rows), { repo: path.basename(top || '') || undefined }) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -714,8 +811,7 @@ async function main() {
 // hook renders, straight to stdout, so you never have to wait for session end.
 function renderCli() {
   try {
-    const cwd = process.cwd();
-    const rows = readLedger(cwd);
+    const { top, rows } = readRepo(process.cwd());
     if (!rows.length) {
       process.stdout.write(
         'No context-cost data recorded yet for this repo.\n' +
@@ -724,7 +820,7 @@ function renderCli() {
       return;
     }
     const agg = aggregate(rows);
-    const meta = { repo: path.basename(cwd || '') || undefined };
+    const meta = { repo: path.basename(top || '') || undefined };
     process.stdout.write(renderCard(agg, meta) + '\n');
   } catch (e) {
     process.stdout.write('context-hogs: could not render leaderboard (' + e.message + ')\n');
@@ -742,6 +838,7 @@ if (require.main === module) {
     estimateTokens,
     estimateDollars,
     repoKey,
+    locate,
     normalizePath,
     responseBytes,
     measureResponse,
@@ -762,6 +859,7 @@ if (require.main === module) {
     renderCli,
     stateDir,
     readLedger,
+    readRepo,
     compactLedger,
   };
 }
