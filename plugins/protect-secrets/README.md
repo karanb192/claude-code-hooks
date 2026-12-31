@@ -67,7 +67,7 @@ Patterns are tiered; each level includes everything below it:
 
 ## Configuration
 
-All optional, set via environment variables (in the hook command, or exported where Claude Code runs):
+All optional, set via environment variables (in the `env` block of `settings.json`, or exported where Claude Code runs; either way every guard that reads a variable sees it):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
