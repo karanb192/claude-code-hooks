@@ -670,6 +670,12 @@ describe('Unit: PRs are listed only when a call created them', () => {
     }
   });
 
+  it('does not take a PR on another host for the GitHub PR with that number', () => {
+    const elsewhere = 'https://git.example.com/a/b/pull/31';
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', elsewhere), userMsg(url(31))), []);
+    assert.deepStrictEqual(prs(call('m', '', elsewhere, { name: 'mcp__github__create_pull_request', input: {} }), userMsg(url(31))), []);
+  });
+
   it('keeps the rest of the digest when a create printed 150,000 fragments', () => {
     const rows = [
       ...call('f', 'npm test', '9 passing\n1 failing', { error: true }),
