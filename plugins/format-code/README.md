@@ -101,13 +101,13 @@ After a successful native `apply_patch`, it formats added and updated files and 
 
 Formatting rewrites the whole file, including pre-existing edits. Shell writes, shell-invoked patches, MCP tools and remote environments are outside this port's scope. Missing formatters and formatting failures are logged without blocking Codex. Diagnostics go to `$CODEX_HOME/hooks-logs` (default `~/.codex/hooks-logs`).
 
-**With `auto-stage` in Codex, run `git add` on formatted files yourself.** This hook never reads or writes the index in Codex. The event has the patch, but not whether an added file replaced one, and not the lines of an updated file that the patch does not show. So it does not prove that the staged version is this edit and nothing else. When `auto-stage` is first, which is the usual order because a formatter takes longer, you see this:
+**With `auto-stage` in Codex, run `git add` on formatted files yourself.** This hook never reads or writes the index in Codex. The event has the patch, but not whether an added file replaced one, and not the lines of an updated file that the patch does not show. So it does not prove that the staged version is this edit and nothing else. Codex starts both hooks at the same time, so the result can differ from edit to edit. When `auto-stage` has staged the file before the formatter is done, you see this:
 
 - For a new file, `git status --short` says `AM`. The version that Codex wrote is staged, and the formatting is an unstaged change. For an updated file it says `MM`.
 - `auto-stage` skips later edits of that file, and its log says `the file had unstaged changes before this edit`.
 - `git add <file>` settles it: the formatted version is staged, and `auto-stage` stages the next edit again.
 
-When the formatter changes nothing, none of this happens. When it is done first, a new file is staged as formatted, and an updated file is [left unstaged](../auto-stage/README.md#codex-cli). Remove with `codex plugin remove format-code@claude-code-hooks`. See the [native patch event contract](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs) and [live checks](../../bench/codex-live/RESULTS.md).
+When the formatter changes nothing, none of this happens. When it is done first, a new file is staged as formatted (`A`), and an updated file can be [left unstaged](../auto-stage/README.md#codex-cli). Remove with `codex plugin remove format-code@claude-code-hooks`. See the [native patch event contract](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs) and [live checks](../../bench/codex-live/RESULTS.md).
 
 ## Uninstall from Claude Code
 
