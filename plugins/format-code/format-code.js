@@ -125,12 +125,30 @@ const LOCK_WAIT_MS = 2000;
 // that became a folder. `git add` leaves such an entry alone only while it is in
 // a merge conflict, and that is not for a formatter to stage around.
 function hasParentEntry(runGit, file) {
-  const folders = runGit(['rev-parse', '--show-prefix']).replace(/\r?\n$/, '').split('/').slice(0, -1);
+  const folders = runGit(['rev-parse', '--show-prefix']).replace(/\n$/, '').split('/').slice(0, -1);
   if (!folders.length) return false;
   const names = folders.map((_, i) => folders.slice(0, i + 1).join('/').normalize());
   const paths = folders.map((_, i) => path.resolve(path.dirname(file), '../'.repeat(i)));
   return runGit(['ls-files', '--stage', '-z', '--full-name', '--', ...paths]).split('\0')
     .some((entry) => names.includes(entry.slice(entry.indexOf('\t') + 1).normalize()));
+}
+
+// Whether Git runs a program on the content of this file. `check-attr filter`
+// prints the same word for no filter and for a filter that is called `unspecified`
+// or `unset`. With `-a` a file without a value is not listed at all, so only
+// `unset` stays open: `-filter`, or a filter of that name.
+function hasFilter(git, file) {
+  const fields = git(['check-attr', '-a', '-z', '--', file]).split('\0');
+  const at = fields.findIndex((field, i) => i % 3 === 1 && field === 'filter');
+  if (at < 0) return false;
+  if (fields[at + 1] !== 'unset') return true;
+  try {
+    git(['config', '--null', '--name-only', '--get-regexp', '^filter\\.unset\\.']);
+    return true;
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    return false; // Git found no such filter
+  }
 }
 
 // The only answer that leads to `git add`. Any other is a reason not to, or null
@@ -149,7 +167,7 @@ const STAGE = 'stage';
 function decideRestage(git, file, before, after) {
   let index;
   try {
-    index = path.resolve(path.dirname(file), git(['rev-parse', '--git-path', 'index']).replace(/\r?\n$/, ''));
+    index = path.resolve(path.dirname(file), git(['rev-parse', '--git-path', 'index']).replace(/\n$/, ''));
   } catch {
     return null;
   }
@@ -162,8 +180,7 @@ function decideRestage(git, file, before, after) {
   if (!entry || entry[3].normalize() !== path.basename(file).normalize()) return null;
   // Before anything that converts content. A filter can turn different texts into
   // one, so the index does not show what the file held; it is not run here at all.
-  const filter = git(['check-attr', '-z', 'filter', '--', file]).split('\0')[2];
-  if (filter !== 'unspecified' && filter !== 'unset') return 'the file has a Git filter';
+  if (hasFilter(git, file)) return 'the file has a Git filter';
   if (git(['hash-object', `--path=${entry[3]}`, '--stdin'], before).trim() !== entry[2]) return null;
   if (hasParentEntry(git, file)) return 'the index has a file where this file has a folder';
   const fileMode = git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim();
@@ -264,5 +281,5 @@ async function main() {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { getFormatter, codeOf, failure, formatFile, log, restage, FORMATTERS };
+  module.exports = { getFormatter, codeOf, failure, formatFile, hasFilter, log, restage, FORMATTERS };
 }

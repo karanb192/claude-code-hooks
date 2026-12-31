@@ -479,20 +479,33 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       }
     });
 
-    // The filter hides the value only as it is written before formatting.
-    it('never stages a file with a filter that formatting could get around', async () => {
-      const secret = `secret-${MARKER}`;
-      for (const order of [['format-code'], ...Object.values(first)]) {
-        const r = repository({ '.gitattributes': '*.js filter=hide\n', 'x.js': 'let  z;\n' }, { 'filter.hide.clean': `sed 's/token  =  .*/token  =  HIDDEN/'` });
-        r.write('x.js', `token  =  "${secret}"\n`);
-        r.commit();
-        r.write('x.js', 'let  z;\n');
-        const index = r.index();
-        assert.equal(r.staged('x.js'), 'token  =  HIDDEN\n');
-        // The edit puts the text back that the index has in its hidden form.
-        await tool.edit(r, 'x.js', 'let  z;', `token  =  "${secret}"`, { order });
-        assert.equal(r.read('x.js'), `token = "${secret}"\n`);
-        assert.equal(r.index(), index);
+    // The filter hides the value only as it is written before formatting. Git
+    // prints three of these names also for a file that has no filter.
+    for (const name of ['hide', 'unset', 'unspecified', 'set']) {
+      it(`never stages a file with a filter that formatting could get around, called ${name}`, async () => {
+        const secret = `secret-${MARKER}`;
+        for (const order of [['format-code'], ...Object.values(first)]) {
+          const r = repository({ '.gitattributes': `*.js filter=${name}\n`, 'x.js': 'let  z;\n' }, { [`filter.${name}.clean`]: `sed 's/token  =  .*/token  =  HIDDEN/'` });
+          r.write('x.js', `token  =  "${secret}"\n`);
+          r.commit();
+          r.write('x.js', 'let  z;\n');
+          const index = r.index();
+          assert.equal(r.staged('x.js'), 'token  =  HIDDEN\n');
+          // The edit puts the text back that the index has in its hidden form.
+          await tool.edit(r, 'x.js', 'let  z;', `token  =  "${secret}"`, { order });
+          assert.equal(r.read('x.js'), `token = "${secret}"\n`);
+          assert.equal(r.index(), index);
+          const says = (hook) => r.log(hook).map((l) => l.reason).filter(Boolean);
+          if (order.includes('auto-stage')) assert.deepEqual(says('auto-stage'), ['the file has a Git filter, so the hook cannot compare it']);
+        }
+      });
+    }
+
+    it('stages a file whose attributes say that it has no filter', async () => {
+      for (const attribute of ['-filter', '!filter']) {
+        const r = repository({ '.gitattributes': `* filter=hide\n*.js ${attribute}\n.gitattributes !filter\n`, 'x.js': 'let z;\n' }, { 'filter.hide.clean': 'cat' });
+        await tool.edit(r, 'x.js', 'let z;', 'let   a;', { order: first['auto-stage first'] });
+        assert.equal(r.staged('x.js'), 'let a;\n', attribute);
       }
     });
 
@@ -518,6 +531,15 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
 }
 
 describe('Claude Code: events', () => {
+  it('leaves an entry alone that differs only in upper and lower case, where Git ignores that', async () => {
+    const r = repository({ 'name.txt': N }, { 'core.ignorecase': 'true' });
+    fs.rmSync(r.full('name.txt'));
+    const index = r.index();
+    await claude.create(r, 'NAME.txt', 'agent\n');
+    assert.equal(r.index(), index);
+    assert.deepEqual(levels(r), ['SKIP']);
+  });
+
   it('stages nothing when the event does not say what the file held', async () => {
     const r = repository({ 'n.txt': N });
     await claude.create(r, 'n.txt', 'agent\n', { response: { success: true } });
@@ -628,6 +650,24 @@ describe('Codex CLI: deletions, renames and patches', () => {
     await patch(r, ['*** Update File: m.txt', '*** Move to: new.txt', ...lines], () => { fs.rmSync(r.full('m.txt')); r.write('new.txt', text); });
     assert.equal(r.index(), index);
     assert.deepEqual(r.log().map((l) => l.reason), Array(3).fill('the patch is too large to undo exactly'));
+  });
+
+  it('stages nothing while a filter cannot be switched off, because of its name', async () => {
+    const r = repository({ 'x.js': 'let z;\n' }, { 'filter.a=b.clean': 'cat' });
+    const index = r.index();
+    await codex.edit(r, 'x.js', 'let z;', 'let   a;', { order: ['auto-stage', 'format-code'] });
+    assert.equal(r.index(), index);
+    assert.deepEqual(r.log().map((l) => l.reason), ['the repository has a Git filter whose name this hook cannot switch off']);
+  });
+
+  it('tells a repository from one whose name only has a space more', async () => {
+    const r = repository({ 'n.txt': N });
+    const other = `${r.repo} `;
+    fs.cpSync(r.repo, other, { recursive: true });
+    fs.writeFileSync(path.join(other, 'n.txt'), N.replace('9', 'agent'));
+    await fire(r, true, { tool_name: 'apply_patch', tool_input: { command: `*** Begin Patch\n*** Update File: ../repo /n.txt\n@@\n-9\n+agent\n*** End Patch` } }, ALONE);
+    assert.equal(execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: other, env: r.env, encoding: 'utf8' }), '');
+    assert.deepEqual(r.log().map((l) => l.reason), ['the file is not in the repository of the session']);
   });
 
   it('undoes an edit near the end of a very long file', async () => {
