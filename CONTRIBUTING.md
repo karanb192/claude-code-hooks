@@ -112,11 +112,18 @@ guard that denies asynchronously denies nothing).
 `SessionEnd` is not on that list: Claude Code discards what a hook returns there,
 `systemMessage` included, so nothing a plugin builds at session end is displayed then. Use
 the event to save state. To show a card, copy the block between `// >>> waiting-cards` and
-`// <<< waiting-cards` from `context-hogs`: `saveCard` at `SessionEnd`, then `takeCards` and
-`cardsMessage` at a synchronous `SessionStart`, returned as `systemMessage`. The person sees
-that text and the model does not. Add the plugin to `PLUGINS` in
-[`tests/waiting-cards.test.js`](tests/waiting-cards.test.js), which also keeps the copies the
-same. Leave out `totals` when the card covers one session only, so every card is printed.
+`// <<< waiting-cards` from `context-hogs`. The person sees the text and the model does not.
+
+- At `SessionEnd`, call `saveCard` if the session did something since it started or last
+  ended. Save what identifies the session's own part, not totals: another session can add to
+  those before the card is shown.
+- At a synchronous `SessionStart`, call `takeCards`, build the text from the current state
+  under `cardsHeading`, and return it as `systemMessage` through `printAndSettle`, which
+  removes the cards only once the answer is written. Call `settle(false)` when building fails.
+- Keep the cards in a folder named after `sha256(projectOf(data))`. The block touches only
+  files it can prove it wrote for that plugin and project.
+- Add the plugin to `PLUGINS` in [`tests/waiting-cards.test.js`](tests/waiting-cards.test.js),
+  which runs every rule above and keeps the copies the same.
 
 ### The skill (card-rendering plugins only)
 

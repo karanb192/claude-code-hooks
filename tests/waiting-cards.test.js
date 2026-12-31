@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Cards built at SessionEnd and shown at the next SessionStart. Each plugin
- * installs on its own, so the block between the `>>> waiting-cards` and
+ * A session that ends leaves a waiting card; the next SessionStart in the same
+ * project shows it. Each plugin installs on its own, so the block between the `>>> waiting-cards` and
  * `<<< waiting-cards` markers is copied, not shared at run time: this file pins
  * the copies and runs every plugin that has one through its real hook. To add a
  * plugin, copy the block and add an entry to PLUGINS.
@@ -31,6 +31,33 @@ function world() {
   return { home, project };
 }
 
+const PRELOAD = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-faults-')), 'faults.js');
+homes.push(path.dirname(PRELOAD));
+fs.writeFileSync(PRELOAD, `
+const fs = require('fs');
+const [kind, part, flag] = JSON.parse(process.env.TEST_FAULT);
+const hit = (p) => typeof p === 'string' && p.includes(part);
+if (kind === 'unreadable') { // a read error that is gone the next time
+  const fail = () => { throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' }); };
+  const { readFileSync, openSync } = fs;
+  fs.readFileSync = (p, ...a) => (hit(p) ? fail() : readFileSync(p, ...a));
+  fs.openSync = (p, ...a) => (hit(p) ? fail() : openSync(p, ...a));
+}
+if (kind === 'pause-after-read') { // hold what was read until the test lets go
+  const { readFileSync } = fs;
+  fs.readFileSync = (p, ...a) => {
+    const text = readFileSync(p, ...a);
+    if (hit(p) && !fs.existsSync(flag)) {
+      fs.writeFileSync(flag, '');
+      while (!fs.existsSync(flag + '.go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    return text;
+  };
+}
+if (kind === 'killed-at-print') process.stdout.write = console.log = () => process.kill(process.pid, 'SIGKILL');
+`);
+const fault = (...what) => ({ NODE_OPTIONS: `--require ${PRELOAD}`, TEST_FAULT: JSON.stringify(what) });
+
 function hook(name, { home, project }, payload, env = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [script(name)], {
@@ -40,41 +67,45 @@ function hook(name, { home, project }, payload, env = {}) {
     child.stdout.on('data', (d) => { out += d; });
     child.on('error', reject);
     child.on('close', (code) => {
-      try { resolve({ code, output: JSON.parse(out) }); } catch { reject(new Error(`not JSON: ${out}`)); }
+      try { resolve({ code, output: out ? JSON.parse(out) : null }); } catch { reject(new Error(`not JSON: ${out}`)); }
     });
     child.stdin.end(JSON.stringify({ cwd: project, ...payload }));
   });
 }
 
-const read = (name, w, session_id, extra) => hook(name, w, {
-  hook_event_name: 'PostToolUse', session_id, tool_name: 'Read', tool_use_id: `t-${session_id}`,
-  tool_input: { file_path: path.join(w.project, 'src.js') }, tool_response: 'x'.repeat(4000), ...extra,
-});
+let calls = 0;
+/** One read of a file of its own, so a card's totals say which reads it holds. */
+const read = (name, w, session_id, extra, env) => {
+  const n = ++calls;
+  return hook(name, w, {
+    hook_event_name: 'PostToolUse', session_id, tool_name: 'Read', tool_use_id: `t-${n}`,
+    tool_input: { file_path: path.join((extra && extra.cwd) || w.project, `f${n}.js`) }, tool_response: 'x'.repeat(4000), ...extra,
+  }, env);
+};
+const stop = (name, w, session_id) => hook(name, w, { hook_event_name: 'Stop', session_id });
 const end = (name, w, session_id, extra, env) => hook(name, w, { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit', session_id, ...extra }, env);
-const start = (name, w, source = 'startup', env) => hook(name, w, { hook_event_name: 'SessionStart', source, session_id: 'later' }, env);
+const start = (name, w, source = 'startup', env, session_id = 'later') => hook(name, w, { hook_event_name: 'SessionStart', source, session_id }, env);
+const textOf = (r) => (r.output && r.output.systemMessage) || '';
+const HEADLESS = { CLAUDE_CODE_SESSION_ATTENDED: '0' };
 
+const seedContextHogs = ({ home, project }) => {
+  const dir = path.join(home, '.claude', 'context-hogs', require(script('context-hogs')).repoKey(project));
+  fs.mkdirSync(dir, { recursive: true });
+  // a ledger row as 1.0.6 writes it
+  fs.writeFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify({ ts: '2026-12-01T00:00:00.000Z', path: 'old.js', tool: 'Read', bytes: 8000, tokens: 2000, images: 0, session_id: 'seed' }) + '\n');
+};
+const seedNerfReceipts = ({ home }) => {
+  const dir = path.join(home, '.claude', 'nerf-receipts');
+  fs.mkdirSync(dir, { recursive: true });
+  // the ledger as 1.0.5 writes it: a trend needs six sessions
+  const row = { ts: '2026-12-01T00:00:00.000Z', counting: 2, model: 'claude-x', cc_version: '2.1.0', tool_calls: 10, tool_failures: 1, failure_rate: 0.1, edit_churn: 0, stop_events: 1, total_tokens: 1000, prompts: 1, tokens_per_task: 1000 };
+  fs.writeFileSync(path.join(dir, 'sessions.jsonl'), Array.from({ length: 6 }, (_, i) => JSON.stringify({ ...row, session_id: `seed-${i}` }) + '\n').join(''));
+};
+
+/** `total` is the number on the card that grows by one with every session that reads once. */
 const PLUGINS = {
-  'context-hogs': {
-    shows: 'most expensive files',
-    // a ledger row as 1.0.6 writes it
-    seed: ({ home, project }) => {
-      const dir = path.join(home, '.claude', 'context-hogs', require(script('context-hogs')).repoKey(project));
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify({ ts: '2026-12-01T00:00:00.000Z', path: 'old.js', tool: 'Read', bytes: 8000, tokens: 2000, images: 0, session_id: 'seed' }) + '\n');
-    },
-    upgraded: /2 files · 2 reads · ~3\.0K tokens[^]*old\.js/,
-  },
-  'nerf-receipts': {
-    shows: 'NERF RECEIPTS',
-    upgraded: /sessions recorded: 7 /,
-    // the ledger as origin/main's 1.0.5 writes it: a trend needs six sessions
-    seed: ({ home }) => {
-      const dir = path.join(home, '.claude', 'nerf-receipts');
-      fs.mkdirSync(dir, { recursive: true });
-      const row = { ts: '2026-12-01T00:00:00.000Z', counting: 2, model: 'claude-x', cc_version: '2.1.0', tool_calls: 10, tool_failures: 1, failure_rate: 0.1, edit_churn: 0, stop_events: 1, total_tokens: 1000, prompts: 1, tokens_per_task: 1000 };
-      fs.writeFileSync(path.join(dir, 'sessions.jsonl'), Array.from({ length: 6 }, (_, i) => JSON.stringify({ ...row, session_id: `seed-${i}` }) + '\n').join(''));
-    },
-  },
+  'context-hogs': { shows: 'most expensive files', ledger: 'ledger.jsonl', seed: seedContextHogs, seeded: 1, total: /(\d+) reads ·/ },
+  'nerf-receipts': { shows: 'NERF RECEIPTS', ledger: 'sessions.jsonl', seed: seedNerfReceipts, seeded: 6, total: /sessions recorded: (\d+)/ },
 };
 const NAMES = Object.keys(PLUGINS);
 const count = (text, part) => text.split(part).length - 1;
@@ -95,10 +126,17 @@ it('every plugin that carries the block is listed here, with the same bytes', ()
 });
 
 for (const name of NAMES) {
-  const { shows, seed, upgraded } = PLUGINS[name];
+  const { shows, ledger, seed, seeded, total } = PLUGINS[name];
   const ready = () => { const w = world(); seed(w); return w; };
+  const totalOn = (text) => Number((total.exec(text) || [])[1]);
+  const session = async (w, id, env) => { await read(name, w, id, {}, env); await end(name, w, id, {}, env); };
+  const waitingDir = (w) => {
+    const base = path.join(w.home, '.claude', name);
+    const [dir] = fs.readdirSync(base, { recursive: true }).filter((f) => path.basename(f) === 'waiting-cards');
+    return path.join(base, dir);
+  };
 
-  describe(`${name}: a card from one session is shown at the next`, () => {
+  describe(`${name}: a session leaves a card and the next one shows it`, () => {
     it('is shown once, to the person only, and says which session it is from and when that ended', async () => {
       const w = ready();
       await read(name, w, 'one');
@@ -107,8 +145,9 @@ for (const name of NAMES) {
       assert.deepStrictEqual(Object.keys(output), ['systemMessage'], 'no field that reaches the model');
       assert.match(output.systemMessage, new RegExp(`^${name}: card from session one in shop, ended \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d\n`));
       assert.ok(output.systemMessage.includes(shows));
-      assert.match(output.systemMessage, upgraded, 'what the version before recorded is counted, once');
+      assert.strictEqual(totalOn(output.systemMessage), seeded + 1, 'what the version before recorded is counted, once');
       assert.deepStrictEqual((await start(name, w)).output, {}, 'the second start has nothing left to show');
+      assert.deepStrictEqual(fs.readdirSync(waitingDir(w)), []);
     });
 
     for (const source of ['clear', 'resume']) {
@@ -116,110 +155,297 @@ for (const name of NAMES) {
         const w = ready();
         await read(name, w, 'one');
         await end(name, w, 'one', { reason: source });
-        assert.ok((await start(name, w, source)).output.systemMessage.includes('session one'));
+        assert.ok(textOf(await start(name, w, source)).includes('session one'));
       });
     }
 
     it('stays waiting through a compaction, a fork and a headless start', async () => {
       const w = ready();
-      await read(name, w, 'one');
-      await end(name, w, 'one');
-      for (const args of [['compact'], ['fork'], ['startup', { CLAUDE_CODE_SESSION_ATTENDED: '0' }],
+      await session(w, 'one');
+      for (const args of [['compact'], ['fork'], ['startup', HEADLESS],
         ['startup', { CLAUDE_CODE_SESSION_ATTENDED: '', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }]]) {
         assert.deepStrictEqual((await start(name, w, ...args)).output, {}, args.join(' '));
       }
       // an interactive session started from inside a headless one inherits its entry point
-      const shown = await start(name, w, 'startup', { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' });
-      assert.ok(shown.output.systemMessage.includes('session one'));
+      assert.ok(textOf(await start(name, w, 'startup', { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })).includes('session one'));
+    });
+  });
+
+  describe(`${name}: only its own files`, () => {
+    it('leaves every other file in the waiting folder as it is', async () => {
+      const w = ready();
+      await session(w, 'one');
+      const dir = waitingDir(w);
+      const [mine] = fs.readdirSync(dir);
+      const card = fs.readFileSync(path.join(dir, mine), 'utf8');
+      const id = (c) => `waiting-card-1700000000000-${c.repeat(32)}.json`;
+      const others = {
+        'notes.json': '{"mine":true}',
+        '0.json': JSON.stringify({ card: 'x', session_id: 'x' }),
+        [id('a')]: card.slice(0, -9), // cut off
+        [id('b')]: card, // the id inside is another one
+        [id('c')]: JSON.stringify({ ...JSON.parse(card), id: 'c'.repeat(32), plugin: 'another-plugin' }),
+        [`${id('d')}.tmp`]: card,
+      };
+      for (const [n, text] of Object.entries(others)) fs.writeFileSync(path.join(dir, n), text);
+      fs.mkdirSync(path.join(dir, id('e')));
+      const target = path.join(w.home, 'target.json');
+      fs.writeFileSync(target, JSON.stringify({ ...JSON.parse(card), id: 'f'.repeat(32) }));
+      fs.symlinkSync(target, path.join(dir, id('f')));
+      const before = fs.readdirSync(dir).filter((n) => n !== mine).sort();
+
+      const text = textOf(await start(name, w));
+      assert.strictEqual(count(text, 'session one'), 1);
+      assert.strictEqual(count(text, ', ended '), 1, 'and none of them is shown');
+      for (let i = 0; i < 22; i++) fs.writeFileSync(path.join(dir, `extra-${i}.json`), '{}');
+      await session(w, 'two'); // the limit on waiting cards counts own cards only
+      const after = fs.readdirSync(dir);
+      for (const n of before) assert.ok(after.includes(n), `${n} is still there`);
+      assert.strictEqual(after.filter((n) => n.startsWith('extra-')).length, 22);
+      for (const [n, was] of Object.entries(others)) assert.strictEqual(fs.readFileSync(path.join(dir, n), 'utf8'), was);
+      assert.ok(fs.lstatSync(path.join(dir, id('f'))).isSymbolicLink() && fs.existsSync(target));
     });
 
-    it('names both sessions when two end at the same moment', async () => {
+    it('neither reads nor writes through a waiting folder that is a link', async () => {
       const w = ready();
-      await read(name, w, 'one');
+      await session(w, 'one');
+      const dir = waitingDir(w);
+      const elsewhere = path.join(w.home, 'elsewhere');
+      fs.renameSync(dir, elsewhere);
+      fs.symlinkSync(elsewhere, dir);
+      const before = fs.readdirSync(elsewhere);
+      assert.deepStrictEqual((await start(name, w)).output, {});
+      await session(w, 'two');
+      assert.deepStrictEqual(fs.readdirSync(elsewhere), before);
+    });
+
+    it('ends quietly when the folder cannot be made', async () => {
+      const w = ready();
+      await session(w, 'one');
+      const dir = waitingDir(w);
+      fs.rmSync(dir, { recursive: true });
+      fs.writeFileSync(dir, 'a file where the folder should be');
       await read(name, w, 'two');
-      await Promise.all([end(name, w, 'one'), end(name, w, 'two')]);
-      const text = (await start(name, w)).output.systemMessage;
-      assert.strictEqual(count(text, 'session one in shop, ended'), 1);
-      assert.strictEqual(count(text, 'session two in shop, ended'), 1);
+      const r = await end(name, w, 'two');
+      assert.deepStrictEqual([r.code, r.output], [0, {}]);
+      assert.deepStrictEqual((await start(name, w)).output, {});
+      assert.strictEqual(fs.readFileSync(dir, 'utf8'), 'a file where the folder should be');
+    });
+  });
+
+  describe(`${name}: the totals are those of the ledger when shown`, () => {
+    it('when an older view of the ledger is finished last', async () => {
+      const w = ready();
+      const flag = path.join(w.home, 'flag');
+      await read(name, w, 'slow');
+      await read(name, w, 'quick');
+      const slow = end(name, w, 'slow', {}, fault('pause-after-read', ledger, flag));
+      let over = false;
+      slow.finally(() => { over = true; });
+      while (!over && !fs.existsSync(flag)) await new Promise((r) => setTimeout(r, 20));
+      if (name === 'context-hogs') await read(name, w, 'quick');
+      await end(name, w, 'quick');
+      fs.writeFileSync(`${flag}.go`, '');
+      await slow;
+      const text = textOf(await start(name, w));
+      assert.strictEqual(totalOn(text), seeded + (name === 'context-hogs' ? 3 : 2));
+      assert.ok(text.includes('session slow') && text.includes('session quick'));
+    });
+
+    it('when two sessions end at the same moment', async () => {
+      const w = ready();
+      await Promise.all(['one', 'two'].map((id) => read(name, w, id)));
+      await Promise.all(['one', 'two'].map((id) => end(name, w, id)));
+      const text = textOf(await start(name, w));
+      assert.strictEqual(totalOn(text), seeded + 2);
+      for (const id of ['one', 'two']) assert.strictEqual(count(text, `session ${id} in shop, ended`), 1);
       assert.strictEqual(count(text, shows), 1, 'the same totals are not printed twice');
+    });
+
+    it('when a headless session has added to it since', async () => {
+      const w = ready();
+      await session(w, 'one');
+      await session(w, 'headless', HEADLESS);
+      const text = textOf(await start(name, w));
+      assert.strictEqual(totalOn(text), seeded + 2);
+      assert.ok(!text.includes('session headless'));
+    });
+  });
+
+  describe(`${name}: one card for what a session did since it started or last ended`, () => {
+    it('gives a resumed session a second card only when it did something', async () => {
+      const w = ready();
+      await session(w, 'one');
+      assert.ok(textOf(await start(name, w, 'resume', {}, 'one')).includes('session one'));
+      await end(name, w, 'one');
+      assert.deepStrictEqual((await start(name, w, 'resume', {}, 'one')).output, {}, 'resumed, nothing read');
+      await session(w, 'one');
+      const text = textOf(await start(name, w));
+      assert.strictEqual(count(text, 'session one'), 1);
+      assert.ok(totalOn(text) >= seeded + 2);
+    });
+
+    it('gives no card to a session that did nothing, or only ended a turn', async () => {
+      const w = ready();
+      await end(name, w, 'idle');
+      await stop(name, w, 'turn-only');
+      await end(name, w, 'turn-only');
+      assert.deepStrictEqual((await start(name, w)).output, {});
+    });
+
+    it('gives no card to a headless session', async () => {
+      const w = ready();
+      await session(w, 'one', HEADLESS);
+      assert.deepStrictEqual((await start(name, w)).output, {});
+    });
+  });
+
+  describe(`${name}: shown in its own project`, () => {
+    it('wherever in the project the session read and ended', async () => {
+      const w = ready();
+      const api = path.join(w.project, 'api');
+      for (const [readIn, endIn] of [[api, w.project], [w.project, api], [api, api]]) {
+        await read(name, w, 'one', { cwd: readIn });
+        await end(name, w, 'one', { cwd: endIn });
+        const text = textOf(await start(name, w));
+        assert.ok(text.includes('session one in shop') && text.includes(shows), `read in ${readIn}, ended in ${endIn}`);
+        assert.ok(text.includes(name === 'context-hogs' ? `f${calls}.js` : shows), 'the file it read is on the card');
+      }
+    });
+
+    it('and not in another one whose old key is the same', async () => {
+      const w = ready();
+      const [a, b] = ['Aa', 'BB'].map((n) => ({ home: w.home, project: path.join(w.home, n, 'shop') }));
+      for (const p of [a, b]) fs.mkdirSync(p.project, { recursive: true });
+      const { repoKey } = require(script('context-hogs'));
+      assert.strictEqual(repoKey(a.project), repoKey(b.project), 'the premise');
+      await session(a, 'one');
+      const aFile = `f${calls}.js`;
+      assert.deepStrictEqual((await start(name, b)).output, {});
+      await session(b, 'two');
+      const inB = textOf(await start(name, b));
+      assert.ok(inB.includes('session two') && !inB.includes('session one') && !inB.includes(aFile));
+      assert.ok(textOf(await start(name, a)).includes('session one'), 'the first card is still there for its own project');
+    });
+
+    it('also when the project folder is reached through a link', async () => {
+      const w = ready();
+      const link = path.join(w.home, 'link');
+      fs.symlinkSync(w.project, link);
+      await session(w, 'one');
+      assert.ok(textOf(await start(name, { home: w.home, project: link })).includes('session one in shop'));
+    });
+  });
+
+  describe(`${name}: a card is used up only by being shown`, () => {
+    for (const [what, part] of [['the card', 'waiting-cards/'], ['the ledger', ledger]]) {
+      it(`stays when ${what} cannot be read this time`, async () => {
+        const w = ready();
+        await session(w, 'one');
+        const r = await start(name, w, 'startup', fault('unreadable', part));
+        assert.deepStrictEqual([r.code, r.output], [0, {}]);
+        assert.ok(textOf(await start(name, w)).includes('session one'));
+      });
+    }
+
+    it('stays when the hook dies before it has answered', async () => {
+      const w = ready();
+      await session(w, 'one');
+      assert.strictEqual((await start(name, w, 'startup', fault('killed-at-print'))).output, null);
+      assert.ok(textOf(await start(name, w)).includes('session one'));
+      assert.deepStrictEqual((await start(name, w)).output, {});
     });
 
     it('is shown by one of two sessions that start at the same moment', async () => {
       const w = ready();
-      await read(name, w, 'one');
-      await end(name, w, 'one');
+      await session(w, 'one');
       const both = await Promise.all([start(name, w), start(name, w)]);
-      assert.strictEqual(both.filter((r) => r.output.systemMessage).length, 1);
-    });
-
-    it('is shown when the session ended in another folder than it started in', async () => {
-      const w = ready();
-      await read(name, w, 'one');
-      await end(name, w, 'one', { cwd: path.join(w.project, 'api') });
-      const text = (await start(name, w)).output.systemMessage;
-      assert.ok(text.includes('session one in shop'));
-      assert.ok(text.includes(shows));
-    });
-
-    it('saves no card for a headless session or one that did nothing', async () => {
-      const w = ready();
-      await read(name, w, 'one');
-      await end(name, w, 'one', {}, { CLAUDE_CODE_SESSION_ATTENDED: '0' });
-      await end(name, w, 'idle');
-      assert.deepStrictEqual((await start(name, w)).output, {});
-    });
-
-    it('survives a damaged waiting file and an unwritable folder', async () => {
-      const w = ready();
-      await read(name, w, 'one');
-      await end(name, w, 'one');
-      const [dir] = fs.readdirSync(path.join(w.home, '.claude', name), { recursive: true })
-        .filter((f) => path.basename(f) === 'waiting-cards').map((f) => path.join(w.home, '.claude', name, f));
-      fs.writeFileSync(path.join(dir, '0.json'), '{"card":');
-      assert.ok((await start(name, w)).output.systemMessage.includes('session one'));
-      assert.deepStrictEqual(fs.readdirSync(dir), []);
-      fs.rmSync(dir, { recursive: true });
-      fs.writeFileSync(dir, 'a file where the folder should be');
-      const r = await end(name, w, 'one');
-      assert.deepStrictEqual([r.code, r.output], [0, {}]);
+      assert.strictEqual(both.filter(textOf).length, 1);
     });
   });
 }
 
+describe('nerf-receipts: a session with a transcript', () => {
+  it('leaves a card for a turn with token data, and none when it is resumed and left', async () => {
+    const name = 'nerf-receipts';
+    const w = world();
+    seedNerfReceipts(w);
+    const transcript_path = path.join(w.home, 't.jsonl');
+    fs.writeFileSync(transcript_path, [
+      { type: 'user', message: { content: 'hello' } },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-x', content: [], usage: { input_tokens: 900, output_tokens: 100 } } },
+    ].map((r) => JSON.stringify(r) + '\n').join(''));
+    await stop(name, w, 'one');
+    await end(name, w, 'one', { transcript_path });
+    assert.ok(textOf(await start(name, w, 'resume', {}, 'one')).includes('session one'));
+    await end(name, w, 'one', { transcript_path });
+    assert.deepStrictEqual((await start(name, w)).output, {});
+  });
+});
+
+describe('context-hogs: more than one folder', () => {
+  const name = 'context-hogs';
+  it('shows the leaderboard of each folder read in, at most three, and names the rest', async () => {
+    const w = world();
+    const other = path.join(w.home, 'other');
+    for (const f of [w.project, 'api', 'web', 'lib', other]) {
+      const cwd = path.resolve(w.project, f);
+      fs.mkdirSync(cwd, { recursive: true });
+      await read(name, w, 'one', { cwd, tool_input: { file_path: path.join(cwd, `${path.basename(cwd)}.js`) } });
+    }
+    await read(name, w, 'one', { cwd: path.join(w.project, 'lib') });
+    await end(name, w, 'one');
+    const text = textOf(await start(name, w));
+    assert.strictEqual(count(text, 'most expensive files'), 3);
+    assert.match(text, /most expensive files · shop\/lib\n/);
+    assert.match(text, /run \/context-hogs:leaderboard there: shop/);
+    assert.ok(!text.includes('other.js'), 'a folder outside the project is not shown in it');
+  });
+});
+
 describe('the block itself', () => {
-  const { saveCard, takeCards, cardsMessage } = require(script('context-hogs'));
+  const { saveCard, takeCards, cardsHeading } = require(script('context-hogs'));
   const dir = () => path.join(world().home, 'cards');
+  const data = (session_id) => ({ session_id, cwd: '/x/shop', source: 'startup' });
 
-  it('prints every card that covers one session only', () => {
+  it('keeps what a plugin saved with each card, oldest first', () => {
     const d = dir();
-    saveCard(d, 'CARD A', { session_id: 'a', cwd: '/x/shop' });
-    saveCard(d, 'CARD B', { session_id: 'b', cwd: '/x/shop' });
-    const text = cardsMessage('p', takeCards(d, { source: 'startup' }));
-    assert.match(text, /^p: card from session [ab] in shop, ended .*\nCARD [AB]\n\np: card from session [ab] in shop, ended .*\nCARD [AB]$/);
-    assert.ok(text.includes('CARD A') && text.includes('CARD B'));
+    for (const id of ['a', 'b']) assert.strictEqual(saveCard(d, 'p', data(id), { text: `CARD ${id}` }), true);
+    const { cards, settle } = takeCards(d, 'p', data('c'));
+    assert.deepStrictEqual(cards.map((c) => c.data.text).sort(), ['CARD a', 'CARD b']);
+    settle(false);
+    assert.strictEqual(takeCards(d, 'another', data('c')).cards.length, 0);
+    const again = takeCards(d, 'p', data('c'));
+    assert.strictEqual(again.cards.length, 2);
+    again.settle(true);
+    assert.deepStrictEqual(fs.readdirSync(d), []);
   });
 
-  it('keeps cards of different totals apart, and names at most five earlier ones', () => {
-    const card = (session_id, totals) => ({ session_id, totals, card: `CARD ${totals}`, ended_at: '2026-12-31T10:00:00.000Z' });
-    const text = cardsMessage('p', [card('other', 'T2'), ...Array.from({ length: 8 }, (_, i) => card(`s${i}`, 'T1'))]);
-    assert.strictEqual(count(text, 'CARD T2'), 1);
-    assert.strictEqual(count(text, 'CARD T1'), 1);
-    assert.match(text, /card from session s7, ended/);
-    assert.match(text, /not repeated:\n  2 older\n  session s2, ended/);
+  it('names at most five earlier sessions', () => {
+    const card = (session_id) => ({ session_id, ended_at: '2026-12-31T10:00:00.000Z' });
+    const text = cardsHeading('p', Array.from({ length: 8 }, (_, i) => card(`s${i}`)));
+    assert.match(text, /^p: card from session s7, ended .*\nAlso ended since the last card:\n  2 older\n  session s2, ended/);
+    assert.strictEqual(text.split('\n').length, 8);
   });
 
-  it('never prints a terminal code or an extra line from a name', () => {
-    const text = cardsMessage('p', [{ session_id: 'a\nb', folder: 'x\x1b]0;t\x07y', card: 'c\x1b[2Jd', ended_at: 'never' }]);
-    assert.strictEqual(text, 'p: card from session a b in x]0;ty, ended at an unknown time\nc[2Jd');
+  it('keeps an id or folder name on its line', () => {
+    assert.strictEqual(cardsHeading('p', [{ session_id: 'a\nb', folder: 'x\ty', ended_at: 'never' }]),
+      'p: card from session a b in x y, ended at an unknown time');
   });
 
   it('keeps the newest twenty when no session start ever takes them', () => {
     const d = dir();
-    fs.mkdirSync(d);
-    for (let i = 10; i < 40; i++) fs.writeFileSync(path.join(d, `2020-${i}.json`), '{}');
-    saveCard(d, 'NEW', { session_id: 'a' });
-    const left = fs.readdirSync(d).sort();
-    assert.strictEqual(left.length, 20);
-    assert.ok(fs.readFileSync(path.join(d, left[19]), 'utf8').includes('NEW'));
+    for (let i = 0; i < 25; i++) saveCard(d, 'p', data(`s${i}`), {});
+    assert.strictEqual(fs.readdirSync(d).length, 20);
   });
+});
+
+it('a terminal code in a folder name is not printed', async () => {
+  const w = world();
+  w.project = path.join(w.home, 'x\x1b]0;t\x07y');
+  fs.mkdirSync(w.project);
+  await read('context-hogs', w, 'one');
+  await end('context-hogs', w, 'one');
+  const text = textOf(await start('context-hogs', w));
+  assert.ok(text.includes('x]0;ty') && !/[\x00-\x09\x0b-\x1f]/.test(text));
 });

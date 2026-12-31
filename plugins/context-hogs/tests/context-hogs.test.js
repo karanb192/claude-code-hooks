@@ -10,6 +10,7 @@ require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -937,7 +938,7 @@ describe('Integration: hook flow', () => {
     await read('odd.png', { type: 'image', file: { base64: 'AAAA' } }, HIGH);
     const ledger = path.join(home, '.claude', 'context-hogs', repoKey(iCwd), 'ledger.jsonl');
     const rows = fs.readFileSync(ledger, 'utf8').trim().split('\n').map((l) => { const { ts, ...r } = JSON.parse(l); return r; });
-    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4' };
+    const row = { tool: 'Read', bytes: 0, images: 1, session_id: 's4', folder_id: createHash('sha256').update(iCwd).digest('hex') };
     assert.deepStrictEqual(rows, [
       { ...row, path: 'shot.png', tokens: 625 },
       { ...row, path: 'big.png', tokens: 1568, upper_bound: true },
@@ -1008,15 +1009,14 @@ describe('Integration: hook flow', () => {
   });
 
   it('SessionEnd removes a saved suggestion that only rested on an old image row', async () => {
-    const oCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-old-image-repo-'));
+    const oCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-old-image-repo-')));
     const dir = path.join(home, '.claude', 'context-hogs', repoKey(oCwd));
     fs.mkdirSync(dir, { recursive: true });
     const line = JSON.stringify({ path: 'shot.png', tool: 'Read', bytes: 654725, tokens: 163682 }) + '\n';
     fs.writeFileSync(path.join(dir, 'ledger.jsonl'), line);
     fs.writeFileSync(path.join(dir, 'suggested-claude-md.txt'), 'Read(shot.png)\n');
     await runHook({ hook_event_name: 'SessionEnd', cwd: oCwd }, home);
-    const output = await nextStart(oCwd, home);
-    assert.ok(output.systemMessage.includes('image cost unknown in 1 read'));
+    assert.ok((await runRender(home, oCwd)).stdout.includes('image cost unknown in 1 read'));
     assert.ok(!fs.existsSync(path.join(dir, 'suggested-claude-md.txt')));
     assert.strictEqual(fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8'), line, 'the ledger itself is left as it was');
     try { fs.rmSync(oCwd, { recursive: true, force: true }); } catch {}
