@@ -1599,3 +1599,184 @@ describe('Integration: --card render CLI', () => {
     }
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Which day a card shows, its heading, and several sessions in one repo
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Integration: the card for a day', () => {
+  const NOW = '2026-12-24';
+  const TASKS = ['Added login for the api', 'Fixed billing export for the api', 'Bumped deps for the api'];
+  const row = (repo, id, task, more = {}) => ({ session_id: id, repo, cwd: `/work/${repo}`, task, tests: [], prs: [], blockers: [], diffstat: '', ...more });
+  const OLD = row('api', 'old', 'Old work');
+  const TODAY = TASKS.map((task, i) => row('api', `s${i}`, task));
+
+  let home;
+  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'standup-day-')); });
+  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+
+  const ledger = (date) => path.join(home, '.claude', 'standup', `${date}.jsonl`);
+  function seed(date, rows) {
+    fs.mkdirSync(path.dirname(ledger(date)), { recursive: true });
+    fs.writeFileSync(ledger(date), rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r)) + '\n').join(''));
+  }
+  // Every file under the home folder with its content.
+  const files = () => fs.readdirSync(home, { recursive: true }).sort()
+    .map((f) => [f, fs.statSync(path.join(home, f)).isFile() ? fs.readFileSync(path.join(home, f), 'utf-8') : null]);
+
+  async function run(args, { payload = null, at = `${NOW}T09:00:00` } = {}) {
+    const clock = path.join(home, 'clock.js');
+    fs.writeFileSync(clock, `const D = Date; globalThis.Date = class extends D {
+      constructor(...a) { if (a.length) super(...a); else super('${at}'); } };`);
+    const before = files();
+    const { code, stdout, stderr } = await runHook(payload, args, home, ['--require', clock]);
+    assert.strictEqual(code, 0);
+    assert.strictEqual(stderr, '');
+    if (!payload) assert.deepStrictEqual(files(), before, 'rendering must not write');
+    return stdout;
+  }
+  // The card below its box, and the date in the box.
+  async function card(args = ['--render'], opts) {
+    const lines = (await run(args, opts)).trimEnd().split('\n');
+    return { date: /STANDUP · (\S+)/.exec(lines[1])[1], body: lines.slice(3) };
+  }
+
+  it('no date: today when today has sessions, not an older day', async () => {
+    seed('2026-12-15', [OLD]);
+    seed(NOW, TODAY);
+    for (const flag of ['--render', '--card']) assert.strictEqual((await card([flag])).date, NOW);
+  });
+
+  it('the heading names the day shown', async () => {
+    for (const date of ['2026-12-15', '2026-12-23', NOW, '2026-12-25']) seed(date, [OLD]);
+    const heading = async (date) => (await card(['--render', date])).body[0];
+    assert.strictEqual(await heading(NOW), 'Today:');
+    assert.strictEqual(await heading('2026-12-23'), 'Yesterday:');
+    assert.strictEqual(await heading('2026-12-15'), '2026-12-15:');
+    assert.strictEqual(await heading('2026-12-25'), '2026-12-25:');
+  });
+
+  it('three sessions in one repo: every task is shown, in order', async () => {
+    seed(NOW, TODAY);
+    assert.deepStrictEqual((await card(['--render', NOW])).body.slice(1), [
+      '  • [api] ',
+      ...TASKS.map((t) => `      - ${t}`),
+      'Blocked on: nothing 🎉',
+    ]);
+  });
+
+  it('several sessions keep the totals of the day on the repo line', async () => {
+    seed(NOW, [
+      row('api', 'a', TASKS[0], { prs: ['#7'], tests: [{ passed: 3, failed: 0 }], diffstat: '1 file changed' }),
+      row('web', 'w', 'Styled the header'),
+      row('api', 'b', TASKS[1], { prs: ['#7', '#9'], tests: [{ passed: 4, failed: 1 }], diffstat: '2 files changed', blockers: ['flaky CI'] }),
+    ]);
+    assert.deepStrictEqual((await card()).body, [
+      'Today:',
+      '  • [api] PR #7, #9: tests 7/8 (failing): 2 files changed',
+      `      - ${TASKS[0]}`,
+      `      - ${TASKS[1]}`,
+      '  • [web] Styled the header',
+      'Blocked on:',
+      '  ⚠ [api] flaky CI',
+    ]);
+  });
+
+  it('snapshots of one session are one task, on the repo line', async () => {
+    seed(NOW, [row('api', 'a', 'First turn'), row('api', 'a', 'Second turn')]);
+    assert.deepStrictEqual((await card()).body.slice(0, 2), ['Today:', '  • [api] Second turn']);
+  });
+
+  it('--slack shows the same day, heading and tasks', async () => {
+    seed('2026-12-15', [OLD]);
+    seed(NOW, [...TODAY.slice(0, 2), row('api', 's2', TASKS[2], { prs: ['#7'] })]);
+    assert.strictEqual(await run(['--render', '--slack']), [
+      `*Standup: ${NOW}*`, '*Today:*', '• [api] (PR #7)', ...TASKS.map((t) => `    - ${t}`), '*Blocked:* none', '',
+    ].join('\n'));
+  });
+
+  it('a day without a readable or worked session is passed over, unless there is no other', async () => {
+    const blank = row('api', 'blank', '');
+    seed(NOW, ['{"session_id":"torn","ta', blank]);
+    assert.strictEqual((await card()).date, NOW);
+    seed('2026-12-23', ['not json', '']);
+    seed('2026-12-22', [OLD]);
+    assert.strictEqual((await card()).date, '2026-12-22');
+  });
+
+  it('a future day is never picked, and the day turns at local midnight', async () => {
+    seed('2026-12-23', [OLD]);
+    seed('2026-12-24', TODAY);
+    const late = await card(['--render'], { at: '2026-12-23T23:59:59' });
+    assert.deepStrictEqual([late.date, late.body[0]], ['2026-12-23', 'Today:']);
+    const after = await card(['--render', '2026-12-23'], { at: '2026-12-24T00:00:00' });
+    assert.strictEqual(after.body[0], 'Yesterday:');
+  });
+
+  it('a thousand sessions, long text and control characters stay bounded', async () => {
+    const rows = Array.from({ length: 1000 }, (_, i) => row('api', `s${i}`, `task ${i} \x1b[2J\u009b\r\nBlocked on: ${'x'.repeat(5000)}`));
+    seed(NOW, rows);
+    const { body } = await card();
+    assert.strictEqual(body.length, 12);
+    assert.strictEqual(body[2], '      - …and 992 earlier');
+    assert.ok(body[3].startsWith('      - task 992 \\x1b[2J\\x9b\\x0d\\x0aBlocked on: xxx'), body[3]);
+    assert.ok(body[10].includes('task 999 '), body[10]);
+    for (const line of body) {
+      assert.ok(line.length <= 80 * 4 + 8, line);
+      assert.doesNotMatch(line, /\p{Cc}/u);
+    }
+  });
+
+  for (const [kind, more, shown] of [
+    ['tests', { tests: [{ passed: 5, failed: 0 }] }, 'tests 5/5'],
+    ['a PR', { prs: ['#7'] }, 'PR #7'],
+  ]) {
+    it(`a session with ${kind} but no task is on the card and in --slack`, async () => {
+      seed('2026-12-22', [OLD]);
+      seed('2026-12-23', [row('api', 'a', '', more), row('web', 'b', '')]);
+      const { date, body } = await card();
+      assert.deepStrictEqual([date, ...body.slice(0, 2)], ['2026-12-23', 'Yesterday:', `  • [api] ${shown}`]);
+      assert.strictEqual(await run(['--render', '--slack']),
+        `*Standup: 2026-12-23*\n*Yesterday:*\n• [api] (${shown})\n*Blocked:* none\n`);
+    });
+  }
+
+  it('control characters in a single task are escaped, on the card and in --slack', async () => {
+    seed(NOW, [row('api', 'a', 'red \x1b[31m\u009b\nBlocked on: x')]);
+    const task = 'red \\x1b[31m\\x9b\\x0aBlocked on: x';
+    assert.strictEqual((await card()).body[1], `  • [api] ${task}`);
+    assert.ok((await run(['--render', '--slack'])).includes(`\n• [api] ${task}\n`));
+  });
+
+  it('the command for the remaining blockers lists every one, also when today has work', async () => {
+    const blockers = (repo) => Array.from({ length: 5 }, (_, i) => `${repo} blocker ${i}`);
+    seed('2026-12-23', ['api', 'web'].map((repo) => row(repo, repo, 'Work', { blockers: blockers(repo) })));
+    seed(NOW, TODAY);
+    const out = JSON.parse(await run([], { payload: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'n' } }));
+    const [, script, args] = /and 2 more \(run `node "(.+)" (.+)` for the full list\)/.exec(out.hookSpecificOutput.additionalContext);
+    assert.strictEqual(script, fs.realpathSync(SCRIPT_PATH));
+    const listed = await run(args.split(' '));
+    assert.ok(listed.startsWith('*Standup: 2026-12-23*\n*Yesterday:*\n'), listed);
+    for (const repo of ['api', 'web']) for (const b of blockers(repo)) assert.ok(listed.includes(`• [${repo}] ${b}\n`), listed);
+  });
+
+  it('a session start shows the last day with a ledger, where the command passes over a blank one', async () => {
+    seed('2026-12-20', [OLD]);
+    seed('2026-12-23', [row('api', 'blank', '')]);
+    assert.strictEqual((await card()).date, '2026-12-20');
+    const out = JSON.parse(await run([], { payload: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'n' } }));
+    assert.ok(out.systemMessage.includes('STANDUP · 2026-12-23'), out.systemMessage);
+  });
+
+  it('a session start still looks at the day before, and leaves today alone', async () => {
+    seed('2026-12-18', [row('api', 'f', 'Friday work', { blockers: ['flaky CI'] })]);
+    seed(NOW, TODAY);
+    const out = JSON.parse(await run([], { payload: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'n' } }));
+    assert.ok(out.systemMessage.includes('\n2026-12-18:\n  • [api] Friday work\n'), out.systemMessage);
+    assert.strictEqual(out.hookSpecificOutput.additionalContext, [
+      'Unresolved blockers / open threads from your last standup session(s):',
+      '- [api] flaky CI',
+      'If any of these are still relevant to the current work, consider resuming them.',
+    ].join('\n'));
+  });
+});
