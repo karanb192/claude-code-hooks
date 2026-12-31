@@ -508,7 +508,28 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
         other.write('x.js', 'let   x = 2;\n// mine\n');
         await tool.edit(other, 'x.js', 'let   x = 2;', 'let   x = 1;', { order });
         assert.equal(other.staged('x.js'), 'let   x = 1;\n//\n');
+
+        // The same without anything staged: the edit brings back the committed text.
+        const clean = repository({ 'x.js': 'let   x = 1;\n//\n' });
+        clean.write('x.js', 'let   x = 2;\n//\n');
+        await tool.edit(clean, 'x.js', 'let   x = 2;', 'let   x = 1;', { order: ['format-code'] });
+        assert.equal(clean.git('diff', '--cached'), '');
+        assert.equal(clean.read('x.js'), 'let x = 1;\n//\n');
       }
+    });
+
+    inClaude('stages the formatted version before the first commit, and next to a staged executable bit only when the text is staged too', async () => {
+      const r = repository();
+      r.git('update-ref', '-d', 'HEAD');
+      await tool.create(r, 'x.js', 'let   x = 1;\n', { order: first['auto-stage first'] });
+      assert.equal(r.staged('x.js'), 'let x = 1;\n');
+
+      const mode = repository({ 'x.js': 'let   x = 1;\n' });
+      fs.chmodSync(mode.full('x.js'), 0o755);
+      mode.git('add', 'x.js');
+      mode.write('x.js', 'let   x = 2;\n');
+      await tool.create(mode, 'x.js', 'let   x = 1;\n', { order: ['format-code'] });
+      assert.equal(mode.staged('x.js'), 'let   x = 1;\n');
     });
 
     inClaude('does the same when the staged file was gone and the edit creates it again', async () => {
@@ -804,6 +825,12 @@ const ALONE_CASES = {
   'an edit next to a staged selection': { set: (r) => { r.write('x.js', 'let   mine;\n'); r.git('add', 'x.js'); r.write('x.js', STAGED); }, edit: (r, tool, options) => tool.edit(r, 'x.js', 'q = 1', 'q  =  2', options) },
   'an editor saves the file while the formatter changes nothing': { from: 'let q = 1;\n', env: { SAVED: 'let mine = 1;\n' }, edit: (r, tool, options) => tool.create(r, 'x.js', 'let q = 1;\n', options) },
   'an editor saves an edited file while the formatter changes nothing': { from: 'let z;\n', env: { SAVED: 'let mine = 1;\n' }, edit: (r, tool, options) => tool.edit(r, 'x.js', 'let z;', 'let q;', options) },
+  'an edit that brings back the committed text, with nothing staged': { set: (r) => r.write('x.js', 'let   q = 2;\n'), edit: (r, tool, options) => tool.edit(r, 'x.js', 'q = 2', 'q = 1', options) },
+  'a write that brings back the committed text, with nothing staged': { set: (r) => r.write('x.js', 'let   q = 2;\n'), edit: same },
+  'a deleted file that is written again as it was committed': { set: (r) => fs.rmSync(r.full('x.js')), edit: same },
+  'a write that brings back the committed text, with another text staged': { set: (r) => { r.write('x.js', 'let   q = 2;\n'); r.git('add', 'x.js'); }, edit: same },
+  'a write that brings back the committed text, after a git reset': { set: (r) => { r.write('x.js', 'let   q = 2;\n'); r.git('add', 'x.js'); r.git('reset', '-q'); }, edit: same },
+  'an untracked file that is written twice': { from: null, edit: async (r, tool, options) => { await tool.create(r, 'x.js', 'let   q = 2;\n', options); await same(r, tool, options); } },
   'the staged text is put back between an edit and the hook': {
     from: 'let z;\n', set: (r) => { r.write('x.js', STAGED); r.git('add', 'x.js'); r.write('x.js', 'let q = 2;\n'); },
     edit: (r, tool, options) => tool.edit(r, 'x.js', 'q = 2', 'q = 3', { ...options, then: () => r.write('x.js', STAGED) }),
@@ -873,11 +900,15 @@ for (const [host, tool] of [['Claude Code', claude], ['Codex CLI', codex]]) {
       fs.writeFileSync(trace, `const fs = require('fs');
 if (process.argv[1] === ${JSON.stringify(script)}) {
   const append = fs.appendFileSync;
+  let noting = false; // appendFileSync opens a file too, in some versions through fs.openSync
   for (const [owner, names] of [[fs, Object.keys(fs)], [fs.promises, Object.keys(fs.promises)]]) {
     for (const name of names.filter((n) => /^(open|read(?!link|v)|createRead|exists|stat|lstat|access|copy|cp)/.test(n) && typeof owner[n] === 'function')) {
       const real = owner[name];
       owner[name] = Object.assign(function (file, ...rest) {
-        if (typeof file === 'string') append(${JSON.stringify(opened)}, require('path').resolve(file) + '\\n');
+        if (typeof file === 'string' && !noting) {
+          noting = true;
+          try { append(${JSON.stringify(opened)}, require('path').resolve(file) + '\\n'); } finally { noting = false; }
+        }
         return real.call(this, file, ...rest);
       }, real);
     }

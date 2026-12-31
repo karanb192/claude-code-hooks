@@ -159,9 +159,22 @@ function hasFilter(git, file) {
 // when there is nothing to say: no repository, or another version in the index.
 const STAGE = 'stage';
 
+// Whether the content in the index is staged: it is not what the last commit has
+// at this path. A repository without a commit has nothing there.
+function isStaged(git, name, blob) {
+  try {
+    git(['rev-parse', '--quiet', '--verify', 'HEAD']);
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    return true;
+  }
+  const committed = git(['ls-tree', '-z', 'HEAD', '--', name]);
+  return !committed || !committed.includes(` blob ${blob}\t`);
+}
+
 // auto-stage reacts to the same edit. When it ran first, the index holds exactly
-// what the edit wrote, and did not hold it before the edit. Only then the
-// formatted file takes its place. Any other version in the index is somebody's
+// what the edit wrote, did not hold it before the edit, and differs from the last
+// commit. Only then the formatted file takes its place. Any other version in the index is somebody's
 // work and stays. Every check has to pass before the one line that says STAGE.
 //
 // What the file held before the edit and what the edit wrote come from the event
@@ -202,6 +215,8 @@ function decideRestage(git, file, edited, after, { before, wrote }) {
   if (!Buffer.from(text).equals(edited) || ![text, text.replaceAll('\r\n', '\n')].includes(wrote)) return 'the file is not exactly what the event says the edit wrote';
   if (!inIndexAs(wrote)) return 'the index is not exactly what the event says the edit wrote';
   if (before !== null && (before === wrote.replaceAll('\r\n', '\n') || inIndexAs(before))) return 'the index had this version before the edit';
+  // An edit can also bring back what was committed. Then nothing has to be staged.
+  if (!isStaged(git, entry[3], entry[2])) return 'the index has what the last commit has, so nothing is staged';
   const fileMode = git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim();
   // Last, right before `git add`: still the entry all of this was decided on, and
   // still the file that was formatted, not a folder that `git add` would walk into.
