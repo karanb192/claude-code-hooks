@@ -569,7 +569,7 @@ describe('Integration: which ruff runs', STAND_INS, () => {
 
   it('nothing else is started, such as a tool that could download', async () => {
     const p = project({ ...INSTALLED, 'pyproject.toml': '[project]\nname = "demo"\nversion = "0"\ndependencies = ["requests"]\n', 'a.py': 'x=1\n' });
-    for (const name of ['uv', 'uvx', 'pip', 'pip3', 'pipx', 'python', 'python3', 'npx', 'npm', 'curl', 'git']) {
+    for (const name of ['uv', 'uvx', 'pip', 'pip3', 'pipx', 'python', 'python3', 'npx', 'npm', 'curl']) {
       fs.writeFileSync(path.join(p.bin, name), FORBIDDEN, { mode: 0o755 });
     }
     await p.format('a.py', `# installed: format --no-cache ${path.join(p.root, 'a.py')}\n`);

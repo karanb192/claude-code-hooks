@@ -4,7 +4,9 @@ const os = require('os');
 const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
 const { changes, record, run } = require('./lib/codex-workflow');
-const { codeOf, failure, hasFilter, mayStage, pluginInstall, restage } = require('./format-code');
+const { parsePatch } = require('./lib/host');
+const { undoHunks, updateHunks } = require('./lib/undo-patch');
+const { codeOf, failure, hasFilter, mayStage, restage } = require('./format-code');
 
 const prettier = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
@@ -26,35 +28,29 @@ function projectSettings(file, python) {
   }
 }
 
-// The lines of one table of a config.toml that Codex wrote, or null. A table that
-// is there twice, or that is written in any other way, is not found.
-function tomlTable(text, name) {
-  const lines = text.split(/\r?\n/);
-  const at = lines.indexOf(`[${name}]`);
-  if (at < 0 || lines.indexOf(`[${name}]`, at + 1) >= 0) return null;
-  const rest = lines.slice(at + 1);
-  const end = rest.findIndex((line) => /^\s*\[/.test(line));
-  return end < 0 ? rest : rest.slice(0, end);
-}
+// Codex also applies a patch whose old lines differ from the file in blank lines,
+// in spaces around a line, or in these characters.
+const loosely = (text) => text.replace(/[\u2010-\u2015\u2212]/g, '-').replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')
+  .replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, ' ').split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
 
-// Whether Codex has auto-stage switched on and its hook approved, from the
-// config.toml where it keeps that. Only read, and anything unclear is a no.
-function autoStageInCodex(cwd, install = pluginInstall()) {
-  try {
-    if (!install) return false;
-    const config = fs.readFileSync(path.join(install.home, 'config.toml'), 'utf8');
-    if (!tomlTable(config, `plugins."${install.id}"`)?.includes('enabled = true')) return false;
-    const hook = tomlTable(config, `hooks.state."${install.id}:hooks/codex-hooks.json:post_tool_use:0:0"`);
-    if (!hook?.some((line) => line.startsWith('trusted_hash = "')) || hook.includes('enabled = false')) return false;
-    // The settings of a project come before those of the user.
-    for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
-      const file = path.join(dir, '.codex', 'config.toml');
-      if (fs.existsSync(file) && fs.realpathSync(path.dirname(file)) !== install.home && fs.readFileSync(file, 'utf8').includes(install.id)) return false;
-      if (path.dirname(dir) === dir) return true;
+// What each file held before the patch: a function of its text and stat from after
+// the patch. It gives null for no file, and undefined when it cannot be known.
+function textsBefore(cwd, command) {
+  const patch = parsePatch(command);
+  if (!patch.ok) return () => undefined;
+  const updates = updateHunks(command);
+  const named = patch.ops.flatMap((op) => [op.path, op.moveTo]).filter((name) => name !== undefined).map((name) => path.resolve(cwd, name));
+  const hunks = new Map(patch.ops.filter((op) => op.kind === 'update').map((op, i) => [path.resolve(cwd, op.moveTo ?? op.path), op.moveTo === undefined && updates[i]]));
+  return (file, text, stat) => {
+    if (named.filter((name) => name === file).length !== 1) return undefined;
+    if (hunks.get(file)) {
+      const before = undoHunks(text, hunks.get(file));
+      return before !== undefined && loosely(before) !== loosely(text) ? before : undefined;
     }
-  } catch {
-    return false;
-  }
+    // An added file, or the new name of a moved one. The event does not say
+    // whether it replaced a file; one that is older than the patch was there.
+    return stat.mtimeMs - stat.birthtimeMs < 1000 ? null : undefined;
+  };
 }
 
 // Git for restage, with the limits auto-stage has in Codex: hooks run outside the
@@ -79,8 +75,9 @@ function gitFor(cwd, file) {
 // An error whose text was chosen here, so that it may go into the log.
 const known = (text) => Object.assign(new Error(text), { known: true });
 
-const main = () => run('format-code', (data) => {
+run('format-code', (data) => {
   const files = new Set(changes(data).filter((c) => c.kind !== 'delete').map((c) => path.resolve(data.cwd, c.path)));
+  const textBefore = textsBefore(data.cwd, data.tool_input?.command ?? data.tool_input?.input);
   let prettierVersion;
   for (const file of files) {
     try {
@@ -102,15 +99,15 @@ const main = () => run('format-code', (data) => {
         : prettier.has(ext) ? [['prettier', '--no-config', '--no-editorconfig', '--write', file]] : [];
       let staging;
       for (const [command, ...args] of commands) {
-        const before = fs.readFileSync(file);
+        const edited = fs.readFileSync(file), stat = fs.lstatSync(file);
         const result = spawnSync(command, args, { cwd: __dirname, encoding: 'utf8', timeout: 10000 });
         const failed = failure(command, result);
         if (failed) throw known(failed);
         const after = fs.readFileSync(file);
-        if (!before.equals(after) && mayStage(() => autoStageInCodex(data.cwd))) {
+        if (!edited.equals(after) && mayStage()) {
           let git;
           try { git = gitFor(data.cwd, file); } catch {}
-          staging = git && restage(file, before, after, git);
+          staging = git && restage(file, edited, after, textBefore(file, edited.toString('utf8'), stat), git);
         }
       }
       if (commands.length) record('format-code', { level: 'FORMATTED', file, session_id: data.session_id });
@@ -120,6 +117,3 @@ const main = () => run('format-code', (data) => {
     }
   }
 });
-
-if (require.main === module) main();
-else module.exports = { autoStageInCodex };

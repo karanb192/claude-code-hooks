@@ -21,7 +21,7 @@ Restart Claude Code, done. (Or from a shell: `claude plugin install format-code@
 
 If a formatter is missing or fails, the hook logs which one and its exit code, leaves the file as it is and moves on without blocking. What a formatter prints is not logged, because it quotes lines of the file; run it on the file yourself to see its message.
 
-This hook leaves the Git index alone, and starts no git command, unless it [finds `auto-stage` beside it](#with-auto-stage).
+When this very edit was staged before the hook ran, as `auto-stage` does, the formatted version is staged in its place. Otherwise the Git index stays as it is, see [below](#the-git-index-and-auto-stage).
 
 ### Python
 
@@ -56,38 +56,29 @@ No configuration needed. Logs go to `~/.claude/hooks-logs/`.
 
 | Variable | Values | What it does |
 |----------|--------|--------------|
-| `FORMAT_CODE_STAGE` | `auto` (default) | Stages the formatted version only when `auto-stage` is found to be in use beside this plugin |
-| | `on` | Does that without looking for `auto-stage`. For setups in which it is not found, see [below](#when-auto-stage-is-not-found) |
-| | `off` | Never reads or writes the index |
+| `FORMAT_CODE_STAGE` | unset or `auto` | Stages the formatted version when the edit itself was staged before the hook ran, by the rule below |
+| | `off` | Never reads or writes the index, and starts no git command |
 
-Any other value counts as `auto`. Set it where the host starts, or for Claude Code under [`env` in its settings](https://code.claude.com/docs/en/settings-reference#env).
+Any other value counts as `off`. Set it where the host starts, or for Claude Code under [`env` in its settings](https://code.claude.com/docs/en/settings-reference#env).
 
-## With auto-stage
+## The Git index and auto-stage
 
-[`auto-stage`](../auto-stage/README.md) runs `git add` on each file that Claude edits. Both hooks react to the same edit, and either can be first. So when `auto-stage` is in use, this hook makes sure that the formatted version ends up staged: after it has changed a file, it runs `git add` on it if the index holds exactly what was on disk before formatting, which is what `auto-stage` leaves when it ran first. That needs `auto-stage` 1.2.0 or later.
+[`auto-stage`](../auto-stage/README.md) runs `git add` on each file that Claude edits. Both hooks react to the same edit, and either can be first. When `auto-stage` is first, it stages the file before it is formatted. So after this hook has changed a file, it runs `git add` on it when both of these hold:
+
+1. The index has exactly what the edit left on disk.
+2. The index did not have that before the edit, because the file held something else then.
+
+Together they mean that something staged this edit after it was made. The hook does not look at which plugins you have. Without `auto-stage` or another tool that stages edits, there is **one case** in which it stages something: you had staged a text, the file has changed since or was deleted, and the edit makes it exactly the staged text again. For example, you staged `x=1`, changed the file to `x=2` without staging that, and Claude's edit puts `x=1` back. The formatted version of that text, `x = 1`, is then staged. `FORMAT_CODE_STAGE=off` prevents it.
 
 - **Any other version in the index stays as it is**, so [a file with unstaged changes of yours](../auto-stage/README.md#what-is-staged-and-what-is-not) is not staged. Right before `git add` the index must still have the entry that was compared, and the file must be a regular file with the bytes that were read after formatting. If a check fails or cannot be made, the index is left alone. The log has a `STAGED` line, or a `SKIP` line with the reason.
+- **An edit that changes nothing**, such as a file written again with the same text, is no evidence. If the formatter then changes the file, that stays an unstaged change.
 - **A file with a Git filter**, such as Git LFS or one that hides values before they are stored, is never put in the index by this hook, because formatting can change what the filter does to it. The filter is not run either. If `auto-stage` had staged such a file as new, the formatting stays an unstaged change.
-- **A version that you staged yourself** is replaced too when the file is exactly that version once the edit is done. For example, you staged `x=1`, changed the file to `x=2` without staging that, and Claude's edit puts `x=1` back. The hook then stages the formatted version of that same text, `x = 1`. It cannot tell this from a version that `auto-stage` staged.
-- **If you save the file yourself while the formatter runs**, usually for less than a second, that change can be staged with it, also when the formatter itself changes nothing. The hook sees the file before and after the formatter, not who wrote it. `auto-stage` on its own stages a save between the edit and its `git add` as well, and did so before version 1.2.0.
+- **If you save the file yourself while the formatter runs**, usually for less than a second, that change can be staged with an edit that `auto-stage` has staged, also when the formatter itself changes nothing. The hook sees the file before and after the formatter, not who wrote it. `auto-stage` stages a save between the edit and its `git add` as well, and did so before version 1.2.0.
 - **A locked index.** The hook waits, for up to 2 seconds, until no other git command holds `index.lock`. If the lock stays, the index is left alone and the log has a `SKIP` line. The lock is never removed.
-
-### When auto-stage is not found
-
-The hook only reads the files in which the host keeps this, and whatever is unclear counts as not in use:
-
-| Host | `auto-stage` counts as in use when |
-|------|-----------------------------------|
-| Claude Code | This plugin was installed from a marketplace that Claude Code [copies into its plugin cache](https://code.claude.com/docs/en/plugins/loading#in-place-and-copied-plugins), as it does for one on GitHub. `installed_plugins.json` lists `auto-stage` from the same marketplace, for you or for this project. The [settings files](https://code.claude.com/docs/en/settings#settings-precedence) switch it on: local before project before user |
-| Codex CLI | This plugin was installed with `codex plugin add`. `config.toml` has `auto-stage` from the same marketplace switched on, and its hook approved and not switched off |
-
-It is not found when the scripts were copied and set up by hand, with `--plugin-dir`, with a marketplace added from a local folder, when only `--settings` or managed settings switch it on, or in Codex with `--dangerously-bypass-hook-trust`. Then, when `auto-stage` runs first, the unformatted version is staged and the formatting stays an unstaged change. `auto-stage` skips later edits of that file, and its log says `the file had unstaged changes before this edit`. **Set `FORMAT_CODE_STAGE=on` to fix that.**
-
-The other way round, `auto-stage` still counts as in use when it is switched off only by `--settings`, by managed settings or by a `-c` option of Codex, and in Codex when it was updated and its hook waits for a new approval. Set `FORMAT_CODE_STAGE=off` if that matters to you.
 
 ## Data & privacy
 
-Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. It reads the host's plugin settings to see whether `auto-stage` is in use. Only then it starts git, which stays on your machine: it asks whether the version from before formatting is staged, and runs `git add` on that file if so. For Python the hook otherwise starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
+Rewrites the edited file in place and records file paths, formatter outcomes, and session ids in the local log. After a change it asks git, on your machine, whether the edit was staged before it was formatted, and runs `git add` on that file if so. For Python the hook otherwise starts only `ruff format`, which changes nothing else: no virtualenv, no lock file, no cache folder, no installed dependencies and no network calls. The one network exception is `npx --yes prettier`, which downloads prettier from the npm registry the first time if it is not installed locally.
 
 ## Codex CLI
 
@@ -108,7 +99,12 @@ After a successful native `apply_patch`, it formats added and updated files and 
 
 Formatting rewrites the whole file, including pre-existing edits. Shell writes, shell-invoked patches, MCP tools and remote environments are outside this port's scope. Missing formatters and formatting failures are logged without blocking Codex. Diagnostics go to `$CODEX_HOME/hooks-logs` (default `~/.codex/hooks-logs`).
 
-When [`auto-stage` is in use](#with-auto-stage), the formatted version is staged as in Claude Code, except for files with a Git filter and files outside the session's repository. When the formatter is done before `auto-stage` looks at an updated file, that file is [left unstaged](../auto-stage/README.md#codex-cli). Remove with `codex plugin remove format-code@claude-code-hooks`. See the [native patch event contract](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs) and [live checks](../../bench/codex-live/RESULTS.md).
+When `auto-stage` 1.2.0 or later has staged a file before it is formatted, [the formatted version is staged](#the-git-index-and-auto-stage) as in Claude Code, except for files with a Git filter and files outside the session's repository. Codex does not report what a file held before the patch, so the hook works it out:
+
+- **An updated file:** it undoes the patch on the file. That gives an answer when each new block of lines is in the file exactly once, which is the usual case, and `auto-stage` stages only such updates.
+- **An added file, or the new name of a moved one:** it held nothing before when the file is as new as the patch. A file that was there and was overwritten keeps its age.
+
+When there is no answer, the formatted version is not staged and the log says `it is not known what the file held before this edit`. The formatting is then an unstaged change, so `auto-stage` skips later edits of the file until you run `git add` on it. This happens when `auto-stage` stages a file that Codex added over an untracked one, and for a patch that only changes blank lines, spaces around lines, or typographic quotes and dashes, because Codex applies such a patch also where it changes nothing. When the formatter is done before `auto-stage` looks at an updated file, that file is [left unstaged](../auto-stage/README.md#codex-cli) too. Remove with `codex plugin remove format-code@claude-code-hooks`. See the [native patch event contract](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/handlers/apply_patch.rs) and [live checks](../../bench/codex-live/RESULTS.md).
 
 ## Uninstall from Claude Code
 
