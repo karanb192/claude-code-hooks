@@ -30,9 +30,11 @@ function isInside(folder, file) {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-// Rules are looked for in text and Markdown only. Claude Code also loads other files,
-// such as a package.json, but a "# never" there is a comment of a program.
+// Rules are looked for in text and Markdown only. In another file, such as a package.json,
+// a "# never" is a comment of a program. Claude reads that file all the same, so it is
+// read here as one block of code.
 const isProse = (file) => ['', '.md', '.markdown', '.mdx', '.txt'].includes(path.extname(file).toLowerCase());
+const MEDIA_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|bmp|tiff?|heic|pdf|docx?|xlsx?|pptx?|zip|gz|tar|mp[34]|mov|wav|woff2?|ttf|otf|exe|dll|so|dylib|wasm)$/i;
 
 /**
  * A CLAUDE.md and what it imports, in the order in which Claude Code loads them.
@@ -42,9 +44,10 @@ const isProse = (file) => ['', '.md', '.markdown', '.mdx', '.txt'].includes(path
  *   options.maxBytes  for all files together
  *
  * Returns { files, unread }. A file is { lines, imports, under }: the lines and imports
- * as in lib/markdown.js, with `known` for an import of which nothing is unknown, and the
- * import that brought this file in, or null. `unread` has { target, why } for every other import that names
- * a file: one that is not in `files` is there.
+ * as in lib/markdown.js, and the import that brought this file in, or null. `unread` has
+ * { target, why, known } for every other import that names a file. `known`: Claude Code
+ * loads nothing for it either. Of the others Claude may have read what the caller has
+ * not, and an import of one is marked `unknown`.
  */
 function loadInstructions(source, { root, home, maxBytes }) {
   const files = [];
@@ -59,34 +62,34 @@ function loadInstructions(source, { root, home, maxBytes }) {
     seen.add(real);
     left -= Buffer.byteLength(text);
     const { lines, imports } = readMarkdown(text);
+    if (!isProse(real)) for (const line of lines) Object.assign(line, { own: '', fenced: true });
     const file = { lines, imports: [], under };
     files.push(file);
-    for (const found of imports) {
-      const known = follow(found, path.dirname(real), hops + 1);
-      if (known !== null) file.imports.push(Object.assign(found, { known }));
-    }
+    for (const found of imports) if (follow(found, path.dirname(real), hops + 1)) file.imports.push(found);
     return null;
   }
 
-  // Whether everything that an import adds is known: its file has been read, now or
-  // before, or Claude Code loads none. Null when it may be no import at all.
+  // Whether an import is one: a file that has been read, now or before, or the name of
+  // a file. Without an ending or a "./" it may be no path at all, but "@someone".
   function follow(found, folder, hops) {
     const { target } = found;
-    const file = target && path.resolve(folder, /^~(?=\/|$)/.test(target) ? path.join(home, target.slice(1)) : target);
-    if (!file || !isProse(file)) return null;
-    const why = lookAt(file, found, hops);
+    const file = path.resolve(folder, /^~(?=\/|$)/.test(target) ? path.join(home, target.slice(1)) : target);
+    if (MEDIA_RE.test(file)) return false;
+    const why = target ? lookAt(file, found, hops) : 'path too long';
     if (!why) return true;
-    const named = namesFile(target, file, why);
-    if (named && why === TOO_MANY) unread.set('', { target: '', why });
-    else if (named && !unread.has(file) && unread.size < MAX_LOOKUPS) unread.set(file, { target, why });
-    return named ? [MISSING, NO_FILE, TOO_DEEP].includes(why) : null;
+    const known = [MISSING, NO_FILE, TOO_DEEP].includes(why);
+    const ending = path.extname(file) !== '';
+    const named = /^(?:~|\.{1,2})\//.test(target) || (known ? ending && isProse(file) : why !== OUTSIDE || ending || isFile(target, file));
+    if (!named) return false;
+    found.unknown = !known;
+    const key = why === TOO_MANY ? '' : file;
+    if (!unread.has(key) && (!known || unread.size < MAX_LOOKUPS)) unread.set(key, { target: key && target, why, known });
+    return true;
   }
 
-  // Without an ending or a "./" it may be no path at all, but "@someone" or "@/components".
-  function namesFile(target, file, why) {
-    if (path.extname(file) !== '' || /^(?:~|\.{1,2})\//.test(target)) return true;
-    if (!path.isAbsolute(target) || why !== OUTSIDE) return false;
-    try { return NETWORK_RE.test(target) || fs.statSync(file).isFile(); } catch { return false; }
+  function isFile(target, file) {
+    if (NETWORK_RE.test(target)) return true;
+    try { return fs.statSync(file).isFile(); } catch { return false; }
   }
 
   // Reads the file of an import. Returns why not, or null.
@@ -107,7 +110,7 @@ function loadInstructions(source, { root, home, maxBytes }) {
       return read(real, under, hops);
     } catch (e) {
       if (!e.code) throw e;
-      return ['EACCES', 'EPERM', 'EIO'].includes(e.code) ? 'not readable' : MISSING;
+      return ['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG'].includes(e.code) ? MISSING : 'not readable';
     }
   }
 

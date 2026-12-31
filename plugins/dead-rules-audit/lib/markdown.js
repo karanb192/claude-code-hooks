@@ -4,7 +4,7 @@
  *
  * Claude Code removes a comment that stands on its own before Claude sees the file.
  * Code, and a comment inside a list or a sentence, stay in what Claude reads: they are
- * no rules and no imports, but they may still say something about a rule.
+ * no rules, but they may still say something about one.
  */
 
 const MAX_PATH_LENGTH = 1024;
@@ -58,12 +58,17 @@ function hideInline(text, { spans, by }) {
  *   own     the part of it in which a rule can be: no code block, comment or import
  *   fenced  whether it is in a fenced code block, or one of its marks
  *
- * An import is { line, start, end, target }: its place in `text`, and the path.
+ * An import is { line, start, end, target, quiet }: its place in `text`, the path, and
+ * whether it stands in a comment. Claude Code loads it there too when the comment opens
+ * inside a line and goes on over the next ones.
+ *
+ * A comment and a fence go on until they end, whatever titles and lists are in between.
  */
 function readMarkdown(source) {
   const raw = source.split(/\r?\n/);
   const lines = raw.map(text => ({ text, own: '', fenced: false }));
   const importable = raw.map(() => '');
+  const commented = raw.map(() => '');
   let block = [];
   let html = false;
   const flush = () => {
@@ -73,7 +78,7 @@ function readMarkdown(source) {
     if (!html) hideInline(text, { spans: true }).split('\n').forEach((own, i) => { importable[block[i]] = own; });
     block = [];
   };
-  let comment = null;  // 'removed' or 'kept' inside a comment of several lines
+  let comment = null;  // { removed, loads, base } inside a comment of several lines
   let fence = null;
   let base = 0;        // where the text of the list item that a line is in begins
   let blank = true;
@@ -83,11 +88,16 @@ function readMarkdown(source) {
     let line = at.text;
     if (comment) {
       const end = line.indexOf('-->') + 3;
-      if (comment === 'removed') at.text = end < 3 ? '' : hide(line.slice(0, end), ' ') + line.slice(end);
+      const inside = end < 3 ? line : line.slice(0, end);
+      if (comment.removed) at.text = hide(inside, ' ') + line.slice(inside.length);
+      // The end of the list item or tag that it began in ends it for Markdown.
+      else if (line.trim() ? indentOf(line) < comment.base : html) comment.loads = true;
+      if (!line.trim()) html = false;
+      if (comment.loads) commented[n] = inside;
       if (end < 3) return;
       comment = null;
       if (!line.slice(end).trim()) { blank = true; return; }
-      line = hide(line.slice(0, end)) + line.slice(end);
+      line = hide(inside) + line.slice(end);
     }
     if (fence) {
       at.fenced = true;
@@ -105,31 +115,35 @@ function readMarkdown(source) {
     // Inside a tag too: that is no code block of Markdown, but whoever wrote it means one.
     const m = FENCE_RE.exec(line);
     if (m && !(m[1][0] === '`' && m[2].includes('`'))) { flush(); fence = m[1]; at.fenced = true; blank = false; return; }
-    if (COMMENT_RE.test(line)) {
-      const alone = !html && indent <= 3 && !(base && indent >= base) && /^\s*</.test(line);
-      if (!line.includes('-->', line.indexOf('<!--') + 4)) {
-        flush();
-        // Without an end it is not removed.
-        let end = n + 1;
-        while (alone && end < raw.length && !raw[end].includes('-->')) end += 1;
-        comment = alone && end < raw.length ? 'removed' : 'kept';
-        if (comment === 'removed') at.text = '';
-        return;
-      }
-      if (alone) {
-        at.text = line = hideInline(line, { spans: false, by: ' ' });
-        if (!line.trim()) { flush(); blank = true; return; }
-      }
+    const first = COMMENT_RE.exec(line);
+    const alone = first && !html && indent <= 3 && !(base && indent >= base) && /^\s*</.test(line);
+    if (alone && line.includes('-->', line.indexOf('<!--') + 4)) {
+      at.text = line = hideInline(line, { spans: false, by: ' ' });
+      if (!line.trim()) { flush(); blank = true; return; }
     }
     if (!html && (BLOCK_TAG_RE.test(line) || (blank && LONE_TAG_RE.test(line)))) { flush(); html = true; }
-    blank = false;
     const ends = !html && BREAK_RE.test(line);
     const item = !ends && ITEM_RE.exec(line);
     if (item || ends) flush();
     if (item && !html) base = item[1].replace(/\t/g, '    ').length;
+    const open = line.includes('<!--') ? hideInline(line, { spans: true }).indexOf('<!--') : -1;
+    if (open >= 0) {
+      const begins = first && open === first[0].length - 4;
+      // Without an end it is not removed.
+      let end = n + 1;
+      while (alone && begins && end < raw.length && !raw[end].includes('-->')) end += 1;
+      comment = { removed: alone && begins && end < raw.length, loads: !begins && !html, base: begins ? base : 0 };
+      if (comment.removed) at.text = '';
+      if (comment.loads) commented[n] = hide(line.slice(0, open)) + line.slice(open);
+      line = line.slice(0, open);
+      blank = false;
+      if (!line.trim()) { flush(); return; }
+    }
+    blank = false;
     at.own = line;
     block.push(n);
-    if (ends) { flush(); base = 0; blank = true; }
+    if (ends || open >= 0) flush();
+    if (ends) { base = 0; blank = true; }
   });
   flush();
 
@@ -138,8 +152,10 @@ function readMarkdown(source) {
     const { own } = lines[n];
     let rest = '';
     let from = 0;
-    for (const found of importsIn(line)) {
+    const here = [...importsIn(line), ...importsIn(commented[n]).map(found => ({ ...found, quiet: true }))].sort((a, b) => a.start - b.start);
+    for (const found of here) {
       imports.push({ line: n, ...found });
+      if (found.quiet) continue;
       rest += own.slice(from, found.start) + ' '.repeat(found.end - found.start);
       from = found.end;
     }

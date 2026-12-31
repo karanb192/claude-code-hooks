@@ -59,7 +59,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
+const { readLines, survey, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
 const { loadInstructions } = require('./lib/imports.js');
 const { readMarkdown } = require('./lib/markdown.js');
@@ -147,24 +147,27 @@ function isProhibition(text) {
   return /\b(never|do not|don'?t|avoid|no longer|must not|cannot)\b/i.test(text);
 }
 
-// `source` is the text of a CLAUDE.md, or it and its imports as lib/imports.js returns
-// them. `projectName` is what titles may call the project: "# Acme Web" in acme-web.
+// `source` is the text of a CLAUDE.md, or what lib/imports.js returns for it. `projectName` is what titles may call the project: "# Acme Web" in acme-web.
 function parseRules(source, projectName = '') {
   const rules = [];
-  if (!source || (typeof source !== 'string' && !Array.isArray(source))) return rules;
-  const files = Array.isArray(source) ? source : [{ ...readMarkdown(source), imports: [] }];
+  if (!source || (typeof source !== 'string' && !source.files)) return rules;
+  const { files, unread } = source.files ? source : { files: [{ ...readMarkdown(source), imports: [] }], unread: [] };
   const project = path.basename(projectName).toLowerCase().replace(/[^a-z0-9]+/g, '');
   // All are read before any rule is: an exception to it may be in another file.
-  const parsed = files.map(({ lines, imports, under }) => (
-    { lines, read: readLines(lines, { imports, under: under && (under.entry || {}) }) }));
-  const entries = parsed.flatMap(({ read }) => [...read.values()]);
+  const parsed = files.map(({ lines, imports, under }) => {
+    const read = readLines(lines, { imports, under: under && ((!under.quiet && under.entry) || {}) });
+    // What the rest of such a line means is in a file that is not here.
+    for (const i of imports) if (i.unknown) lines[i.line].own = '';
+    return { lines, read };
+  });
+  const all = survey(parsed.flatMap(({ read }) => [...read.values()]), project, unread.some(u => !u.known));
   for (const { lines, read } of parsed) {
-    if (rules.length < MAX_RULES) addRules(rules, lines, read, entries, project);
+    if (rules.length < MAX_RULES) addRules(rules, lines, read, all);
   }
   return rules;
 }
 
-function addRules(rules, lines, read, entries, project) {
+function addRules(rules, lines, read, all) {
   for (const [index, { text: rawLine, own }] of lines.entries()) {
     if (!own.trim()) continue;
     // A line is a candidate rule only if it is structurally instruction-shaped:
@@ -185,7 +188,7 @@ function addRules(rules, lines, read, entries, project) {
     if (!isListItem && display.split(/\s+/).length > 18) continue;
     if (rules.length >= MAX_RULES) break;
     const entry = read.get(index);            // none for a line that goes on with another rule
-    const ban = isProhibition(words) ? banOf(entry, entries, project) : null;
+    const ban = isProhibition(words) ? banOf(entry, all) : null;
     rules.push({
       id: rules.length + 1,
       // The whole rule with what limits it: another exception or section is another rule.
@@ -617,12 +620,15 @@ function ruleNotices({ source, problem, rules, unread = [] }) {
     notices.push(source ? 'No rules found in CLAUDE.md or its imports, so edits are not scored. A rule is a list item such as "- Never use eval".'
       : 'No CLAUDE.md found for this folder, so edits are not scored.');
   }
-  if (unread.length) {
+  const list = (imports) => {
     // The paths are the project's own text, on a card that the model reads.
-    const shown = unread.slice(0, 3).map(({ target, why }) => (target ? `@${printable(target)} (${why})` : why));
-    if (unread.length > 3) shown.push(`${unread.length - 3} more`);
-    notices.push(`Imports not read, their rules are not scored: ${shown.join(', ')}`);
-  }
+    const shown = imports.slice(0, 3).map(({ target, why }) => (target ? `@${printable(target)} (${why})` : why));
+    if (imports.length > 3) shown.push(`${imports.length - 3} more`);
+    return shown.join(', ');
+  };
+  const [known, unknown] = [unread.filter(u => u.known), unread.filter(u => !u.known)];
+  if (unknown.length) notices.push(`Imports not read, so no rule is judged: Claude may know an exception from ${list(unknown)}`);
+  if (known.length) notices.push(`Imports that lead to no file Claude Code loads: ${list(known)}`);
   return notices;
 }
 
@@ -694,7 +700,7 @@ function readProject(folder) {
   try {
     if (source && !problem) {
       const loaded = loadInstructions(source, { root: importRoot(source), home: home(), maxBytes: MAX_CLAUDE_MD_BYTES });
-      rules = parseRules(loaded.files, project.path ? project.name : '');
+      rules = parseRules(loaded, project.path ? project.name : '');
       unread = loaded.unread;
     }
   } catch {
