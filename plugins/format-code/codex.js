@@ -69,10 +69,11 @@ run('format-code', (data) => {
         const before = fs.readFileSync(file);
         const result = spawnSync(command, args, { cwd: __dirname, encoding: 'utf8', timeout: 10000 });
         if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr || `${command} exited ${result.status}`);
-        if (!before.equals(fs.readFileSync(file))) {
+        const after = fs.readFileSync(file);
+        if (!before.equals(after)) {
           let git;
           try { git = gitFor(data.cwd, file); } catch {}
-          staging = git && restage(file, before, git);
+          staging = git && restage(file, before, after, git);
         }
       }
       if (commands.length) record('format-code', { level: 'FORMATTED', file, session_id: data.session_id });

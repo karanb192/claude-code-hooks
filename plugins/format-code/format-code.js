@@ -128,36 +128,56 @@ function hasParentEntry(runGit, file) {
     .some((entry) => names.includes(entry.slice(entry.indexOf('\t') + 1).normalize()));
 }
 
+// The only answer that leads to `git add`. Any other is a reason not to, or null
+// when there is nothing to say: no repository, or another version in the index.
+const STAGE = 'stage';
+
 // auto-stage reacts to the same edit. When it ran first, the index holds exactly
 // what was on disk before formatting, and the formatted file takes its place.
-// Any other version in the index is somebody's work and stays. Returns what to
-// log, or undefined. `runGit` is for the Codex adapter; it runs in the file's folder.
+// Any other version in the index is somebody's work and stays. Every check has to
+// pass before the one line that says STAGE. `git` runs in the file's folder.
 //
 // The index is read only when no git command is writing it. `git add` takes
 // index.lock before it reads the file, so one that read the unformatted file
 // still has the lock or has written the index, and one that starts later reads
 // the formatted file. The lock is never taken or removed here.
-function restage(file, before, runGit = (args, input) => execFileSync('git', ['--literal-pathspecs', ...args], {
+function decideRestage(git, file, before, after) {
+  let index;
+  try {
+    index = path.resolve(path.dirname(file), git(['rev-parse', '--git-path', 'index']).replace(/\r?\n$/, ''));
+  } catch {
+    return null;
+  }
+  const id = git(['hash-object', `--path=${path.basename(file)}`, '--stdin'], before).trim();
+  for (const end = Date.now() + LOCK_WAIT_MS; fs.existsSync(`${index}.lock`);) {
+    if (Date.now() >= end) return 'the index stayed locked';
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
+  // Exactly one entry, of exactly this file: a path that was a folder finds the files in it.
+  const entry = /^(100\d+) (\S+) 0\t([^\0]*)\0$/.exec(git(['ls-files', '--stage', '-z', '--', file]));
+  if (!entry || entry[2] !== id || entry[3].normalize() !== path.basename(file).normalize()) return null;
+  if (hasParentEntry(git, file)) return 'the index has a file where this file has a folder';
+  const fileMode = git(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim();
+  // Last, right before `git add`, which walks into a folder: still the file that was formatted.
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || !fs.readFileSync(file).equals(after)) return 'the file has changed since it was formatted';
+  if (((stat.mode & 0o100) !== 0) !== (entry[1] === '100755') && fileMode !== 'false') return 'the executable bit is not the one in the index';
+  return STAGE;
+}
+
+// Returns what to log, or undefined. `git` is for the Codex adapter.
+function restage(file, before, after, git = (args, input) => execFileSync('git', ['--literal-pathspecs', ...args], {
   cwd: path.dirname(file), input, encoding: 'utf8', stdio: 'pipe', maxBuffer: Infinity,
 })) {
-  let staged;
+  let decision;
   try {
-    const id = runGit(['hash-object', `--path=${path.basename(file)}`, '--stdin'], before).trim();
-    const lock = `${path.resolve(path.dirname(file), runGit(['rev-parse', '--git-path', 'index']).replace(/\r?\n$/, ''))}.lock`;
-    for (const end = Date.now() + LOCK_WAIT_MS; fs.existsSync(lock);) {
-      if (Date.now() >= end) return { level: 'SKIP', reason: 'the formatted version is not staged, because the index stayed locked' };
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-    // Exactly one entry, of exactly this file: a path that was a folder finds the files in it.
-    const [, mode, blob, name] = /^(100\d+) (\S+) 0\t([^\0]*)\0$/.exec(runGit(['ls-files', '--stage', '-z', '--', file])) || [];
-    const executable = (fs.statSync(file).mode & 0o100) !== 0;
-    staged = blob === id && name.normalize() === path.basename(file).normalize() && (executable === (mode === '100755')
-      || runGit(['config', '--type=bool', '--default', 'true', 'core.fileMode']).trim() === 'false');
-    if (staged && hasParentEntry(runGit, file)) return { level: 'SKIP', reason: 'the formatted version is not staged: the index has a file where this file has a folder' };
-  } catch {} // not in a repository
-  if (!staged) return undefined;
+    decision = decideRestage(git, file, before, after);
+  } catch (e) {
+    decision = `a check failed: ${e.message}`;
+  }
+  if (decision !== STAGE) return decision ? { level: 'SKIP', reason: `the formatted version is not staged: ${decision}` } : undefined;
   try {
-    runGit(['add', '--', file]);
+    git(['add', '--', file]);
     return { level: 'STAGED', reason: 'the index held the version from before formatting' };
   } catch (e) {
     return { level: 'ERROR', error: `the formatted version is not staged: ${e.message}` };
@@ -194,8 +214,9 @@ function formatFile(filePath, cwd, sessionId) {
         log({ level: 'ERROR', formatter: formatterName, file: absPath, error: msg, session_id: sessionId });
         return { success: false, error: msg, formatter: formatterName };
       }
-      changed = !before.equals(fs.readFileSync(absPath));
-      if (changed) staging = restage(absPath, before);
+      const after = fs.readFileSync(absPath);
+      changed = !before.equals(after);
+      if (changed) staging = restage(absPath, before, after);
     } catch (e) {
       log({ level: 'ERROR', formatter: formatterName, file: absPath, error: e.message, session_id: sessionId });
       return { success: false, error: e.message, formatter: formatterName };
