@@ -982,6 +982,162 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// The alert for a permission prompt names the tool
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Permission prompts: one alert each, and it names the tool', () => {
+  // As sent by Claude Code 2.1.358.
+  const WAITING = { hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Claude needs your permission', session_id: 'abc123def', cwd: '/tmp/my-project' };
+  const TITLE = { Bash: '🔐 Claude needs permission (Bash)', Write: '🔐 Claude needs permission (Write)', unknown: '🔐 Claude needs your attention' };
+
+  // One home for several runs of the hook, and a server that keeps the alerts.
+  async function withSession(use) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-session-'));
+    const { server, requests } = recordingServer();
+    const port = await listen(server);
+    const folder = path.join(home, '.claude', 'notify-permission');
+    const run = async (input, env) => {
+      const result = await runScript(JSON.stringify(input), { HOME: home, USERPROFILE: home, CCH_SLA_WEBHOOK: `http://127.0.0.1:${port}/${SECRET}`, ...env });
+      assert.strictEqual(result.code, 0);
+      assert.strictEqual(result.stdout, '{}');
+    };
+    const session = {
+      home,
+      notes: () => (fs.existsSync(folder) ? fs.readdirSync(folder) : []),
+      titles: () => requests.map(({ body }) => JSON.parse(body).blocks[0].text.text),
+      requests,
+      // A request for permission, as if it had been made so many seconds ago.
+      async ask(tool, secondsAgo = 6, { env, ...fields } = {}) {
+        const before = session.notes();
+        await run({ hook_event_name: 'PermissionRequest', tool_name: tool, tool_input: { command: 'deploy --token made-up-input-secret' }, session_id: WAITING.session_id, cwd: WAITING.cwd, ...fields }, env);
+        for (const note of session.notes().filter((name) => !before.includes(name))) {
+          fs.renameSync(path.join(folder, note), path.join(folder, note.replace(/\.\d+\./, `.${Date.now() - secondsAgo * 1000}.`)));
+        }
+      },
+      alert: (fields) => run({ ...WAITING, ...fields }),
+    };
+    try {
+      await use(session);
+    } finally {
+      await closed(server);
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  it('the example of issue 220: a Bash prompt that is left open', () => withSession(async (session) => {
+    await session.ask('Bash');
+    assert.deepStrictEqual(session.titles(), [], 'the request itself must not send an alert');
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.Bash]);
+    // The same prompt does not name its tool in the alert for something else.
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.Bash, TITLE.unknown]);
+  }));
+
+  it('without the PermissionRequest event there is still one alert', () => withSession(async (session) => {
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+  }));
+
+  for (const [message, title] of [
+    ['Claude needs your permission to use Bash', TITLE.Bash],
+    ['Claude needs your permission to use WebFetch', '🔐 Claude needs permission (WebFetch)'],
+    ['Claude needs your permission to use mcp__notes__read_page', '🔐 Claude needs permission (mcp__notes__read_page)'],
+    ['A sandboxed command needs network access', '🔐 Claude needs permission (network access)'],
+  ]) {
+    it(`a message that says what is needed is taken at its word: ${message}`, () => withSession(async (session) => {
+      await session.ask('Write');
+      await session.alert({ message });
+      assert.deepStrictEqual(session.titles(), [title]);
+    }));
+  }
+
+  it('nothing from the input of the tool is sent, logged or noted', () => withSession(async (session) => {
+    await session.ask('Bash');
+    const [note] = session.notes();
+    assert.match(note, /^[0-9a-f]{16}\.\d+\.\d+\.Bash$/);
+    assert.strictEqual(fs.readFileSync(path.join(session.home, '.claude', 'notify-permission', note), 'utf8'), '');
+    await session.alert();
+    const logs = path.join(session.home, '.claude', 'hooks-logs');
+    const logText = fs.readdirSync(logs).map((f) => fs.readFileSync(path.join(logs, f), 'utf8')).join('');
+    assert.match(logText, /"level":"SENT","type":"permission_prompt","tool":"Bash"/);
+    for (const text of [logText, session.requests[0].body]) assert.ok(!/made-up-input-secret|deploy/.test(text), text);
+  }));
+
+  it('prompts at the same time give one alert each, for each tool once', () => withSession(async (session) => {
+    await session.ask('Bash');
+    await session.ask('Write');
+    await session.ask('Read');
+    await Promise.all([session.alert(), session.alert(), session.alert()]);
+    assert.deepStrictEqual(session.titles().sort(), [TITLE.Bash, '🔐 Claude needs permission (Read)', TITLE.Write]);
+  }));
+
+  it('an earlier prompt that was answered is not named', () => withSession(async (session) => {
+    await session.ask('Bash', 9);
+    await session.ask('Write', 6);
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.Write]);
+  }));
+
+  it('a prompt whose own alert is still to come is not named', () => withSession(async (session) => {
+    await session.ask('Bash', 6);
+    await session.ask('Write', 1);
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.Bash]);
+  }));
+
+  it('a note is out of date after 2 minutes and goes at the next prompt', () => withSession(async (session) => {
+    await session.ask('Bash', 130);
+    const [old] = session.notes();
+    fs.writeFileSync(path.join(session.home, '.claude', 'notify-permission', `taken.${old}`), '');
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    await session.ask('Write', 6);
+    assert.deepStrictEqual(session.notes().map((name) => name.split('.').pop()), ['Write']);
+  }));
+
+  it('the prompt of another session is not named', () => withSession(async (session) => {
+    await session.ask('Bash', 6, { session_id: 'another-session' });
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    assert.strictEqual(session.notes().length, 1);
+  }));
+
+  for (const name of ['../../outside', 'two words', 'x'.repeat(200), undefined]) {
+    it(`a tool name that cannot be noted gives the general title, not an older name: ${String(name).slice(0, 20)}`, () => withSession(async (session) => {
+      await session.ask('Bash', 9);
+      await session.ask(name, 6);
+      await session.alert();
+      assert.deepStrictEqual(session.titles(), [TITLE.unknown]);
+    }));
+  }
+
+  it('a question from Claude is announced as a choice', () => withSession(async (session) => {
+    await session.ask('AskUserQuestion');
+    await session.alert();
+    assert.deepStrictEqual(session.titles(), ['🔐 Claude needs your choice']);
+  }));
+
+  it('a long name does not make the header longer than Slack accepts', () => withSession(async (session) => {
+    await session.ask(`mcp__${'x'.repeat(120)}`);
+    await session.alert();
+    await session.alert({ message: `Claude needs your permission to use ${'y'.repeat(400)}` });
+    assert.match(session.titles()[0], /mcp__x+\)$/);
+    assert.match(session.titles()[1], /yyy\)$/);
+    for (const title of session.titles()) assert.ok(title.length <= 150, `${title.length} characters`);
+  }));
+
+  it('the webhook address does not get into the title', () => withSession(async (session) => {
+    await session.alert({ message: `Claude needs your permission to use ${SECRET}` });
+    assert.deepStrictEqual(session.titles(), ['🔐 Claude needs permission ([webhook])']);
+  }));
+
+  it('no note is taken when no webhook is set', () => withSession(async (session) => {
+    await session.ask('Bash', 6, { env: { CCH_SLA_WEBHOOK: '' } });
+    assert.deepStrictEqual(session.notes(), []);
+  }));
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Config Tests
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Config: Structure validation', () => {
@@ -989,6 +1145,22 @@ describe('Config: Structure validation', () => {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, '../hooks/hooks.json'), 'utf8'));
     const [{ hooks: [{ timeout }] }] = config.hooks.Notification;
     assert.ok(timeout * 1000 > WEBHOOK_DEADLINE_MS, `timeout ${timeout} s, deadline ${WEBHOOK_DEADLINE_MS} ms`);
+  });
+
+  // Claude Code 2.0.44 and older ignore a whole hooks file that has an event they do not
+  // know. With PermissionRequest in hooks.json, they would send no alert at all.
+  it('the event that sends the alert is in a hooks file of its own', () => {
+    const root = path.join(__dirname, '..');
+    const read = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+    const { hooks: alerts } = read('hooks/hooks.json');
+    const { hooks: requests } = read(read('.claude-plugin/plugin.json').hooks);
+    assert.deepStrictEqual(Object.keys(alerts), ['Notification']);
+    assert.deepStrictEqual(Object.keys(requests), ['PermissionRequest']);
+
+    const [{ matcher, hooks: [recorder] }] = requests.PermissionRequest;
+    assert.strictEqual(matcher, undefined, 'every tool can ask for permission');
+    assert.strictEqual(recorder.async, true, 'the recorder must not delay or decide a permission');
+    assert.strictEqual(recorder.command, alerts.Notification[0].hooks[0].command);
   });
 
   it('SLACK_WEBHOOK is string', () => {

@@ -1,11 +1,12 @@
 {
   "name": "notify-permission",
-  "description": "Slack alerts when Claude Code needs you. A Notification hook on permission_prompt|idle_prompt|elicitation_dialog classifies each notification (from notification_type when present, else from keywords in the message) and posts a Slack Block Kit card to your CCH_SLA_WEBHOOK: a title (permission needed, waiting, or a choice to make), project name, short session id, the message truncated to 200 chars, the full cwd, and a timestamp. No webhook set means a logged no-op; the hook always exits 0 and never blocks your session.",
-  "version": "1.0.3",
+  "description": "Slack alerts when Claude Code needs you. A Notification hook on permission_prompt|idle_prompt|elicitation_dialog classifies each notification (from notification_type when present, else from keywords in the message) and posts a Slack Block Kit card to your CCH_SLA_WEBHOOK: a title (permission needed and for which tool, waiting, or a choice to make), project name, short session id, the message truncated to 200 chars, the full cwd, and a timestamp. The tool's name comes from a PermissionRequest hook that only takes a note; the tool's input is not read. No webhook set means a logged no-op; the hook always exits 0 and never blocks your session.",
+  "version": "1.1.0",
   "author": {
     "name": "Karan Bansal",
     "url": "https://github.com/karanb192"
   },
+  "hooks": "./hooks/permission-request.json",
   "homepage": "https://github.com/karanb192/claude-code-hooks",
   "license": "MIT",
   "keywords": [
