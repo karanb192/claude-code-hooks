@@ -564,6 +564,85 @@ describe('Unit: heredoc text is not a command', () => {
   });
 });
 
+describe('Unit: a move or copy verb that is not a program on the line', () => {
+  for (const c of [
+    'grep -rn install ~/.claude/plugins',
+    'ls ~/.claude/plugins | grep install',
+    'cat .claude/hooks/pre-install.sh',
+    'npm install && cat .claude/settings.json',
+    'npm install; ls .claude/hooks',
+    'grep -rn "npm install" .claude/hooks | head -5',
+    "grep -n 'cp' .claude/hooks/pre-commit.sh",
+    'diff scripts/pre-install.sh .claude/hooks/pre-install.sh',
+    'npm install --silent --no-audit >/dev/null 2>&1 || tail -5 .mcp.json',
+    'grep -E "install.+" .claude/settings.json',
+    'pnpm install --frozen-lockfile\ncat .claude/settings.json',
+  ]) it(`allows: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashAllowed(c, level); });
+
+  for (const c of [
+    // The verb is the program.
+    'install -m 644 settings.json .claude/settings.json',
+    'npm install && cp settings.json .claude/settings.json',
+    'mv guard.js .claude/hooks/guard.js',
+    'rm .claude/hooks/pre-install.sh',
+    'grep install notes.txt; install a.js .claude/hooks/a.js',
+    'npm install\ncp a.js .claude/hooks/a.js',
+    'ls .claude/hooks | xargs install -t out',
+    'sudo install a.js .claude/hooks/a.js',
+    '"install" a.js .claude/hooks/a.js',
+    'find .claude/hooks -name a.js -exec install {} b.js +',
+    // The package manager decides what an operand is, so none is accepted.
+    'npm install local.tgz && cat .claude/settings.json',
+    'npm install foo@local.tar.gz && cat .claude/settings.json',
+    'npm install hooks.json.tgz',
+    'npm install lodash && cat .claude/settings.json',
+    'npm install @types/node; cat .claude/settings.json',
+    'yarn install ./x && cat .claude/settings.json',
+    'npm install "local.tgz" && cat .claude/settings.json',
+    'npm install --silent local.tgz && cat .claude/settings.json',
+    'npm install -- local.tgz && cat .claude/settings.json',
+    'npm install -g && cat .claude/hooks/pre-install.sh',
+    // The package manager is told where to write.
+    'npm install --prefix .claude/hooks',
+    'npm install --prefix=.claude/hooks x',
+    'npm install ./x --prefix ~/.claude/plugins',
+    'npm install .claude/hooks',
+    'npm ln && cat .claude/settings.json',
+    'cd .claude/hooks && npm install',
+    // Part of the line is not literal, or is not one of the commands.
+    'npm install && cat .claude/settings.json && $NEXT',
+    'grep install $(cp a.js .claude/hooks/a.js)',
+    'grep install "$(cp a.js .claude/hooks/a.js)"',
+    'grep install <(cp a.js .claude/hooks/a.js)',
+    'cat .claude/hooks/pre-install.sh | sh',
+    'cat .claude/hooks/pre-install.sh > .claude/hooks/a.js',
+    'cat .claude/hooks/pre-install.sh > a.js',
+    'npm install & cat .claude/settings.json',
+    'grep -rn install .claude/hooks/*.sh',
+    'grep "install|cp" .claude/hooks/a.sh',
+    'sort -o .claude/hooks/a.js pre-install.txt',
+    'cat() { cp a.js "$1"; }; cat .claude/hooks/a.js',
+    'npm install && make && cat .claude/settings.json',
+    '\u00a0cat .claude/hooks/pre-install.sh',
+  ]) it(`blocks: ${JSON.stringify(c)}`, () => { for (const level of ['critical', 'high', 'strict']) bashBlocked(c, null, level); });
+
+  it('long lines are judged in linear time', () => {
+    for (const cmd of [
+      'cat .claude/hooks/a install' + ' '.repeat(100000) + '!',
+      'cat .claude/hooks/a install' + ' x'.repeat(50000) + ' !',
+      'cat .claude/hooks/a install' + ' "x"'.repeat(20000) + ' "',
+      'cat .claude/hooks/a ;' + 'cat install;'.repeat(5000) + '!',
+      'npm install' + ' --silent'.repeat(10000) + ' x ; cat .claude/hooks/a',
+      'npm install ' + 'a-'.repeat(50000) + '/ ; cat .claude/hooks/a',
+    ]) {
+      const start = process.hrtime.bigint();
+      checkBashCommand(cmd);
+      const ms = Number(process.hrtime.bigint() - start) / 1e6;
+      assert.ok(ms < 1000, `${cmd.slice(0, 40)}: ${ms} ms`);
+    }
+  });
+});
+
 describe('Integration: self-protection through the hook process', () => {
   const cached = path.join(TMP_HOME, '.claude', 'plugins', 'cache', 'claude-code-hooks', 'guard-pack', '1.4.0', 'lib', 'dispatch.js');
 
