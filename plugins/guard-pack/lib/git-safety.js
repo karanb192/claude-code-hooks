@@ -1144,6 +1144,38 @@ function plusIsPushOption(cmd) {
   return true;
 }
 
+// One line may name main or master beside a push: a commit id read from it, pushed to another branch.
+//
+//   S=$(git rev-parse main); git push origin $S:refs/heads/rel
+//   S=$(git log main --format=%h -1); git push origin $S:refs/heads/rel
+//
+// The push rules read the variable as the text of its command, where main is a word. This is the whole
+// line, with nothing before, between or after the two commands. The first prints one id, or at most the
+// name it was given, so the variable stays one word in front of the :, and the branch is typed out in
+// full. (With log.showSignature git log prints the signer's text too, and git push then refuses every
+// refspec on the line.) Any other line is judged without this.
+const SOURCE_PUSH = /^[ \t\n]*(?<name>[A-Za-z]\w*)=(?<open>"?)\$\(git[ \t]+(?<sub>log|rev-parse)[ \t]+(?<args>[\w \t.\/%:="'-]+)\)\k<open>[ \t]*(?:;|&&|\n)[ \t\n]*git[ \t]+push[ \t]+(?<remote>\w[\w.-]*)[ \t]+(?<q1>"?)\$(?:\{\k<name>\}|\k<name>)(?<q2>"?):refs\/heads\/(?<branch>[\w.\/-]+)(?<q3>"?)[ \t\n]*$/;
+// A single letter, or a name that ends the way names for a commit do. No shell or git variable is
+// spelled like this once GIT is left out, so the variable holds what the line put in it.
+const COMMIT_NAME = /^(?!git)(?:[a-z]|\w*(?:sha|commit|hash|rev|oid|tip|head|base|ref))\d*$/i;
+const PROTECTED_REV = /^(?:(?:refs\/)?heads\/)?(?:main|master)$/;
+// Each command takes exactly one word of every kind listed for it, in any order.
+const ID_ARGS = {
+  'rev-parse': [PROTECTED_REV],
+  log: [PROTECTED_REV, /^(?:-1|-n1|--max-count=1)$/, /^--(?:format|pretty)=(?:format:)?(["']?)%[hH]\1$/],
+};
+const PUSH_NAMES = new Set(['push-main', 'push-master']);
+function pushesIdToSideBranch(typed) {
+  const m = SOURCE_PUSH.exec(typed);
+  if (!m) return false;
+  const { name, sub, args, remote, q1, q2, q3, branch } = m.groups;
+  if (!COMMIT_NAME.test(name) || q1 !== q2 + q3) return false;
+  const words = args.replace(/(^|[ \t])-n[ \t]+1(?=$|[ \t])/, '$1-n1').split(/[ \t]+/).filter(Boolean);
+  if (words.length !== ID_ARGS[sub].length || !ID_ARGS[sub].every((re) => words.some((w) => re.test(w)))) return false;
+  const isProtected = (w) => PROTECTED_BRANCHES.includes(w.toLowerCase());
+  return !isProtected(remote) && branch.split('/').every((part) => /^(?!.*\.lock$)\w(?:[\w.-]*\w)?$/.test(part) && !isProtected(part));
+}
+
 // cwd is the folder the command runs in (the payload's cwd); branches are read
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
@@ -1161,6 +1193,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
     if (LEVELS[p.level] > threshold) continue;
     const view = (v) => (!p.segment ? v.text : REF_RULES.has(p.id) ? v.ref : v.masked);
     if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
+    if (PUSH_NAMES.has(p.id) && pushesIdToSideBranch(asTyped)) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
     let heredoc = false;
