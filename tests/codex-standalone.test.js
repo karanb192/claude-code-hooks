@@ -142,6 +142,14 @@ describe('Codex configuration protection', () => {
       blocked(run(name, shell('rm ~/.claude/subagent-spawn-cap/codex-t1.jsonl')), 'spawn-cap-state');
       allowed(run(name, shell('cat ~/.claude/plugins/installed_plugins.json')));
     });
+    it(`${name}: refuses with the same advice when the command sets the override itself`, () => {
+      for (const prefix of ['', 'CONFIG_GUARD_ALLOW=true ', 'export CONFIG_GUARD_ALLOW=true; ']) {
+        const r = run(name, shell(`${prefix}codex plugin add example@example-marketplace`));
+        blocked(r, 'codex-cli-config');
+        assert.match(r.stderr, /The user can make this change in their own terminal or editor, or choose a config-guard setting that allows it\./);
+        assert.doesNotMatch(r.stderr, /CONFIG_GUARD_ALLOW/);
+      }
+    });
     it(`${name}: respects levels and the config override`, () => {
       blocked(run(name, shell('codex --yolo plugin remove guard-pack')), 'codex-cli-config');
       const manifest = patch('*** Add File: .codex-plugin/plugin.json', '+{}');
