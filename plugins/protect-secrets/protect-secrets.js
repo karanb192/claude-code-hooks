@@ -1420,7 +1420,9 @@ function onlyAddressMatches(line, safetyLevel, cwd) {
 const SCRIPT_NAME = /\.(?:sh|bash|zsh|ksh|command)$/;
 // The cost of the rules grows faster than the text, and a reason is not worth a guard that runs out of time.
 const MAX_SCRIPT_LENGTH = 8192;
-const OTHER_NUMBER = /(?:^|\s)\d+[<>]+[|-]?\s*$/;
+const OTHER_NUMBER = /(?:^|\s)\d+[<>]+[|&-]?\s*$/;
+// Each of these matches from a cat, or a program like it, to the name of a file.
+const FILE_NAME_RULES = new Set(['cat-env', 'cat-ssh-key', 'cat-aws-creds', 'cat-secrets-file', 'cat-netrc']);
 
 // The path a heredoc's text is written to by cat > file, tee file or cat | tee file, when it is one that
 // lineIsPlain calls a script. '' in every other form, and when the shell expands the text as it is written.
@@ -1432,17 +1434,19 @@ function writtenScript(h, src) {
     if (cmd.group || inputs.length !== (cmd === h.cmd ? 1 : 0) || targets.some(w => OTHER_NUMBER.test(src.slice(cmd.words[0].start, w.start)))) return '';
     const args = argv(cmd).slice(1);
     const name = bareWord(cmd.words[0]);
-    const outputs = targets.filter(w => /^>[>|]?$/.test(w.target));
+    const outputs = targets.filter(w => WRITE_REDIRECT.has(w.target));
     if (name === 'tee') return args.map(w => w.value).find(v => !v.startsWith('-') && scriptPath(v)) || '';
     if (name !== 'cat' || args.length || outputs.length > 1) return '';
-    if (outputs.length) return scriptPath(outputs[0].value) ? outputs[0].value : '';
+    if (outputs.length) return /^>[>|]?$/.test(outputs[0].target) && scriptPath(outputs[0].value) ? outputs[0].value : '';
   }
   return '';
 }
 
 // The verdict with a reason that names the text of the script, when the same line without that text passes.
+// Only the rule that decided the verdict is asked about the text, so the reason is never that of another one.
 function namesScriptText(cmd, safetyLevel, verdict) {
-  if (cmd.length > MAX_SCRIPT_LENGTH) return verdict;
+  const rule = BASH_PATTERNS.find(p => p.id === verdict.pattern.id);
+  if (!rule || cmd.length > MAX_SCRIPT_LENGTH) return verdict;
   const read = readShell(cmd);
   if (!read.sure) return verdict;
   const scripts = [];
@@ -1451,17 +1455,19 @@ function namesScriptText(cmd, safetyLevel, verdict) {
   for (const h of read.heredocs) {
     const file = writtenScript(h, cmd);
     if (!file) continue;
-    scripts.push({ file, text: cmd.slice(h.bodyStart, h.bodyEnd) });
     rest += cmd.slice(at, h.bodyStart);
     at = h.bodyEnd;
+    scripts.push({ file, text: cmd.slice(h.bodyStart, at), before: rest, delim: h.delim });
   }
   if (!scripts.length || judgeBashCommand(rest + cmd.slice(at), safetyLevel).blocked) return verdict;
-  // Judged alone, the text says what it does. When it passes alone, a rule for the cat in front of it found a
-  // name in it, in a comment for example.
-  const own = scripts.map(s => judgeBashCommand(s.text, safetyLevel)).find(v => v.blocked);
-  const matched = own ? `matched this rule: ${own.pattern.reason}` : `holds a name this rule covers: ${verdict.pattern.reason}`;
+  const matches = (text) => judgeBashCommand(text, safetyLevel, [rule]).pattern?.id === rule.id;
+  let matched = '';
+  if (scripts.some(s => matches(s.text))) matched = 'matched this rule';
+  // The line passes without the text and matches when it ends with it, so the name is in the text.
+  else if (FILE_NAME_RULES.has(rule.id) && scripts.some(s => matches(s.before + s.text + s.delim))) matched = 'holds a name this rule covers';
+  if (!matched) return verdict;
   const kind = scripts.every(s => SCRIPT_NAME.test(s.file)) ? 'script' : 'file';
-  return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
+  return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}: ${verdict.pattern.reason}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
 }
 
 // cwd: the folder the command runs in, when the caller knows it.

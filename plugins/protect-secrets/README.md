@@ -42,13 +42,15 @@ A word whose quotes hold a space keeps its quotes for the patterns, but the file
 
 `cat > deploy.sh <<'EOF'` with `source .env` in its text is refused, also when no command on the line runs `deploy.sh`. A later call can run the script, so its text is checked when it is written. Heredoc text written to a script, a shell profile, a git hook or git's config, or a cron, launchd, systemd or `/etc` file is checked like a command. The rules for `cat` read the whole line as text, so after `cat >` a comment that names `.env` is refused too.
 
-When the line would pass without that text, the reason says that the script is the cause:
+When the line would pass without that text, the reason says that the script is the cause. For the example above:
 
 ```
-🔐 [cat-env] Cannot execute: The text of the script this command writes matched this rule: Sourcing .env loads secrets; Loading a secret file into the shell (.env file contains secrets). Text written to a script, hook, shell profile or system file is checked, because it can run later.
+🔐 [cat-env] Cannot execute: The text of the script this command writes holds a name this rule covers: Reading .env file exposes secrets. Text written to a script, hook, shell profile or system file is checked, because it can run later.
 ```
 
-The reason names the script for `cat > file`, `tee file` and `cat | tee file` with a quoted heredoc, or one that holds no `$`, backtick or backslash, on a command of at most 8,192 characters. The pattern id, the level and the verdict do not depend on it.
+It says "matched this rule" instead when the text matches that rule on its own, as `cat .env` does. The words after the colon always belong to the rule whose id is shown, also when the text matches other rules. If the guard cannot tell what in the text made that rule match, the reason stays as it is for any other command.
+
+The reason names the script for `cat > file`, `tee file` and `cat | tee file` with a quoted heredoc, or one that holds no `$`, backtick or backslash, on a command of at most 8,192 characters. A redirect with a number, such as `2>/dev/null` or `2>&1`, on one of these commands keeps the rule's own reason. The pattern id, the level and the verdict do not depend on it.
 
 ## Variable names in `echo` and `printf`
 

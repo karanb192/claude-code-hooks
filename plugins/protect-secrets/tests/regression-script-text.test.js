@@ -1,7 +1,7 @@
 /**
  * Heredoc text written to a script is still refused when it loads, reads or copies a secret file. The
- * reason says that the text of the script is the cause, and only when it is. The verdict, the id and
- * the level are those of the rule that matched.
+ * reason says that the text of the script is the cause, and only when it is. It keeps the words of the
+ * rule whose id is shown, whatever else the text matches. The verdict, the id and the level do not change.
  */
 require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
@@ -21,25 +21,32 @@ const heredoc = (head, body, tail = '') => `${head} <<'EOF'\n${body}\nEOF${tail}
 const DEPLOY = heredoc('cat > deploy.sh', '#!/bin/sh\nset -a\nsource .env\nset +a\nnpm run deploy', '\nchmod +x deploy.sh');
 const WHY = ' Text written to a script, hook, shell profile or system file is checked, because it can run later.';
 const matched = (reason, kind = 'script') => `The text of the ${kind} this command writes matched this rule: ${reason}.${WHY}`;
-const LOADS = 'Sourcing .env loads secrets; Loading a secret file into the shell (.env file contains secrets)';
+const LOADS = 'Sourcing .env loads secrets';
 const READS = 'Reading .env file exposes secrets';
-const NAMES_ENV = `The text of the script this command writes holds a name this rule covers: ${READS}.${WHY}`;
+const holds = (reason, kind = 'script') => `The text of the ${kind} this command writes holds a name this rule covers: ${reason}.${WHY}`;
 
 // [command, id, level, reason] at the level high
 const FROM_THE_SCRIPT = [
-  [DEPLOY, 'cat-env', 'critical', matched(LOADS)],
-  [heredoc('cat > deploy.sh', 'source .env'), 'cat-env', 'critical', matched(LOADS)],
-  [heredoc('cat >> "$HOME/bin/deploy.sh"', '. ./.env'), 'cat-env', 'critical', matched(LOADS)],
-  ["cat <<'EOF' > deploy.sh\nsource .env\nEOF", 'cat-env', 'critical', matched(LOADS)],
-  ['cat > deploy.sh <<EOF\nsource .env\nEOF', 'cat-env', 'critical', matched(LOADS)],
-  [heredoc('mkdir -p bin && cat > bin/deploy.sh', 'source .env', '\nbash bin/deploy.sh'), 'cat-env', 'critical', matched(LOADS)],
+  [DEPLOY, 'cat-env', 'critical', holds(READS)],
+  [heredoc('cat > deploy.sh', 'source .env'), 'cat-env', 'critical', holds(READS)],
+  [heredoc('cat >> "$HOME/bin/deploy.sh"', '. ./.env'), 'cat-env', 'critical', holds(READS)],
+  ["cat <<'EOF' > deploy.sh\nsource .env\nEOF", 'cat-env', 'critical', holds(READS)],
+  ['cat > deploy.sh <<EOF\nsource .env\nEOF', 'cat-env', 'critical', holds(READS)],
+  [heredoc('mkdir -p bin && cat > bin/deploy.sh', 'source .env', '\nbash bin/deploy.sh'), 'cat-env', 'critical', holds(READS)],
   [heredoc('tee deploy.sh', 'source .env'), 'source-env', 'high', matched(LOADS)],
   ["cat <<'EOF' | tee -a deploy.sh\nsource .env\nEOF", 'source-env', 'high', matched(LOADS)],
   [heredoc('cat > show.sh', 'cat .env'), 'cat-env', 'critical', matched(READS)],
   [heredoc('cat > show.sh', 'echo "$API_KEY"'), 'echo-secret-var', 'high', matched('Echoing secret variable')],
-  [heredoc('cat > .git/hooks/pre-commit', 'source .env'), 'cat-env', 'critical', matched(LOADS, 'file')],
-  [heredoc('cat >> ~/.zshrc', 'source ~/.env'), 'cat-env', 'critical', matched(LOADS, 'file')],
-  [heredoc('cat > start.sh', '# needs a .env file\nnpm start'), 'cat-env', 'critical', NAMES_ENV],
+  [heredoc('cat > .git/hooks/pre-commit', 'source .env'), 'cat-env', 'critical', holds(READS, 'file')],
+  [heredoc('cat >> ~/.zshrc', 'source ~/.env'), 'cat-env', 'critical', holds(READS, 'file')],
+  // Two rules match the text, and the reason is that of the one that decides.
+  [heredoc('cat > deploy.sh', '# needs .env\necho "$AUTHOR"'), 'cat-env', 'critical', holds(READS)],
+  [heredoc('cat > deploy.sh', 'echo "$AUTHOR"'), 'echo-secret-var', 'high', matched('Echoing secret variable')],
+  [heredoc('cat > deploy.sh', '# needs .env'), 'cat-env', 'critical', holds(READS)],
+  [heredoc('tee deploy.sh', 'echo "$API_KEY"\nsource .env'), 'echo-secret-var', 'high', matched('Echoing secret variable')],
+  [heredoc('tee deploy.sh', 'source .env\ncat id_rsa'), 'cat-ssh-key', 'critical', matched('Reading private key')],
+  [heredoc('cat > a.sh', 'echo "$API_KEY"', `\n${heredoc('cat > b.sh', '. ./.env')}`), 'cat-env', 'critical', holds(READS)],
+  [heredoc('cat > start.sh', '# needs a .env file\nnpm start'), 'cat-env', 'critical', holds(READS)],
 ];
 
 // The command itself is a cause, or the line does not show that the text goes into a script.
@@ -56,6 +63,9 @@ const FROM_THE_COMMAND = [
   [heredoc('cat .env > deploy.sh', 'npm start'), 'cat-env', READS],
   [heredoc('cat - .env > deploy.sh', 'source .env'), 'cat-env', READS],
   [heredoc('cat 2> deploy.sh', 'source .env'), 'cat-env', READS],
+  [heredoc('cat > deploy.sh 2>/dev/null', 'source .env'), 'cat-env', READS],
+  [heredoc('cat > deploy.sh >&2', 'source .env'), 'cat-env', READS],
+  [heredoc('tee deploy.sh', 'cat a.txt', '\necho .env'), 'cat-env', READS],
   [heredoc('cat > deploy.sh < notes.txt', 'source .env'), 'cat-env', READS],
   [heredoc('cat > deploy.sh > notes.txt', 'source .env'), 'cat-env', READS],
   ["cat > deploy.sh <<'EOF'\nsource .env", 'cat-env', READS],
@@ -78,11 +88,11 @@ for (const [name, guard] of Object.entries(GUARDS)) {
         assert.ok(pattern.reason.startsWith(start), pattern.reason);
       });
     }
-    it('says that the script loads .env at every level', () => {
+    it('names the script at every level', () => {
       for (const level of ['critical', 'high', 'strict']) {
         const { blocked, pattern } = guard.checkBashCommand(DEPLOY, level);
         assert.deepStrictEqual([blocked, pattern?.id, pattern?.level], [true, 'cat-env', 'critical']);
-        assert.match(pattern.reason, /^The text of the script this command writes matched this rule: .*Loading a secret file into the shell \(\.env file contains secrets\)/);
+        assert.strictEqual(pattern.reason, holds(READS));
       }
     });
     it('allows a script that names no secret, and text that is not written to a script', () => {
@@ -93,9 +103,9 @@ for (const [name, guard] of Object.entries(GUARDS)) {
 }
 
 describe('through the hook', () => {
-  const run = (script, home, extra = {}) => {
+  const run = (script, home, extra = {}, command = DEPLOY) => {
     const r = spawnSync(process.execPath, [script], {
-      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: DEPLOY }, cwd: TMP, session_id: 's' }),
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: TMP, session_id: 's' }),
       encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, HOOK_SAFETY_LEVEL: 'high', ...extra },
     });
     assert.strictEqual(r.status, 0, r.stderr);
@@ -107,12 +117,29 @@ describe('through the hook', () => {
       fs.mkdirSync(home);
       const out = run(script, home);
       assert.strictEqual(out.permissionDecision, 'deny');
-      assert.strictEqual(out.permissionDecisionReason, `${emoji} [cat-env] Cannot execute: ${matched(LOADS)}${tail}`);
+      assert.strictEqual(out.permissionDecisionReason, `${emoji} [cat-env] Cannot execute: ${holds(READS)}${tail}`);
       const dir = path.join(home, '.claude', 'hooks-logs');
       const lines = fs.readdirSync(dir).flatMap(f => fs.readFileSync(path.join(dir, f), 'utf8').trim().split('\n'));
       assert.strictEqual(lines.length, 1);
       assert.strictEqual(JSON.parse(lines[0]).id, 'cat-env');
       assert.doesNotMatch(lines[0], /deploy|source|npm|\.env/);
+    });
+  }
+  for (const [name, script] of [['protect-secrets', SCRIPT], ['guard-pack', PACK]]) {
+    it(`${name} explains the rule that decides, with ask mode on for high and without`, () => {
+      const home = path.join(TMP, `${name}-rules`);
+      const both = heredoc('cat > deploy.sh', '# needs .env\necho "$AUTHOR"');
+      for (const [command, id, reason, asked] of [
+        [both, 'cat-env', holds(READS), 'deny'],
+        [heredoc('cat > deploy.sh', 'echo "$AUTHOR"'), 'echo-secret-var', matched('Echoing secret variable'), 'ask'],
+        [heredoc('cat > deploy.sh', '# needs .env'), 'cat-env', holds(READS), 'deny'],
+      ]) {
+        for (const [extra, decision] of [[{}, 'deny'], [{ HOOK_ASK_HIGH: 'true' }, asked]]) {
+          const out = run(script, home, extra, command);
+          assert.strictEqual(out.permissionDecision, decision, command);
+          assert.ok(out.permissionDecisionReason.includes(`[${id}] Cannot execute: ${reason}`), out.permissionDecisionReason);
+        }
+      }
     });
   }
   it('asks for a critical refusal only when critical is set to ask', () => {
