@@ -1,0 +1,29 @@
+/**
+ * Takes away the limits that a script puts on its own time, so that a busy
+ * machine cannot change what a test sees: the time git may take, and a budget
+ * that the script reads off the clock. Load it before the script:
+ *
+ *   require('../../../tests/no-time-limits.js');             // in this process
+ *   spawn('node', ['--require', NO_TIME_LIMITS, SCRIPT]);    // in a new one
+ *
+ * A test about such a limit sets a clock of its own.
+ */
+const childProcess = require('node:child_process');
+
+// An emergency stop for a program that never answers. The scripts take a program
+// that was stopped for one that failed, so this process says why and ends.
+const STALLED_MS = Number(process.env.TEST_STALLED_MS) || 120000;
+
+const { execFileSync } = childProcess;
+childProcess.execFileSync = (file, args, options) => {
+  try {
+    return execFileSync(file, args, { ...options, timeout: STALLED_MS });
+  } catch (error) {
+    if (error.code !== 'ETIMEDOUT') throw error;
+    console.error(`${file} ${args.join(' ')}: no answer for ${STALLED_MS} ms, so it is stuck and not slow`);
+    process.exit(1);
+  }
+};
+
+const loadedAt = Date.now();
+Date.now = () => loadedAt;

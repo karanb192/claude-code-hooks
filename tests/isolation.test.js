@@ -153,7 +153,7 @@ describe('test files', () => {
     const late = [...list('tests', isTest), ...inPlugins('tests', isTest)].filter((file) => {
       const source = read(file);
       const first = /require\((?!['"]node:)[^)]*\)/.exec(source);
-      return source.includes('child_process') && !(first && first[0].endsWith("isolate.js')"));
+      return /child_process|growth\.js/.test(source) && !(first && first[0].endsWith("isolate.js')"));
     });
     assert.deepEqual(late, []);
   });
