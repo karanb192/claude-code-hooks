@@ -77,7 +77,7 @@ One append-only JSONL per session at `~/.claude/subagent-spawn-cap/<session_id>.
 - Only spawns through the `Agent` tool are seen; a Workflow script or other non-tool path is invisible to `PreToolUse`.
 - Counts key on `session_id`, so a resumed session continues its count.
 - Parallel calls in one turn each read the count before any appends; a batch can overshoot a threshold by up to the native concurrency limit, and the next call is judged on the full count.
-- The ledger is a plain file; an agent with Bash could delete it. [config-guard](../config-guard) does not cover that directory yet.
+- The ledger is a plain file, and this plugin alone does not protect it. [config-guard](../config-guard) (also in [guard-pack](../guard-pack)) refuses an agent's attempt to delete, truncate or rewrite it.
 - Session ids are sanitised to `[A-Za-z0-9._-]` for the file name (real ids are UUIDs); `O_APPEND` atomicity holds on macOS and Linux, Windows makes no cross-process guarantee.
 
 ## Uninstall
