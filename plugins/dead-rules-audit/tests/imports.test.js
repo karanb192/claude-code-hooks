@@ -92,6 +92,35 @@ describe('which "@" is an import', () => {
   });
 });
 
+describe('a line of more than 2000 characters', () => {
+  const x = 'x'.repeat(2000);
+  const read = (text) => { const { imports, lines, cut } = readMarkdown(text); return { imports, cut, text: lines.map(l => l.text.trim()).filter(Boolean).map(t => t.slice(0, 12)) }; };
+  it('is read up to there, and what may be an import behind that is told', () => {
+    assert.deepStrictEqual(read(`@a.md ${x} @b.md\n@c.md`), { imports: ['a.md', 'c.md'], cut: true, text: [`@a.md ${x}`.slice(0, 12), '@c.md'] });
+    assert.strictEqual(read(`${x} me@example.com\n@c.md`).cut, false);
+    for (const path of ['docs/rules.md', 'My\\ Docs/rules.md']) {
+      const { imports, cut } = read(`${x.slice(9)} @${path}`);
+      assert.deepStrictEqual([imports, cut], [[], true], path);
+    }
+    assert.deepStrictEqual(read(`${x.slice(6)} @a.md`), { imports: ['a.md'], cut: false, text: ['xxxxxxxxxxxx'] });
+    put({ 'CLAUDE.md': `@a.md ${x} @b.md`, 'a.md': 'A', 'b.md': 'B' });
+    assert.deepStrictEqual(texts(load()), ['A']);
+    assert.deepStrictEqual(load().unread, [{ target: '', why: 'what follows the first 2000 characters of a line' }]);
+  });
+  it('a comment that ends or begins behind that is still one', () => {
+    for (const text of [`<!-- ${x} @a.md -->`, `<!--\n${x} -->`, `<!-- @a.md\n${x} --> @a.md <!--\n@a.md\n-->`, `<!-- a\n${x} --> <!-- \n\n@a.md -->`]) {
+      const { imports } = read(`${text}\n\n@b.md`);
+      assert.deepStrictEqual(imports, ['b.md'], text.slice(0, 20));
+    }
+    assert.deepStrictEqual(read(`text <!-- hidden ${x} -->\n@b.md`).text, ['text', '@b.md']);
+    assert.deepStrictEqual(read(`${x} <!--\n@a.md\n-->\n@b.md`).imports, ['b.md']);
+    assert.deepStrictEqual(read(`${x} <!--\n@b.md`).imports, ['b.md']);
+  });
+  it('a carriage return alone ends a line too', () => {
+    assert.deepStrictEqual(read('```\r@a.md\r```\r@b.md\r\n@c.md').imports, ['b.md', 'c.md']);
+  });
+});
+
 describe('which files are read', () => {
   it('in the order of Claude Code, each once, circles too', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n@./a.md\n@CLAUDE.md', 'a.md': 'A\n@c.md', 'b.md': 'B\n@a.md\n@b.md', 'c.md': 'C\n@a.md' });
@@ -125,7 +154,16 @@ describe('which files are read', () => {
     const loaded = load();
     assert.deepStrictEqual(texts(loaded), ['I', 'J']);
     assert.deepStrictEqual(loaded.unread, ['../secret.md', '~/mine.md', 'link.md'].map(target => ({ target, why: 'outside the project' })));
-    assert.deepStrictEqual(texts(load({ root: null })), ['S', 'M', 'I', 'J']);
+  });
+  it('nothing for a CLAUDE.md that is not in the project, or when there is no project', () => {
+    put({ 'CLAUDE.md': '@sub/in.md\n@out.md\n@~/mine.md\n@someone', 'sub/in.md': 'I', 'out.md': 'O' });
+    put({ 'mine.md': 'M' }, home);
+    const why = 'named by a CLAUDE.md outside the project';
+    for (const root of [path.join(app, 'sub'), null]) {
+      const loaded = load({ root });
+      assert.deepStrictEqual(texts(loaded), []);
+      assert.deepStrictEqual(loaded.unread, ['sub/in.md', 'out.md', '~/mine.md'].map(target => ({ target, why })));
+    }
   });
   it('a folder whose name begins like the project is outside it', () => {
     put({ 'x.md': 'X' }, path.join(tmp, 'app-two'));
@@ -285,11 +323,65 @@ describe('through the hook', () => {
     execFileSync('git', ['init', '-q'], { cwd: app });
     assert.deepStrictEqual(listed(card(path.join(app, 'pkg'))), ['Never use eval']);
   });
-  it('the personal CLAUDE.md may import from anywhere', () => {
-    put({ '.claude/CLAUDE.md': '@~/notes/mine.md\n@../../shared.md\n', 'notes/mine.md': '- Never use `eval`\n' }, home);
+  describe('rules of one project are not on the card of another', () => {
+    const OTHER = '- Never use `secret` of other\n';
+    let other;
+    beforeEach(() => {
+      other = path.join(tmp, 'other');
+      put({ 'notes.md': OTHER }, other);
+      put({ 'guide.md': '- Never use `eval`\n\n@../other/notes.md\n@deep/er.md\n', 'deep/er.md': `- Never use \`var\`\n\n@../../other/notes.md\n@${tmp}/other/notes.md\n` });
+      for (const cwd of [app, other]) execFileSync('git', ['init', '-q'], { cwd });
+    });
+    const cards = () => [card(), JSON.parse(event('SessionEnd')).systemMessage, JSON.parse(event('Manual')).systemMessage];
+
+    it('with the import in a CLAUDE.md of the repository', () => {
+      put({ 'CLAUDE.md': '@guide.md\n' });
+      for (const out of cards()) {
+        assert.deepStrictEqual(listed(out), ['Never use eval', 'Never use var']);
+        assert.match(out, /not listed: @\.\.\/other\/notes\.md \(outside the project\)\n/);
+        assert.doesNotMatch(out, /secret/);
+      }
+    });
+    it('with the same import in a CLAUDE.md above both', () => {
+      put({ 'CLAUDE.md': '- Always write tests\n\n@app/guide.md\n@other/notes.md\n' }, tmp);
+      for (const out of cards()) {
+        assert.deepStrictEqual(listed(out), []);
+        assert.match(out, /@app\/guide\.md \(named by a CLAUDE\.md outside the project\), @other\/notes\.md \(named by/);
+        assert.doesNotMatch(out, /secret/);
+      }
+    });
+    it('through links', POSIX_ONLY, () => {
+      fs.symlinkSync(other, path.join(app, 'linked'));
+      fs.symlinkSync(path.join(other, 'notes.md'), path.join(app, 'notes.md'));
+      put({ 'CLAUDE.md': '@linked/notes.md\n@notes.md\n' });
+      for (const out of cards()) assert.match(out, /not listed: @linked\/notes\.md \(outside the project\), @notes\.md \(outside the project\)\n/);
+      // A CLAUDE.md is where it really is.
+      fs.rmSync(path.join(app, 'CLAUDE.md'));
+      put({ 'CLAUDE.md': '@notes.md\n' }, other);
+      fs.symlinkSync(path.join(other, 'CLAUDE.md'), path.join(app, 'CLAUDE.md'));
+      for (const out of cards()) {
+        assert.match(out, /@notes\.md \(named by a CLAUDE\.md outside the project\)/);
+        assert.doesNotMatch(out, /secret/);
+      }
+    });
+    it('in a worktree inside the repository, from the worktree alone', () => {
+      put({ 'CLAUDE.md': '@guide.md\n' });
+      const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: app, stdio: 'ignore' });
+      git('add', '.');
+      git('commit', '-qm', 'x');
+      git('worktree', 'add', '-q', 'trees/one');
+      const tree = path.join(app, 'trees', 'one');
+      put({ 'CLAUDE.md': '@guide.md\n@../../guide.md\n', 'guide.md': '- Never use `alert`\n' }, tree);
+      const out = card(tree);
+      assert.deepStrictEqual(listed(out), ['Never use alert']);
+      assert.match(out, /@\.\.\/\.\.\/guide\.md \(outside the project\)/);
+    });
+  });
+  it('the personal CLAUDE.md brings in nothing, and the card says so', () => {
+    put({ '.claude/CLAUDE.md': '- Never use `alert`\n\n@~/notes/mine.md\n@../../shared.md\n', 'notes/mine.md': '- Never use `eval`\n' }, home);
     put({ 'shared.md': '- Never use `var`\n' }, tmp);
-    assert.strictEqual(listed(card()).length, 2);
-    assert.doesNotMatch(card(), /not read/);
+    assert.deepStrictEqual(listed(card()), []);
+    assert.match(card(), /not listed: @~\/notes\/mine\.md \(named by a CLAUDE\.md outside the project\), @\.\.\/\.\.\/shared\.md \(named by/);
   });
   it('a session that began before an update of the plugin still ends', () => {
     put({ 'CLAUDE.md': '- Never use `eval`\n' });
@@ -461,15 +553,53 @@ describe('through the hook', () => {
 });
 
 describe('long input', () => {
-  it('is read in time that grows with the text, not with its square', () => {
-    // An edit and the card, from the files to the finished lists.
+  const LONG = 2000;
+  const cpu = (work) => {
+    const { user, system } = process.cpuUsage();
+    work();
+    const now = process.cpuUsage();
+    return (now.user + now.system - user - system) / 1000;
+  };
+  const rows = (row) => `${row}\n`.repeat(Math.ceil(MAX / row.length)).slice(0, MAX);
+  // What a pattern could try again from every place, or for every length.
+  const HOSTILE = {
+    'a fence and a carriage return': `${'~'.repeat(100000)}\rtext`,
+    'fences and a line separator': rows(`${'~'.repeat(LONG - 9)}\u2028text`),
+    'ticks and a carriage return': `${'`'.repeat(100000)}\rtext`,
+    'ticks, one more each time': Array.from({ length: 700 }, (_, i) => '`'.repeat(i + 1)).join(' '),
+    'paths that end in punctuation': rows(`@a${'!'.repeat(1000)}a`),
+    'paths of punctuation': rows(`@a${'!a'.repeat(500)}!`),
+    'list marks': rows(`${'- '.repeat(900)}~~`),
+    'numbers': rows(`${'1. '.repeat(600)}\`\``),
+    'a line of dashes': rows(`${'- '.repeat(900)}x`),
+    'a line of spaces': rows(`-${' '.repeat(900)}-${' '.repeat(900)}x`),
+    'a tag that does not end': rows(`<a ${'b '.repeat(900)}<`),
+    'the name of a tag': rows(`<${'a'.repeat(1900)}!`),
+    'comments that do not end': '<!-- ` '.repeat(MAX / 7),
+    'rules': rows(`- Never use ${'`a '.repeat(600)}`),
+    'numbers in a rule': rows(`- Never ${'1'.repeat(1800)}`),
+    'spaces in a rule': rows(`- Never${' '.repeat(1800)}x`),
+    'carriage returns': '\r'.repeat(MAX),
+  };
+
+  it('takes processor time in line with its size, whatever is in it', () => {
+    readMarkdown('warm up');
+    for (const [name, text] of Object.entries(HOSTILE)) {
+      const ms = cpu(() => readMarkdown(text));
+      assert.ok(ms < 600, `${name}: ${ms} ms`);
+    }
+  });
+  it('nor does it hold up the card', () => {
+    for (const [name, text] of Object.entries(HOSTILE)) {
+      put({ 'CLAUDE.md': '- Never use `var`\n\n@big.md\n', 'big.md': text.slice(0, MAX - 100) });
+      const ms = cpu(() => handleSessionEnd({ cwd: app, session_id: 'long' }));
+      assert.ok(ms < 1200, `${name}: ${ms} ms`);
+    }
+  });
+  it('and so do many references and small parts', () => {
     const ms = (text, main = '@big.md\n') => {
       put({ 'CLAUDE.md': main, 'big.md': text, 'a.md': '- Never use `eval`\n', a: 'a' });
-      const began = process.hrtime.bigint();
-      const content = 'eval(x);\n'.repeat(1000);
-      handlePostToolUse({ tool_name: 'Write', cwd: app, tool_input: { file_path: path.join(app, 'a.js'), content }, tool_response: { type: 'create', originalFile: null } });
-      handleSessionEnd({ cwd: app, session_id: 'long' });
-      return Number(process.hrtime.bigint() - began) / 1e6;
+      return cpu(() => handleSessionEnd({ cwd: app, session_id: 'long' }));
     };
     const references = '@a.md '.repeat(32000);
     assert.ok(ms(references) < 1500);

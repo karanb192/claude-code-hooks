@@ -39,7 +39,7 @@ Only rules written in CLAUDE.md itself are judged. Rules in files that it import
 
 An imported rule has no counts, no compliance and no `promote→hook` flag. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md.
 
-The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200. Reading imports stops after 500 ms for each card and looks at the first 2,000 characters of a line. When the imports cannot be read or the time is up, the card says "The list is not available this time".
+The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200. Reading imports stops after 500 ms for each card. When the imports cannot be read or the time is up, the card says "The list is not available this time".
 
 Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. In an imported file, comments, code blocks and the path of an import are no rules.
 
@@ -47,8 +47,10 @@ These imports are not read, and the card names them:
 
 | Import | Why |
 |--------|-----|
-| A file outside the project: outside the git repository, or outside the folder of the CLAUDE.md when there is none. `@~/...` in a project's CLAUDE.md is one. | Claude Code loads it only after you approve it, and does not document how a hook could know that. Your personal `~/.claude/CLAUDE.md` needs no approval, so its imports are read from anywhere. |
-| What goes over 256 KB for CLAUDE.md and its imports together, over 100 imports, or over four hops | The first two keep every card fast. Claude Code stops at four hops too. |
+| A file outside the project's own folder: the git checkout, or outside git the folder of the CLAUDE.md. It counts where the file really is, links followed, and whichever file has the import. `@~/...` usually is outside. | The card of one project must not show the text of another. Claude Code itself loads such a file only after you approve it. |
+| All imports of a CLAUDE.md that is not in the project's folder: one above several repositories, or your personal `~/.claude/CLAUDE.md` | The same. The rules in that CLAUDE.md itself are judged as always. |
+| What follows the first 2,000 characters of a line | It keeps every card fast. |
+| What goes over 256 KB for CLAUDE.md and its imports together, over 100 imports, or over four hops | The first two keep every card fast too. Claude Code stops at four hops too. |
 | A file that is missing, cannot be opened or is not text | There is nothing to list. |
 
 A file with another ending than `.md`, `.markdown`, `.mdx` or `.txt`, such as `@package.json`, is not read and not named. Neither is a name without an ending, such as `@someone`, unless it is written as a path (`@../NOTES`).

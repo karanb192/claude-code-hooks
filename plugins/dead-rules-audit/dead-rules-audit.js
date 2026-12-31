@@ -710,19 +710,18 @@ function readProject(folder) {
 
 // The list of imported rules, as a second card below the first one, or ''. It is made when
 // everything about the rules of CLAUDE.md itself is done, and lib/imported.js cannot throw.
-function listOfImports({ source, rules, text }) {
+function listOfImports({ cwd, project, source, rules, text }) {
   if (!text || !text.includes('@')) return ''; // no text: a session whose folder is another project by now
   return importedCard({
-    source, text, rules, home, root: () => importRoot(source), ruleLine, maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
+    source, text, rules, home, root: ownFolder(cwd, project), ruleLine, maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
   });
 }
 
-// The folder that a CLAUDE.md may import from. Claude Code loads what is outside the
-// working directory only after the user has approved it for the project, and nothing
-// that it documents tells a hook whether that happened. The personal file needs no approval.
-function importRoot(source) {
-  const owner = configFolder(source);
-  return owner && (locate(owner).checkout || realPath(owner));
+// The folder of a project, which imports are not followed out of: the checkout, or outside
+// git the folder that has the CLAUDE.md. A CLAUDE.md above several projects must not bring
+// the text of one onto the card of another. null for folders outside any project.
+function ownFolder(cwd, project) {
+  return project.repo ? locate(cwd).checkout : project.path;
 }
 
 // The project the session started in, wherever a `cd` has taken it since and

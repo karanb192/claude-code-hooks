@@ -9,13 +9,13 @@
  */
 
 const { readImports } = require('./imports.js');
+const { MAX_LINE } = require('./markdown.js');
 
 // For all work on imports in one card. It is looked at between steps, and every step is
 // small by the limits below.
 const MAX_MS = 500;
-const MAX_LINE = 2000;          // characters of a line that are looked at
 const SHOWN = 20;
-const WIDTH = 51;               // of a rule on the card
+const WIDTH = 51; // of a rule on the card
 
 function timer() {
   const end = performance.now() + MAX_MS;
@@ -31,7 +31,7 @@ const printable = (text) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ''
 // The imported rules, each text once, and the imports that were not read. A rule that
 // CLAUDE.md has too is a rule of CLAUDE.md.
 function findRules({ source, text, rules, home, root, ruleLine, maxBytes, maxRules }, check) {
-  const { files, unread } = readImports(source, text, { root: root(), home: home(), maxBytes, check });
+  const { files, unread } = readImports(source, text, { root, home: home(), maxBytes, check });
   const seen = new Set();
   // `rules` has only the start of a long text, so the whole of it is taken from the line.
   const own = new Set(rules.map(r => r.text));
@@ -44,8 +44,8 @@ function findRules({ source, text, rules, home, root, ruleLine, maxBytes, maxRul
   for (const line of files.flat()) {
     check();
     // Its own words have to make it a rule, not those of a path: "- @docs/never.md".
-    if (!ruleLine(cut(line.own).replace(/(^|[\s([<"'`])@[^\s`]+/g, '$1'))) continue;
-    const rule = ruleLine(cut(line.text));
+    if (!ruleLine(line.own.replace(/(^|[\s([<"'`])@[^\s`]+/g, '$1'))) continue;
+    const rule = ruleLine(line.text);
     if (!rule || seen.has(rule.display)) continue;
     seen.add(rule.display);
     found.push(printable(rule.display));
