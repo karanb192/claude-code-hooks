@@ -98,9 +98,21 @@ const HOOKS = [
   {
     script: 'plugins/auto-stage/auto-stage.js',
     payload: { ...base, hook_event_name: 'PostToolUse', tool_name: 'Write',
-      tool_input: { file_path: stagedFile, content: 'console.log("bench");\n' },
-      // auto-stage compares the text before the edit with the index.
-      tool_response: { type: 'update', filePath: stagedFile, originalFile: 'console.log("bench");\n' } },
+      tool_input: { file_path: stagedFile } },
+    // Each sample is an edit that has to be staged: the file goes back and forth
+    // between two contents, and the event has the text from before, which
+    // auto-stage compares with the index.
+    prepare() {
+      const originalFile = fs.readFileSync(stagedFile, 'utf8');
+      const content = originalFile.includes('bench') ? 'console.log("other");\n' : 'console.log("bench");\n';
+      fs.writeFileSync(stagedFile, content);
+      Object.assign(this.payload, { tool_input: { file_path: stagedFile, content }, tool_response: { type: 'update', filePath: stagedFile, originalFile } });
+    },
+    verify: () => {
+      if (execSync('git show :file.js', { cwd: repoDir, env, encoding: 'utf8' }) !== fs.readFileSync(stagedFile, 'utf8')) {
+        throw new Error('auto-stage: the sample edit was not staged');
+      }
+    },
   },
   {
     script: 'plugins/format-code/format-code.js',
