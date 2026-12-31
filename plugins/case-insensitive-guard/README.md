@@ -39,10 +39,8 @@ What it deliberately does NOT flag: glob targets (shell glob matching is case-se
 A miscased parent folder is refused at the same level as a miscased target, but the reason is worded for it. With `Content/sub` on disk, `rm -rf content/sub` and `cd content && rm -rf sub` both get:
 
 ```
-[case-collision] rm -r acts on a path under the folder 'content', which is spelled 'Content' on disk: this directory is case-insensitive, so both names are the same folder. With the folder typed as 'Content', this check passes
+[case-collision] rm -r acts on a path under the folder 'content', which is spelled 'Content' on disk: this directory is case-insensitive, so both names are the same folder
 ```
-
-The last sentence is there only when it holds for the whole line. It is left out when something else on the line would still be refused, for example a deleted name that is miscased too.
 
 A case-only rename in two steps passes when every name is in single quotes:
 

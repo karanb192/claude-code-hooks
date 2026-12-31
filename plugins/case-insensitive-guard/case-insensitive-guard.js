@@ -530,14 +530,6 @@ function findCollision(resolved, fsx, roots = []) {
   return null;
 }
 
-// A path under the folder of an earlier hit, with that folder spelled as it is on
-// disk. The folder itself is left as typed: a line that also deletes the whole
-// folder must not be told that the other spelling passes.
-function respell(resolved, { parent, typed, actual }) {
-  const inside = path.join(parent, typed) + path.sep;
-  return resolved?.startsWith(inside) ? path.join(parent, actual, resolved.slice(inside.length)) : resolved;
-}
-
 const RECURSIVE_FLAG = (f) => /^-[A-Za-z]*[rR]/.test(f) || f === '--recursive';
 const DIR_FLAG = (f) => /^-[A-Za-z]*d/.test(f) || f === '--dir';
 
@@ -566,7 +558,7 @@ const TWO_MOVES = new RegExp(`^[ \\t]*mv[ \\t]+${NAME}[ \\t]+${NAME}[ \\t]*&&[ \
 // quotes. All names must be in one folder. The temporary name must be free:
 // `mv -n` and `mv -i` (often an alias) can leave A in place and still exit 0 when
 // it is taken, and the second mv would then overwrite A.
-function twoStepRename(command, resolve, hit, fsx) {
+function twoStepRename(command, cwd, hit, fsx) {
   const m = TWO_MOVES.exec(command);
   if (!m) return null;
   const typed = m.slice(1);
@@ -576,7 +568,7 @@ function twoStepRename(command, resolve, hit, fsx) {
   const dirOf = (w) => w.slice(0, w.lastIndexOf('/') + 1);
   const nameOf = (w) => w.slice(w.lastIndexOf('/') + 1);
   if (temp !== again || dirOf(from) !== dirOf(temp) || dirOf(temp) !== dirOf(to)) return null;
-  const target = resolve(to), free = resolve(temp);
+  const target = resolveTarget(to, cwd, true), free = resolveTarget(temp, cwd, true);
   const renames = !!target && !!nameOf(temp) && nameOf(from) === hit.actual && nameOf(to) === hit.typed
     && path.dirname(target) === hit.parent && fsx.nameIsFree(free);
   if (!renames) return null;
@@ -592,9 +584,7 @@ function twoStepRename(command, resolve, hit, fsx) {
 // mirrors pushd/popd; `subStack` snapshots the cwd at `(` and restores it at
 // `)`; `createdDirs` remembers `mkdir` targets from earlier in the same line
 // so a following `cd` into a not-yet-existing directory is still tracked.
-// With `corrected`, an earlier hit, the line is judged as if that folder had been
-// typed as it is on disk.
-function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
+function analyzeCommand(command, cwd, fsx = realFsx) {
   if (typeof command !== 'string' || !command.trim()) return null;
   let shell = cwd && path.isAbsolute(cwd) ? [cwd] : null;
   let lastStatus = 'ok';
@@ -608,10 +598,6 @@ function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
     return [...new Set([...a, ...b])];
   };
 
-  const resolve = (text, dir, quoted) => {
-    const resolved = resolveTarget(text, dir, quoted);
-    return corrected ? respell(resolved, corrected) : resolved;
-  };
   const roots = [cwd, os.homedir()];
   const segs = splitSegments(preprocess(command));
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
@@ -660,7 +646,7 @@ function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
       else if (!target || target.unresolvable || hasUnresolvable(target.text) || target.text === '-') { afters = null; exists = undefined; }
       else {
         const dirs = shell === null ? [null] : shell;
-        afters = [...new Set(dirs.map(d => resolve(target.text, d, target.quoted)).filter(Boolean))];
+        afters = [...new Set(dirs.map(d => resolveTarget(target.text, d, target.quoted)).filter(Boolean))];
         if (!afters.length) afters = null;
         if (afters === null) exists = undefined;
         else {
@@ -698,13 +684,13 @@ function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
 
     let dirs = shell === null ? [null] : shell;
     if (peeled.chdir) { // `env -C DIR` / `sudo -D DIR` run the command there
-      dirs = [...new Set(dirs.map(d => resolve(peeled.chdir, d)).filter(Boolean))];
+      dirs = [...new Set(dirs.map(d => resolveTarget(peeled.chdir, d)).filter(Boolean))];
       if (!dirs.length) dirs = [null];
     }
     const check = (tok) => {
       if (tok.unresolvable || hasGlob(tok) || hasUnresolvable(tok.text)) return null;
       for (const d of dirs) {
-        const resolved = resolve(tok.text, d, tok.quoted);
+        const resolved = resolveTarget(tok.text, d, tok.quoted);
         if (!resolved) continue;
         const hit = findCollision(resolved, fsx, roots);
         if (hit) return hit;
@@ -759,7 +745,7 @@ function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
         // A case-only self-rename (source folds to dest) is the intended fix.
         const selfRename = operands.slice(0, -1).some((src) => {
           for (const d of dirs) {
-            const s = resolve(src.text, d, src.quoted), t = resolve(dest.text, d, dest.quoted);
+            const s = resolveTarget(src.text, d, src.quoted), t = resolveTarget(dest.text, d, dest.quoted);
             if (s && t && path.dirname(s) === path.dirname(t) && path.basename(s).toLowerCase() === path.basename(t).toLowerCase()) return true;
           }
           return false;
@@ -769,7 +755,7 @@ function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
           // Overwriting a case-variant FILE clobbers data; moving INTO a
           // case-variant directory preserves contents.
           if (hit && !hit.actualIsDir) {
-            const rename = twoStepRename(command, (word) => resolve(word, cwd, true), hit, fsx);
+            const rename = twoStepRename(command, cwd, hit, fsx);
             if (rename !== 'literal') return { level: 'high', cmd: 'mv', ...hit, quoteNames: rename === 'rewritable' };
           }
         }
@@ -782,7 +768,7 @@ function analyzeCommand(command, cwd, fsx = realFsx, corrected = null) {
       if (cmd === 'mkdir') {
         // Remember what this line creates so a later `cd` into it is tracked.
         for (const tok of operands) for (const d of dirs) {
-          const r = resolve(tok.text, d, tok.quoted);
+          const r = resolveTarget(tok.text, d, tok.quoted);
           if (r) createdDirs.add(r);
         }
       }
@@ -810,32 +796,14 @@ function checkCommand(command, cwd, safetyLevel = SAFETY_LEVEL, fsx = realFsx) {
   const hit = analyzeCommand(command, cwd, fsx);
   if (!hit) return { blocked: false };
   if (LEVELS[hit.level] > LEVELS[safetyLevel]) return { blocked: false };
-  if (hit.isParent) hit.passesRespelled = passesRespelled(command, cwd, safetyLevel, fsx, hit);
   return { blocked: true, hit };
-}
-
-// Would the line pass with the folder of `hit` typed as it is on disk? The first
-// pass stopped at `hit`; this one reads the whole line. The refusal must not wait
-// for a very long one, so after two seconds the answer is no.
-function passesRespelled(command, cwd, safetyLevel, fsx, hit) {
-  const end = Date.now() + 2000;
-  const timed = Object.fromEntries(Object.entries(fsx).map(([name, read]) => [name, (p) => {
-    if (Date.now() > end) throw new Error('out of time');
-    return read(p);
-  }]));
-  try {
-    const left = analyzeCommand(command, cwd, timed, hit);
-    return !left || LEVELS[left.level] > LEVELS[safetyLevel];
-  } catch { return false; }
 }
 
 // The refusal without its emoji. The shared dispatcher uses it too.
 function formatReason(hit) {
   if (hit.isParent) {
     const [typed, actual] = [hit.typed, hit.actual].map(name => name.replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
-    // A name with characters left out cannot be typed from this text.
-    const advice = hit.passesRespelled && actual === hit.actual ? `. With the folder typed as '${actual}', this check passes` : '';
-    return `[case-collision] ${hit.cmd} acts on a path under the folder '${typed}', which is spelled '${actual}' on disk: this directory is case-insensitive, so both names are the same folder${advice}`;
+    return `[case-collision] ${hit.cmd} acts on a path under the folder '${typed}', which is spelled '${actual}' on disk: this directory is case-insensitive, so both names are the same folder`;
   }
   const quote = hit.quoteNames ? '. To change only the case, write the same two commands with each name in single quotes.' : '';
   return `[case-collision] ${hit.cmd} targets '${hit.typed}' but this case-insensitive directory contains '${hit.actual}': same path on disk, so the differently-cased entry would be hit${quote}`;
