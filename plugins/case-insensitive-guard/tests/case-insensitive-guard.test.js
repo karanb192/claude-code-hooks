@@ -346,7 +346,99 @@ describe('Unit: a case-only rename through a temporary name', () => {
   });
   it('refused: a miscased parent folder is not what the first mv moves', () => {
     const cmd = "mv 'Docs/README.md' 'Docs/tmp.md' && mv 'Docs/tmp.md' 'Docs/readme.md'";
-    for (const c of [cmd, withoutQuotes(cmd)]) assert.match(reasonAt(c), /targets 'Docs'.*would be hit$/);
+    for (const c of [cmd, withoutQuotes(cmd)]) assert.match(reasonAt(c), /^\[case-collision\] mv acts on a path under the folder 'Docs', which is spelled 'docs' on disk/);
+    assert.match(reasonAt(cmd), RESPELL_HINT);
+    assert.doesNotMatch(reasonAt(withoutQuotes(cmd)), RESPELL_HINT, 'the bare names are still refused with the folder spelled right');
+  });
+});
+
+// The disk has Content/sub, Content/keep.txt, Content/Deep/file.txt, notes.txt and src/Content/a.txt.
+// [line, the same line with the folder spelled as on disk]
+const PARENT_ONLY = [
+  ['rm -rf content/sub', 'rm -rf Content/sub'],
+  ['cd content && rm -rf sub', 'cd Content && rm -rf sub'],
+  ['cd content; rm keep.txt', 'cd Content; rm keep.txt'],
+  ['rm content/keep.txt', 'rm Content/keep.txt'],
+  ['rm "content/keep.txt" content/Deep/file.txt', 'rm "Content/keep.txt" Content/Deep/file.txt'],
+  ['rmdir content/sub', 'rmdir Content/sub'],
+  ['rm -rf ./CONTENT/Deep/', 'rm -rf ./Content/Deep/'],
+  ['rm -rf Content/deep/file.txt', 'rm -rf Content/Deep/file.txt'],
+  ['find content/sub -delete', 'find Content/sub -delete'],
+  ['find content/sub -type f | xargs rm', 'find Content/sub -type f | xargs rm'],
+  ['echo content/keep.txt | xargs rm', 'echo Content/keep.txt | xargs rm'],
+  ['env -C content rm keep.txt', 'env -C Content rm keep.txt'],
+  ['mv notes.txt content/keep.txt', 'mv notes.txt Content/keep.txt'],
+  ['rm -rf src/content/a.txt', 'rm -rf src/Content/a.txt'],
+  ['mkdir -p content/sub', 'mkdir -p Content/sub'],
+];
+// Still refused with that folder spelled right.
+const PARENT_AND_MORE = [
+  ['rm -rf content/SUB', 'rm -rf Content/SUB'],
+  ['rm -rf content/deep/file.txt', 'rm -rf Content/deep/file.txt'],
+  ['cd content && rm KEEP.txt', 'cd Content && rm KEEP.txt'],
+  ['rm content/keep.txt NOTES.txt', 'rm Content/keep.txt NOTES.txt'],
+  ['rm -rf content/sub && rm -rf CONTENT/Deep', 'rm -rf Content/sub && rm -rf CONTENT/Deep'],
+  ['rm content/keep.txt; rm src/content/a.txt', 'rm Content/keep.txt; rm src/content/a.txt'],
+  ['rm content/keep.txt; mkdir content/new; cd Content/new && rm ../../NOTES.txt', 'rm Content/keep.txt; mkdir Content/new; cd Content/new && rm ../../NOTES.txt'],
+];
+const RESPELL_HINT = /\. With the folder typed as '[^']+', this check passes$/;
+
+describe('Unit: the refusal for a miscased parent folder', () => {
+  const fsx = makeFsx(
+    {
+      '/repo': ['Content', 'notes.txt', 'src'], '/repo/Content': ['sub', 'keep.txt', 'Deep'], '/repo/Content/sub': [],
+      '/repo/Content/Deep': ['file.txt'], '/repo/src': ['Content'], '/repo/src/Content': ['a.txt'],
+    },
+    ['/repo', '/repo/Content', '/repo/Content/sub', '/repo/Content/Deep', '/repo/src', '/repo/src/Content'],
+  );
+  const reasonAt = (cmd, level = 'strict', disk = fsx) => {
+    const r = checkCommand(cmd, '/repo', level, disk);
+    return r.blocked ? formatReason(r.hit) : null;
+  };
+  it('names the folder, says the target is under it, and says what passes', () => {
+    const text = "[case-collision] rm -r acts on a path under the folder 'content', which is spelled 'Content' on disk: this directory is case-insensitive, so both names are the same folder. With the folder typed as 'Content', this check passes";
+    for (const level of Object.keys(LEVELS)) {
+      for (const cmd of ['cd content && rm -rf sub', 'rm -rf content/sub']) assert.strictEqual(reasonAt(cmd, level), text, `${level}: ${cmd}`);
+    }
+  });
+  it('the advice is true: the line passes with the folder spelled as on disk', () => {
+    for (const [cmd, respelled] of PARENT_ONLY) {
+      assert.match(reasonAt(cmd) ?? 'allowed', /acts on a path under the folder/, cmd);
+      assert.match(reasonAt(cmd), RESPELL_HINT, cmd);
+      assert.strictEqual(reasonAt(respelled), null, respelled);
+    }
+  });
+  it('no advice when the line would still be refused', () => {
+    for (const [cmd, respelled] of PARENT_AND_MORE) {
+      assert.match(reasonAt(cmd) ?? 'allowed', /acts on a path under the folder.*both names are the same folder$/, cmd);
+      assert.notStrictEqual(reasonAt(respelled), null, respelled);
+    }
+  });
+  it('no advice when the line also deletes the miscased folder itself', () => {
+    assert.match(reasonAt('rm -rf content/sub content') ?? 'allowed', /both names are the same folder$/);
+  });
+  it('the advice follows the safety level', () => {
+    const cmd = 'rm content/keep.txt; mkdir SRC';
+    assert.match(reasonAt(cmd, 'high'), RESPELL_HINT);
+    assert.doesNotMatch(reasonAt(cmd, 'strict'), RESPELL_HINT);
+  });
+  it('a miscased target keeps its text', () => {
+    const text = (cmd, typed, actual) => `[case-collision] ${cmd} targets '${typed}' but this case-insensitive directory contains '${actual}': same path on disk, so the differently-cased entry would be hit`;
+    assert.strictEqual(reasonAt('rm -rf content'), text('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('rm -rf content/'), text('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('cd content && rm -rf .'), text('rm -r', 'content', 'Content'));
+    assert.strictEqual(reasonAt('cd Content && rm -rf SUB'), text('rm -r', 'SUB', 'sub'));
+    assert.strictEqual(reasonAt('cd Content && rm KEEP.txt'), text('rm', 'KEEP.txt', 'keep.txt'));
+    assert.strictEqual(reasonAt('find content -delete'), text('find -delete', 'content', 'Content'));
+  });
+  it('still refused, without advice, when the rest of the line cannot be checked', () => {
+    const failing = { ...fsx, listDir: (d) => { if (d === '/repo/src') throw new Error('unreadable'); return fsx.listDir(d); } };
+    assert.match(reasonAt('rm content/keep.txt src/a.txt', 'high', failing) ?? 'allowed', /both names are the same folder$/);
+  });
+  it('control characters in the names are left out, and then nothing is promised', () => {
+    const odd = makeFsx({ '/repo': ['Con\n\x1btent'], '/repo/Con\n\x1btent': ['sub'] }, ['/repo', '/repo/Con\n\x1btent', '/repo/Con\n\x1btent/sub']);
+    const reason = reasonAt("rm -rf 'con\n\x1btent/sub'", 'high', odd);
+    assert.match(reason ?? 'allowed', /folder 'content', which is spelled 'Content' on disk.*same folder$/);
   });
 });
 
@@ -496,6 +588,16 @@ describe('Integration: real collisions', { skip: !TMP_IS_CASE_INSENSITIVE && 'tm
   it('denies cd <missing> ; rm (the runs-in-original-dir bypass)', () =>
     withRepo(async (d) => {
       assert.strictEqual(deny((await runHook(bash('cd nope ; rm -rf Content', d))).output), 'deny');
+    }));
+  it('the refusal for a miscased parent folder says what passes, and it does', () =>
+    withRepo(async (d) => {
+      fs.mkdirSync(path.join(d, 'content/sub'));
+      for (const line of [(f) => `cd ${f} && rm -rf sub`, (f) => `rm -rf ${f}/sub`]) {
+        const { output } = await runHook(bash(line('Content'), d));
+        assert.strictEqual(deny(output), 'deny');
+        assert.match(output.hookSpecificOutput.permissionDecisionReason, /^🚨 \[case-collision\] rm -r acts on a path under the folder 'Content', which is spelled 'content' on disk.*With the folder typed as 'content', this check passes$/);
+        assert.deepStrictEqual((await runHook(bash(line('content'), d))).output, {});
+      }
     }));
   it('allows mkdir -p onto a case-variant (PR #8 false positive)', () =>
     withRepo(async (d) => {

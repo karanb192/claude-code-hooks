@@ -32,9 +32,17 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 
 | Event | Runs | What happens |
 |-------|------|--------------|
-| PreToolUse (`Bash`) | sync (it must answer before the command runs) | Parses the command, resolves every destructive target against the real filesystem, and returns `permissionDecision: "deny"` (or `"ask"`, see below) with both names in the reason when a case-variant would be hit. Safe commands pass through untouched. |
+| PreToolUse (`Bash`) | sync (it must answer before the command runs) | Parses the command, resolves every destructive target against the real filesystem, and returns `permissionDecision: "deny"` (or `"ask"`, see below) with both names in the reason when a case-variant would be hit. When the miscased name is a folder on the way to the target, the reason says so (see below). Safe commands pass through untouched. |
 
 What it deliberately does NOT flag: glob targets (shell glob matching is case-sensitive), `$VAR`/`$( )`/backtick targets (not statically resolvable, conservatively allowed; literal targets beside them are still checked), `xargs` input from anything but a literal `echo` or `find`, a brace list that would expand past 64 words (treated like `$VAR`; other targets on the line are still checked), `find -exec rm` that is not handed `{}`, path components of the session's own working directory or home directory (the cwd can be spelled in another case than the disk, and that is not the agent's typo), exact-case deletes (intentional), a case-only rename like `mv readme.md README.md` (the canonical fix), the same rename through a temporary name (see below), `mv -t DIR` (moves INTO a directory), plain `rm` of a case-variant directory (`rm` refuses directories, nothing is destroyed), and heredoc bodies (document text, not commands). On a case-sensitive volume it never fires: the miscased command fails harmlessly on its own.
+
+A miscased parent folder is refused at the same level as a miscased target, but the reason is worded for it. With `Content/sub` on disk, `rm -rf content/sub` and `cd content && rm -rf sub` both get:
+
+```
+[case-collision] rm -r acts on a path under the folder 'content', which is spelled 'Content' on disk: this directory is case-insensitive, so both names are the same folder. With the folder typed as 'Content', this check passes
+```
+
+The last sentence is there only when it holds for the whole line. It is left out when something else on the line would still be refused, for example a deleted name that is miscased too.
 
 A case-only rename in two steps passes when every name is in single quotes:
 
