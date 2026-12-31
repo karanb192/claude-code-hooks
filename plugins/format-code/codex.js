@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { changes, record, run } = require('./lib/codex-workflow');
+const { codeOf, failure } = require('./format-code');
 
 const prettier = new Set(['.js', '.ts', '.json', '.md', '.yaml', '.yml', '.html']);
 
@@ -24,6 +25,9 @@ function projectSettings(file, python) {
   }
 }
 
+// An error whose text was chosen here, so that it may go into the log.
+const known = (text) => Object.assign(new Error(text), { known: true });
+
 run('format-code', (data) => {
   const files = new Set(changes(data).filter((c) => c.kind !== 'delete').map((c) => path.resolve(data.cwd, c.path)));
   let prettierVersion;
@@ -39,7 +43,7 @@ run('format-code', (data) => {
       }
       if (prettier.has(ext)) {
         if (!prettierVersion) prettierVersion = spawnSync('prettier', ['--version'], { cwd: __dirname, encoding: 'utf8', timeout: 10000 });
-        if (prettierVersion.status !== 0 || !/^3\.\d+\.\d+$/.test(prettierVersion.stdout.trim())) throw new Error('Codex formatting requires Prettier 3 on PATH');
+        if (prettierVersion.status !== 0 || !/^3\.\d+\.\d+$/.test(prettierVersion.stdout.trim())) throw known('Codex formatting requires Prettier 3 on PATH');
       }
       // Hooks run outside the agent sandbox. Never load workspace config or plugins.
       const commands = ext === '.py'
@@ -47,11 +51,12 @@ run('format-code', (data) => {
         : prettier.has(ext) ? [['prettier', '--no-config', '--no-editorconfig', '--write', file]] : [];
       for (const [command, ...args] of commands) {
         const result = spawnSync(command, args, { cwd: __dirname, encoding: 'utf8', timeout: 10000 });
-        if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr || `${command} exited ${result.status}`);
+        const failed = failure(command, result);
+        if (failed) throw known(failed);
       }
       if (commands.length) record('format-code', { level: 'FORMATTED', file, session_id: data.session_id });
     } catch (error) {
-      record('format-code', { level: 'ERROR', file, error: error.message, session_id: data.session_id });
+      record('format-code', { level: 'ERROR', file, error: error.known ? error.message : `the file could not be formatted${codeOf(error)}`, session_id: data.session_id });
     }
   }
 });
