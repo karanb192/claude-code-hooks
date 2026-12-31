@@ -2,7 +2,9 @@
 
 > Sends Slack alerts when Claude needs your input, so you stop babysitting the terminal.
 
-A `Notification` hook fires on `permission_prompt`, `idle_prompt`, and `elicitation_dialog`, classifies the notification (from `notification_type` when the payload carries it, otherwise from keywords in the message), and posts a Slack Block Kit card to your webhook: an emoji plus a specific title (which tool needs permission: Bash, Write, Edit, or Read; Claude waiting; or a choice to make), the project name, a short session id, the message truncated to 200 chars, the full cwd, and a timestamp. Kick off a long task, walk away, and Slack pings you the moment Claude is blocked on you.
+A `Notification` hook fires on `permission_prompt`, `idle_prompt`, and `elicitation_dialog`, classifies the notification (from `notification_type` when the payload carries it, otherwise from keywords in the message), and posts a Slack Block Kit card to your webhook: an emoji plus a title (Claude needs permission, Claude is waiting, or there is a choice to make), the project name, a short session id, the message truncated to 200 chars, the full cwd, and a timestamp. Kick off a long task, walk away, and Slack pings you the moment Claude is blocked on you.
+
+The alert tells you that Claude needs you, not what it wants to run. The hook guesses a tool for the title (Bash, Write, Edit or Read) from keywords in the notification's message, and the guess can be wrong. For a permission prompt current Claude Code sends just "Claude needs your permission", with no tool and no command, so the title is "Claude needs your attention".
 
 ## Install
 
