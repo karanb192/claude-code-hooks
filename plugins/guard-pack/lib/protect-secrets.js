@@ -1104,6 +1104,8 @@ function patternWords(tool, ops, src) {
     const v = ops[j].value;
     if (options && v === '--') { options = false; continue; }
     if (!options || !/^-./.test(v)) { operands.push(ops[j]); continue; }
+    // An option after the first operand: with POSIXLY_CORRECT set the tool takes it for a file name.
+    if (operands.length) return null;
     let name = v.replace(/=[\s\S]*$/, '');
     let glued = v.length > name.length ? name.length + 1 : 0;
     if (v.startsWith('--')) {
