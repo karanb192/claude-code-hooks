@@ -6,6 +6,7 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
 const { spawn, spawnSync } = require('node:child_process');

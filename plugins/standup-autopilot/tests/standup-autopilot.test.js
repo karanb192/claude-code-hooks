@@ -9,6 +9,7 @@
  * script with a fresh temp HOME so the real home dir is never polluted.
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');

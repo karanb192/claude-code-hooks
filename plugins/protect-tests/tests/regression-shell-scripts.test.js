@@ -5,6 +5,7 @@
  * Run: node --test plugins/protect-tests/tests/regression-shell-scripts.test.js
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');

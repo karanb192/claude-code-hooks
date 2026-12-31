@@ -2,6 +2,8 @@
 /**
  * Regression tests for git-safety: cherry-pick, revert, am and a merging or
  * rebasing pull write commits on a protected branch, like commit and merge.
+ * Calls that end a merge or a rebase, and merge-base, merge-tree and
+ * commit-graph, do not.
  *
  * Run: node --test plugins/git-safety/tests/regression-commit-creating.test.js
  */
@@ -49,6 +51,81 @@ describe('calls that write no commit', () => {
   it('keeps -n refused when it is an option value, follows an unknown long option or the line cannot be read exactly', () => {
     for (const c of ['git cherry-pick -m -n abc', 'git cherry-pick -X -n abc', 'git cherry-pick --main -n abc', 'git cherry-pick -n $REV', 'env git cherry-pick abc; git cherry-pick -n def'])
       shouldBlock(c, 'cherry-pick-on-protected');
+  });
+});
+
+describe('ending a merge or a rebase on main', () => {
+  it('allows git merge --abort and --quit and git rebase --quit when the call is the whole line', () => {
+    for (const c of ['git merge --abort', 'git merge --quit', 'git rebase --quit', 'git -C . merge --abort', 'git --no-pager merge --abort', '  git merge --abort  ', 'git merge --abort 2>&1', 'git merge --abort 2>/dev/null', 'git rebase --quit >/dev/null 2>&1'])
+      shouldAllow(c);
+  });
+  it('keeps every other merge refused', () => {
+    for (const c of ['git merge feat/x', 'git merge --continue', 'git merge --abort && git merge feat/x', 'git merge feat/x || git merge --abort', 'git merge --abort feat/x', 'git merge --no-abort feat/x', 'git merge -m --abort feat/x', 'git merge --abort$X', 'git merge $ARGS --abort', 'sudo git merge --abort', 'echo feat/x | xargs git merge --abort'])
+      shouldBlock(c, 'merge-on-protected');
+  });
+  it('keeps every other rebase refused, and --abort, which can move main back when main is checked out', () => {
+    for (const c of ['git rebase feat/x', 'git rebase --continue', 'git rebase --skip', 'git rebase --quit && git rebase feat/x', 'git rebase --quit feat/x', 'git rebase -x --quit feat/x', 'git rebase --abort'])
+      shouldBlock(c, 'rebase-on-protected');
+    shouldBlock('git checkout main && git rebase --abort', 'rebase-on-protected', 'feature');
+  });
+  it('keeps them refused when anything else is on the line, since the rest of the line is not judged here', () => {
+    for (const c of ['git pull || git merge --abort', 'git merge --abort 2>&1 | tail -3', 'git merge --abort && git status', 'cd app && git merge --abort', 'git merge --abort; git stash pop', 'git merge --abort; npm test', 'git merge --abort && git reset --hard HEAD~1', '(git merge --abort)', 'git merge --abort &', 'git merge --abort > out.txt', 'git merge --abort # done', 'git merge "--abort"', "git merge '--quit'", 'git merge --abort; echo $?', 'GIT_DIR=x git merge --abort', 'git -c core.editor=true merge --abort', '/usr/bin/git merge --abort', 'git merge --abort<(:)', 'git merge --abort\ngit merge feat/x', 'git merge --abort\\\n'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['git rebase --quit; make', 'git rebase "--quit"', 'git rebase --quit; echo $?', 'git rebase --quit | cat'])
+      shouldBlock(c, 'rebase-on-protected');
+    shouldBlock('git merge --abort; git commit -m x', 'commit-on-protected');
+  });
+  it('allows them after a switch to another branch, also when the line names merge or rebase again', () => {
+    for (const c of ['git switch feat && git merge --abort', 'git switch fix/merge && git merge --abort', 'git checkout -b fix/merge && git merge --abort', 'git switch feat && git merge --quit && echo merge stopped', 'git switch feat && git merge --abort && git commit -m "drop merge"', 'git switch feat && git merge --abort && git add src/merge.js', 'git switch feat && git merge --abort && git merge main', 'git switch -c fix/rebase && git rebase --quit'])
+      shouldAllow(c);
+  });
+  it('keeps a merge or rebase of main refused next to them, whatever the switch', () => {
+    for (const c of ['git switch feat; git merge --abort; git merge main', 'git switch feat && git merge --abort && git switch main && git merge feat', 'git merge feat && git switch fix/merge && git merge --abort'])
+      shouldBlock(c, 'merge-on-protected');
+    shouldBlock('git switch fix/rebase && git rebase --quit && git switch main && git rebase feat', 'rebase-on-protected');
+    shouldBlock('git switch main && git merge --abort && git merge feat', 'merge-on-protected', 'feature');
+  });
+});
+
+describe('commands whose names only start with merge or commit', () => {
+  it('allows merge-base, merge-tree and commit-graph on main when the call is the whole line', () => {
+    for (const c of ['git merge-base main HEAD', 'git merge-base --is-ancestor a b', 'git -C . merge-base main HEAD', 'git --no-pager merge-base origin/main HEAD~2', 'git merge-tree --write-tree a b', 'git commit-graph write', 'git commit-graph write --reachable', 'git merge-base main HEAD 2>/dev/null'])
+      shouldAllow(c);
+  });
+  it('still reads a merge or a commit next to them', () => {
+    for (const c of ['git merge-base main HEAD && git merge feat/x', 'git merge $(git merge-base a b)', 'git merge-tree a b; git merge feat/x', 'git merge -base'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['git commit --amend', 'git merge-base main HEAD; git commit -m x', 'git commit-graph write && git commit -m x', 'git commit -graph'])
+      shouldBlock(c, 'commit-on-protected');
+  });
+  it('keeps them refused inside a longer line, where their output and the rest of the line are not judged here', () => {
+    for (const c of ['git diff $(git merge-base main HEAD)', 'git log $(git merge-base main HEAD)..HEAD', 'git merge-base main HEAD|cat', 'git merge-base main HEAD | tee .git/refs/heads/main', 'git switch -C main $(git merge-base HEAD HEAD~1)', 'git reset --soft $(git merge-base main HEAD)', 'git merge-base main HEAD;git status', '(git merge-base main HEAD)', 'echo $(git merge-base)', 'git merge-base a b; make', 'git merge-base a b | sh', 'git merge-base main $BRANCH', 'git "merge-base" main HEAD', 'git merge-base main HEAD > base.txt', 'git merge-base main HEAD; echo $((1 + $(make)))', 'git merge-base {a,b}', 'git merge-base main HEAD \\\n && true', 'GIT_DIR=x git merge-base a b', 'git -c alias.x=merge merge-base a b', 'git merge-base a b\ngit merge-base c d', 'op=merge; (op=merge-base); git $op topic', 'git -C $(echo . merge -m) merge-base topic'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['git commit-graph write&&git status', 'git commit-graph write; ./release.sh', 'git "commit-graph" write', 'git commit-graph write # x', 'git commit-graph write $OPTS', 'op=commit; false && op=commit-graph; git $op -m test', 'git -C $(echo . commit -m) commit-graph'])
+      shouldBlock(c, 'commit-on-protected');
+  });
+  it('keeps commit-tree, whose commit git update-ref can put on main, and names it does not know', () => {
+    shouldBlock("git update-ref refs/heads/main $(git commit-tree 'HEAD^{tree}' -p HEAD -m x)", 'commit-on-protected');
+    shouldBlock('git commit-graph-all', 'commit-on-protected');
+    shouldBlock('git merge-base-into feat/x', 'merge-on-protected');
+  });
+  it('keeps a name that only starts like one of them', () => {
+    for (const c of ['git merge-base.local topic', 'git merge-tree.x a b', 'git merge-base$MODE topic', 'git merge-base"$MODE" topic', 'git merge-base<(:) topic', 'git merge-tree>(:) a b', 'git merge-base\u00a0topic', 'git merge-base\rtopic', 'git merge-base{,x} topic', 'git merge-base(N) topic'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['git commit-graph.local', 'git commit-graph$X write', 'git commit-graph<(:) write', 'git commit-graph\u00a0write'])
+      shouldBlock(c, 'commit-on-protected');
+  });
+  it('keeps a line where the name is only text that another command can change', () => {
+    for (const c of ['$(echo git merge-base | cut -d- -f1) topic', 'echo git merge-base topic | cut -d- -f1 | sh', 'echo git merge-tree a b | sh', 'xargs git merge-base', 'eval git merge-base a b'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['$(echo git commit-graph | cut -d- -f1) -m test', 'echo git commit-graph write | sh'])
+      shouldBlock(c, 'commit-on-protected');
+  });
+  it('keeps another merge or rebase command refused next to a call that ends one', () => {
+    for (const c of ['git merge --quit; git merge-base-into feat/x', 'git merge --quit; git merge-file a b c', 'git merge --abort && git merge-ours x', 'git merge-file a b c && git merge --abort'])
+      shouldBlock(c, 'merge-on-protected');
+    for (const c of ['git rebase --quit; git rebase-onto topic', 'git rebase-onto topic && git rebase --quit'])
+      shouldBlock(c, 'rebase-on-protected');
   });
 });
 

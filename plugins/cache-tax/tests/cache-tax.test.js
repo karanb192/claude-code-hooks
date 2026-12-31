@@ -6,6 +6,7 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
@@ -16,6 +17,9 @@ const path = require('node:path');
 // Isolate imported functions too: their paths and settings are captured at load.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-tax-'));
 for (const k of Object.keys(process.env)) if (k.startsWith('CACHE_TAX_')) delete process.env[k];
+delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.CLAUDE_CODE_SESSION_ID;
+delete process.env.CLAUDE_TRANSCRIPT_PATH;
 process.env.HOME = tmp;
 process.env.USERPROFILE = tmp;
 after(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
@@ -614,6 +618,66 @@ describe('resume (SessionStart)', () => {
 });
 
 describe('card (--render)', () => {
+  it('looks up the session in the configured projects folder even after cd', () => {
+    const config = path.join(tmp, 'custom');
+    const dir = path.join(config, 'projects', '-original-project');
+    fs.mkdirSync(dir, { recursive: true });
+    writeTranscript(dir, [{ ts: Date.now(), write: 1000 }]);
+    const env = { CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: 'session' };
+    const r = run({}, env, ['--render']);
+    assert.strictEqual(r.code, 0);
+    assert.match(r.out, /cache-tax · claude-fable-5-1/);
+  });
+  it('uses the exact session even when another transcript is newer', () => {
+    const config = path.join(tmp, 'same-project');
+    const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
+    const dir = path.join(config, 'projects', slug);
+    fs.mkdirSync(dir, { recursive: true });
+    const p = writeTranscript(dir, [{ ts: Date.now(), write: 1000 }]);
+    fs.utimesSync(p, 1, 1);
+    fs.writeFileSync(path.join(dir, 'newer.jsonl'), usageLine({ ts: Date.now(), model: 'claude-opus-5' }));
+    const env = { CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: 'session' };
+    assert.match(run({}, env, ['--render']).out, /cache-tax · claude-fable-5-1/);
+  });
+  it('never shows a different session when the requested transcript is missing', () => {
+    const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
+    const dir = path.join(tmp, '.claude', 'projects', slug);
+    fs.mkdirSync(dir, { recursive: true });
+    const p = writeTranscript(dir, [{ ts: Date.now(), write: 1000 }]);
+    const env = { CLAUDE_CODE_SESSION_ID: 'missing' };
+    assert.match(run({}, env, ['--render']).out, /no assistant usage/);
+    assert.match(run({}, env, ['--render', '--transcript', p]).out, /cache-tax ·/);
+    assert.match(run({}, { ...env, CLAUDE_TRANSCRIPT_PATH: p }, ['--render']).out, /cache-tax ·/);
+  });
+  it('follows a linked project folder and a linked transcript to the session', (t) => {
+    const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
+    const real = path.join(tmp, 'other-disk');
+    fs.mkdirSync(real, { recursive: true });
+    const p = writeTranscript(real, [{ ts: Date.now(), write: 1000 }]);
+    // The folder of this project, a folder of another project, and one transcript file.
+    const configs = ['linked-here', 'linked-elsewhere', 'linked-file'].map(name => path.join(tmp, name));
+    for (const config of configs) fs.mkdirSync(path.join(config, 'projects', '-plain'), { recursive: true });
+    try {
+      fs.symlinkSync(real, path.join(configs[0], 'projects', slug), 'dir');
+      fs.symlinkSync(real, path.join(configs[1], 'projects', '-original-project'), 'dir');
+      fs.symlinkSync(p, path.join(configs[2], 'projects', '-plain', 'session.jsonl'));
+    } catch (_) { return t.skip('links cannot be made here'); }
+    for (const config of configs) {
+      const env = { CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: 'session' };
+      assert.match(run({}, env, ['--render']).out, /cache-tax · claude-fable-5-1/, config);
+    }
+  });
+  it('uses the newest transcript in the sanitized project folder without a session id', () => {
+    const dir = path.join(tmp, '.claude', 'projects', '-work-my-app');
+    fs.mkdirSync(dir, { recursive: true });
+    const p = writeTranscript(dir, [{ ts: Date.now(), write: 1000 }]);
+    const older = path.join(dir, 'older.jsonl');
+    fs.writeFileSync(older, '');
+    fs.utimesSync(older, 1, 1);
+    for (const cwd of ['/work/my_app', '/work/my app', '/work/my+app']) {
+      assert.strictEqual(mod.guessTranscript(cwd), p);
+    }
+  });
   it('renders state, cost and session totals', () => {
     const now = Date.now();
     const p = writeTranscript(tmp, [{ ts: now - 4 * HOUR, write: 100000, read: 0, id: 'a' }, { ts: now - 3 * HOUR, write: 500, read: 100000, id: 'b' }]);
