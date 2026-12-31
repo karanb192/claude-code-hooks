@@ -65,6 +65,15 @@ describe('Regression: a plain line is judged command by command', () => {
     }
   });
 
+  // Fixed answers for commands sent alone: the test above compares the check with itself.
+  it('gives a command sent alone a known verdict', () => {
+    each(['rm -rf coverage', 'rm -rf packages/build', 'rm -rf report.json', 'rm testmath.txt', 'rm suite/testmath.txt', 'rm -rf src', 'rm src/old.js', 'rm -f /tmp/out.txt', 'rm notes.log',
+      'mv notes.md notes.txt', RUN, `ls ${T}`, `cat ${T}`, 'pytest tests/test_a.py testmath.txt', `git add ${T}`, 'git commit -m "tidy up"'], 'allow');
+    each(['rm -rf tests', `rm ${T}`, 'rm -rf packages/build/tests', `git rm ${T}`, 'rm test_a.py', 'rm *.test.js', 'find tests -delete', `mv ${T} /tmp/`], 'delete-test');
+    each([`mv ${T} ${T}.bak`, 'mv a.test.js a.js', 'mv tests old'], 'rename-test', ['high', 'strict']);
+    each([`mv ${T} ${T}.bak`, 'mv a.test.js a.js', 'mv tests old'], 'allow', ['critical']);
+  });
+
   it('denies a line in which one command is a delete or rename of a test', () => {
     each([`npx vitest run && rm ${T}`, `${RUN} && rm -rf tests`, `${RUN} && rm -rf coverage tests`, `${RUN} && rm -rf coverage; rm ${T}`, `git add ${T} && git rm ${T}`,
       'docker run --rm node:22 rm -rf tests', `cat ${T} | grep rm; rm ${T}`, `rm ${T}; ls | head -5`], 'delete-test');
