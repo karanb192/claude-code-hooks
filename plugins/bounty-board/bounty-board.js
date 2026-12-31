@@ -12,7 +12,8 @@
  *     bounties in that file and PAYS OUT any that verifiably disappeared
  *     (verify-then-reward). Anti-gaming: rewording a marker transfers the
  *     bounty instead of paying; bounties in a deleted file pay only if the
- *     marker text is gone from ALL tracked files (so `git mv` never pays).
+ *     marker text is not found by git grep in the current folder (so a
+ *     `git mv` normally does not pay).
  *   - SessionEnd: renders the payout card: XP earned this session, bounties
  *     cleared, and the remaining board burn-down.
  *
@@ -557,7 +558,7 @@ function touchedPaths(data) {
 }
 
 /**
- * Does the exact marker text still exist anywhere in the repo's tracked files?
+ * Does git grep, run in cwd, still find the exact marker text in a tracked file?
  * Used before paying out bounties from a DELETED (or renamed) file: a rename
  * moves the same debt elsewhere and must not pay. Returns true/false, or null
  * when git grep itself failed (caller should then withhold payment).
