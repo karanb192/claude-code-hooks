@@ -15,6 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 require('../../../tests/isolate.js');
+const { assertInStep, outOfStep, PARTS } = require('../../../tests/growth.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
 const { renderScorecard, emptyLedger, handleSessionStart, handlePostToolUse, handleSessionEnd } = require(SCRIPT);
 const { readImports, importsOf } = require('../lib/imports.js');
@@ -742,62 +743,36 @@ describe('through the hook', () => {
 });
 
 describe('long input', () => {
-  const LONG = 2000;
-  const cpu = (work) => {
-    const { user, system } = process.cpuUsage();
-    work();
-    const now = process.cpuUsage();
-    return (now.user + now.system - user - system) / 1000;
-  };
-  const rows = (row) => `${row}\n`.repeat(Math.ceil(MAX / row.length)).slice(0, MAX);
   // What a pattern could try again from every place, or for every length.
-  const HOSTILE = {
-    'a fence and a carriage return': `${'~'.repeat(100000)}\rtext`,
-    'fences and a line separator': rows(`${'~'.repeat(LONG - 9)}\u2028text`),
-    'ticks and a carriage return': `${'`'.repeat(100000)}\rtext`,
-    'ticks, one more each time': Array.from({ length: 700 }, (_, i) => '`'.repeat(i + 1)).join(' '),
-    'paths that end in punctuation': rows(`@a${'!'.repeat(1000)}a`),
-    'paths of punctuation': rows(`@a${'!a'.repeat(500)}!`),
-    'list marks': rows(`${'- '.repeat(900)}~~`),
-    'numbers': rows(`${'1. '.repeat(600)}\`\``),
-    'a path of punctuation to its end': `@a${'!'.repeat(100000)}a`,
-    'steps up and down': `@${'a/../'.repeat(50000)}a.md`,
-    'a line of dashes': rows(`${'- '.repeat(900)}x`),
-    'a line of spaces': rows(`-${' '.repeat(900)}-${' '.repeat(900)}x`),
-    'a tag that does not end': rows(`<a ${'b '.repeat(900)}<`),
-    'the name of a tag': rows(`<${'a'.repeat(1900)}!`),
-    'comments that do not end': '<!-- ` '.repeat(MAX / 7),
-    'rules': rows(`- Never use ${'`a '.repeat(600)}`),
-    'numbers in a rule': rows(`- Never ${'1'.repeat(1800)}`),
-    'spaces in a rule': rows(`- Never${' '.repeat(1800)}x`),
-    'carriage returns': '\r'.repeat(MAX),
-  };
+  const SEEDS = ['`', '` `` ', '~', '~~~ ', '~~~\n', '```\n', '```\n~~~\n', '> ', '- ', '1. ', ' ', '\n', '\r', '\u2028', '!', '@', '@a ', '@.', '@a.md!', '@a.md\n', '@a\\ ', '[@a](', '<!--', '-->', '<a ', 'a/../', '- Never use `eval`\n', '- Never use `a ', '- Use `.a.a.a', '- Use $$$(((', '- Use a b c d '];
+  const repeated = (seed, size) => seed.repeat(Math.ceil(size / seed.length)).slice(0, size);
 
-  it('takes processor time in line with its size, whatever is in it', () => {
-    for (const [name, text] of Object.entries(HOSTILE)) {
-      const ms = cpu(() => { try { importsOf(text); } catch (e) { assert.match(e.message, /more than 64/); } });
-      assert.ok(ms < 600, `${name}: ${ms} ms`);
-    }
+  it('is taken apart in time that grows with the text, whatever is in it', () => {
+    const cases = SEEDS.flatMap(seed => [
+      { id: JSON.stringify(seed), input: size => `@a${repeated(seed, size)}`, size: 100000 },
+      { id: `${JSON.stringify(seed)}, with something behind it`, input: size => `${repeated(seed, size)}\rtext`, size: 100000 },
+      { id: `a path and ${JSON.stringify(seed)}`, input: size => `@a${repeated(seed, size)}a`, size: 100000 },
+    ]);
+    cases.push({ id: 'ticks, one more each time', input: size => Array.from({ length: Math.sqrt(size) }, (_, i) => '`'.repeat(i + 1)).join(' '), size: 200000 });
+    assertInStep(require.resolve('../lib/imports.js'), ({ importsOf, proseLines }, text) => {
+      try { importsOf(text); } catch (e) { if (!/more than 64/.test(e.message)) throw e; }
+      return [...proseLines(text)].length > 0;
+    }, cases);
   });
-  it('nor does it hold up the card', () => {
-    for (const [name, text] of Object.entries(HOSTILE)) {
-      put({ 'CLAUDE.md': '- Never use `var`\n\n@big.md\n', 'big.md': text.slice(0, MAX - 100) });
-      const ms = cpu(() => handleSessionEnd({ cwd: app, session_id: 'long' }));
-      assert.ok(ms < 1200, `${name}: ${ms} ms`);
-    }
-  });
-  it('and so do many references and small parts', () => {
-    const ms = (text, main = '@big.md\n') => {
-      put({ 'CLAUDE.md': main, 'big.md': text, 'a.md': '- Never use `eval`\n', a: 'a' });
-      return cpu(() => handleSessionEnd({ cwd: app, session_id: 'long' }));
+  it('does not hold up the card', () => {
+    const cpu = (work) => {
+      const from = process.cpuUsage();
+      work();
+      const { user, system } = process.cpuUsage(from);
+      return (user + system) / 1000;
     };
-    const references = '@a.md '.repeat(32000);
-    assert.ok(ms(references) < 1500);
-    assert.ok(ms('', references) < 1500);
-    let total = 0;
-    for (const seed of ['`', '` `` ', '<!--', '<!-- `', '@', '@a ', '@.', '@a\\ ', '[@a](', '    @a\n\n', '- `\n', '> ', '```\n', '-->', ' ', '#', '<a ', '<a>\n', '@a.md\n', '- @a.md\n', 'a <!--\n@a.md\n-->\n', 'a <!--\n', '* * * ', '- a\n  - b\n', '- Never use `eval`\n', '- Use it\n', 'use ', '- Use `.a.a.a', '- Use $$$(((', '- Use a b c d ', `- Use ${'x'.repeat(150)}\n`]) {
-      total += ms(`@${seed.repeat(Math.ceil(MAX / seed.length))}`.slice(0, MAX - 2000));
+    const run = (text) => {
+      put({ 'CLAUDE.md': '- Never use `var`\n\n@big.md\n', 'big.md': text });
+      handleSessionEnd({ cwd: app, session_id: 'long' });
+    };
+    for (const seed of ['- Never use `eval`\n', `- Never use ${'`a '.repeat(600)}\n`, `- Never ${'1'.repeat(1800)}\n`, `- Never${' '.repeat(1800)}x\n`, '- Never use `a ', '- Never 1', '\n']) {
+      const slow = outOfStep(run, { long: repeated(seed, MAX), short: repeated(seed, Math.ceil(MAX / PARTS)) }, cpu);
+      assert.strictEqual(slow, undefined, `${JSON.stringify(seed.slice(0, 30))}: ${slow}`);
     }
-    assert.ok(total < 20000, String(total));
   });
 });
