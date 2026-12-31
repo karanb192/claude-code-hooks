@@ -31,15 +31,15 @@ Only rules written in CLAUDE.md itself are judged. Rules in files that it import
 
 ```
 ┌─ Rules from imported files ─────────────────────────────────────────
-│ 2 rules, listed and not judged · 1 diffs observed
-│ @   Never use eval in handlers         1    -     -     · imported
-│ @   Never use any in types             1    -     -     · imported
+│ 2 rules, listed and not judged. Only rules in CLAUDE.md itself are.
+│ @   Never use eval in handlers                          · imported
+│ @   Never use any in types                              · imported
 └────────────────────────────────────────────────────────────────────
 ```
 
-`rel` says how many edits had to do with the rule. There is no violation, no compliance and no `promote→hook` flag for an imported rule. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md. Imports change nothing about how the rules of CLAUDE.md are judged or counted: that work is done and saved first, and what goes wrong with imports afterwards costs only their list. The second card then says "The list could not be updated", and counting starts again with the next edit that works. The plugin changes or removes only files that it recognises as its own from the first to the last character. Anything else in their place, such as a link or a damaged file, is left alone. The card then names it, and the list comes back when you move it away.
+An imported rule has no counts, no compliance and no `promote→hook` flag. Whether it holds for an edit can depend on the words around the import and on other files, and the plugin does not work that out. To have a rule judged, write it in CLAUDE.md. A rule that is in both is a rule of CLAUDE.md.
 
-The work on imports has limits, for each edit and each card: it stops after 500 ms, looks at the first 2,000 characters of a line and the first 256 KB of an edit, and leaves out keywords of more than 100 characters and more than 50 of a kind in one rule.
+The list is made anew for each card from the files as they are then, and nothing about imported rules is saved. An edit does not look at imports at all, and imports change nothing about how the rules of CLAUDE.md are judged or counted. The card shows the first 20 rules of up to 200. Reading imports stops after 500 ms for each card and looks at the first 2,000 characters of a line. When the imports cannot be read or the time is up, the card says "The list is not available this time".
 
 Imports are found as [Claude Code documents them](https://code.claude.com/docs/en/memory#import-additional-files): relative to the file that has the import, with `~/` for the home folder and `\ ` for a space, followed for four hops, and not in code spans, code blocks or comments. In an imported file, comments, code blocks and the path of an import are no rules.
 
@@ -48,7 +48,7 @@ These imports are not read, and the card names them:
 | Import | Why |
 |--------|-----|
 | A file outside the project: outside the git repository, or outside the folder of the CLAUDE.md when there is none. `@~/...` in a project's CLAUDE.md is one. | Claude Code loads it only after you approve it, and does not document how a hook could know that. Your personal `~/.claude/CLAUDE.md` needs no approval, so its imports are read from anywhere. |
-| What goes over 256 KB for CLAUDE.md and its imports together, over 100 imports, or over four hops | The first two keep every edit fast. Claude Code stops at four hops too. |
+| What goes over 256 KB for CLAUDE.md and its imports together, over 100 imports, or over four hops | The first two keep every card fast. Claude Code stops at four hops too. |
 | A file that is missing, cannot be opened or is not text | There is nothing to list. |
 
 A file with another ending than `.md`, `.markdown`, `.mdx` or `.txt`, such as `@package.json`, is not read and not named. Neither is a name without an ending, such as `@someone`, unless it is written as a path (`@../NOTES`).
@@ -125,11 +125,11 @@ Versions up to 1.0.5 could count a rule as violated when its replacement was add
 
 ## Configuration
 
-No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards (as many again for imported rules). Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project, and how often imported rules came up in `~/.claude/dead-rules-audit/imports-*.counts` (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
+No configuration needed. There are no environment variables or settings. Tuning thresholds are hard-coded constants at the top of `dead-rules-audit.js`: the `promote→hook` flag fires at `PROMOTE_MIN_VIOLATIONS = 3` violations and `PROMOTE_RATE = 0.5` violation rate, with `MAX_CLAUDE_MD_BYTES = 256 * 1024` and `MAX_RULES = 200` guards (as many again for imported rules). Tally state is stored in `~/.claude/dead-rules-audit/projects/`, one file per project (scorecard entries are also logged to `~/.claude/hooks-logs/<date>.jsonl`).
 
 ## Data & privacy
 
-It records the rule text of your CLAUDE.md and its imports, per-rule relevant/followed/violated tallies, and the paths of the project folder and the edited files. Everything stays on the local machine: the source requires only `fs`, `path`, `os`, and `crypto`, makes zero network calls, and is fully deterministic.
+It records your CLAUDE.md rule text, per-rule relevant/followed/violated tallies, and the paths of the project folder and the edited files. Rules of imported files are shown on the card and not recorded. Everything stays on the local machine: the source requires only `fs`, `path`, `os`, and `crypto`, makes zero network calls, and is fully deterministic.
 
 ## Uninstall
 

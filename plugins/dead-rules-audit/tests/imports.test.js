@@ -16,7 +16,7 @@ const path = require('node:path');
 
 require('../../../tests/isolate.js');
 const SCRIPT = path.join(__dirname, '../dead-rules-audit.js');
-const { renderScorecard, emptyLedger, handlePostToolUse, handleSessionEnd, ledgerPath, resolveProject } = require(SCRIPT);
+const { renderScorecard, emptyLedger, handleSessionStart, handlePostToolUse, handleSessionEnd } = require(SCRIPT);
 const { readImports } = require('../lib/imports.js');
 const { readMarkdown } = require('../lib/markdown.js');
 
@@ -186,14 +186,13 @@ describe('through the hook', () => {
     tool_name: 'Write', tool_input: { file_path: path.join(app, file), content }, tool_response: { type: 'create', originalFile: null },
   });
   const card = (cwd) => node(['--render'], undefined, cwd);
-  const listed = (out) => out.split('\n').filter(l => l.startsWith('│ @ ')).map(l => l.slice(6).replace(/ {2,}/g, ' '));
+  const listed = (out) => out.split('\n').filter(l => l.startsWith('│ @ ')).map(l => l.slice(6).replace(/ +· imported$/, ''));
   const own = (out) => out.split('└')[0].split('\n').filter(l => /^│ (?:\d|- |  #|⚠)/.test(l));
   const data = () => path.join(home, '.claude', 'dead-rules-audit');
   const ledger = () => {
     const dir = path.join(data(), 'projects');
     return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.json'))), 'utf-8'));
   };
-  const countsPath = () => path.join(data(), fs.readdirSync(data()).find(f => f.endsWith('.counts')));
   const forget = () => fs.rmSync(path.join(home, '.claude'), { recursive: true, force: true });
   const MORE = /edit some files/;
 
@@ -202,26 +201,22 @@ describe('through the hook', () => {
     event('SessionStart');
     write('src/a.ts', 'const y: any = eval("1");\n');
     for (const out of [card(), JSON.parse(event('SessionEnd')).systemMessage]) {
-      assert.match(out, /Rules from imported files[^]*2 rules, listed and not judged · 1 diffs observed/);
-      assert.deepStrictEqual(listed(out), ['Never use eval in handlers 1 - - · imported', 'Never use any in types 1 - - · imported']);
+      assert.match(out, /Rules from imported files[^]*2 rules, listed and not judged\. Only rules in CLAUDE\.md itself are\.\n│ @   Never use eval in handlers +· imported\n/);
+      assert.deepStrictEqual(listed(out), ['Never use eval in handlers', 'Never use any in types']);
       assert.doesNotMatch(out, MORE);
     }
   });
   it('they are never judged or promoted, however clearly they are broken', () => {
     put({ 'CLAUDE.md': '@a.md\n', 'a.md': '- Never use `eval`\n- Never use `var`\n' });
     for (let i = 0; i < 4; i += 1) write(`a${i}.js`, 'var x = eval("1");\n');
-    assert.deepStrictEqual(listed(card()), ['Never use eval 4 - - · imported', 'Never use var 4 - - · imported']);
-    assert.match(card(), /overall compliance on judgeable rules: n\/a/);
+    assert.deepStrictEqual(listed(card()), ['Never use eval', 'Never use var']);
+    assert.match(card(), /0 rules tracked · 0 diffs observed[^]*overall compliance on judgeable rules: n\/a/);
     assert.doesNotMatch(card(), /promot|violated|\d%/);
-    assert.throws(() => ledger(), /ENOENT/);
-    const counts = JSON.parse(fs.readFileSync(countsPath(), 'utf-8'));
-    assert.deepStrictEqual([counts.diffs, ...Object.values(counts.rules)], [4, 4, 4]);
+    assert.ok(!fs.existsSync(data()));
   });
-  it('an edit counts for them only when it has to do with them, and once', () => {
+  it('a rule is listed once, in the order in which the files are loaded', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n', 'a.md': '- Never use `eval`\n- Never use `eval`\n', 'b.md': '* Never use **`eval`**\n- Always test the `parser`\n' });
-    write('a.js', 'eval("1");\n');
-    write('b.js', 'f();\n');
-    assert.deepStrictEqual(listed(card()), ['Never use eval 1 - - · imported', 'Always test the parser 0 - - · imported']);
+    assert.deepStrictEqual(listed(card()), ['Never use eval', 'Always test the parser']);
   });
   it('a rule that CLAUDE.md has too is a rule of CLAUDE.md', () => {
     const long = `- Never use \`eval\` for ${'x'.repeat(240)}`;
@@ -265,20 +260,19 @@ describe('through the hook', () => {
       put({ 'CLAUDE.md': '@a.md', 'a.md': text });
       assert.deepStrictEqual(listed(card()), [], text);
       put({ 'a.md': `${text}\n\n- Never use \`var\`` });
-      assert.deepStrictEqual(listed(card()), ['Never use var 0 - - · imported'], text);
+      assert.deepStrictEqual(listed(card()), ['Never use var'], text);
     }
     put({ 'a.md': `<rules>\n${rule}\n</rules>` });
     assert.strictEqual(listed(card()).length, 1);
   });
-  it('a change to an imported file, or a new one, holds from the next edit', () => {
+  it('a change to an imported file, or a new one, is on the next card', () => {
     put({ 'CLAUDE.md': '@a.md\n@b.md\n', 'a.md': '- Never use `eval`\n' });
     event('SessionStart');
-    write('1.js', 'eval("1");\n');
+    assert.deepStrictEqual(listed(card()), ['Never use eval']);
     put({ 'a.md': '- Never use `alert`\n', 'b.md': '- Never use `var`\n' });
-    write('2.js', 'var x = 1; alert(eval("1"));\n');
-    assert.deepStrictEqual(listed(card()), ['Never use alert 1 - - · imported', 'Never use var 1 - - · imported']);
+    assert.deepStrictEqual(listed(JSON.parse(event('SessionEnd')).systemMessage), ['Never use alert', 'Never use var']);
   });
-  it('20 of them are shown, 200 are kept, and the card says what is left out', () => {
+  it('20 of them are shown, 200 are looked for, and the card says what is left out', () => {
     put({ 'CLAUDE.md': '@a.md', 'a.md': Array.from({ length: 300 }, (_, i) => `- Never do thing number ${i}`).join('\n') });
     const out = card();
     assert.strictEqual(listed(out).length, 20);
@@ -289,7 +283,7 @@ describe('through the hook', () => {
     put({ 'pkg/CLAUDE.md': '@../shared.md\n', 'shared.md': '- Never use `eval`\n' });
     assert.match(card(path.join(app, 'pkg')), /CLAUDE\.md has no rules of its own[^]*@\.\.\/shared\.md \(outside the project\)/);
     execFileSync('git', ['init', '-q'], { cwd: app });
-    assert.deepStrictEqual(listed(card(path.join(app, 'pkg'))), ['Never use eval 0 - - · imported']);
+    assert.deepStrictEqual(listed(card(path.join(app, 'pkg'))), ['Never use eval']);
   });
   it('the personal CLAUDE.md may import from anywhere', () => {
     put({ '.claude/CLAUDE.md': '@~/notes/mine.md\n@../../shared.md\n', 'notes/mine.md': '- Never use `eval`\n' }, home);
@@ -308,185 +302,99 @@ describe('through the hook', () => {
     assert.match(JSON.parse(event('SessionEnd')).systemMessage, /1 sessions/);
   });
 
-  describe('a failure with imports costs only their list', () => {
-    const CLAUDE = '# Rules\n\n- Never use `var`, use `const` instead\n\n## Reference\n\n@style.md\n';
-    const FAILED = /The list could not be updated, so it is not shown/;
-    const noRoot = { skip: process.platform === 'win32' || process.getuid() === 0 };
-    // Three edits that break the rule, the fault, four edits that follow it.
-    const run = (fault, undo = () => {}) => {
-      put({ 'CLAUDE.md': CLAUDE, 'style.md': '- Always write short functions\n' });
-      for (let i = 0; i < 3; i += 1) write(`a${i}.js`, 'var x = 1;\n');
-      fault();
-      for (let i = 0; i < 4; i += 1) write(`b${i}.js`, 'const x = 1;\n');
-      const out = card();
-      const { updated, ...rest } = ledger();
-      undo();
-      return { out, own: own(out), rest };
+  describe('nothing is saved about imported rules', () => {
+    const OWN = '# Rules\n\n- Never use `var`, use `const` instead\n';
+    const IMPORTING = `${OWN}\n## Reference\n\n@style.md @gone.md\n`;
+    let before;
+    beforeEach(() => { before = process.env.HOME; process.env.HOME = home; });
+    afterEach(() => { process.env.HOME = before; });
+    const session = () => {
+      const input = { session_id: 's', cwd: app };
+      handleSessionStart(input);
+      for (const [file, content] of [['a.js', 'var x = logger();\n'], ['b.js', 'const y = 1;\n']]) {
+        handlePostToolUse({ ...input, tool_name: 'Write', tool_input: { file_path: path.join(app, file), content }, tool_response: { type: 'create', originalFile: null } });
+      }
+      return handleSessionEnd(input).systemMessage;
     };
-    // The rule was followed in four edits of seven: 57%, and no promotion.
-    const check = ({ own: rows, rest }) => {
-      assert.deepStrictEqual(rows, ['│ 1 rules tracked · 7 diffs observed · 0 sessions', '│ 1   Never use var, use const instead   7    3     57%   ']);
-      assert.strictEqual(rest.diffs, 7);
-      assert.deepStrictEqual(Object.values(rest.rules).map(e => [e.relevant, e.judged, e.violated]), [[7, 7, 3]]);
+    // Every call that changes something on disk, by any module of the plugin.
+    const changes = (work) => {
+      const names = Object.keys(fs).filter(k => /^(?:write|append|rename|unlink|rm|mkdir|mkdtemp|copy|cp|link|symlink|truncate|ftruncate|chmod|fchmod|lchmod|chown|fchown|lchown|utimes|futimes|lutimes|createWrite|fsync|fdatasync)/.test(k) && typeof fs[k] === 'function');
+      const real = Object.fromEntries([...names, 'openSync', 'open'].map(k => [k, fs[k]]));
+      const calls = [];
+      const note = (k, args) => calls.push(`${k} ${args.filter(a => typeof a === 'string' && a.startsWith(tmp)).map(a => path.relative(tmp, a).replace(/\d+\.tmp$/, 'tmp')).join(' ')}`);
+      for (const k of names) fs[k] = (...args) => { note(k, args); return real[k](...args); };
+      for (const k of ['openSync', 'open']) fs[k] = (...args) => { if (![undefined, 'r', 0].includes(args[1])) note(k, args); return real[k](...args); };
+      try { work(); } finally { Object.assign(fs, real); }
+      return calls;
     };
+    const files = () => fs.readdirSync(path.join(home, '.claude'), { recursive: true }).map(String).sort();
 
-    it('an image of 40,000 characters in a rule', () => {
-      const { out, ...result } = run(() => put({ 'style.md': `- Use this icon: ![icon](data:image/png;base64,${'iVBORw0KGgo'.repeat(3700)})\n` }));
-      check(result);
-      assert.match(listed(out)[0], /^Use this icon: .* 0 - - · imported$/);
+    it('a session with imports makes the same changes on disk as one without', () => {
+      put({ 'CLAUDE.md': OWN, 'style.md': '- Always use `logger`\n' });
+      const without = changes(session);
+      const names = files();
+      forget();
+      put({ 'CLAUDE.md': IMPORTING });
+      let out;
+      const withImports = changes(() => { out = session(); });
+      assert.deepStrictEqual(listed(out), ['Always use logger']);
+      assert.ok(without.length > 4, String(without));
+      assert.deepStrictEqual(withImports, without);
+      assert.deepStrictEqual(files(), names);
     });
-    it('a folder that cannot be written to', noRoot, () => {
-      const { out, ...result } = run(() => fs.chmodSync(data(), 0o500), () => fs.chmodSync(data(), 0o700));
-      check(result);
-      assert.match(out, FAILED);
-      assert.deepStrictEqual(listed(out), []);
-      // The counts miss four edits, so they begin again with the next one.
-      assert.match(card(), FAILED);
-      write('c.js', 'const y = 1; // short functions\n');
-      assert.match(card(), /1 rules, listed and not judged · 1 diffs observed/);
+    it('with imported rules alone an edit and a card change nothing', () => {
+      put({ 'CLAUDE.md': '@style.md\n', 'style.md': '- Always use `logger`\n' });
+      const edit = () => handlePostToolUse({ cwd: app, tool_name: 'Write', tool_input: { file_path: path.join(app, 'a.js'), content: 'logger();\n' }, tool_response: { type: 'create', originalFile: null } });
+      assert.deepStrictEqual(changes(edit), []);
+      assert.deepStrictEqual(listed(card()), ['Always use logger']);
+      assert.deepStrictEqual(fs.readdirSync(home), []);
+    });
+    it('a card leaves the data folder byte for byte as it is', () => {
+      put({ 'CLAUDE.md': IMPORTING, 'style.md': '- Always use `logger`\n' });
+      session();
+      const content = () => files().map((f) => { const file = path.join(home, '.claude', f); return [f, fs.statSync(file).isFile() ? fs.readFileSync(file, 'utf-8') : '', fs.statSync(file).mtimeMs]; });
+      const was = content();
       assert.strictEqual(listed(card()).length, 1);
+      assert.deepStrictEqual(content(), was);
     });
-    it('something else in the place of the counts is left alone', () => {
-      const texts = ['{', '', '[]', 'null', '{"diffs":1,"rules":{}}', '{"format":"dead-rules-audit imports 1","diffs":-1,"rules":{}}', '{"format":"dead-rules-audit imports 1","diffs":1}'];
-      for (const text of [...texts, null]) {
-        let file;
-        const { out, ...result } = run(() => {
-          file = countsPath();
-          fs.rmSync(file);
-          if (text === null) fs.mkdirSync(file); else fs.writeFileSync(file, text);
-        });
-        check(result);
-        assert.match(out, FAILED, String(text));
-        if (text === null) assert.ok(fs.statSync(file).isDirectory()); else assert.strictEqual(fs.readFileSync(file, 'utf-8'), text);
-        fs.rmSync(file, { recursive: true });
-        write('c.js', 'const y = 1;\n');
-        assert.match(card(), /1 rules, listed and not judged · 1 diffs observed/);
-        forget();
-      }
-    });
+  });
 
-    describe('a file that the plugin did not write stays as it is', () => {
-      const MARK = 'dead-rules-audit imports 1';
-      const COUNTS = '{"format":"dead-rules-audit imports 1","diffs":1,"rules":{"0123456789ab":1}}';
-      const stem = () => path.basename(ledgerPath(resolveProject(app, path.join(app, 'CLAUDE.md'))), '.json');
-      const PLACES = {
-        mark: () => path.join(data(), `imports-${stem()}.failed`),
-        'second mark': () => path.join(data(), 'projects', `imports-${stem()}.failed`),
-        counts: () => path.join(data(), `imports-${stem()}.counts`),
-      };
-      const prefixes = (text) => Array.from({ length: text.length }, (_, n) => text.slice(0, n));
-      const others = (text) => [`${text}\n`, ` ${text}`, `${text}${text}`, text.toUpperCase(), `\ufeff${text}`, 'dead', '{}', '{"diffs":1,"rules":{}}'];
-      const FOREIGN = {
-        mark: [...prefixes(MARK), ...others(MARK), COUNTS],
-        counts: [...prefixes(COUNTS), ...others(COUNTS), MARK, COUNTS.replace('}}', '},"more":1}'), COUNTS.replace('ab"', 'xy"'), COUNTS.replace('"diffs"', '"diffs":1,"diffs"')],
-      };
-      FOREIGN['second mark'] = FOREIGN.mark;
-      let before;
-      beforeEach(() => {
-        before = process.env.HOME;
-        process.env.HOME = home;
-        put({ 'CLAUDE.md': '- Never use `var`, use `const` instead\n\n@style.md\n', 'style.md': '- Always use `logger`\n' });
-        fs.mkdirSync(path.join(data(), 'projects'), { recursive: true });
-      });
-      afterEach(() => { process.env.HOME = before; });
-      const edit = () => {
-        handlePostToolUse({ tool_name: 'Write', cwd: app, tool_input: { file_path: path.join(app, 'a.js'), content: 'const x = logger();\n' }, tool_response: { type: 'create', originalFile: null } });
-        return handleSessionEnd({ cwd: app, session_id: 'x' }).systemMessage;
-      };
-      const says = (out, file) => out.includes(`${path.basename(file)} is not a file of this plugin. Move it away to get the list back.`);
-
-      for (const [name, place] of Object.entries(PLACES)) {
-        it(`${name}: every other text, a prefix of its own too`, () => {
-          const wrong = [];
-          for (const text of FOREIGN[name]) {
-            const file = place();
-            fs.writeFileSync(file, text);
-            const { ino } = fs.statSync(file);
-            const out = edit();
-            const kept = fs.existsSync(file) && fs.readFileSync(file, 'utf-8') === text && fs.statSync(file).ino === ino;
-            if (!kept || !says(out, file) || listed(out).length) wrong.push(text);
-            fs.rmSync(file);
-          }
-          assert.deepStrictEqual(wrong, []);
-          for (const f of Object.values(PLACES)) fs.rmSync(f(), { force: true });
-          assert.deepStrictEqual(listed(edit()), ['Always use logger 1 - - · imported']);
-        });
-        it(`${name}: a folder, a link and a pipe`, POSIX_ONLY, () => {
-          const target = path.join(tmp, 'target');
-          for (const make of [f => fs.mkdirSync(f), f => fs.symlinkSync(target, f), f => execFileSync('mkfifo', [f])]) {
-            for (const text of [name === 'counts' ? COUNTS : MARK, 'x']) {
-              fs.writeFileSync(target, text);
-              const file = place();
-              make(file);
-              const { ino, mode } = fs.lstatSync(file);
-              const out = edit();
-              assert.deepStrictEqual([fs.lstatSync(file).ino, fs.lstatSync(file).mode, fs.readFileSync(target, 'utf-8')], [ino, mode, text]);
-              assert.ok(says(out, file), out);
-              fs.rmSync(file, { recursive: true });
-            }
-          }
-        });
-      }
-      it('its own complete files are used and removed', () => {
-        for (const place of [PLACES.mark, PLACES['second mark']]) {
-          edit();
-          fs.writeFileSync(place(), MARK);
-          assert.match(handleSessionEnd({ cwd: app, session_id: 'x' }).systemMessage, /not shown\.\n│ It begins again with the next edit that can be counted/);
-          assert.match(edit(), /1 rules, listed and not judged · 1 diffs observed/);
-          assert.ok(!fs.existsSync(place()));
-          assert.match(edit(), / · 2 diffs observed/);
+  describe('a failure with imports costs only their list', () => {
+    const NOT_NOW = /┌─ Rules from imported files ─+\n│ The list is not available this time\.\n└─+\n$/;
+    // Runs the plugin with a fault in reading imports.
+    const faulty = (fault, args, input) => {
+      const preload = path.join(tmp, 'fault.js');
+      fs.writeFileSync(preload, fault);
+      const r = spawnSync(process.execPath, ['-r', preload, SCRIPT, ...args], { cwd: app, env: { ...process.env, HOME: home }, input, encoding: 'utf-8' });
+      assert.strictEqual(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    const FAULTS = {
+      'an error in reading': "const fs = require('fs'); fs.realpathSync.native = () => { throw Object.assign(new Error('no'), { code: 'EMFILE' }); };",
+      'no time left': 'let t = 0; performance.now = () => (t += 501);',
+    };
+    for (const [name, fault] of Object.entries(FAULTS)) {
+      it(name, () => {
+        put({ 'CLAUDE.md': '# Rules\n\n- Never use `var`, use `const` instead\n\n## Reference\n\n@style.md\n', 'style.md': '- Always use `logger`\n' });
+        for (let i = 0; i < 3; i += 1) write(`a${i}.js`, 'var x = 1;\n');
+        const well = card();
+        assert.strictEqual(listed(well).length, 1);
+        const end = JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 's', cwd: app });
+        for (const out of [faulty(fault, ['--render']), JSON.parse(faulty(fault, [], end)).systemMessage]) {
+          assert.match(out, NOT_NOW);
+          assert.deepStrictEqual(listed(out), []);
+          assert.deepStrictEqual(own(out).slice(1), own(well).slice(1));
+          assert.ok(own(out).some(l => l.includes('promote')));
         }
-        assert.deepStrictEqual(fs.readdirSync(data()).filter(f => f.startsWith('imports-')), [path.basename(PLACES.counts())]);
+        assert.strictEqual(ledger().sessions, 1);
+        assert.strictEqual(listed(card()).length, 1);
       });
-      it('through the hook, as it was found', () => {
-        for (const place of [PLACES.mark, PLACES['second mark']]) {
-          for (const text of ['dead', '']) {
-            fs.writeFileSync(place(), text);
-            write('a.js', 'const x = logger();\n');
-            assert.strictEqual(fs.readFileSync(place(), 'utf-8'), text);
-            assert.ok(says(card(), place()));
-            fs.rmSync(place());
-          }
-        }
-      });
-    });
-
-    describe('the ledger is safe from it in every layout of the data folder', POSIX_ONLY, () => {
-      const inData = (...parts) => path.join(data(), ...parts);
-      const link = (target, name) => { fs.rmSync(inData(name), { recursive: true, force: true }); fs.symlinkSync(target, inData(name)); };
-      const LAYOUTS = {
-        'imported is a link to projects': () => link('projects', 'imported'),
-        'imported is a link to the data folder': () => link('.', 'imported'),
-        'imported is a link to its parent': () => link('..', 'imported'),
-        'projects is a link to imported': () => { fs.renameSync(inData('projects'), inData('imported')); link('imported', 'projects'); },
-        'projects is a link to the data folder': () => {
-          for (const f of fs.readdirSync(inData('projects'))) fs.renameSync(inData('projects', f), inData(f));
-          link('.', 'projects');
-        },
-      };
-      const main = () => { const dir = inData('projects'); return path.join(dir, fs.readdirSync(dir).find(f => /-[0-9a-f]{16}\.json$/.test(f))); };
-      const ownPaths = () => { const name = path.basename(main(), '.json'); return ['imports-NAME.counts', 'imports-NAME.failed', 'projects/imports-NAME.failed'].map(f => inData(f.replace('NAME', name))); };
-      for (const how of ['linkSync', 'symlinkSync']) {
-        [0, 1, 2].forEach((n) => { LAYOUTS[`${how} from its own path ${n + 1} to the ledger`] = () => { fs.rmSync(ownPaths()[n], { force: true }); fs[how](main(), ownPaths()[n]); }; });
-      }
-      for (const [name, layout] of Object.entries(LAYOUTS)) {
-        it(name, () => {
-          // The history is from a time without imports, as one of an older version is.
-          put({ 'CLAUDE.md': '# Rules\n\n- Never use `var`, use `const` instead\n' });
-          for (let i = 0; i < 3; i += 1) write(`a${i}.js`, 'var x = 1;\n');
-          layout();
-          put({ 'CLAUDE.md': '# Rules\n\n- Never use `var`, use `const` instead\n\n## Reference\n\n@style.md\n', 'style.md': '- Always use `logger`\n' });
-          write('b.js', 'const x = 1;\n');
-          const saved = JSON.parse(fs.readFileSync(main(), 'utf-8'));
-          assert.deepStrictEqual([saved.diffs, saved.judgement, ...Object.values(saved.rules).map(e => [e.relevant, e.violated])], [4, 2, [4, 3]]);
-          const out = card();
-          assert.match(own(out).join('\n'), /1 rules tracked · 4 diffs observed.*\n.*4 +3 +25% +⚠ promote/);
-          const linked = /its own path/.test(name);
-          assert.strictEqual(FAILED.test(out), linked, out);
-          assert.strictEqual(listed(out).length, linked ? 0 : 1);
-          if (name.startsWith('linkSync')) assert.ok(ownPaths().some(f => fs.existsSync(f)), 'what is not its own stays');
-        });
-      }
+    }
+    it('an image of 40,000 characters in a rule', () => {
+      put({ 'CLAUDE.md': '- Never use `var`\n\n@style.md\n', 'style.md': `- Use this icon: ![icon](data:image/png;base64,${'iVBORw0KGgo'.repeat(3700)})\n` });
+      write('a.js', 'var x = 1;\n');
+      assert.match(card(), /1 +Never use var +1 +1 +0%/);
+      assert.match(listed(card())[0], /^Use this icon: .{1,40}\.\.\.$/);
     });
   });
 

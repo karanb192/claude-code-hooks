@@ -61,7 +61,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { readLines, banOf, stripMarkdown } = require('./lib/bans.js');
 const { verdict } = require('./lib/evidence.js');
-const { countEdit, importedCard } = require('./lib/imported.js');
+const { importedCard } = require('./lib/imported.js');
 
 function home() {
   return process.env.HOME || os.homedir();
@@ -708,18 +708,13 @@ function readProject(folder) {
   return { cwd, project, source, rules, text };
 }
 
-// The list of imported rules, as a second card below the finished first one, or ''.
-function listOfImports(session) {
-  return session.text && session.text.includes('@') ? importedCard(importsOf(session)) : '';
-}
-
-// What lib/imported.js has to know of a project. Nothing there can throw, and it is only
-// called when everything about the rules of CLAUDE.md itself is done.
-function importsOf({ project, source, rules, text }) {
-  return {
-    source, text, rules, home, root: () => importRoot(source), ruleLine, ruleKeywords,
-    stateDir: STATE_DIR(), name: path.basename(ledgerPath(project), '.json'), maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
-  };
+// The list of imported rules, as a second card below the first one, or ''. It is made when
+// everything about the rules of CLAUDE.md itself is done, and lib/imported.js cannot throw.
+function listOfImports({ source, rules, text }) {
+  if (!text || !text.includes('@')) return ''; // no text: a session whose folder is another project by now
+  return importedCard({
+    source, text, rules, home, root: () => importRoot(source), ruleLine, maxBytes: MAX_CLAUDE_MD_BYTES, maxRules: MAX_RULES,
+  });
 }
 
 // The folder that a CLAUDE.md may import from. Claude Code loads what is outside the
@@ -760,27 +755,18 @@ function handleSessionStart(data) {
   return {};
 }
 
-// Imported rules are counted when the edit has been scored and its ledger is written.
-// `after` can put that off until the hook has given its output.
-function handlePostToolUse(data, after = (rest) => rest()) {
-  const edit = scoreEdit(data);
-  if (edit && edit.text.includes('@')) after(() => countEdit(importsOf(edit), edit.filePath, edit.addedText));
-  return {};
-}
-
-function scoreEdit(data) {
+function handlePostToolUse(data) {
   const tool = data.tool_name;
-  if (tool !== 'Edit' && tool !== 'Write' && tool !== 'MultiEdit') return null;
+  if (tool !== 'Edit' && tool !== 'Write' && tool !== 'MultiEdit') return {};
   const named = extractFilePath(data.tool_input);
   const addedText = extractAddedText(data.tool_input);
-  if (!addedText && !named) return null;
+  if (!addedText && !named) return {};
   // The file alone decides whose edit this is and which rules judge it. A link is
   // its target, for both.
   const cwd = data.cwd || process.cwd();
   const filePath = named && realPath(path.resolve(cwd, named));
-  const edit = { ...readProject(filePath ? path.dirname(filePath) : cwd), filePath, addedText };
-  const { project, source, rules } = edit;
-  if (!rules.length) return edit;
+  const { project, source, rules } = readProject(filePath ? path.dirname(filePath) : cwd);
+  if (!rules.length) return {};
   const ledger = loadLedger(project);
   const touched = scoreDiff(ledger, rules, filePath, addedText, changeOf(data, configFolder(source)));
   saveLedger(project, ledger);
@@ -791,7 +777,7 @@ function scoreEdit(data) {
       relevant_rules: touched.map(t => t.id), violated_rules: violations.map(t => t.id),
     });
   }
-  return edit;
+  return {};
 }
 
 function handleSessionEnd(data) {
@@ -830,7 +816,7 @@ async function readStdin() {
 function renderCli() {
   try {
     let card;
-    let after = () => '';
+    let list = '';
     if (process.argv.includes('--unattributed')) {
       card = renderScorecard(readLedger(unattributedLedgerPath()), {
         rules: [], note: 'recorded before 1.0.5: all projects together',
@@ -838,10 +824,9 @@ function renderCli() {
     } else {
       const here = readProject(process.cwd());
       card = renderProjectCard(here, loadLedger(here.project));
-      after = () => listOfImports(here);
+      list = listOfImports(here);
     }
-    process.stdout.write('\n' + card + '\n');
-    process.stdout.write(after());
+    process.stdout.write('\n' + card + '\n' + list);
   } catch (e) {
     process.stdout.write(
       '\ndead-rules-audit: could not render scorecard (' + (e && e.message) + ')\n'
@@ -871,9 +856,8 @@ async function main() {
   try {
     const event = data && data.hook_event_name;
     let out = {};
-    let after = () => {};
     if (event === 'SessionStart') out = handleSessionStart(data);
-    else if (event === 'PostToolUse') out = handlePostToolUse(data, (rest) => { after = rest; });
+    else if (event === 'PostToolUse') out = handlePostToolUse(data);
     else if (event === 'SessionEnd') out = handleSessionEnd(data);
     else if (event === 'Manual') {
       // Explicit, well-formed manual payload: the documented scripted way to
@@ -883,7 +867,6 @@ async function main() {
     }
     // Any other/missing event name is a deliberate no-op ({}).
     process.stdout.write(JSON.stringify(out || {}));
-    after();
   } catch (e) {
     log({ level: 'ERROR', error: e && e.message });
     process.stdout.write('{}');
