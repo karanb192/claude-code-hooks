@@ -59,21 +59,21 @@ const GIT = '\\bgit(?:\\s+(?:-[Cc]\\s*' + GIT_VAL + '|--' + GIT_LONG_VAL + '(?:=
 // gh pr|issue|release|repo <verb>, with group flags such as -R owner/repo between the two words.
 const gh = (group, verb) => new RegExp('\\bgh\\s+' + group + '(?:\\s+-[^\\s;&|]*(?:\\s+[^-\\s;&|][^\\s;&|]*)?)*\\s+' + verb + '\\b');
 
-// What a call that only ends a merge or a rebase, and the names merge-base, merge-tree and
-// commit-graph, are allowed on: a plain line. It is written with letters, digits, blanks and
-// . / : = @ ^ ~ , + - ; & | ( ) only, plus $( ) around a command, so every word is what was typed
-// and ends exactly where it looks like it ends. A quote, a backslash, a redirect, a brace, a glob
-// or a comment can join or split words (merge-base<(:) is one word to the shell), and a variable
-// can hold another command name (git $op), so any other line is judged as before.
-// Three quiet redirects are taken out first.
+// What is allowed on a protected branch besides main's own list: a call that only ends a merge
+// or a rebase, and the commands merge-base, merge-tree and commit-graph, which move no branch.
+// Both hold only for a git call the reader finds on a plain line. A plain line is written with
+// letters, digits, blanks and . / : = @ ^ ~ , + - ; & | ( ) only, plus $( ) around a command, so
+// every word is what was typed and ends exactly where it looks like it ends. A quote, a
+// backslash, a redirect, a brace, a glob or a comment can join or split words (merge-base<(:)
+// is one word to the shell), and a variable can hold another command name (git $op), so any
+// other line is judged as before. Three quiet redirects are taken out first.
 const QUIET = /(^|[ \t])(?:2>&1|[12]?>\/dev\/null|>&2)(?=$|[ \t\n;&|)])/g;
 const PLAIN_LINE = /^(?:[\w \t\n.\/:=@^~,+;&|()-]|\$\()*$/;
 const isPlain = (typed) => PLAIN_LINE.test(String(typed).replace(QUIET, '$1'));
 // Set by checkCommand for the line it is judging.
 let plain = false;
-// Where a command name ends on a plain line.
-const END = '(?=$|[ \\t\\n;&|)])';
-const MERGE = 'merge\\b(?!-(?:base|tree)' + END + ')';
+// Other commands whose names start like a rule's command.
+const OTHER = { commit: ['commit-graph'], merge: ['merge-base', 'merge-tree'] };
 
 const PATTERNS = [
   // STRICT - force-push is normally handled by block-dangerous-commands.js.
@@ -95,12 +95,12 @@ const PATTERNS = [
   // --delete) and main or master as any whole branch word (-d -f main, -D old main, -D -- main).
   { level: 'high', id: 'branch-delete-protected',   segment: true, regex: new RegExp(GIT + 'branch\\b(?=[^;&|\\n]*\\s["\']?(?:-[A-CE-Za-ce-z]*[dD]|--delete\\b))[^;&|\\n]*[\\s"\'](?:main|master)(?=$|[\\s;&|)"\'<>])'), reason: 'Deleting a protected branch is not allowed' },
 
-  // Block direct changes when on a protected branch. commit-graph, merge-base and merge-tree are other commands
-  // and move no branch: on a plain line the name has to end there (END), so merge-base.local is still a merge.
-  // exact is the rule for every other line. commit-tree still counts as a commit: git update-ref can put
+  // Block direct changes when on a protected branch. The patterns match every word that starts like
+  // the command (commit-graph, merge-base, merge-file); writesCommit then lets a line go when each such
+  // word is a call that writes no commit. commit-tree still counts as a commit: git update-ref can put
   // what it writes on the branch.
-  { level: 'high', id: 'commit-on-protected',       regex: new RegExp(GIT + 'commit\\b(?!-graph' + END + ')'), exact: new RegExp(GIT + 'commit\\b'), reason: 'Committing directly on {branch} is not allowed', branchOnly: true },
-  { level: 'high', id: 'merge-on-protected',        regex: new RegExp(GIT + MERGE), exact: new RegExp(GIT + 'merge\\b'), reason: 'Merging into {branch} is not allowed', branchOnly: true, sub: 'merge', mention: MERGE },
+  { level: 'high', id: 'commit-on-protected',       regex: new RegExp(GIT + 'commit\\b'),                                reason: 'Committing directly on {branch} is not allowed', branchOnly: true, sub: 'commit', mention: 'commit\\b' },
+  { level: 'high', id: 'merge-on-protected',        regex: new RegExp(GIT + 'merge\\b'),                                 reason: 'Merging into {branch} is not allowed', branchOnly: true, sub: 'merge', mention: 'merge\\b' },
   { level: 'high', id: 'rebase-on-protected',       regex: new RegExp(GIT + 'rebase\\b'),                                reason: 'Rebasing {branch} is not allowed', branchOnly: true, sub: 'rebase', mention: 'rebase\\b' },
   { level: 'high', id: 'reset-on-protected',        regex: new RegExp(GIT + 'reset\\b'),                                 reason: 'Resetting {branch} is not allowed', branchOnly: true },
   { level: 'high', id: 'push-on-protected',         regex: new RegExp(GIT + 'push\\b'),                                  reason: 'Pushing from {branch} is not allowed', branchOnly: true },
@@ -700,10 +700,14 @@ function pullMerges(words, branch) {
 }
 
 // The words after the subcommand of every git <sub> call in the views, and
-// whether every mention of <sub> was read as one of those calls.
+// whether every mention of <sub> was read as one of those calls. others counts
+// the calls of another command with a similar name (OTHER), on a plain line
+// and only when the name is typed out and ends at a blank, an operator or the
+// end: text that only spells such a name (echo git merge-base) is a mention.
 function gitCalls(views, sub, mention = sub + '(?![\\w-])') {
   const calls = [];
   let sure = true;
+  let others = 0;
   for (const v of views) {
     const read = readShell(v.text);
     let found = 0;
@@ -714,12 +718,15 @@ function gitCalls(views, sub, mention = sub + '(?![\\w-])') {
       if (!words[k] || words[k].dynamic || base(words[k].value) !== 'git') continue;
       let j = k + 1;
       while (j < words.length && words[j].value.startsWith('-')) j += GIT_VALUE_OPTS.has(words[j].value) || words[j].value === '--attr-source' ? 2 : 1;
-      if (words[j] && words[j].value === sub) { calls.push(words.slice(j + 1)); found++; }
+      const w = words[j];
+      if (w && w.value === sub) { calls.push(words.slice(j + 1)); found++; }
+      else if (plain && w && !w.dynamic && (OTHER[sub] || []).includes(w.value) && v.text.slice(w.start, w.end) === w.value
+        && /^(?:|[ \t\n;&|)])$/.test(v.text.slice(w.end, w.end + 1))) { others++; found++; }
     }
     const mentions = v.text.match(new RegExp('(?<![\\w-])' + mention, 'g')) || [];
     if (mentions.length !== found) sure = false;
   }
-  return { calls, sure };
+  return { calls, sure, others };
 }
 
 // After its pattern matched: false when the call writes no commit after all.
@@ -727,10 +734,12 @@ function gitCalls(views, sub, mention = sub + '(?![\\w-])') {
 // sudo git) or a mention that is not a plain git call keeps the refusal.
 function writesCommit(p, views, branch) {
   if (!p.sub) return true;
-  // merge and rebase count every word their pattern can match (merge-file, rebase-x), so one
-  // call that writes no commit never clears another command on the line.
-  const { calls, sure } = gitCalls(views, p.sub, p.mention);
-  if (!sure || !calls.length) return true;
+  // commit, merge and rebase count every word their pattern can match (merge-file, rebase-x), so
+  // one call that writes no commit never clears another command on the line.
+  const { calls, sure, others } = gitCalls(views, p.sub, p.mention);
+  if (!sure) return true;
+  // Only calls of another command, such as git merge-base.
+  if (!calls.length) return !others;
   return p.sub === 'pull' ? calls.some(w => pullMerges(w, branch)) : !calls.every(w => commitFree(p.sub, w));
 }
 
@@ -1050,8 +1059,7 @@ function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = unde
   for (const p of PATTERNS) {
     if (LEVELS[p.level] > threshold) continue;
     const view = (v) => (!p.segment ? v.text : REF_RULES.has(p.id) ? v.ref : v.masked);
-    const regex = p.exact && !plain ? p.exact : p.regex;
-    if (!views.some(v => regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
+    if (!views.some(v => p.regex.test(view(v)) || (p.plain && p.plain.test(v.masked)))) continue;
     if (p.flags && !views.some(v => p.flags.test(view(v)) || p.plainFlags.test(v.masked)) && plusIsPushOption(cmd)) continue;
 
     if (p.branchOnly) {
