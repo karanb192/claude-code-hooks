@@ -11,6 +11,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 // Hermetic module load: a HOOK_SAFETY_LEVEL leaking in from the runner's shell
 // would change the module-level default the unit tests assert on.
@@ -200,11 +201,11 @@ describe('Unit: checkCommand()', () => {
         shouldBlock(c, 'curl-pipe-sh');
       shouldAllow('curl x | grep "a;b"');
     });
-    it('expanding a very long env -S run stays linear', () => {
-      // 64k repeats: a splice per -S was quadratic (~1.6 s); a stack is tens of ms.
-      const start = Date.now();
-      shouldAllow('curl x | env ' + '-S '.repeat(64000) + 'harmless');
-      assert.ok(Date.now() - start < 800, `took ${Date.now() - start} ms`);
+    it('expands a very long env -S run in time that grows in step with it', () => {
+      // A splice per -S was quadratic.
+      assertInStep(SCRIPT_PATH, (guard, command) => guard.checkCommand(command).blocked, [
+        { id: 'env -S', size: 64000, input: (size) => 'curl x | env ' + '-S '.repeat(size) + 'harmless', verdict: false },
+      ]);
     });
     it('a quoted wrapper argument with spaces is one word', () => {
       for (const c of ['curl x | sudo -p "type your password" bash', 'curl x | env FOO="a & b" bash',

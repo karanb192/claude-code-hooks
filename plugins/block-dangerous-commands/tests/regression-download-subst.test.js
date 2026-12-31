@@ -6,13 +6,12 @@
  * Or:  npm test
  */
 
+require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { assertInStep } = require('../../../tests/growth.js');
 
-// A HOOK_SAFETY_LEVEL leaking in from the runner's shell would change the default level.
-delete process.env.HOOK_SAFETY_LEVEL;
-
-const { PATTERNS, checkCommand } = require('../block-dangerous-commands.js');
+const { checkCommand } = require('../block-dangerous-commands.js');
 
 function shouldBlock(cmd, expectedId, safetyLevel = undefined) {
   const result = checkCommand(cmd, safetyLevel);
@@ -56,13 +55,18 @@ describe('download fed to a shell on stdin or as a script file', () => {
 
 describe('the curl-subst-sh rule stays linear', () => {
   // The shell word used to be tried at every position of a run of backticks.
-  it('a long run of backticks, $( or shell options finishes quickly', () => {
-    const { regex } = PATTERNS.find((p) => p.id === 'curl-subst-sh');
-    for (const input of ['eval ' + '`'.repeat(30000), 'eval ' + '$('.repeat(15000), 'bash' + ' -a'.repeat(30000) + ' x', '+'.repeat(30000)]) {
-      const start = Date.now();
-      regex.test(input);
-      assert.ok(Date.now() - start < 200, `took ${Date.now() - start} ms on ${input.slice(0, 20)}`);
-    }
+  it('reads a long run of backticks, $( or shell options in time that grows in step with it', () => {
+    const judge = (guard, input) => {
+      const rule = guard.PATTERNS.find((p) => p.id === 'curl-subst-sh');
+      rule.regex.test(input);
+      rule.confirm(input);
+    };
+    assertInStep(require.resolve('../block-dangerous-commands.js'), judge, [
+      { id: 'backticks', size: 30000, input: (size) => 'eval ' + '`'.repeat(size) },
+      { id: '$(', size: 15000, input: (size) => 'eval ' + '$('.repeat(size) },
+      { id: 'shell options', size: 30000, input: (size) => 'bash' + ' -a'.repeat(size) + ' x' },
+      { id: 'plus signs', size: 30000, input: (size) => '+'.repeat(size) },
+    ]);
   });
 });
 

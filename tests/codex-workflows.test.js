@@ -308,8 +308,9 @@ test('full session IDs separate notes with the same timestamp prefix', () => {
 
 test('parallel note appends retain every entry and create one header', async () => {
   const notes = path.join(temp, 'parallel');
+  const patient = path.join(root, 'plugins/session-logger/tests/fixtures/lock-without-deadline.js');
   await Promise.all(Array.from({ length: 12 }, (_, i) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(temp, 'session-logger/codex.js')], { env: { ...env, CC_SESSION_LOG_DIR: notes }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['--require', patient, path.join(temp, 'session-logger/codex.js')], { env: { ...env, CC_SESSION_LOG_DIR: notes }, stdio: ['pipe', 'pipe', 'pipe'] });
     child.on('error', reject); child.on('close', (code) => code === 0 ? resolve() : reject(new Error(String(code))));
     child.stdin.end(JSON.stringify({ cwd: temp, session_id: 'parallel', hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: `echo entry-${i}` } }));
   })));
