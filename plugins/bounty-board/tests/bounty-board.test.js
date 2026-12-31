@@ -10,10 +10,10 @@
  */
 
 require('../../../tests/isolate.js');
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
 const childProcess = require('node:child_process');
-const { spawn, execFileSync } = childProcess;
+const { spawn, spawnSync, execFileSync } = childProcess;
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -378,6 +378,29 @@ describe('Unit: renderBoard()', () => {
   it('sorts by XP so the fattest bounty appears first', () => {
     const card = renderBoard(bounties, 'r');
     assert.ok(card.indexOf('FIXME') < card.indexOf('TODO'));
+  });
+
+  const row = (b) => renderBoard([{ line: 7, ageDays: NaN, ...b }], 'r').split('\n')[4];
+
+  it('never cuts a price or a line number, whatever the rule, the age and the path', () => {
+    for (const { id, severity } of RULES) {
+      for (const ageDays of [NaN, 0.5, 29, 360, 800, 9000]) {
+        for (const file of ['a.js', 'src/components/authn.js', `${'deep/'.repeat(12)}login.js`]) {
+          const xp = priceBounty(severity, ageDays);
+          const text = row({ rule: id, file, line: 1234, xp, ageDays });
+          assert.strictEqual(text.length, 64);
+          assert.ok(text.endsWith(` ${ageLabel(ageDays)} · ${xp.toLocaleString('en-US')} XP║`), text);
+          if (text.includes(':1234 ')) continue;
+          assert.ok(file.length > 23 && ageLabel(ageDays).length < 8, text); // a path cut at 28, as before
+        }
+      }
+    }
+    assert.strictEqual(row({ rule: 'FIXME', file: 'auth.js', xp: 1410, ageDays: 364 }), '║  WANTED: FIXME    auth.js:7               12mo old · 1,410 XP║');
+    assert.strictEqual(row({ rule: 'FIXME', file: 'src/components/authn.js', xp: 1410, ageDays: 364 }), '║  WANTED: FIXME    src/components/authn.:7 12mo old · 1,410 XP║');
+  });
+
+  it('leaves a row whose price fits as it was', () => {
+    assert.strictEqual(row({ rule: 'TODO', file: 'src/components/forms/login.js', xp: 100 }), '║  WANTED: TODO     src/components/forms/login.j   new · 100 XP║');
   });
 });
 
@@ -834,6 +857,187 @@ describe('Integration: SessionStart on resume', () => {
     assert.strictEqual(after.earnedXp, mid.earnedXp, 'resume must not reset earnings');
     assert.strictEqual(after.cleared.length, mid.cleared.length);
     assert.ok(after.open.every((b) => b.rule !== 'FIXME'), 'paid bounty not re-listed');
+  });
+});
+
+// ── Integration: the cards a person sees ─────────────────────────────────────
+
+describe('Integration: the cards on the screen', () => {
+  let dir; // holds the project and the home folders of one test
+  let repo;
+  const PERSON = { CLAUDE_CODE_SESSION_ATTENDED: '1' };
+  const HEADLESS = { CLAUDE_CODE_SESSION_ATTENDED: '0' };
+  const run = (payload, extra = PERSON, home = 'home', args = []) => {
+    const env = { PATH: process.env.PATH, HOME: path.join(dir, home), USERPROFILE: path.join(dir, home), ...extra };
+    const input = JSON.stringify({ session_id: 'cards', cwd: repo, ...payload });
+    const r = spawnSync(process.execPath, ['--require', NO_TIME_LIMITS, SCRIPT_PATH, ...args], { cwd: repo, env, input, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const start = (source, extra, home) => JSON.parse(run({ hook_event_name: 'SessionStart', source }, extra, home));
+  const write = (name, text) => fs.writeFileSync(path.join(repo, name), text);
+  const edited = (name, extra, home) =>
+    JSON.parse(run({ hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: path.join(repo, name) } }, extra, home));
+  const ledger = (home = 'home') => path.join(dir, home, '.claude', 'bounty-board', 'cards.json');
+  const rows = (card) => card.split('\n').filter((l) => l.includes('✓')).map((l) => l.match(/✓ (\S+) +(\S+)/).slice(1).join(' '));
+
+  beforeEach(() => {
+    dir = fs.realpathSync(mkTmp('cch-bounty-cards-'));
+    repo = path.join(dir, 'shop');
+    fs.mkdirSync(repo);
+    initGitRepo(repo);
+    write('auth.js', '// FIXME insecure token check\nlet a = 1;\n');
+    write('util.js', '// TODO add caching\n// HACK retry twice\n');
+    commitAll(repo, 'init');
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('shows the board of the slash command at every start, resume and /clear, and Claude gets what it got before', () => {
+    const board = run({}, PERSON, 'home', ['--render']).trimEnd();
+    assert.match(board, /3 open bounties/);
+    for (const source of ['startup', 'resume', 'clear', 'compact', 'fork']) {
+      const { systemMessage, hookSpecificOutput, ...rest } = start(source);
+      assert.strictEqual(systemMessage, ['compact', 'fork'].includes(source) ? undefined : board, source);
+      assert.ok(hookSpecificOutput.additionalContext.startsWith(`${board}\n\n🤠 Bounty Board: opportunistic side quests`), source);
+      assert.deepStrictEqual(rest, {});
+    }
+  });
+
+  it('shows what the session has earned each time a bounty is paid', () => {
+    start('startup');
+    write('auth.js', 'let a = 1;\n');
+    const first = edited('auth.js');
+    assert.strictEqual(first.systemMessage, renderPayout([{ rule: 'FIXME', file: 'auth.js', line: 1, xp: 500 }], 500, 2));
+    assert.strictEqual(first.hookSpecificOutput.additionalContext, '🏆 Bounty cleared! FIXME auth.js:1 (+500 XP). Session total: 500 XP.');
+    assert.deepStrictEqual(edited('auth.js'), {}, 'nothing paid, nothing shown');
+    write('util.js', '// TODO add caching\n');
+    const second = edited('util.js').systemMessage;
+    assert.match(second, /cleared this session: 2 /);
+    assert.match(second, /XP earned: +850 /);
+    assert.match(second, /remaining on board: +1 /);
+    assert.deepStrictEqual(rows(second), ['HACK util.js:2', 'FIXME auth.js:1']);
+  });
+
+  it('lists what was just paid also after more than eight payouts', () => {
+    write('many.js', Array.from({ length: 9 }, (_, i) => `// TODO item ${i}\n`).join(''));
+    commitAll(repo, 'more');
+    start('startup');
+    write('many.js', 'let m = 1;\n');
+    edited('many.js');
+    write('auth.js', 'let a = 1;\n');
+    const card = edited('auth.js').systemMessage;
+    assert.match(card, /cleared this session: 10 /);
+    assert.strictEqual(rows(card).length, 8);
+    assert.strictEqual(rows(card)[0], 'FIXME auth.js:1');
+  });
+
+  it('shows nothing in a headless run', () => {
+    for (const [i, extra] of [HEADLESS, { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }].entries()) {
+      write('auth.js', '// FIXME insecure token check\n');
+      assert.deepStrictEqual(Object.keys(start('startup', extra, `h${i}`)), ['hookSpecificOutput']);
+      write('auth.js', 'let a = 1;\n');
+      assert.deepStrictEqual(Object.keys(edited('auth.js', extra, `h${i}`)), ['hookSpecificOutput']);
+    }
+    assert.ok(start('startup', { ...PERSON, CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }).systemMessage, 'an interactive session started inside a headless one');
+  });
+
+  it('pays, stores and logs the same with the cards shown as without them', () => {
+    const session = (home, extra) => {
+      write('auth.js', '// FIXME insecure token check\nlet a = 1;\n');
+      const seen = [start('startup', extra, home)];
+      write('auth.js', 'let a = 1;\n');
+      seen.push(edited('auth.js', extra, home), start('resume', extra, home));
+      const state = JSON.parse(fs.readFileSync(ledger(home), 'utf-8'));
+      run({ hook_event_name: 'SessionEnd' }, extra, home);
+      assert.strictEqual(fs.existsSync(ledger(home)), false);
+      const logs = path.join(dir, home, '.claude', 'hooks-logs');
+      const lines = fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n').map(JSON.parse));
+      const untimed = ({ ts, startedAt, elapsedMs, ...row }) => row;
+      const bounties = (list) => list.map(({ ageDays, ...b }) => b);
+      return {
+        shown: seen.filter((o) => 'systemMessage' in o).length,
+        kept: { ...untimed(state), open: bounties(state.open), cleared: bounties(state.cleared), logs: lines.map(untimed) },
+        files: fs.readdirSync(path.join(dir, home, '.claude'), { recursive: true }).length,
+      };
+    };
+    const person = session('person', PERSON);
+    const headless = session('headless', HEADLESS);
+    assert.deepStrictEqual([person.shown, headless.shown], [3, 0]);
+    assert.strictEqual(person.kept.earnedXp, 500);
+    assert.deepStrictEqual(person.kept, headless.kept);
+    assert.strictEqual(person.files, headless.files);
+  });
+
+  it('counts what a session had earned before the plugin was updated', () => {
+    fs.mkdirSync(path.dirname(ledger()), { recursive: true });
+    // As 1.0.5 wrote it.
+    fs.writeFileSync(ledger(), JSON.stringify({
+      cwd: repo,
+      startedAt: '2026-12-01T00:00:00.000Z',
+      open: [{ id: 'b', file: 'auth.js', line: 1, rule: 'FIXME', severity: 5, kind: 'comment', text: '// FIXME insecure token check', ageDays: 10, xp: 530 }],
+      initialCount: 2,
+      cleared: [{ id: 'a', file: 'old.js', line: 4, rule: 'XXX', severity: 4, kind: 'comment', text: '// XXX', ageDays: 0, xp: 350 }],
+      earnedXp: 350,
+    }));
+    write('auth.js', 'let a = 1;\n');
+    const card = edited('auth.js').systemMessage;
+    assert.match(card, /XP earned: +880 /);
+    assert.deepStrictEqual(rows(card), ['FIXME auth.js:1', 'XXX old.js:4']);
+  });
+
+  const damaged = (file) => {
+    const state = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    state.cleared.push({ id: 'x', file: 'old.js', line: 1, xp: 100 }); // no rule
+    fs.writeFileSync(file, JSON.stringify(state));
+  };
+  const logged = () => {
+    const logs = path.join(dir, 'home', '.claude', 'hooks-logs');
+    return fs.readdirSync(logs).flatMap((f) => fs.readFileSync(path.join(logs, f), 'utf-8').trim().split('\n').map(JSON.parse));
+  };
+
+  it('still tells Claude of a payout when the card cannot be made', () => {
+    start('startup');
+    damaged(ledger());
+    write('auth.js', 'let a = 1;\n');
+    const text = '🏆 Bounty cleared! FIXME auth.js:1 (+500 XP). Session total: 500 XP.';
+    assert.deepStrictEqual(edited('auth.js'), { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
+    assert.strictEqual(run({ hook_event_name: 'SessionEnd' }), '{}\n');
+    assert.strictEqual(fs.existsSync(ledger()), false);
+    const errors = logged().filter((l) => l.level === 'ERROR').map(({ ts, ...l }) => l);
+    assert.deepStrictEqual(errors, ['PostToolUse', 'SessionEnd'].map((event) => ({ hook: 'bounty-board', level: 'ERROR', where: 'card', event })));
+  });
+
+  it('shows no card when the ledger cannot be saved', () => {
+    const noRename = path.join(dir, 'no-rename.js');
+    fs.writeFileSync(noRename, "require('fs').renameSync = () => { throw new Error('disk full'); };\n");
+    const FULL = { ...PERSON, NODE_OPTIONS: `--require "${noRename}"` };
+    const unsaved = start('startup', FULL);
+    assert.deepStrictEqual(Object.keys(unsaved), ['hookSpecificOutput']);
+    assert.strictEqual(fs.existsSync(ledger()), false);
+    assert.deepStrictEqual(start('startup').hookSpecificOutput, unsaved.hookSpecificOutput);
+    write('auth.js', 'let a = 1;\n');
+    const paid = edited('auth.js', FULL);
+    assert.deepStrictEqual(Object.keys(paid), ['hookSpecificOutput']);
+    assert.match(paid.hookSpecificOutput.additionalContext, /\+500 XP/);
+    assert.strictEqual(JSON.parse(fs.readFileSync(ledger(), 'utf-8')).earnedXp, 0);
+    assert.match(edited('auth.js').systemMessage, /XP earned: +500 /);
+  });
+
+  it('shows a mark for each invisible or reordering character of a file name', () => {
+    const name = 'a\u202Esj.txt\u200B.js';
+    write(name, '// FIXME hidden\n');
+    commitAll(repo, 'odd name');
+    const { systemMessage, hookSpecificOutput } = start('startup');
+    assert.ok(systemMessage.includes('a\uFFFDsj.txt\uFFFD.js:1'));
+    assert.ok(hookSpecificOutput.additionalContext.includes(`${name}:1`), 'what Claude gets is as before');
+    write(name, '\n');
+    assert.ok(edited(name).systemMessage.includes('a\uFFFDsj.txt\uFFFD.js:1'));
+  });
+
+  it('shows nothing when there are no open bounties', () => {
+    write('auth.js', '');
+    write('util.js', '');
+    assert.deepStrictEqual(start('startup'), {});
   });
 });
 
