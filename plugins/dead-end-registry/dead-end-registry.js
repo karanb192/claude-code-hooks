@@ -155,21 +155,29 @@ function log(data) {
 }
 
 /**
- * The folder that the records of an event in cwd are kept for: the nearest folder at or
- * above it with a .git entry, which is the top of its repo, and cwd itself without one.
- * Slashes that change nothing (/repo/, /a//b) and "." are dropped. All else is kept as it
- * is: a space at the end is part of a name, and after a link ".." can lead elsewhere.
+ * Where an event in cwd belongs.
+ *   top:    the folder its records are kept for: the nearest folder at or above it with a
+ *           .git entry, which is the top of its repo, and cwd itself without one
+ *   folder: cwd as seen from there
+ * The folders above cwd are those of the real folder, with links and ".." followed: the
+ * written path can lead through a repo that the folder is not in. Outside a repo, and for
+ * a folder that cannot be resolved, cwd stays as it is written, but for slashes that
+ * change nothing (/a/, /a//b).
  */
-function repoTop(cwd) {
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return cwd;
-  const folder = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
-  for (let dir = folder; ; dir = path.dirname(dir)) {
-    try {
-      const entry = fs.statSync(path.join(dir, '.git'));
-      if (entry.isDirectory() || entry.isFile()) return dir;
-    } catch {} // no .git here
-    if (path.dirname(dir) === dir) return folder;
-  }
+function locate(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { top: cwd, folder: cwd };
+  try {
+    const folder = fs.realpathSync.native(cwd);
+    for (let dir = folder; ; dir = path.dirname(dir)) {
+      try {
+        const entry = fs.statSync(path.join(dir, '.git'));
+        if (entry.isDirectory() || entry.isFile()) return { top: dir, folder };
+      } catch {} // no .git here
+      if (path.dirname(dir) === dir) break;
+    }
+  } catch {} // no such folder
+  const same = cwd.split(/[\\/]/).includes('..') ? cwd : path.resolve(cwd);
+  return { top: same, folder: same };
 }
 
 /** Stable, filesystem-safe registry file name for a folder. */
@@ -553,7 +561,7 @@ function readRegistry(file) {
  * all is from one folder, which adds no second copy, and nothing has to be left out.
  */
 function readRepo(cwd) {
-  const file = registryFileFor(repoTop(cwd));
+  const file = registryFileFor(locate(cwd).top);
   const bare = String(cwd || '').trim();
   const older = registryFileFor(bare);
   const own = readRegistry(file);
@@ -801,7 +809,7 @@ function renderEditReason(entry, score) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function handleMine(data) {
-  const top = repoTop(data.cwd);
+  const { top, folder } = locate(data.cwd);
   const file = registryFileFor(top);
   const messages = readTranscript(data.transcript_path);
   if (messages.length === 0) {
@@ -818,7 +826,7 @@ function handleMine(data) {
     tokens,
     session_id: data.session_id,
     event: data.hook_event_name,
-    folder: top === data.cwd ? undefined : path.relative(top, data.cwd) || undefined,
+    folder: top === folder ? undefined : path.relative(top, folder),
   });
   // Bound file growth here (mining path), keeping prompt-submit read-only.
   compactRegistry(file);
@@ -1021,7 +1029,7 @@ if (require.main === module) {
     renderRegistry,
     renderCli,
     registryFileFor,
-    repoTop,
+    locate,
     readRegistry,
     appendRegistry,
     persistDeadEnds,

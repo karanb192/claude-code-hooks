@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { registryFileFor, repoTop, extractDeadEnds } = require('../dead-end-registry.js');
+const { registryFileFor, locate, extractDeadEnds } = require('../dead-end-registry.js');
 
 const SCRIPT = path.join(__dirname, '../dead-end-registry.js');
 
@@ -28,8 +28,15 @@ const put = (name, text = 'x') => {
 };
 const folder = (name) => path.dirname(put(`${name}/file.txt`));
 
+/** src, written in every way that leads to it. */
+const sameFolders = () => {
+  const [all, one] = [path.join(dir, 'all'), path.join(dir, 'one')];
+  if (!fs.existsSync(all)) { fs.symlinkSync(dir, all); fs.symlinkSync(src, one); }
+  return [src, `${src}/`, `${dir}//mono/./src`, `${dir}/other/../mono/src`, `${src}/../../mono/src/.`, one, `${one}/`, `${all}/mono/src`, `${all}/other/../mono//src/`];
+};
+
 beforeEach(() => {
-  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-repo-key-')));
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-repo-key-')));
   home = folder('home');
   mono = folder('mono');
   put('mono/.git/HEAD', 'ref: refs/heads/main\n');
@@ -143,7 +150,29 @@ describe('which folder a registry is for', () => {
     assert.deepStrictEqual(kept(), names(mono));
     assert.strictEqual(count(mono), 2);
     const plain = folder('plain');
-    assert.strictEqual(repoTop(`${plain}${path.sep}`), plain);
+    assert.strictEqual(locate(`${plain}${path.sep}`).top, plain);
+  });
+
+  it('one folder has one registry however its path is written', { skip: process.platform === 'win32' }, () => {
+    folder('other/app');
+    for (const at of sameFolders()) {
+      fs.rmSync(store(), { recursive: true, force: true });
+      mine(at, [QUEUE]);
+      assert.deepStrictEqual(kept(), names(mono), at);
+      assert.strictEqual(JSON.parse(fs.readFileSync(fileOf(mono), 'utf8')).folder, 'src', at);
+      assert.match(warning(at), /DEAD END/, at);
+    }
+  });
+
+  it('a repo that the written path only passes through is not warned', { skip: process.platform === 'win32' }, () => {
+    const app = folder('other/app');
+    const written = `${mono}/../other/app`;
+    mine(written, [QUEUE], { code: CODE });
+    assert.deepStrictEqual([warning(mono), edit(mono)], ['', 'none']);
+    assert.strictEqual(edit(written), 'ask');
+    fs.symlinkSync(app, path.join(mono, 'link'));
+    mine(path.join(mono, 'link'), [QUEUE], { code: CODE });
+    assert.deepStrictEqual([warning(mono), edit(mono)], ['', 'none']);
   });
 
   it('a folder whose name ends in a space is another folder', { skip: process.platform === 'win32' }, () => {
