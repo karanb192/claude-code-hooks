@@ -287,14 +287,30 @@ function exitedZero(block, details) {
   return block.is_error === false && !NOT_EXIT_ZERO.some((field) => details && details[field]);
 }
 
+// A long result is written to a file and only its start or end stays in the transcript.
+const CUT_RE = /<persisted-output>|truncated|\bomitted\b|output too large/i;
+
+function isComplete(text, details) {
+  return !CUT_RE.test(text) && !(details && (details.persistedOutputPath || details.persistedOutputSize));
+}
+
+const PR_LINK_RE = /^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)(?![\w-])/;
+
+// The PR one object describes, by its number or its address. '' when it names
+// neither, or two different ones.
+function prOf(number, links) {
+  const found = new Set(links.map((l) => typeof l === 'string' && PR_LINK_RE.exec(l)).filter(Boolean).map((m) => m[1]));
+  if (Number.isInteger(number)) found.add(String(number));
+  return found.size === 1 ? '#' + [...found][0] : '';
+}
+
 // Claude Code records what a gh command did, wherever in the command line it stood.
+// Returns the PR it created, '' when it did something else, and null without a record.
 // The field is not documented, so any shape but the one seen counts as no record.
-function recordedCreates(details) {
+function recordedCreate(details) {
   const pr = details && details.gitOperation && details.gitOperation.pr;
-  if (!pr || pr.action !== 'created') return [];
-  const numbers = typeof pr.url === 'string' ? [...pr.url.matchAll(PR_URL_RE)].map((m) => m[1]) : [];
-  if (Number.isInteger(pr.number)) numbers.push(pr.number);
-  return numbers.map((n) => '#' + n);
+  if (!pr || typeof pr.action !== 'string' || !pr.action) return null;
+  return pr.action === 'created' ? prOf(pr.number, [pr.url]) || null : '';
 }
 
 // Pull tool_use / tool_result pairs out of the transcript for signal extraction.
@@ -316,8 +332,8 @@ function extractToolEvents(messages) {
             : '';
         events.push({
           kind: 'result', id: block.tool_use_id || null, is_error: !!block.is_error, text: t,
-          cwd: msg.cwd, succeeded: exitedZero(block, msg.toolUseResult),
-          createdPrs: recordedCreates(msg.toolUseResult),
+          cwd: msg.cwd, succeeded: exitedZero(block, msg.toolUseResult), complete: isComplete(t, msg.toolUseResult),
+          details: msg.toolUseResult, content: block.content, structured: msg.mcpMeta && msg.mcpMeta.structuredContent,
         });
       }
     }
@@ -365,12 +381,24 @@ function parseTestCounts(text) {
   return null;
 }
 
-// "2 errors", "1 failing", "Errors: 2", "# fail 1", "not ok 3".
-const FAILURE_COUNT_RE = /[1-9][\d,]{0,12}\s{1,9}(?:\w{1,30}\s{1,9})?(?:fail(?:ing|ed|ures?)|errors?)\b|\b(?:fail(?:ing|ed|ures?)?|errors?)\b\s{0,9}[:=]?\s{0,9}0{0,9}[1-9]|^[ \t]{0,40}not ok\b/im;
+// Any of these anywhere in the output keeps the blocker, whatever the counts say:
+// one command line can run two test runners, and a pipe can hide the exit status.
+const FAILURE_SIGN_RE = /fail|error|\berr\b|not ok|panic|exception|traceback|\bexit(?:ed)?\b|fatal|abort|crash|killed|bail out|unhandled|segmentation|core dumped|\bsig(?:abrt|bus|ill|int|kill|pipe|segv|term)\b|[\u2715-\u2718\u00d7\u274c]/i;
+// The one line that names a failure to say there was none: node --test.
+const NO_FAILURE_LINE_RE = /^(?:#|\u2139) fail 0$/gm;
+// "3/5 passed", "3 of 5 tests passed"
+const SHARE_PASSED_RE = /(\d{1,9})\s{0,3}(?:\/|(?:out )?of)\s{0,3}(\d{1,9})\s{1,3}(?:\w{1,30}\s{1,3})?(?:pass|succe|ok\b)/gi;
+
+function showsFailure(text) {
+  return [STRONG_ERROR_RE, ERROR_RE].some((re) => re.test(text)) ||
+    FAILURE_SIGN_RE.test(text.replace(NO_FAILURE_LINE_RE, '')) ||
+    [...text.matchAll(SHARE_PASSED_RE)].some((m) => Number(m[1]) !== Number(m[2]));
+}
 
 function isCleanRun(result, counts) {
-  return result.succeeded && !!counts && counts.passed > 0 && counts.failed === 0 &&
-    ![STRONG_ERROR_RE, ERROR_RE, FAILURE_COUNT_RE].some((re) => re.test(result.text));
+  const { stdout, stderr } = result.details || {};
+  return result.succeeded && result.complete && !!counts && counts.passed > 0 && counts.failed === 0 &&
+    ![result.text, stdout, stderr].some((text) => typeof text === 'string' && showsFailure(text));
 }
 
 const commandOf = (use) => (use.input && (use.input.command || use.input.cmd)) || '';
@@ -399,6 +427,7 @@ function fixedTestCalls(toolEvents, countsOf) {
       : ev.text === first.text && ev.is_error === first.is_error;
     if (!same || (ev.cwd && ev.cwd !== first.cwd)) call.unclear = true;
     if (!ev.succeeded) first.succeeded = false;
+    if (!ev.complete) first.complete = false;
   });
 
   // The folder is recorded with the call and again with its result. When the two
@@ -416,21 +445,50 @@ function fixedTestCalls(toolEvents, countsOf) {
   )).map((run) => run.use.id));
 }
 
-function isPrCreate(use) {
-  if (use.name === 'Bash') return /^\s*gh pr (?:create|new)(?![\w-])/.test(commandOf(use));
-  return /^mcp__[\w-]*github[\w-]*__create_pull_request$/i.test(use.name || '');
+const GH_CREATE_RE = /^\s*gh[ \t]+pr[ \t]+(?:create|new)(?![\w-])/;
+const MCP_CREATE_RE = /^mcp__[\w-]*github[\w-]*__create_pull_request$/i;
+
+// The PR an MCP create call returned as data. Its title and body are free text and
+// may name other PRs, so only the fields of the result itself are read.
+function returnedPr(result) {
+  const blocks = Array.isArray(result.content) ? result.content.map((c) => c && c.text) : [result.content];
+  for (const data of [result.structured, ...blocks]) {
+    let pr = data;
+    if (typeof data === 'string') {
+      try { pr = JSON.parse(data); } catch { continue; }
+    }
+    const found = pr && typeof pr === 'object' && prOf(pr.number, [pr.html_url, pr.url]);
+    if (found) return found;
+  }
+  return '';
 }
 
-// Numbers that a call's own record says it created, or that a create call printed.
+// PRs this session created. A call's own record decides when it has one. Without
+// it, a create that succeeded is taken at what it printed or returned.
 function createdPrs(toolEvents) {
-  const creates = new Set(toolEvents.filter((e) => e.kind === 'use' && e.id && isPrCreate(e)).map((e) => e.id));
-  const numbers = new Set();
+  const uses = new Map(toolEvents.filter((e) => e.kind === 'use' && e.id).map((e) => [e.id, e]));
+  const results = new Map();
   for (const ev of toolEvents) {
     if (ev.kind !== 'result') continue;
-    for (const n of ev.createdPrs) numbers.add(n);
-    if (!creates.has(ev.id)) continue;
-    for (const re of [PR_URL_RE, PR_HASH_RE]) {
-      for (const m of ev.text.matchAll(re)) numbers.add('#' + m[1]);
+    const copies = results.get(ev.id || ev) || [];
+    results.set(ev.id || ev, [...copies, ev]);
+  }
+  const numbers = new Set();
+  for (const [id, copies] of results) {
+    const records = copies.map((ev) => recordedCreate(ev.details)).filter((pr) => pr !== null);
+    if (records.length) {
+      records.forEach((pr) => numbers.add(pr));
+      continue;
+    }
+    const use = uses.get(id);
+    if (!use || copies.some((ev) => ev.is_error)) continue;
+    if (MCP_CREATE_RE.test(use.name || '')) {
+      copies.forEach((ev) => numbers.add(returnedPr(ev)));
+    } else if (use.name === 'Bash' && GH_CREATE_RE.test(commandOf(use)) &&
+        copies.every((ev) => ev.succeeded && !/already exists/i.test(ev.text))) {
+      for (const re of [PR_URL_RE, PR_HASH_RE]) {
+        for (const m of copies[0].text.matchAll(re)) numbers.add('#' + m[1]);
+      }
     }
   }
   return numbers;
@@ -547,15 +605,13 @@ function buildDigest(messages, ctx = {}) {
   tests.forEach((t, i) => {
     if ((t.failed && t.failed > 0) || t.exitError) blockers.push({ text: testBlocker(t), call: testCalls[i] });
   });
-  // Dedup + cap, and only then drop what was fixed: a blocker the cap hid stays
-  // hidden, and a text that an open failure shares stays shown.
-  const found = [...new Set(blockers.map((b) => b.text))].slice(0, 5);
+  // What was fixed goes first, from the blockers and the test totals alike, so the
+  // cap below never decides which failures count. A text an open failure shares stays.
   const fixed = fixedTestCalls(toolEvents, countsOf);
+  const openTests = tests.filter((t, i) => !fixed.has(testCalls[i]));
   const open = new Set(blockers.filter((b) => !fixed.has(b.call)).map((b) => b.text));
-  const blockerSet = found.filter((text) => open.has(text));
-  // A failed run leaves the test totals together with its blocker, never without it.
-  const dropped = new Set(found.filter((text) => !open.has(text)));
-  const openTests = tests.filter((t, i) => !(fixed.has(testCalls[i]) && dropped.has(testBlocker(t))));
+  // Dedup + cap.
+  const blockerSet = [...new Set(blockers.map((b) => b.text))].filter((text) => open.has(text)).slice(0, 5);
 
   return {
     session_id: ctx.session_id || '',

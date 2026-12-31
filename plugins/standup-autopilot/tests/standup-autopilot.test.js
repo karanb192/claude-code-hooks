@@ -610,6 +610,11 @@ describe('Unit: a fixed test is no blocker', () => {
     assert.strictEqual(summary(d), 'tests 10/10');
   });
 
+  it('reads the node --test line "fail 0" as no failure', () => {
+    const d = digest(fail('f', 'node --test'), call('p', 'node --test', 'TAP version 13\nok 1 - a\n# tests 1\n# pass 1\n# fail 0'));
+    assert.deepStrictEqual(d.blockers, []);
+  });
+
   it('reads go test verdicts as main does', () => {
     const d = digest(
       call('f', 'go test ./...', '--- FAIL: TestThing (0.00s)\nFAIL\texample.com/pkg\t0.01s', { error: true }),
@@ -630,7 +635,7 @@ describe('Unit: a fixed test is no blocker', () => {
     assert.ok(d.blockers.includes(BLOCKER), JSON.stringify(d.blockers));
     const again = digest(fail('f1'), pass(), fail('f2'));
     assert.ok(again.blockers.includes(BLOCKER), JSON.stringify(again.blockers));
-    assert.strictEqual(summary(again), 'tests 28/30 (failing)');
+    assert.strictEqual(summary(again), 'tests 19/20 (failing)');
   });
 
   it('keeps an unrelated failure that has the same text', () => {
@@ -642,10 +647,24 @@ describe('Unit: a fixed test is no blocker', () => {
     assert.deepStrictEqual(digest(f, pass(), copy, deploy).blockers, [FAIL.replace(/\s+/g, ' ')]);
   });
 
-  it('does not uncover a blocker that the cap of five hid', () => {
-    const names = ['npm test', 'jest a', 'jest b', 'jest c', 'jest d', 'jest e'];
-    const d = digest(...names.map((n) => fail(n, n)), pass());
-    assert.deepStrictEqual(d.blockers, names.slice(1, 5).map((n) => `tests failing: ${n} (1 failed)`));
+  describe('six failures, one more than the five blockers a session shows', () => {
+    const names = ['jest a', 'jest b', 'jest c', 'jest d', 'jest e', 'jest f'];
+    const failed = names.map((n) => fail(`f ${n}`, n));
+    const passed = names.map((n) => pass(`p ${n}`, n));
+
+    it('all six fixed: no blocker and no failing total', () => {
+      const d = digest(...failed, ...passed);
+      assert.deepStrictEqual(d.blockers, []);
+      assert.strictEqual(summary(d), 'tests 60/60');
+      assert.strictEqual(renderResumeContext([d]), '');
+    });
+
+    it('five fixed: the sixth is on the card and in the next-day context', () => {
+      const d = digest(...failed, ...passed.slice(0, 5));
+      assert.deepStrictEqual(d.blockers, ['tests failing: jest f (1 failed)']);
+      assert.strictEqual(summary(d), 'tests 59/60 (failing)');
+      assert.ok(renderResumeContext([d]).includes('jest f'), renderResumeContext([d]));
+    });
   });
 
   it('works on a session Claude Code recorded with repeated rows', () => {
@@ -674,6 +693,20 @@ describe('Unit: a fixed test is no blocker', () => {
     'exit zero, first suite clean, second failing': [
       fail(), call('p', 'npm test', '10 passing\n0 failing\n\n5 passing\n1 failing')],
     'exit zero with a TAP failure': [fail(), call('p', 'npm test', 'ok 1 - a\nnot ok 2 - b\n# pass 1\n# fail 1')],
+    'exit zero, another runner failed after the passes': [
+      fail('f', 'pytest -q && go test ./... | tee go.log'),
+      call('p', 'pytest -q && go test ./... | tee go.log', '3 passed in 0.1s\n--- FAIL: TestLogin (0.00s)\nFAIL\nFAIL\tx/auth\t0.01s')],
+    ...Object.fromEntries([
+      'FAIL x/auth', 'FAILED tests/a.py', '1 test failed', 'a failing test', 'failures=1', 'not ok 3 - b', 'AssertionError', '2 errors',
+      'npm ERR! code 1', 'panic: x', 'Traceback (most recent call last)', 'exit status 1', 'exited with 1', 'Killed', 'Aborted', 'Bail out!',
+      '\u2716 login', '\u2715 login', '3/5 passed', '3 of 5 tests passed',
+    ].map((sign) => [`exit zero, but the output says ${sign}`, [fail(), call('p', 'npm test', `${PASS}\n${sign}`)]])),
+    'a failure only in the recorded stdout': [fail(), pass('p', 'npm test', { details: { stdout: `${PASS}\nFAIL b`, stderr: '' } })],
+    'a failure only in the recorded stderr': [fail(), pass('p', 'npm test', { details: { stdout: PASS, stderr: 'FAIL b' } })],
+    'the output was cut': [fail(), call('p', 'npm test', `${PASS}\n... [120 lines truncated] ...`)],
+    'the output was saved to a file': [fail(), call('p', 'npm test', `<persisted-output>\n${PASS}\n</persisted-output>`)],
+    'the record says the output was saved to a file': [
+      fail(), pass('p', 'npm test', { details: { stdout: PASS, persistedOutputPath: '/x/out.txt', persistedOutputSize: 90000 } })],
     'a non-zero exit with only passes': [fail(), call('p', 'npm test', PASS, { error: true })],
     'an error in the output': [fail(), call('p', 'npm test', PASS + '\nTypeError: x is not a function')],
     'no counts in the output': [fail(), call('p', 'npm test', 'done')],
@@ -735,6 +768,36 @@ describe('Unit: PRs are listed only when a call created them', () => {
     ), ['#12', '#13']);
   });
 
+  it('accepts spaces and tabs between the words of the command', () => {
+    for (const command of ['gh  pr create --fill', 'gh\tpr\tcreate', 'gh pr   new --fill', ' \tgh pr \t create']) {
+      assert.deepStrictEqual(prs(call('x', command, url(31))), ['#31'], JSON.stringify(command));
+    }
+    assert.deepStrictEqual(prs(call('x', 'gh\npr create', url(31))), []);
+  });
+
+  it('gives no credit for a create that did not succeed', () => {
+    const exists = `a pull request for branch "x" into branch "main" already exists:\n${url(31)}`;
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', `Exit code 1\n${exists}`, { error: true })), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill || true', exists)), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { error: null })), []);
+    assert.deepStrictEqual(prs(call('x', 'gh pr create --fill', url(31), { details: { interrupted: true } })), []);
+  });
+
+  it('takes the PR from the fields an MCP create returned, not from its text', () => {
+    const name = 'mcp__github__create_pull_request';
+    const mcp = (text, opts = {}) => prs(call('m', '', text, { name, input: { title: 'x' }, ...opts }));
+    const body = `Follow-up to ${url(7)} and PR #8`;
+    assert.deepStrictEqual(mcp(JSON.stringify({ number: 21, html_url: url(21), body })), ['#21']);
+    assert.deepStrictEqual(mcp(JSON.stringify({ id: '9', url: url(21), body })), ['#21']);
+    assert.deepStrictEqual(mcp([{ type: 'text', text: 'Created.' }, { type: 'text', text: JSON.stringify({ url: url(21), body }) }]), ['#21']);
+    assert.deepStrictEqual(mcp(body), []);
+    assert.deepStrictEqual(mcp(JSON.stringify({ body })), []);
+    assert.deepStrictEqual(mcp(JSON.stringify([url(21)])), []);
+    assert.deepStrictEqual(mcp(JSON.stringify({ number: 21, html_url: url(21) }), { error: true }), []);
+    const [use, result] = call('m', '', `Created. ${url(21)}. ${body}`, { name, input: { title: 'x' } });
+    assert.deepStrictEqual(prs([use, { ...result, mcpMeta: { structuredContent: { number: 21, html_url: url(21), body } } }]), ['#21']);
+  });
+
   it('keeps what a GitHub MCP create tool returned', () => {
     for (const name of ['mcp__github__create_pull_request', 'mcp__plugin_github_github__create_pull_request', 'mcp__my-github__create_pull_request']) {
       assert.deepStrictEqual(prs(call('m', '', `{"url":"${url(21)}"}`, { name, input: { title: 'x' } })), ['#21'], name);
@@ -785,9 +848,15 @@ describe('Unit: PRs are listed only when a call created them', () => {
     });
 
     it('still lists a plain gh pr create without a usable record', () => {
-      for (const gitOperation of [undefined, null, { pr: 'x' }, { pr: { action: 'edited', number: 31 } }]) {
+      for (const gitOperation of [undefined, null, { pr: 'x' }, { pr: { action: 'created' } }, { push: { branch: 'x' } }]) {
         assert.deepStrictEqual(recorded(gitOperation, { command: 'gh pr create --fill' }), ['#31'], JSON.stringify(gitOperation));
       }
+    });
+
+    it('lets the record alone decide when there is one', () => {
+      const both = { command: 'gh pr create --fill && gh pr list', text: `${url(31)}\n${url(32)}` };
+      assert.deepStrictEqual(recorded({ pr: { action: 'created', number: 31, url: url(31) } }, both), ['#31']);
+      assert.deepStrictEqual(recorded({ pr: { action: 'edited', number: 31, url: url(31) } }, both), []);
     });
   });
 
