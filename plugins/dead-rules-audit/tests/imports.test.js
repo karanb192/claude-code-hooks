@@ -417,6 +417,61 @@ describe('through the hook', () => {
       assert.deepStrictEqual(listed(out), ['Never use alert']);
       assert.match(out, /@\.\.\/\.\.\/guide\.md \(outside the project\)/);
     });
+    describe('nor those of a checkout inside it', () => {
+      const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'protocol.file.allow=always', ...args], { cwd, stdio: 'ignore' });
+      const inner = () => path.join(app, 'inner');
+      const KINDS = {
+        'a nested repository': () => { put({ 'rules.md': OTHER, 'deep/er.md': OTHER }, inner()); git(inner(), 'init', '-q'); },
+        'a submodule': () => {
+          put({ 'rules.md': OTHER, 'deep/er.md': OTHER }, other);
+          git(other, 'add', '.');
+          git(other, 'commit', '-qm', 'x');
+          git(app, 'submodule', '--quiet', 'add', other, 'inner');
+          assert.ok(fs.statSync(path.join(inner(), '.git')).isFile());
+        },
+        'a worktree': () => {
+          put({ 'rules.md': OTHER, 'deep/er.md': OTHER });
+          git(app, 'add', '.');
+          git(app, 'commit', '-qm', 'x');
+          git(app, 'worktree', 'add', '-q', 'inner');
+        },
+      };
+      for (const [name, make] of Object.entries(KINDS)) {
+        it(`${name}, at every level and through a link`, () => {
+          make();
+          put({ 'CLAUDE.md': '@guide.md\n@inner/deep/er.md\n', 'guide.md': '- Never use `eval`\n\n@inner/rules.md\n@linked.md\n@inner/gone.md\n' });
+          if (process.platform !== 'win32') fs.symlinkSync('inner/rules.md', path.join(app, 'linked.md'));
+          for (const out of cards()) {
+            assert.deepStrictEqual(listed(out), ['Never use eval']);
+            assert.match(out, /not listed: @inner\/rules\.md \(belongs to another checkout\), /);
+            assert.doesNotMatch(out, /secret/);
+          }
+          const { looked, result } = watch(() => load());
+          const names = ['inner/rules.md', ...(process.platform === 'win32' ? [] : ['linked.md']), 'inner/deep/er.md'];
+          assert.deepStrictEqual(result.unread, names.map(target => ({ target, why: 'belongs to another checkout' })));
+          assert.deepStrictEqual(looked.filter(p => !p.startsWith(app) || p === path.join(app, '.git')), []);
+          // On its own card the inner one has its rules, and none of the outer one.
+          put({ 'CLAUDE.md': '@rules.md\n@../guide.md\n' }, inner());
+          const own = card(inner());
+          assert.deepStrictEqual(listed(own), ['Never use secret of other']);
+          assert.match(own, /@\.\.\/guide\.md \(outside the project\)/);
+        });
+      }
+      it('also when the project is a folder without git', () => {
+        const plain = path.join(tmp, 'plain');
+        put({ 'CLAUDE.md': '@a.md\n@repo/rules.md\n', 'a.md': '- Never use `eval`\n', 'repo/rules.md': OTHER }, plain);
+        git(path.join(plain, 'repo'), 'init', '-q');
+        assert.deepStrictEqual(listed(card(plain)), ['Never use eval']);
+        assert.match(card(plain), /@repo\/rules\.md \(belongs to another checkout\)/);
+      });
+      it('a CLAUDE.md that is a link into one brings in nothing', POSIX_ONLY, () => {
+        KINDS['a nested repository']();
+        put({ 'CLAUDE.md': '@rules.md\n@guide.md\n' }, inner());
+        fs.symlinkSync('inner/CLAUDE.md', path.join(app, 'CLAUDE.md'));
+        assert.deepStrictEqual(listed(card()), []);
+        assert.match(card(), /@rules\.md \(named by a CLAUDE\.md outside the project\), @guide\.md \(named by/);
+      });
+    });
   });
   it('the personal CLAUDE.md brings in nothing, and the card says so', () => {
     put({ '.claude/CLAUDE.md': '- Never use `alert`\n\n@~/notes/mine.md\n@../../shared.md\n', 'notes/mine.md': '- Never use `eval`\n' }, home);

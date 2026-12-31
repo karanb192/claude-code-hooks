@@ -7,6 +7,7 @@
  *
  *   - only files that are really in the project's folder are read, and nothing outside it
  *     is looked at, not even to tell whether it exists;
+ *   - files of another checkout inside that folder are not read;
  *   - only Markdown and text files are read, told by the name as it is written and by the
  *     name of the file that a link leads to;
  *   - `check` is called at every step and throws when the time is up.
@@ -27,6 +28,7 @@ const ABSENT = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG']);
 const TEXT_RE = /\.(?:md|markdown|mdc|txt)$/i;
 const NOT_TEXT = 'not a Markdown or text file';
 const OUTSIDE = 'outside the project';
+const OTHER_CHECKOUT = 'belongs to another checkout';
 const FROM_OUTSIDE = 'named by a CLAUDE.md outside the project';
 
 // The lines outside code fences. A fence closes only on the same character, at least as
@@ -104,6 +106,20 @@ function realIn(root, file) {
   return isInside(root, at) ? at : null;
 }
 
+// Whether a file in `root` belongs to a checkout further in: a nested repository, a submodule
+// or a worktree. Each has a ".git" in its folder, which is a file for the last two.
+function isInOtherCheckout(root, real) {
+  for (let dir = path.dirname(real); dir !== root && isInside(root, dir); dir = path.dirname(dir)) {
+    try {
+      fs.lstatSync(path.join(dir, '.git'));
+      return true;
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  }
+  return false;
+}
+
 const isSame = (a, b) => a.ino === b.ino && a.dev === b.dev;
 
 // Calls `use` with the descriptor of the file that was found at `real`. Something else can
@@ -161,6 +177,7 @@ function readImports(source, text, { root, home, check = () => {} }) {
       real = realIn(root, file);
       if (real === null) return OUTSIDE;
       if (!entries.has(real) && !TEXT_RE.test(real)) return NOT_TEXT;
+      if (isInOtherCheckout(root, real)) return OTHER_CHECKOUT;
       st = fs.lstatSync(real);
     } catch (e) {
       if (ABSENT.has(e.code)) return null;
@@ -202,7 +219,7 @@ function readImports(source, text, { root, home, check = () => {} }) {
   };
 
   const real = fs.realpathSync.native(source);
-  if (root === null || !isInside(root, real)) {
+  if (root === null || !isInside(root, real) || isInOtherCheckout(root, real)) {
     for (const imp of importsOf(text, check)) reject(imp, TEXT_RE.test(imp) ? FROM_OUTSIDE : NOT_TEXT);
   } else {
     entries.set(real, { content: text });

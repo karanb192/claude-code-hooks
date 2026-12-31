@@ -43,11 +43,11 @@ The list is made anew for each card from the files as they are then, and nothing
 
 An import is `@` and a path, at the start of a line or behind a space, outside inline code and fenced code blocks. The path is relative to the file that has the import, or begins with `~/` for the home folder. Only files whose names end in `.md`, `.markdown`, `.mdc` or `.txt` are read, in small or capital letters. Imported files can import others, five levels deep. Every line outside a fenced block that is written as a rule is listed, also in an HTML comment.
 
-**Only files in the project's own folder are read:** the git checkout, or outside git the folder of the CLAUDE.md. It counts where a file really is, links followed, whichever file has the import. The card of one project must not show the text of another. These imports are named on the card as they are written, and not opened:
+**Only files that belong to the project's own checkout are read:** they are in its folder, and no folder between has a `.git` of its own, as a nested repository, a submodule or a worktree has. Outside git, the folder of the CLAUDE.md takes the place of the checkout. It counts where a file really is, links followed, whichever file has the import. The card of one project must not show the text of another. These imports are named on the card as they are written, and not opened:
 
 - anything else than a Markdown or text file, by its name or by the name of the file that a link leads to, such as `@.env`, `@README` or `@run.py`. The `@someone` of a sentence is named too, because the plugin does not look whether there is such a file;
-- an import of a file outside that folder, which `@~/...` usually is;
-- all imports of a CLAUDE.md that is not in that folder: one above several repositories, or your personal `~/.claude/CLAUDE.md`. The rules in that CLAUDE.md itself are judged as always.
+- an import of a file outside that folder, which `@~/...` usually is, or of a file that belongs to another checkout inside it;
+- all imports of a CLAUDE.md that does not belong to that checkout: one above several repositories, or your personal `~/.claude/CLAUDE.md`. The rules in that CLAUDE.md itself are judged as always.
 
 An import of a Markdown or text file that is not there is not named.
 
@@ -96,7 +96,7 @@ Rules, totals and `promote→hook` flags on a card come from one project only. T
 
 | The file is in | The project is |
 |-------------|----------------|
-| A git repository | The repository. All its worktrees share one scorecard. A submodule, or a repository inside another folder or repository, is a project of its own. |
+| A git repository | The repository. All its worktrees share one scorecard. A submodule, or a repository inside another folder or repository, is a project of its own, and its files are not read for the card of the one around it. |
 | A folder inside a repository that has its own CLAUDE.md | That folder, with its own scorecard. |
 | A folder that is not in a git repository | The folder that holds the nearest CLAUDE.md. |
 | The same, with no CLAUDE.md except your personal `~/.claude/CLAUDE.md` | None. Nothing says where a project begins there, so all such folders share one scorecard, called `folders outside any project`. |
