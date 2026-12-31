@@ -25,7 +25,10 @@ const {
   substantiveLines,
   hunkSimilarity,
   toolUseCode,
-  findRevertedCode,
+  findRevertedEdit,
+  indexEdits,
+  statements,
+  withRegistryLock,
   extractDeadEnds,
   matchPrompt,
   matchEdit,
@@ -86,6 +89,7 @@ function makeTranscript() {
           { type: 'text', text: 'Writing the worker threads image processing implementation now.' },
           {
             type: 'tool_use',
+            id: 'toolu_worker',
             name: 'Edit',
             input: {
               file_path: 'src/image.js',
@@ -97,6 +101,7 @@ function makeTranscript() {
         usage: { input_tokens: 1500, output_tokens: 1000 },
       },
     },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_worker', content: 'The file src/image.js has been updated.' }] } },
     {
       type: 'assistant',
       message: {
@@ -105,6 +110,21 @@ function makeTranscript() {
         usage: { input_tokens: 2000, output_tokens: 1500 },
       },
     },
+    {
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_revert',
+            name: 'Edit',
+            input: { file_path: 'src/image.js', old_string: REVERTED_WORKER_CODE, new_string: '// process inline' },
+          },
+        ],
+      },
+    },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_revert', content: 'The file src/image.js has been updated.' }] } },
     { type: 'user', message: { role: 'user', content: 'ok thanks, leave it single threaded then' } },
   ];
 }
@@ -155,6 +175,10 @@ describe('Unit: tokenize / keywords', () => {
     const k = keywords('use worker_threads module and src/index.js');
     assert.ok(k.includes('worker_threads'));
     assert.ok(k.some((w) => w.includes('index.js') || w.includes('src/index.js')));
+  });
+
+  it('reads the last word of a sentence like any other', () => {
+    assert.deepStrictEqual(keywords('Move it to worker threads.'), keywords('Move it to worker threads'));
   });
 });
 
@@ -244,22 +268,23 @@ describe('Unit: toolUseCode', () => {
   });
 });
 
-describe('Unit: findRevertedCode', () => {
-  it('finds the nearest preceding Edit code overlapping the dead-end keywords', () => {
-    const messages = [
-      { message: { content: [{ type: 'tool_use', name: 'Edit', input: { new_string: 'const worker = new Worker(path);\nworker.postMessage(job);' } }] } },
-      { message: { content: [{ type: 'text', text: 'reverting the worker change' }] } },
+describe('Unit: findRevertedEdit', () => {
+  it('finds the preceding Edit that was reversed and that the subject names', () => {
+    const edit = (id, from, to) => [
+      { message: { content: [{ type: 'tool_use', id, name: 'Edit', input: { file_path: 'src/worker-job.js', old_string: from, new_string: to } }] } },
+      { message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'updated' }] } },
     ];
-    const code = findRevertedCode(messages, 1, ['worker', 'postmessage', 'job']);
-    assert.ok(code.includes('new Worker'));
+    const code = 'const worker = new Worker(path);\nworker.postMessage(job);';
+    const messages = [...edit('t1', 'run(job);', code), ...edit('t2', code, 'run(job);')];
+    assert.ok(findRevertedEdit(indexEdits(messages), 4, 'the worker job change').code.includes('new Worker'));
   });
 
-  it('returns "" when no Edit/Write precedes the revert', () => {
+  it('returns null when no Edit/Write precedes the revert', () => {
     const messages = [
       { message: { content: [{ type: 'text', text: 'we should try worker threads' }] } },
       { message: { content: [{ type: 'text', text: 'reverting that idea' }] } },
     ];
-    assert.strictEqual(findRevertedCode(messages, 1, ['worker', 'threads']), '');
+    assert.strictEqual(findRevertedEdit(indexEdits(messages), 1, 'worker threads'), null);
   });
 });
 
@@ -470,7 +495,7 @@ describe('Unit: extractDeadEnds mining precision', () => {
 
   it('still mines an assistant "didn\'t work, changing course" message', () => {
     const msgs = [
-      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: "The worker threads image processing didn't work, switching to a queue instead." }] } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: "I tried the worker threads image processing approach, but it didn't work." }] } },
     ];
     const ends = extractDeadEnds(msgs);
     assert.strictEqual(ends.length, 1);
@@ -487,9 +512,12 @@ describe('Unit: extractDeadEnds mining precision', () => {
     const msgs = [
       { type: 'assistant', message: { role: 'assistant', content: [
         { type: 'text', text: 'adding the worker threads processing pipeline module' },
-        { type: 'tool_use', name: 'Write', input: { content: bigCode } },
+        { type: 'tool_use', id: 'w1', name: 'Edit', input: { file_path: 'src/pipeline.js', old_string: 'run();', new_string: bigCode } },
       ] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w1', content: 'updated' }] } },
       { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'reverting the worker threads processing pipeline change' }] } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'w2', name: 'Edit', input: { file_path: 'src/pipeline.js', old_string: bigCode, new_string: 'run();' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w2', content: 'updated' }] } },
     ];
     const withCode = extractDeadEnds(msgs).find((e) => e.code);
     assert.ok(withCode, 'expected a code-carrying dead end');
@@ -513,6 +541,403 @@ describe('Unit: extractDeadEnds mining precision', () => {
   it('truncateCode is a no-op for small snippets', () => {
     assert.strictEqual(truncateCode('const a = 1;\nconst b = 2;'), 'const a = 1;\nconst b = 2;');
     assert.strictEqual(truncateCode(''), '');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit: what counts as a dead end, generated from statements and frames
+// ─────────────────────────────────────────────────────────────────────────────
+
+const userSays = (text) => ({ type: 'user', message: { role: 'user', content: text } });
+const claudeSays = (text) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+const toolCall = (id, name, input) => ({ type: 'assistant', cwd: '/repo', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+const toolResult = (id, isError) => ({ type: 'user', cwd: '/repo', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: 'result' }] } });
+
+const UNDO_BUTTON_PROMPT = 'Add an undo button to the drawing canvas toolbar with keyboard shortcut';
+const UNDO_BUTTON_AGAIN = 'Fix the undo button on the drawing canvas toolbar';
+const UNDO_BUTTON_SESSION = [userSays(UNDO_BUTTON_PROMPT), claudeSays('Added the button and the shortcut.')];
+
+// [statement, a later prompt on the same subject]
+const WALKED_BACK = [
+  ['I reverted the worker threads image pipeline because it leaked memory.', 'Move the image pipeline to worker threads'],
+  ["I've rolled back the postgres schema split because it caused lock contention.", 'Split the postgres schema again'],
+  ['I am reverting the websocket reconnect backoff.', 'Add websocket reconnect with backoff'],
+  ['Reverted the websocket reconnect backoff.', 'Add websocket reconnect with backoff'],
+  ['Reverting the websocket reconnect backoff change.', 'Add websocket reconnect with backoff'],
+  ['I tried the worker threads image pipeline, but reverted it.', 'Move the image pipeline to worker threads'],
+  ['I undid the websocket reconnect backoff.', 'Add websocket reconnect with backoff'],
+  ['I had to undo the websocket reconnect backoff.', 'Add websocket reconnect with backoff'],
+  ['I gave up on websocket reconnect backoff.', 'Add websocket reconnect with backoff'],
+  ['We abandoned the postgres schema split.', 'Split the postgres schema again'],
+  ['I ruled out the worker threads image pipeline approach.', 'Move the image pipeline to worker threads'],
+  ["I tried the worker threads image pipeline approach, but it didn't work.", 'Move the image pipeline to worker threads'],
+  ['I tried the worker threads image pipeline approach, but it did not work.', 'Move the image pipeline to worker threads'],
+  ['That worker threads image pipeline approach caused a deadlock, reverting.', 'Move the image pipeline to worker threads'],
+];
+
+const ORDINARY = [
+  UNDO_BUTTON_PROMPT,
+  UNDO_BUTTON_AGAIN,
+  'Undo the last drawing canvas edit with Ctrl Z.',
+  'Revert the canvas to its first state when reset is pressed.',
+  'Add a cancel button and revert the form to its saved values.',
+  'Let users undo the last stroke on the drawing canvas.',
+  'How does git revert differ from git reset --hard when the branch is shared?',
+  'I ruled out a network problem, so the delay comes from the parser module.',
+  'I ruled out the retry approach as the cause of the delay in the parser.',
+  'Added the undo button and the redo shortcut to the toolbar.',
+  'You can revert the websocket change with git revert HEAD.',
+  'The transaction was rolled back when the insert failed.',
+  'Reverted commits stay visible in the branch history.',
+  'Reverting the websocket client change would lose the backoff.',
+  'Reverting the websocket client change, even partially, would break the build.',
+  'Reverting the websocket client change fails the new regression test.',
+  'Abandoned carts are cleaned by the nightly email job.',
+  'The handler catches the error, reverting the optimistic update in the store.',
+  'The form handler catches the error, reverting.',
+  'The client gave up after three retries, so the request fails.',
+  'I fixed the broken link in the websocket documentation page.',
+  "The login button didn't work because the click handler was missing.",
+  "I tried the login page button, but it didn't work.",
+  "The --force option doesn't work on Windows because of path quoting.",
+  'The missing await caused a race condition in the parser module.',
+  'The settings page is a dead end for keyboard users.',
+  'I temporarily reverted the websocket client fix to confirm the new test fails.',
+  'I reverted the websocket client fix, watched the test fail, then restored it.',
+  'I reverted the websocket client fix. Then restored it.',
+  'I accidentally reverted my websocket client edits.',
+  'I reverted nothing in the websocket client module.',
+  'We should abandon the websocket client module soon.',
+];
+
+const lower = (s) => (/^I\b/.test(s) ? s : s[0].toLowerCase() + s.slice(1));
+const noStop = (s) => s.replace(/[.?]$/, '');
+// Each frame makes a statement something the speaker does not assert, or adds a
+// second subject to it.
+const FRAMES = {
+  'double quotes': (s) => `The log has "${s}" in yellow.`,
+  'double quotes after another sentence': (s) => `The log says "Hello. ${s}"`,
+  'double quotes over two paragraphs': (s) => `The log has "Hello.\n\n${s}" in yellow.`,
+  'curly quotes': (s) => `The log has “Hello. ${s}” in yellow.`,
+  'single quotes': (s) => `The log has 'Hello. ${s}' in yellow.`,
+  'single quotes over two paragraphs': (s) => `The log has 'Hello.\n\n${s}' in yellow.`,
+  'curly single quotes': (s) => `The log has ‘Hello. ${s}’ in yellow.`,
+  'a quote that never closes': (s) => `The log has "Hello. ${s}`,
+  'an inch mark before a quote': (s) => `The 5" log has "Hello. ${s}" in yellow.`,
+  'inline code': (s) => `The log has \`Hello. ${s}\` in yellow.`,
+  'inline code over two lines': (s) => `The log has \`Hello.\n${s}\` in yellow.`,
+  'double backticks': (s) => `The log has \`\`Hello. ${s}\`\` in yellow.`,
+  'a code block': (s) => `The output:\n\`\`\`\nHello.\n${s}\n\`\`\`\nThat is all.`,
+  'a tilde code block': (s) => `The output.\n~~~text\n${s}\n~~~\nThat is all.`,
+  'an indented code block': (s) => `The output.\n\n    ${s}\n\nThat is all.`,
+  'a block quote': (s) => `The log has this.\n> Hello.\n${s}`,
+  'a table': (s) => `The log has this.\n\n| Hello | ${s} |\n|---|---|`,
+  'a comment': (s) => `<!--\n${s}\n-->\nThat is all.`,
+  'a tagged block': (s) => `<system-reminder>Hello.\n${s}</system-reminder>\nThat is all.`,
+  'an introduced line': (s) => `Suggested commit message:\n\n${s}`,
+  'an introduced letter': (s) => `Suggested reply:\n\nHello Bob.\n\n${s}`,
+  'a heading': (s) => `## What I did not do\n\n${s}`,
+  'an introduced list': (s) => `The changelog says:\n- Hello.\n- ${s}`,
+  'a denial': (s) => `I never said ${lower(s)}`,
+  'a flat denial': (s) => `It is not true that ${lower(s)}`,
+  'a denial over two lines': (s) => `I never said that\n${s}`,
+  'a denial over two paragraphs': (s) => `I never said that\n\n${s}`,
+  'a denial that trails off': (s) => `I never said... ${s}`,
+  'someone else': (s) => `The reviewer said ${lower(s)}`,
+  'someone else over two lines': (s) => `According to the reviewer\n${s}`,
+  'someone else, without "said"': (s) => `The log shows ${lower(s)}`,
+  'someone else, afterwards': (s) => `${noStop(s)}, according to the log.`,
+  'a note from someone else': (s) => `Her note: ${lower(s)}`,
+  'an example': (s) => `A message can be short, e.g. ${s}`,
+  'a condition': (s) => `If the tests fail, ${lower(s)}`,
+  'a condition, afterwards': (s) => `${noStop(s)} if the tests fail.`,
+  'a question': (s) => `${noStop(s)}?`,
+  'a question about it': (s) => `Should the notes say ${noStop(lower(s))}?`,
+  'a second subject, denied': (s) => `${noStop(s)}, not the undo button on the drawing canvas toolbar.`,
+  'a second subject, kept': (s) => `${noStop(s)}, keeping the undo button on the drawing canvas toolbar.`,
+  'a second subject, kept, without a comma': (s) => `${noStop(s)} but kept the undo button on the drawing canvas toolbar.`,
+  'a second subject, instead': (s) => `${noStop(s)} instead of the undo button on the drawing canvas toolbar.`,
+  'a second subject, preferred': (s) => `${noStop(s)} in favor of the undo button on the drawing canvas toolbar.`,
+};
+
+describe('Generated: a statement counts, a framed one does not', () => {
+  for (const [who, says] of [['Claude', claudeSays], ['the user', userSays]]) {
+    const stores = (text) => extractDeadEnds([...UNDO_BUTTON_SESSION, says(text)]).length > 0;
+    for (const [statement, laterPrompt] of WALKED_BACK) {
+      it(`${who}: ${statement}`, () => {
+        const ends = extractDeadEnds([...UNDO_BUTTON_SESSION, says(statement)]);
+        assert.strictEqual(ends.length, 1, 'a plain statement stores one entry');
+        const extra = ends[0].keywords.filter((k) => !keywords(statement, Infinity).includes(k));
+        assert.deepStrictEqual(extra, [], 'its keywords come from the statement');
+        assert.strictEqual(matchPrompt(laterPrompt, ends).length, 1, 'it warns on its own subject');
+        assert.deepStrictEqual(matchPrompt(UNDO_BUTTON_AGAIN, ends), [], 'and not on the other one');
+        assert.deepStrictEqual(Object.keys(FRAMES).filter((f) => stores(FRAMES[f](statement))), [], 'a framed statement stores nothing');
+      });
+    }
+    for (const text of ORDINARY) {
+      it(`${who}, ordinary: ${text}`, () => {
+        assert.strictEqual(stores(text), false, 'plain');
+        assert.deepStrictEqual(Object.keys(FRAMES).filter((f) => stores(FRAMES[f](text))), []);
+      });
+    }
+  }
+
+  it('stores nothing for a session that adds an undo button', () => {
+    assert.deepStrictEqual(extractDeadEnds(UNDO_BUTTON_SESSION), []);
+  });
+
+  it('takes keywords from the subject, not from the reason', () => {
+    const [end] = extractDeadEnds([claudeSays('I reverted the cache layer change because worker threads need the image pipeline.')]);
+    assert.deepStrictEqual(end.keywords, ['cache', 'layer', 'change']);
+  });
+
+  it('reads a statement wrapped over two lines, and one with a name in backticks', () => {
+    const [wrapped] = extractDeadEnds([claudeSays('I reverted the worker threads\nimage pipeline.')]);
+    assert.deepStrictEqual(wrapped.keywords, ['worker', 'threads', 'image', 'pipeline']);
+    const [code] = extractDeadEnds([claudeSays('I reverted the `worker_threads` image pipeline.')]);
+    assert.deepStrictEqual(code.keywords, ['worker_threads', 'image', 'pipeline']);
+  });
+
+  it('ignores rows that nobody said: client notes, summaries and bookkeeping', () => {
+    const [text] = WALKED_BACK[0];
+    assert.deepStrictEqual(extractDeadEnds([{ ...userSays(text), isMeta: true }]), []);
+    assert.deepStrictEqual(extractDeadEnds([{ ...userSays(text), isCompactSummary: true }]), []);
+    assert.deepStrictEqual(extractDeadEnds([{ type: 'system', content: text }]), []);
+  });
+});
+
+describe('Unit: evidence that an edit was reverted', () => {
+  const WORKER = 'const worker = new Worker("./image-worker.js");\nworker.on("message", handleImage);\nworker.postMessage(imageJob);';
+  const INLINE = 'const image = resizeInline(imageJob);\nhandleImage(image);\nreturn image;';
+  const CACHE = 'const cache = new Map();\ncache.set(key, value);\nreturn cache.get(key);';
+  const FILE = '/repo/src/image-worker.js';
+  const ok = (id, name, input) => [toolCall(id, name, input), toolResult(id, false)];
+  const editCall = (id, file, from, to) => toolCall(id, 'Edit', { file_path: file, old_string: from, new_string: to });
+  const edit = (id, file, from, to) => [editCall(id, file, from, to), toolResult(id, false)];
+  const bash = (id, command) => ok(id, 'Bash', { command });
+  const TRY = edit('t1', FILE, INLINE, WORKER);
+  const REVERSE = edit('t2', FILE, WORKER, INLINE);
+  const DONE = claudeSays('I reverted the image worker change because it leaked memory.');
+  const snapshots = (...messages) => extractDeadEnds(messages.flat()).map((e) => e.code);
+
+  it('takes an edit that a later edit reverses, before or after the statement', () => {
+    assert.deepStrictEqual(snapshots(TRY, REVERSE, DONE), [WORKER]);
+    assert.deepStrictEqual(snapshots(TRY, claudeSays('I am reverting the image worker change.'), REVERSE), [WORKER]);
+  });
+
+  it('takes an edit whose file git put back', () => {
+    for (const command of ['git checkout -- src/image-worker.js', 'git checkout HEAD -- src/image-worker.js', 'git restore src/image-worker.js', 'git restore -- src/image-worker.js', 'git restore --worktree src/image-worker.js']) {
+      assert.deepStrictEqual(snapshots(TRY, bash('t2', command), DONE), [WORKER], command);
+    }
+  });
+
+  it('takes no snapshot from a command that does not prove the file was put back', () => {
+    const f = 'src/image-worker.js';
+    for (const command of [
+      `git checkout ${f}`, `git checkout HEAD ${f}`, `git restore --staged ${f}`, 'git restore tests/image-worker.js', `git restore other/${f}`, 'git restore .',
+      `echo git restore ${f}`, `echo "git checkout -- ${f}"`, `git checkout feature -- ${f}`, `git checkout feature ${f}`, `git checkout -b ${f}`,
+      `git restore --source=HEAD~3 ${f}`, `git -C sub restore ${f}`, `cd sub && git restore ${f}`, `git restore ${f} || true`, `git restore ${f} # later`, `grep "git restore ${f}" notes.txt`,
+    ]) {
+      assert.deepStrictEqual(snapshots(TRY, bash('t2', command), DONE), [undefined], command);
+    }
+  });
+
+  it('does not take a branch name for a file name', () => {
+    const cacheEdit = edit('t1', '/repo/cache', 'x', CACHE);
+    cacheEdit[0].message.content.unshift({ type: 'text', text: 'Adding the cache layer.' });
+    const said = claudeSays('I reverted the cache layer change.');
+    assert.deepStrictEqual(snapshots(cacheEdit, bash('t2', 'git checkout cache'), said), [undefined]);
+    assert.deepStrictEqual(snapshots(cacheEdit, bash('t2', 'git restore cache'), said), [undefined]);
+  });
+
+  it('takes no snapshot when the restore failed, has no result, or follows a git command that can change the index', () => {
+    const restore = toolCall('t2', 'Bash', { command: 'git restore src/image-worker.js' });
+    assert.deepStrictEqual(snapshots(TRY, restore, toolResult('t2', true), DONE), [undefined]);
+    assert.deepStrictEqual(snapshots(TRY, restore, DONE), [undefined]);
+    assert.deepStrictEqual(snapshots(TRY, bash('t3', 'git add -A'), restore, toolResult('t2', false), DONE), [undefined]);
+    assert.deepStrictEqual(snapshots(TRY, bash('t3', 'git diff src'), restore, toolResult('t2', false), DONE), [WORKER]);
+  });
+
+  it('takes no snapshot when the edit failed, has no result, or is still in place', () => {
+    assert.deepStrictEqual(snapshots(TRY[0], toolResult('t1', true), REVERSE, DONE), [undefined]);
+    assert.deepStrictEqual(snapshots(TRY[0], REVERSE, DONE), [undefined]);
+    assert.deepStrictEqual(snapshots(TRY, DONE), [undefined]);
+    assert.deepStrictEqual(snapshots(TRY, claudeSays('I am reverting the image worker change.')), [undefined]);
+  });
+
+  it('goes by the order in which calls finished', () => {
+    const restore = toolCall('t2', 'Bash', { command: 'git restore src/image-worker.js' });
+    const inverse = editCall('t2', FILE, WORKER, INLINE);
+    for (const second of [restore, inverse]) {
+      assert.deepStrictEqual(snapshots(TRY[0], second, toolResult('t2', false), toolResult('t1', false), DONE), [undefined], 'the reversal finished first');
+      assert.deepStrictEqual(snapshots(TRY[0], second, toolResult('t1', false), toolResult('t2', false), DONE), [undefined], 'it started before the edit had finished');
+    }
+    const again = editCall('t3', FILE, INLINE, WORKER);
+    assert.deepStrictEqual(snapshots(TRY, again, restore, toolResult('t2', false), toolResult('t3', false), DONE), [undefined], 'another edit of the file was still running');
+  });
+
+  it('takes no snapshot when the edit was applied again', () => {
+    assert.deepStrictEqual(snapshots(TRY, REVERSE, edit('t3', FILE, INLINE, WORKER), DONE), [undefined]);
+  });
+
+  it('takes no snapshot from a reversed edit that the statement does not name', () => {
+    assert.deepStrictEqual(snapshots(edit('t1', '/repo/src/cache.js', 'x', CACHE), edit('t2', '/repo/src/cache.js', CACHE, 'x'), DONE), [undefined]);
+  });
+
+  it('reads a long transcript once, however many statements it holds', () => {
+    const rows = (n) => Array.from({ length: n / 3 }, (_, i) => [
+      ...edit(`e${i}`, `/repo/src/part${i % 7}.js`, `old${i}`, `const part${i} = build(${i});`),
+      claudeSays(`I reverted the part${i} builder change because area${i} leaked.`),
+    ]).flat();
+    const time = (messages) => {
+      const t0 = process.hrtime.bigint();
+      assert.ok(extractDeadEnds(messages).length > 100);
+      return Number(process.hrtime.bigint() - t0) / 1e6;
+    };
+    const small = rows(1500);
+    const large = rows(6000);
+    time(small);
+    const ratio = Math.min(...[1, 2, 3].map(() => time(large))) / Math.min(...[1, 2, 3].map(() => time(small)));
+    assert.ok(ratio < 10, `four times the rows took ${ratio.toFixed(1)} times as long`);
+  });
+
+  describe('a request from the user', () => {
+    const resize = [editCall('t1', FILE, INLINE, WORKER), toolResult('t1', false)];
+    resize[0].message.content.unshift({ type: 'text', text: 'Moving image resizing onto worker threads.' });
+    const cache = edit('c1', '/repo/src/cache.js', 'x', CACHE);
+    const cacheBack = edit('c2', '/repo/src/cache.js', CACHE, 'x');
+
+    it('counts when it only points back and the edit just made is reversed after it', () => {
+      for (const request of ['Undo that, please.', 'revert it', 'Please revert the last change.', 'no, undo that change']) {
+        assert.deepStrictEqual(extractDeadEnds([...resize, userSays(request)]), [], `${request} (not done)`);
+        const [end] = extractDeadEnds([...resize, userSays(request), ...REVERSE]);
+        assert.strictEqual(end.code, WORKER, request);
+        assert.strictEqual(matchPrompt('Move image resizing onto worker threads again', [end]).length, 1, request);
+      }
+    });
+
+    it('never counts when it has a subject of its own, whatever is reversed', () => {
+      for (const request of ['Undo the last drawing canvas edit with Ctrl Z.', 'Revert the image worker change.', 'Undo that when the user presses Ctrl Z.', 'Add a toast. Undo that.', 'Can you undo that?']) {
+        assert.deepStrictEqual(extractDeadEnds([...resize, userSays(request), ...REVERSE]), [], request);
+        assert.deepStrictEqual(extractDeadEnds([...cache, userSays(request), ...cacheBack]), [], request);
+      }
+    });
+
+    it('does not count when something other than the last edit is reversed', () => {
+      assert.deepStrictEqual(extractDeadEnds([...cache, ...resize, userSays('Undo that.'), ...cacheBack]), []);
+      assert.deepStrictEqual(extractDeadEnds([...resize, ...REVERSE, userSays('Undo that.')]), [], 'reversed before the request');
+    });
+  });
+});
+
+describe('Unit: entries stored by earlier versions', () => {
+  let tmp;
+  before(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-de-old-')); });
+  after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} });
+
+  const stored = (id, signal, summary) => ({
+    id, date: '2026-01-01', ts: new Date().toISOString(), summary, reason: 'x', signal, keywords: keywords(UNDO_BUTTON_PROMPT), fingerprint: id, source_event: 'Stop',
+  });
+
+  it('are listed as no longer warning, whatever they say, and stay in the file', () => {
+    const file = path.join(tmp, 'old.jsonl');
+    const lines = [
+      stored('button', 'undo', UNDO_BUTTON_PROMPT),
+      stored('report', 'didnt-work', "I tried the undo button approach, but it didn't work."),
+      stored('worker', 'reverted', 'I reverted the worker threads image pipeline.'),
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n';
+    fs.writeFileSync(file, lines);
+    const entries = readRegistry(file);
+    assert.deepStrictEqual(entries.map((e) => e.silent), [true, true, true]);
+    assert.strictEqual((renderRegistry(entries).match(/no longer warns/g) || []).length, 3);
+    compactRegistry(file);
+    persistDeadEnds(file, [], {});
+    assert.strictEqual(fs.readFileSync(file, 'utf-8'), lines);
+  });
+
+  it('do not keep the same dead end from being stored again with evidence', () => {
+    const file = path.join(tmp, 'again.jsonl');
+    fs.writeFileSync(file, JSON.stringify(stored('same', 'reverted', 'I reverted it.')) + '\n');
+    persistDeadEnds(file, [{ summary: 's', reason: 'r', signal: 'reverted', keywords: ['a', 'b', 'c'], fingerprint: 'same' }], {});
+    assert.deepStrictEqual(readRegistry(file).map((e) => !!e.silent), [true, false]);
+  });
+
+  it('leaves hand-written entries alone', () => {
+    const file = path.join(tmp, 'hand.jsonl');
+    fs.writeFileSync(file, JSON.stringify({ fingerprint: 'mine', keywords: ['a', 'b', 'c'], summary: 'Undo button', code: 'x' }) + '\n');
+    const [entry] = readRegistry(file);
+    assert.deepStrictEqual([entry.code, entry.silent], ['x', undefined]);
+  });
+});
+
+describe('Unit: writing the registry', () => {
+  let tmp;
+  before(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-de-lock-')); });
+  after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} });
+  const full = (name) => {
+    const file = path.join(tmp, name);
+    fs.writeFileSync(file, Array.from({ length: MAX_REGISTRY_ENTRIES + 50 }, (_, i) => JSON.stringify({ fingerprint: `fp${i}`, ts: new Date().toISOString() })).join('\n') + '\n');
+    return file;
+  };
+  const candidate = (fingerprint, code) => ({ summary: 's', reason: 'r', signal: 'reverted', keywords: ['a', 'b', 'c'], fingerprint, code });
+  const child = (code, ...args) => new Promise((resolve, reject) => {
+    const c = spawn(process.execPath, ['-e', code, ...args], { env: { ...process.env, HOME: tmp }, stdio: ['ignore', 'ignore', 'inherit'] });
+    c.on('close', (status) => (status === 0 ? resolve(c.pid) : reject(new Error(`exited with ${status}`))));
+  });
+
+  it('writes nothing while another session holds the lock', () => {
+    const file = full('held.jsonl');
+    const before = fs.readFileSync(file, 'utf-8');
+    withRegistryLock(file, 0, () => {
+      assert.strictEqual(persistDeadEnds(file, [candidate('late')], {}), null, 'the caller learns that nothing was stored');
+      compactRegistry(file);
+    });
+    assert.strictEqual(fs.readFileSync(file, 'utf-8'), before);
+    assert.strictEqual(persistDeadEnds(file, [candidate('late')], {}).length, 1, 'the next Stop stores it');
+    compactRegistry(file);
+    assert.strictEqual(readRegistry(file).length, MAX_REGISTRY_ENTRIES);
+    assert.deepStrictEqual(fs.readdirSync(tmp).filter((f) => f.startsWith('held.jsonl.')), []);
+  });
+
+  it('takes over a lock only when its owner is a process of this machine that is gone', async () => {
+    const file = path.join(tmp, 'dead.jsonl');
+    const gone = await child('');
+    const host = os.hostname().replace(/\s/g, '');
+    for (const [owner, takenOver] of [[`${host} ${gone}`, true], [`${host} ${process.pid}`, false], [`elsewhere ${gone}`, false], ['', false]]) {
+      fs.writeFileSync(`${file}.lock`, owner);
+      assert.strictEqual(withRegistryLock(file, 100, () => 'ran'), takenOver ? 'ran' : null, owner);
+      fs.rmSync(`${file}.lock`, { force: true });
+    }
+  });
+
+  it('keeps every entry it reports as stored when sessions write and compact at once', async () => {
+    const file = full('race.jsonl');
+    const writer = `
+      const m = require(${JSON.stringify(SCRIPT_PATH)});
+      const [file, who] = process.argv.slice(1);
+      for (let i = 0; i < 25; i++) {
+        const entry = { summary: 's', reason: 'r', signal: 'reverted', keywords: ['a', 'b', 'c'], fingerprint: who + '-' + i };
+        if (m.persistDeadEnds(file, [entry], {})) require('fs').appendFileSync(file + '.stored', entry.fingerprint + '\\n');
+        m.compactRegistry(file);
+      }`;
+    await Promise.all(['w1', 'w2', 'w3', 'w4'].map((who) => child(writer, file, who)));
+    const reported = fs.readFileSync(`${file}.stored`, 'utf-8').trim().split('\n').sort();
+    const kept = readRegistry(file).map((e) => e.fingerprint).filter((f) => /^w\d-/.test(f)).sort();
+    assert.ok(reported.length > 0);
+    assert.deepStrictEqual(kept, reported);
+  });
+
+  it('follows later evidence in the same session: the snapshot comes and goes', () => {
+    const file = path.join(tmp, 'evidence.jsonl');
+    const code = 'a();\nb();\nc();';
+    const now = () => readRegistry(file).map((e) => e.code);
+    persistDeadEnds(file, [candidate('fp')], { session_id: 's1' });
+    persistDeadEnds(file, [candidate('fp', code)], { session_id: 's1' });
+    assert.deepStrictEqual(now(), [code]);
+    persistDeadEnds(file, [candidate('fp')], { session_id: 's2' });
+    assert.deepStrictEqual(now(), [code], 'another session has no say');
+    persistDeadEnds(file, [candidate('fp')], { session_id: 's1' });
+    assert.deepStrictEqual(now(), [undefined]);
   });
 });
 
@@ -912,6 +1337,44 @@ describe('Integration: stdin/stdout hook flow', () => {
     assert.ok(output.hookSpecificOutput?.permissionDecisionReason.includes('DEAD END'));
     // The date is the mine date (today), not a fixture value: assert format only.
     assert.ok(/\d{4}-\d{2}-\d{2}/.test(output.hookSpecificOutput?.permissionDecisionReason));
+  });
+
+  it('an undo-button session stores nothing, and a later undo-button prompt gets no warning', async () => {
+    const cwd = path.join(home, 'proj-undo-button');
+    const { file } = withTranscript([userSays(UNDO_BUTTON_PROMPT), claudeSays('Added the button and the shortcut.')]);
+    await runHook({ hook_event_name: 'Stop', cwd, transcript_path: file, session_id: 'sess-undo' }, home);
+    assert.strictEqual(fs.existsSync(registryFileForHome(home, cwd)), false, 'nothing was stored');
+    const { output } = await runHook({ hook_event_name: 'UserPromptSubmit', cwd, prompt: 'Fix the undo button on the drawing canvas toolbar' }, home);
+    assert.deepStrictEqual(output, {});
+  });
+
+  it('in a session with both, only the reverted approach warns later', async () => {
+    const cwd = path.join(home, 'proj-mixed');
+    const { file } = withTranscript([...UNDO_BUTTON_SESSION, claudeSays('I reverted the worker threads image pipeline because it leaked memory.')]);
+    await runHook({ hook_event_name: 'Stop', cwd, transcript_path: file, session_id: 'sess-mixed' }, home);
+    const ask = async (prompt) => (await runHook({ hook_event_name: 'UserPromptSubmit', cwd, prompt }, home)).output;
+    assert.deepStrictEqual(await ask('Fix the undo button on the drawing canvas toolbar'), {});
+    assert.match((await ask('Move the image pipeline to worker threads')).hookSpecificOutput.additionalContext, /DEAD END/);
+  });
+
+  it('an entry of an earlier version neither warns nor asks, and stays in the file', async () => {
+    const cwd = path.join(home, 'proj-old-entry');
+    const regFile = registryFileForHome(home, cwd);
+    fs.mkdirSync(path.dirname(regFile), { recursive: true });
+    const line = JSON.stringify({
+      id: 'old', date: new Date().toISOString().slice(0, 10), ts: new Date().toISOString(),
+      summary: UNDO_BUTTON_PROMPT, reason: 'undone', signal: 'undo', keywords: keywords(UNDO_BUTTON_PROMPT), fingerprint: 'old',
+      code: REVERTED_WORKER_CODE,
+    }) + '\n';
+    fs.writeFileSync(regFile, line);
+    const prompt = await runHook({ hook_event_name: 'UserPromptSubmit', cwd, prompt: 'Fix the undo button on the drawing canvas toolbar' }, home);
+    assert.deepStrictEqual(prompt.output, {});
+    const edit = await runHook({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { new_string: REVERTED_WORKER_CODE }, cwd }, home);
+    assert.deepStrictEqual(edit.output, {});
+
+    const { file } = withTranscript([userSays('add a hello world function'), claudeSays('Added it.')]);
+    await runHook({ hook_event_name: 'Stop', cwd, transcript_path: file, session_id: 'sess-old' }, home);
+    assert.strictEqual(fs.readFileSync(regFile, 'utf-8'), line);
   });
 
   it('PreToolUse is a no-op for a non-Edit/Write tool', async () => {

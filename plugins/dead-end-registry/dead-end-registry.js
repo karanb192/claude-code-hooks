@@ -19,8 +19,10 @@
  * transcript JSONL (input.transcript_path). Degrades to a char-based estimate when
  * usage is absent, and omits the dollar figure when nothing can be estimated.
  *
- * The extraction is fully deterministic (revert-signal heuristics + tool-result
- * scanning). An OPTIONAL model pass can be layered on top by config, but is never
+ * The extraction is fully deterministic. A sentence counts when all of it fits one of a
+ * few fixed forms that report an approach being walked back. The rule for everything else
+ * is: when the evidence is not there, do the harmless thing. No statement, no entry;
+ * no proof that an edit was reverted, no code snapshot. An OPTIONAL model pass can be layered on top by config, but is never
  * required and never contacted in tests.
  *
  * Scope + hygiene:
@@ -67,6 +69,7 @@ const crypto = require('crypto');
 // Constants / config
 // ─────────────────────────────────────────────────────────────────────────────
 
+
 const HOME = process.env.HOME || require('os').homedir();
 const LOG_DIR = path.join(HOME, '.claude', 'hooks-logs');
 const REGISTRY_DIR = path.join(HOME, '.claude', 'dead-end-registry');
@@ -90,21 +93,9 @@ const MAX_AGE_DAYS = 60;
 const MAX_CODE_LINES = 80;
 const MAX_CODE_CHARS = 4000;
 
-// Signals that a preceding approach was abandoned / reverted / ruled out.
-// `weak: true` patterns describe a *symptom* rather than an explicit
-// abandonment action. They are only trusted on assistant messages: a USER
-// saying "the login page is broken" is a bug report, not a dead end, and
-// mining it would poison the registry with false positives.
-const REVERT_PATTERNS = [
-  { id: 'reverted', regex: /\b(revert(?:ed|ing)?|rolled?\s+back|roll\s+back|backed\s+out)\b/i, reason: 'reverted' },
-  { id: 'undo', regex: /\b(undo|undid|git\s+revert|git\s+reset\s+--hard|restore\s+the\s+old)\b/i, reason: 'undone' },
-  { id: 'didnt-work', regex: /\b(didn['’]?t\s+work|does\s+not\s+work|doesn['’]?t\s+work|not\s+working|broke\s+(?:the|everything)|broken)\b/i, reason: "didn't work", weak: true },
-  { id: 'abandon', regex: /\b(abandon(?:ed|ing)?|give\s+up|giving\s+up|gave\s+up|scrap(?:ped)?\s+that|drop\s+(?:this|that)\s+approach)\b/i, reason: 'abandoned' },
-  { id: 'ruled-out', regex: /\b(ruled?\s+out|dead\s+end|won['’]?t\s+work|that\s+approach\s+(?:failed|is\s+wrong)|wrong\s+approach|bad\s+idea)\b/i, reason: 'ruled out' },
-  // Defect nouns alone are NOT a signal ("this mutex avoids a race condition"
-  // must not be mined). Require a causal verb: the change *caused* the defect.
-  { id: 'race-cond', regex: /\b(?:caused|causing|introduced|introducing|created|hit|ran\s+into|led\s+to|resulted?\s+in|triggered)\b[^.!?\n]{0,120}?\b(?:race\s+condition|deadlock|infinite\s+loop|memory\s+leak|regression)\b/i, reason: 'caused a defect', weak: true },
-];
+// Bumped when the rules for storing a dead end get stricter. Entries stored under
+// an older number, or none, are listed but no longer warn (see usableEntries).
+const MINING_RULES = 2;
 
 // Nouns that usually name the *thing that was tried*: used to summarise the
 // approach and to build the keyword fingerprint for later matching.
@@ -172,6 +163,7 @@ function tokenize(text) {
     .toLowerCase()
     .replace(/[`'"“”‘’]/g, '')
     .split(/[^a-z0-9_./+#-]+/)
+    .map((w) => w.replace(/[./-]+$/, '')) // "threads." at the end of a sentence is "threads"
     .filter((w) => w.length >= 3 && !STOPWORDS.has(w));
 }
 
@@ -372,41 +364,243 @@ function usdFor(tokens) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Reading a message: which sentences report an abandoned approach? (pure)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Stands in for text that is not read. No form below accepts it.
+const UNREAD = '\u241F';
+
+// From here on the words may be somebody else's, or not sentences at all: a double
+// quote, an opening single quote, a backtick without a partner on its line, a tag, or
+// a line that starts a list, heading, table, block quote, rule or code block.
+const STOP_READING = /["“”`]|(?:^|[\s([{])['‘](?=\S)|<[a-z!/]|^(?: {4}|\t|[^\S\n]*(?:[-*+#>|~=]|\d+[.)]\s))/im;
+
+// Longer than any sentence the forms below accept, and slow to search.
+const MAX_SENTENCE_CHARS = 300;
+
+/**
+ * The sentences that open a message in the speaker's own voice. Reading ends at the
+ * first thing that could be a quote or a list, and after a paragraph that does not
+ * end like a sentence ("Suggested reply:", "What I did not do"), because what follows
+ * may belong to it. Wrapped lines are joined first, so "I never said that" on one
+ * line still governs the next.
+ */
+function statements(text) {
+  let prose = String(text || '')
+    .replace(/\*\*|(?<=\S)\*|\*(?=\S)/g, '')
+    .replace(/’/g, "'")
+    .replace(/`([^`\s]+)`/g, '$1') // one word of code is a name
+    .replace(/`[^`\n]+`/g, UNREAD);
+  const stop = STOP_READING.exec(prose);
+  if (stop) prose = prose.slice(0, stop.index) + UNREAD;
+
+  const out = [];
+  for (const paragraph of prose.split(/\n[^\S\n]*\n/)) {
+    const joined = paragraph.replace(/\s+/g, ' ').trim();
+    if (!joined) continue;
+    // A word of three letters before the stop, so "e.g. I reverted" is not split.
+    out.push(...joined.split(/(?<=\w{3}[.!?;])\s/));
+    if (!/\w[.!?]$/.test(joined)) break;
+  }
+  return out;
+}
+
+// The words that can start, join, negate or qualify a phrase. A subject holds none of
+// them, so it is one plain phrase: "the worker threads change", but not "the cache
+// change, not the worker threads" or "the worker threads change, even partially".
+const FUNCTION_WORDS = [
+  'the|a|an|this|that|these|those|my|our|your|his|her|its|their|i|we|you|he|she|it|they|them|me|us',
+  'not|no|never|nothing|none|neither|nor|only|even|just|almost|nearly|half|some|any|most|now|then|again|later|\\w+ly',
+  'and|or|but|so|yet|except|without|instead|than|rather|while|though|although|because|since|as|if|unless|until|when|where|which|who|what|whether',
+  'in|on|at|of|for|from|to|into|onto|with|by|about|after|before|over|under|between|against|during|via|per',
+  'is|are|was|were|be|been|am|has|have|had|do|does|did|will|would|can|could|may|might|must|should|shall',
+  'keep|keeps|keeping|kept|leave|leaves|leaving|left',
+].join('|');
+const WORD = `(?!(?:${FUNCTION_WORDS})(?![\\w./-]))\\w[\\w./-]*`;
+const THE = '(?:the|this|that|these|those|my|our|your)\\s';
+const WAY = '(?:approach|idea|design|plan|route|option)';
+
+const PHRASE = `(?:${WORD}\\s){0,7}${WORD}`;
+// The reason may say anything but a second thing that was done or chosen.
+const BECAUSE = '(?:\\s(?:because|since)(?:\\s(?!(?:and|or|but|then|so|if|unless|until|though|although|while|except|instead|rather|favou?r|keep\\w*|kept)\\b)[\\w\'./-]+){1,30})?';
+const END = '(?:\\snow)?' + BECAUSE + '[.!;]?$';
+const START = "^(?:(?:ok|okay|so|then|also|finally|unfortunately)\\b,?\\s)?";
+const I = '(?:i|we)';
+const I_HAVE = `${I}(?:'ve|\\shave)?\\s(?:(?:now|just|already)\\s)?`;
+const I_AM = `${I}(?:'m|'re|\\sam|\\sare)\\s(?:now\\s)?`;
+
+/**
+ * "I reverted X", "I am reverting X", "I had to revert X", "I tried X and reverted
+ * it", "Reverted the X", "Reverting the X change". Each form has to fit the sentence
+ * from its first word to its last, and `subject` is what was walked back.
+ */
+function walkedBack(past, ing, base) {
+  return new RegExp(
+    `${START}(?:(?:${I_HAVE}(?:${past})|${I_AM}(?:${ing})|${I}\\shad\\sto\\s(?:${base}))\\s(?<subject>(?:${THE})?${PHRASE})` +
+      `|${I}\\stried\\s(?<tried>(?:${THE})?${PHRASE}),?\\s(?:and|but|so)\\s(?:${I}\\s)?(?:${past})\\sit` +
+      `|(?:${past})\\s(?<bare>${THE}${PHRASE})` +
+      `|(?:${ing})\\s(?<ongoing>${THE}(?:(?!change\\b)${WORD}\\s){1,7}change))${END}`,
+    'i'
+  );
+}
+
+const DEFECT = '(?:race\\scondition|deadlock|infinite\\sloop|memory\\sleak|regression)';
+
+// Each `regex` is a whole sentence, not a keyword.
+const REVERT_PATTERNS = [
+  { id: 'reverted', reason: 'reverted', regex: walkedBack('reverted|rolled\\sback|backed\\sout', 'reverting', 'revert|roll\\sback|back\\sout') },
+  { id: 'undo', reason: 'undone', regex: walkedBack('undid', 'undoing', 'undo') },
+  { id: 'abandon', reason: 'abandoned', regex: walkedBack('abandoned|gave\\sup\\son|scrapped', 'abandoning|giving\\sup\\son|scrapping', 'abandon|give\\sup\\son|scrap') },
+  // These name a way of working. "I ruled out a network problem" is a diagnosis, and
+  // "I tried the login button, but it didn't work" is a test.
+  { id: 'ruled-out', reason: 'ruled out', regex: new RegExp(`${START}${I_HAVE}ruled\\sout\\s(?<subject>${THE}${PHRASE}\\s${WAY})${END}`, 'i') },
+  { id: 'didnt-work', reason: "didn't work", regex: new RegExp(`${START}${I}\\stried\\s(?<subject>${THE}${PHRASE}\\s${WAY}),?\\sbut\\sit\\sdid(?:n't|\\snot)\\swork${END}`, 'i') },
+  { id: 'race-cond', reason: 'caused a defect', regex: new RegExp(`${START}(?<subject>(?:that|this)\\s${PHRASE}\\s${WAY})\\s(?:caused|introduced|hit)\\sa\\s${DEFECT},\\sreverting(?:\\sit)?${END}`, 'i') },
+];
+
+// Taking a fix out to watch a test fail and putting it back abandons nothing.
+const PUT_BACK = /\b(?:restor|re-?appl|re-?instat|put(?:ting)?\s\w+\sback)/i;
+
+/** The first sentence that reports an abandoned approach, with its subject, or null. */
+function findAbandonment(text) {
+  if (PUT_BACK.test(text)) return null;
+  for (const sentence of statements(text)) {
+    if (sentence.length > MAX_SENTENCE_CHARS) continue;
+    for (const { id, reason, regex } of REVERT_PATTERNS) {
+      const m = regex.exec(sentence);
+      if (m) return { id, reason, sentence, subject: m.groups.subject || m.groups.tried || m.groups.bare || m.groups.ongoing };
+    }
+  }
+  return null;
+}
+
+/** Text someone wrote; '' for text the client put in their turn. */
+function spokenText(msg) {
+  return !msg || msg.isMeta || msg.isCompactSummary ? '' : messageText(msg);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Extraction: mine abandoned approaches from a transcript (pure)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Scan messages for revert/abandon signals. For each hit, summarise the approach
- * from nearby context and build a keyword fingerprint.
- * Returns an array of dead-end candidates (deduped by fingerprint).
- */
-// How far back from a revert signal we look for the code that was tried.
+// How many messages from a statement we look for the code that was tried.
 const CODE_LOOKBACK = 10;
+// How many earlier edits of the same file a later edit can be the reverse of.
+const EDITS_PER_FILE = 20;
+// One shared word is common between unrelated edits in a project.
+const MIN_NAMED_WORDS = 2;
+
+/** Words that can name a change, with identifiers and paths split into parts. */
+function namingWords(text) {
+  const parts = String(text || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_./#+-]+/g, ' ');
+  return new Set(tokenize(parts).filter((w) => !GENERIC_KEYWORDS.has(w)).map((w) => w.replace(/s$/, '')));
+}
 
 /**
- * Find the code snapshot for a dead end: the most recent Edit/Write tool_use
- * BEFORE the revert signal whose code best overlaps the dead-end keywords.
- * This is the actual code that was written and then reverted, so a later
- * reintroduction can be matched by hunk similarity. Returns '' if none found.
+ * Files a git command certainly put back in the working tree: one plain
+ * `git restore <path>` or `git checkout [HEAD] -- <path>`. Without the dashes a
+ * checkout can name a branch. Any other option, ref, pipe, quote or `cd` proves
+ * nothing and returns [].
  */
-function findRevertedCode(messages, revertIdx, kws) {
-  const kwset = new Set(kws);
-  let best = null;
-  const from = Math.max(0, revertIdx - CODE_LOOKBACK);
-  for (let j = revertIdx; j >= from; j--) {
-    for (const { code } of toolUseCode(messages[j])) {
-      const codeKw = keywords(code, 24);
-      if (codeKw.length === 0) continue;
-      let overlap = 0;
-      for (const w of codeKw) if (kwset.has(w)) overlap++;
-      // Prefer the nearest, keyword-overlapping snapshot; fall back to the
-      // nearest snapshot at all (recency wins) so we still capture code even
-      // when the prose keywords and identifiers diverge.
-      const score = overlap * 1000 + (revertIdx - j) * -1;
-      if (!best || score > best.score) best = { code, score, overlap };
+function restoredFiles(command, cwd) {
+  const m = /^git (?:restore(?: --worktree| -W)?(?: --)?|checkout(?: HEAD)? --)((?: +(?!-)[\w./-]+)+)$/.exec(String(command || '').trim());
+  if (!m) return [];
+  return m[1].trim().split(/ +/).filter((p) => /[./]/.test(p)).map((p) => path.resolve(cwd || '/', p));
+}
+
+// Git commands that only look. After any other one, restoring a file may no longer
+// return it to its state before the edit.
+const ONLY_LOOKS = /^git (?:status|diff|log|show)(?: [\w./= -]*)?$/;
+
+/**
+ * Every edit the transcript shows going through, with the row of its result
+ * (`doneAt`) and, when it was reversed, the rows where that started and finished.
+ * A reversal proves something only when every edit of that file had finished before
+ * it started. A call without a result may have changed the file at any time, so it
+ * rules out later proof for that file.
+ */
+function indexEdits(messages) {
+  const results = new Map();
+  messages.forEach((msg, row) => {
+    const content = msg && msg.message && msg.message.content;
+    for (const b of Array.isArray(content) ? content : []) {
+      if (b && b.type === 'tool_result' && b.tool_use_id) results.set(b.tool_use_id, { row, failed: !!b.is_error });
     }
-  }
-  return best ? best.code : '';
+  });
+
+  const edits = [];
+  const files = new Map();
+  let indexChangedAt = -1;
+  messages.forEach((msg, row) => {
+    const m = msg && msg.message;
+    if (!m || !Array.isArray(m.content)) return;
+    // Claude Code writes each block of a message as its own row, so the
+    // sentence that introduces an edit can sit in the row before it.
+    const prev = row > 0 && messages[row - 1].message;
+    const intro = messageText(msg) || (prev && m.id && prev.id === m.id ? messageText(messages[row - 1]) : '');
+
+    for (const call of m.content) {
+      if (!call || call.type !== 'tool_use') continue;
+      const input = call.input || {};
+      const result = results.get(call.id);
+      const doneAt = result && !input.run_in_background ? result.row : Infinity;
+      const reverse = (e) => {
+        if (!e.undone) e.undone = { from: row, to: doneAt };
+      };
+
+      if (call.name === 'Bash') {
+        const command = String(input.command || '').trim();
+        const restored = restoredFiles(command, msg.cwd);
+        if (doneAt < Infinity && !result.failed) {
+          for (const name of restored) {
+            const file = files.get(name);
+            if (file && file.doneAt < row) file.edits.filter((e) => e.row > indexChangedAt).forEach(reverse);
+          }
+        }
+        if (/\bgit\b/.test(command) && !restored.length && !ONLY_LOOKS.test(command)) indexChangedAt = Math.max(indexChangedAt, doneAt);
+      }
+
+      for (const { tool, code } of toolUseCode({ content: [call] })) {
+        if (result && result.failed) continue;
+        const name = path.resolve(msg.cwd || '/', String(input.file_path || ''));
+        const file = files.get(name) || { edits: [], doneAt: -1 };
+        const before = String(input.old_string || '');
+        let restores = false;
+        for (const e of file.edits) {
+          if (code.includes(e.code)) {
+            e.undone = null; // applied again, so it is in place after all
+          } else if (doneAt < Infinity && file.doneAt < row && tool === 'Edit' && e.tool === 'Edit'
+            && before.includes(e.code) && before.replace(e.code, () => e.before) === code) {
+            reverse(e);
+            restores = true;
+          }
+        }
+        file.doneAt = Math.max(file.doneAt, doneAt);
+        files.set(name, file);
+        if (doneAt < Infinity) {
+          const edit = { row, doneAt, name, code, intro, tool, before, undone: null, restores };
+          file.edits = [...file.edits.slice(1 - EDITS_PER_FILE), edit];
+          edits.push(edit);
+        }
+      }
+    }
+  });
+  return edits;
+}
+
+/**
+ * Which of the `near` edits is the abandoned `subject`, or null: one that the
+ * transcript shows being reversed, and that the subject names. An edit that is still
+ * in place is never picked, whatever the statement says about it.
+ */
+function findRevertedEdit(near, row, subject) {
+  const named = namingWords(subject);
+  return near.findLast((edit) => {
+    // An edit that puts old code back holds the code being kept.
+    if (!edit.undone || edit.undone.to > row + CODE_LOOKBACK || edit.restores) return false;
+    const about = namingWords(`${edit.name} ${edit.intro}`);
+    return [...named].filter((w) => about.has(w)).length >= MIN_NAMED_WORDS;
+  }) || null;
 }
 
 /** Truncate a mined code snapshot (registry-size + secret-exposure bound). */
@@ -419,71 +613,101 @@ function truncateCode(code) {
   return out;
 }
 
-function extractDeadEnds(messages) {
-  if (!Array.isArray(messages) || messages.length === 0) return [];
+// The whole message, and nothing in it but a pointer to the work just done. "Undo the
+// last canvas edit with Ctrl Z" has a subject of its own, so it may ask for a feature.
+const POINTS_BACK = /^(?:(?:no|ok|okay),?\s)?(?:please\s)?(?:undo|revert|roll\sback)\s(?:it|that|this|(?:the|that|your)\s(?:last\s)?(?:change|edit))(?:,?\splease)?[.!]?$/i;
+
+/**
+ * A user asking to walk back the edit just made. It counts when the last edit
+ * finished before the request is the one reversed after it.
+ */
+function findCarriedOutRequest(text, row, near) {
+  const request = text.trim();
+  const edit = near[near.length - 1];
+  if (!edit || !edit.undone || edit.undone.from < row || edit.undone.to > row + CODE_LOOKBACK) return null;
+  if (!POINTS_BACK.test(request) || !plainIntro(edit)) return null;
+  return { id: 'request', reason: 'undone', sentence: `${plainIntro(edit)} Then: ${request}`, subject: '', edit };
+}
+
+/** The sentence that introduced an edit, when it is one plain clause about one thing. */
+function plainIntro(edit) {
+  const intro = edit.intro.trim();
+  return /^[^,;:.!?"`\n]+[.:]?$/.test(intro) && !/\b(?:not|no|without|except|instead|but|and|while|keep\w*|kept|leav\w+)\b/i.test(intro) ? intro : '';
+}
+
+/**
+ * Keywords for later matching: the words of the abandoned subject. When it has fewer
+ * than three telling ones and its edit is known, the words that introduced that edit
+ * say what was tried.
+ */
+function deadEndKeywords(subject, edit) {
+  const words = keywords(subject, 12);
+  if (edit && namingWords(subject).size < 3) words.push(...keywords(`${plainIntro(edit)} ${path.basename(edit.name)}`, 12));
+  return [...new Set(words)].slice(0, 12);
+}
+
+/**
+ * Scan messages for statements that an approach was abandoned and return them as
+ * dead-end candidates, deduped by fingerprint.
+ */
+function extractDeadEnds(allMessages) {
+  if (!Array.isArray(allMessages)) return [];
+  // Transcripts also hold bookkeeping rows. Only what the user and Claude said
+  // or did is evidence, and only those rows count towards the lookback.
+  const messages = allMessages.filter((m) => m && /^(?:user|assistant|)$/i.test(m.type || messageRole(m)));
+  const edits = indexEdits(messages);
   const candidates = [];
   const seen = new Set();
+  // edits[from..to) are the ones started in the CODE_LOOKBACK messages before i.
+  let from = 0;
+  let to = 0;
 
   for (let i = 0; i < messages.length; i++) {
-    const text = messageText(messages[i]);
+    const text = spokenText(messages[i]);
     if (!text || text.length < 8) continue;
     const role = messageRole(messages[i]);
 
-    for (const pat of REVERT_PATTERNS) {
-      // Weak (symptom-only) signals are only trusted on assistant messages -
-      // a user reporting "X is broken" is a bug report, not an abandoned approach.
-      if (pat.weak && !/assistant/i.test(role)) continue;
-      const match = pat.regex.exec(text);
-      if (!match) continue;
+    while (to < edits.length && edits[to].row < i) to++;
+    while (from < to && edits[from].row < i - CODE_LOOKBACK) from++;
+    const near = edits.slice(from, to).filter((e) => e.doneAt < i);
+    const found = findAbandonment(text) || (/user/i.test(role) && findCarriedOutRequest(text, i, near));
+    if (!found) continue;
+    const edit = found.edit || findRevertedEdit(near, i, found.subject);
 
-      // Context window: this message + the two before it usually name the approach.
-      const ctxParts = [];
-      for (let j = Math.max(0, i - 2); j <= i; j++) ctxParts.push(messageText(messages[j]));
-      const context = ctxParts.join(' ').replace(/\s+/g, ' ').trim();
+    // Require 3 distinct topical keywords: with fewer, later prompt matching
+    // cannot clear its own minimum-overlap bar, so the entry is pure noise.
+    const kws = deadEndKeywords(found.subject, edit);
+    if (kws.length < 3) continue; // too vague to be actionable
 
-      // Require 3 distinct topical keywords: with fewer, later prompt matching
-      // cannot clear its own minimum-overlap bar, so the entry is pure noise.
-      const kws = keywords(context, 12);
-      if (kws.length < 3) continue; // too vague to be actionable
+    const fp = kws.slice(0, 6).sort().join('|');
+    if (seen.has(fp)) continue;
+    seen.add(fp);
 
-      const fp = kws.slice(0, 6).sort().join('|');
-      if (seen.has(fp)) continue;
-      seen.add(fp);
+    // Token estimate for the DETOUR only (the lookback window around the
+    // revert), not the whole session: attributing an entire session's spend
+    // to one dead end would overstate the cost and erode the card's credibility.
+    const detourTokens = estimateTokens(messages.slice(Math.max(0, i - CODE_LOOKBACK), i + 1));
 
-      // Capture the code that was tried and reverted, so the PreToolUse
-      // enforcement leg has a real hunk to match a future reintroduction against.
-      const code = truncateCode(findRevertedCode(messages, i, kws));
-
-      // Token estimate for the DETOUR only (the lookback window around the
-      // revert), not the whole session: attributing an entire session's spend
-      // to one dead end would overstate the cost and erode the card's credibility.
-      const detourTokens = estimateTokens(messages.slice(Math.max(0, i - CODE_LOOKBACK), i + 1));
-
-      candidates.push({
-        summary: summarise(context, match.index, text),
-        reason: pat.reason,
-        signal: pat.id,
-        keywords: kws,
-        fingerprint: fp,
-        code: code || undefined,
-        tokens: detourTokens,
-        role,
-      });
-      break; // one dead-end per message
-    }
+    candidates.push({
+      summary: summarise(found.sentence),
+      reason: found.reason,
+      signal: found.id,
+      keywords: kws,
+      fingerprint: fp,
+      // The code that was tried and reverted, so the PreToolUse enforcement leg
+      // has a real hunk to match a future reintroduction against.
+      code: (edit && truncateCode(edit.code)) || undefined,
+      tokens: detourTokens,
+      role,
+    });
   }
   return candidates;
 }
 
-/** Build a short human summary of what was tried, centered on the revert signal. */
-function summarise(context, _idx, signalText) {
-  const clean = (signalText || context).replace(/\s+/g, ' ').trim();
-  // Prefer a sentence that contains a revert cue; else fall back to first ~140 chars.
-  const sentences = clean.split(/(?<=[.!?])\s+/);
-  let best = sentences.find((s) => REVERT_PATTERNS.some((p) => p.regex.test(s))) || sentences[0] || clean;
-  best = best.trim();
-  if (best.length > 160) best = best.slice(0, 157).trimEnd() + '…';
-  return best;
+/** Short human summary of what was tried: the sentence that says it was walked back. */
+function summarise(sentence) {
+  const text = String(sentence || '').replace(/\s+/g, ' ').trim();
+  return text.length > 160 ? text.slice(0, 157).trimEnd() + '…' : text;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -499,22 +723,111 @@ function isFresh(entry, now = Date.now()) {
   return now - ms <= MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 }
 
+/**
+ * Entries as they may be used, given every line of the file in order. A later line
+ * with the same id replaces the earlier one. An entry stored under older rules is
+ * `silent`: listed, but it never warns or asks. Those rules kept any message holding
+ * a word like "undo", and nothing in the entry shows who said it or what was undone.
+ * Entries this hook did not mine (no `signal`) are used as they are.
+ */
+function usableEntries(parsed) {
+  const newest = new Map();
+  parsed.forEach((e, i) => {
+    if (e) newest.set(e.id || i, e);
+  });
+  // Staleness gate: never warn from entries older than MAX_AGE_DAYS -
+  // the code they describe has usually been rewritten since.
+  return [...newest.values()].filter((e) => isFresh(e)).slice(-MAX_REGISTRY_ENTRIES)
+    .map((e) => (e.signal && !(e.rules >= MINING_RULES) ? { ...e, silent: true } : e));
+}
+
+function parseLines(raw) {
+  const out = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch {}
+  }
+  return out;
+}
+
 function readRegistry(file) {
   try {
     if (!fs.existsSync(file)) return [];
-    const raw = fs.readFileSync(file, 'utf-8');
-    const out = [];
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        out.push(JSON.parse(line));
-      } catch {}
-    }
-    // Staleness gate: never warn from entries older than MAX_AGE_DAYS -
-    // the code they describe has usually been rewritten since.
-    return out.filter((e) => isFresh(e)).slice(-MAX_REGISTRY_ENTRIES);
+    return usableEntries(parseLines(fs.readFileSync(file, 'utf-8')));
   } catch {
     return [];
+  }
+}
+
+// How long a writer waits for another session's write to finish.
+const LOCK_WAIT_MS = 2000;
+
+/** Create `file` with `content`, all at once, or return false when it exists. */
+function createWhole(file, content) {
+  const draft = `${file}.${process.pid}`;
+  fs.writeFileSync(draft, content);
+  try {
+    fs.linkSync(draft, file);
+    return true;
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    return false;
+  } finally {
+    fs.rmSync(draft, { force: true });
+  }
+}
+
+/**
+ * Remove a lock whose owner is dead, which happens when a session closes while its
+ * hook is writing. Only a process of this machine that no longer exists counts. One
+ * remover at a time, and it looks again, so a new owner's lock is never removed.
+ */
+function removeDeadLock(lock, me) {
+  const ownerIsDead = () => {
+    const [host, pid] = fs.readFileSync(lock, 'utf-8').split(' ');
+    if (host !== me.split(' ')[0]) return false;
+    try {
+      process.kill(Number(pid), 0);
+      return false;
+    } catch (e) {
+      return e.code === 'ESRCH';
+    }
+  };
+  if (!ownerIsDead() || !createWhole(`${lock}.removing`, me)) return;
+  try {
+    if (ownerIsDead()) fs.rmSync(lock);
+  } finally {
+    fs.rmSync(`${lock}.removing`, { force: true });
+  }
+}
+
+/**
+ * Run `fn` as the only writer of a registry file and return its result, or null when
+ * the lock cannot be had. Nothing is written without it: an entry appended while
+ * another session rewrites the file would be lost.
+ */
+function withRegistryLock(file, waitMs, fn) {
+  const lock = `${file}.lock`;
+  const me = `${require('os').hostname().replace(/\s/g, '')} ${process.pid}`;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      if (createWhole(lock, me)) break;
+      removeDeadLock(lock, me);
+    } catch (e) {
+      // ENOENT: the lock went away while we looked at it.
+      if (e.code !== 'ENOENT') return null;
+    }
+    if (Date.now() >= deadline) return null;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
   }
 }
 
@@ -522,23 +835,19 @@ function readRegistry(file) {
  * Bound registry file growth. The append path is O(1); when the file exceeds
  * the scan cap we rewrite it with only the fresh, most recent entries. Called
  * from the mining path only (Stop/PreCompact) so prompt-submit stays read-only
- * and fast.
+ * and fast. Skipped while another session writes; the next one compacts.
  */
 function compactRegistry(file) {
   try {
     if (!fs.existsSync(file)) return;
-    const rawLines = fs.readFileSync(file, 'utf-8').split('\n').filter((l) => l.trim());
-    if (rawLines.length <= MAX_REGISTRY_ENTRIES) return;
-    const parsed = [];
-    for (const line of rawLines) {
-      try {
-        parsed.push(JSON.parse(line));
-      } catch {}
-    }
-    const keep = parsed.filter((e) => isFresh(e)).slice(-MAX_REGISTRY_ENTRIES);
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, keep.map((e) => JSON.stringify(e)).join('\n') + (keep.length ? '\n' : ''));
-    fs.renameSync(tmp, file);
+    withRegistryLock(file, 0, () => {
+      const raw = fs.readFileSync(file, 'utf-8');
+      if (raw.split('\n').filter((l) => l.trim()).length <= MAX_REGISTRY_ENTRIES) return;
+      const keep = usableEntries(parseLines(raw));
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, keep.map((e) => JSON.stringify({ ...e, silent: undefined })).join('\n') + (keep.length ? '\n' : ''));
+      fs.renameSync(tmp, file);
+    });
   } catch {}
 }
 
@@ -554,18 +863,28 @@ function appendRegistry(file, entry) {
 
 /**
  * Merge newly-mined dead ends into the registry file, skipping fingerprints that
- * already exist. Returns the entries actually added.
+ * already exist. Returns the entries actually added, or null when another session
+ * kept the file locked: nothing is stored then, and the next Stop mines it again.
  */
 function persistDeadEnds(file, candidates, meta) {
-  const existing = readRegistry(file);
-  const known = new Set(existing.map((e) => e.fingerprint));
+  return withRegistryLock(file, LOCK_WAIT_MS, () => addNewDeadEnds(file, candidates, meta));
+}
+
+function addNewDeadEnds(file, candidates, meta) {
+  const known = new Map(readRegistry(file).filter((e) => !e.silent).map((e) => [e.fingerprint, e]));
   const added = [];
   const totalTokens = meta.tokens || 0;
   // Fallback share when a candidate carries no windowed estimate (rough, honest).
   const perTokens = candidates.length > 0 ? Math.round(totalTokens / candidates.length) : 0;
 
   for (const c of candidates) {
-    if (known.has(c.fingerprint)) continue;
+    const stored = known.get(c.fingerprint);
+    if (stored) {
+      // The same session can show later that the code was reversed, or put back.
+      const sameSession = stored.id && meta.session_id && stored.session_id === meta.session_id;
+      if (sameSession && stored.code !== c.code) appendRegistry(file, { ...stored, code: c.code });
+      continue;
+    }
     // Prefer the per-detour windowed estimate mined with the candidate.
     const entryTokens = Number.isFinite(c.tokens) && c.tokens > 0 ? c.tokens : perTokens;
     const entry = {
@@ -575,6 +894,7 @@ function persistDeadEnds(file, candidates, meta) {
       summary: c.summary,
       reason: c.reason,
       signal: c.signal,
+      rules: MINING_RULES,
       keywords: c.keywords,
       fingerprint: c.fingerprint,
       // Code snapshot of the reverted change (when one was captured at mine
@@ -588,7 +908,7 @@ function persistDeadEnds(file, candidates, meta) {
     };
     if (appendRegistry(file, entry)) {
       added.push(entry);
-      known.add(c.fingerprint);
+      known.set(c.fingerprint, entry);
     }
   }
   return added;
@@ -756,6 +1076,10 @@ function handleMine(data) {
     session_id: data.session_id,
     event: data.hook_event_name,
   });
+  if (!added) {
+    log({ level: 'MINE_LOCKED', event: data.hook_event_name, found: candidates.length, session_id: data.session_id });
+    return {};
+  }
   // Bound file growth here (mining path), keeping prompt-submit read-only.
   compactRegistry(file);
   log({
@@ -771,7 +1095,7 @@ function handleMine(data) {
 
 function handlePrompt(data) {
   const file = registryFileFor(data.cwd);
-  const registry = readRegistry(file);
+  const registry = readRegistry(file).filter((e) => !e.silent);
   if (registry.length === 0) return {};
   const prompt = typeof data.prompt === 'string' ? data.prompt : '';
   if (!prompt.trim()) return {};
@@ -799,7 +1123,7 @@ function handleEdit(data) {
   const toolName = data.tool_name;
   if (toolName !== 'Edit' && toolName !== 'Write') return {};
   const file = registryFileFor(data.cwd);
-  const registry = readRegistry(file);
+  const registry = readRegistry(file).filter((e) => !e.silent);
   if (registry.length === 0) return {};
 
   const code = editCode(toolName, data.tool_input);
@@ -871,6 +1195,7 @@ function renderRegistry(entries) {
       totalUsd += e.usd || 0;
     }
     lines.push(`${i + 1}. ${e.summary || '(no summary recorded)'}`);
+    if (e.silent) bits.push('no longer warns: stored by an earlier version');
     lines.push(`    → ${bits.join(' · ')}`);
   });
   if (totalUsd > 0) {
@@ -941,7 +1266,11 @@ if (require.main === module) {
     substantiveLines,
     hunkSimilarity,
     toolUseCode,
-    findRevertedCode,
+    indexEdits,
+    restoredFiles,
+    findRevertedEdit,
+    statements,
+    findAbandonment,
     extractDeadEnds,
     summarise,
     matchPrompt,
@@ -960,11 +1289,13 @@ if (require.main === module) {
     readRegistry,
     appendRegistry,
     persistDeadEnds,
+    withRegistryLock,
     compactRegistry,
     isFresh,
     truncateCode,
     route,
     REVERT_PATTERNS,
+    MINING_RULES,
     PROMPT_MATCH_THRESHOLD,
     MIN_PROMPT_OVERLAP,
     HUNK_MATCH_THRESHOLD,
