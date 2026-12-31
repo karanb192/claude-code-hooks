@@ -10,8 +10,8 @@
  *              Node cannot cancel that, and waits for it on exit.
  * failedLookup error code that every name lookup ends with.
  * replaced     true when stuckLookup or failedLookup is a replacement for dns.lookup in the
- *              hook as well. Otherwise it stands for the resolver of the machine, and the
- *              hook keeps Node's own lookup.
+ *              hook. Otherwise it stands for the resolver of the machine: the hook has Node's
+ *              own lookup, and the process that it starts for it gets stuck or fails.
  * names        names that a replacement for dns.lookup answers with 127.0.0.1.
  * record       file that receives the process id, arguments, environment and order of
  *              addresses of every process.

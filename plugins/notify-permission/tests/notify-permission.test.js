@@ -36,6 +36,7 @@ const {
 const SCRIPT_PATH = path.join(__dirname, '../notify-permission.js');
 const CONDITIONS_PATH = path.join(__dirname, 'fixtures', 'webhook-conditions.js');
 const PLAIN_FETCH_PATH = path.join(__dirname, 'fixtures', 'plain-fetch.js');
+const COUNT_LOOKUPS_PATH = path.join(__dirname, 'fixtures', 'count-lookups.js');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
@@ -48,7 +49,7 @@ const SHORT_DEADLINE_MS = 1000;
 
 // The environment is built from nothing: a real webhook, a proxy or NODE_OPTIONS in
 // the developer's shell must not reach the hook.
-function runScript(input, env = {}, args = [SCRIPT_PATH]) {
+function runScript(input, env = {}, args = [SCRIPT_PATH], onOutput = () => {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-'));
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
@@ -61,6 +62,7 @@ function runScript(input, env = {}, args = [SCRIPT_PATH]) {
     const watchdog = setTimeout(() => { hung = true; child.kill('SIGKILL'); }, HUNG_AFTER_MS);
 
     child.stdout.on('data', (data) => { stdout += data; });
+    child.stdout.once('data', onOutput);
     child.stderr.on('data', (data) => { stderr += data; });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -350,7 +352,7 @@ async function ends(pid) {
 }
 
 // atStart: code that the hook's process runs before the hook, and no other process.
-async function notify(webhook, deadline, { env, fields, args, onCommandLine, nodeOptions = '', atStart = '', ...conditions } = {}) {
+async function notify(webhook, deadline, { env, fields, args, onCommandLine, onOutput, nodeOptions = '', atStart = '', ...conditions } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-conditions-'));
   const preload = path.join(dir, 'preload.js');
   const record = path.join(dir, 'processes.jsonl');
@@ -362,7 +364,7 @@ if (!process.argv.includes('--lookup')) { ${atStart} }`);
       OTHER_CREDENTIAL: 'made-up-credential',
       ...(onCommandLine ? {} : { NODE_OPTIONS: `--require ${JSON.stringify(preload)} ${nodeOptions}` }),
       ...env,
-    }, onCommandLine ? ['--require', preload, SCRIPT_PATH] : args);
+    }, onCommandLine ? ['--require', preload, SCRIPT_PATH] : args, onOutput);
     // Missing when the process ended before it loaded the conditions.
     const recorded = fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '';
     const processes = recorded.split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -459,24 +461,38 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
     });
   }
 
-  for (const [what, conditions] of [
-    ["Node's own lookup", {}],
-    ['a replacement preloaded from NODE_OPTIONS', { replaced: true }],
-    ['a replacement preloaded from the command line', { replaced: true, onCommandLine: true }],
-  ]) {
-    it(`gives up on a name lookup that never returns: ${what}`, { skip: process.platform === 'win32' && 'needs mkfifo' }, async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-fifo-'));
-      const fifo = path.join(dir, 'fifo');
-      execFileSync('mkfifo', [fifo]);
-      try {
-        const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo, ...conditions });
-        assertOutcome(run, 'NONE', TIMED_OUT);
-        assert.strictEqual(run.lookups.length, 1);
-        assert.ok(await ends(run.lookups[0].pid), 'the lookup process was left behind');
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    });
+  async function withFifo(use) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-fifo-'));
+    const fifo = path.join(dir, 'fifo');
+    execFileSync('mkfifo', [fifo]);
+    try {
+      await use(fifo);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const needsFifo = { skip: process.platform === 'win32' && 'needs mkfifo' };
+
+  it("gives up on a name lookup that never returns: Node's own lookup", needsFifo, () => withFifo(async (fifo) => {
+    const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, { stuckLookup: fifo });
+    assertOutcome(run, 'NONE', TIMED_OUT);
+    assert.strictEqual(run.lookups.length, 1);
+    assert.ok(await ends(run.lookups[0].pid), 'the lookup process was left behind');
+  }));
+
+  for (const onCommandLine of [false, true]) {
+    it(`logs and answers at the deadline while a replaced lookup is stuck, preloaded from ${onCommandLine ? 'the command line' : 'NODE_OPTIONS'}`, needsFifo, () => withFifo(async (fifo) => {
+      const run = await notify(`http://localhost:49151/${SECRET}`, SHORT_DEADLINE_MS, {
+        stuckLookup: fifo,
+        replaced: true,
+        onCommandLine,
+        // The hook cannot end before the lookup does. It ends here only because its answer
+        // came first and lets the lookup return.
+        onOutput: () => fs.closeSync(fs.openSync(fifo, 'w')),
+      });
+      assertOutcome(run, 'NONE', TIMED_OUT);
+      assert.strictEqual(run.lookups.length, 0);
+    }));
   }
 
   for (const [what, atStart, expected] of [
@@ -504,7 +520,7 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
       await closed(server);
       assertOutcome(run, 'SENT');
       assert.strictEqual(requests.length, 1);
-      assert.strictEqual(run.lookups.length, 1);
+      assert.strictEqual(run.lookups.length, 0);
     });
   }
 
@@ -513,19 +529,6 @@ describe('Webhook: every outcome ends the hook and is logged as what it was', ()
       atStart: "require('dns').lookup = (name) => { throw new Error(name); };",
     });
     assertOutcome(run, 'NONE', 'request failed');
-  });
-
-  it('finds a name when preloaded code prints to stdout', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-permission-prints-'));
-    const prints = path.join(dir, 'prints.js');
-    fs.writeFileSync(prints, "if (process.argv.includes('--lookup')) { process.stdout.write('ready'); process.on('exit', () => console.log('bye')); }");
-    const { server, requests } = recordingServer();
-    const port = await listen(server, 'localhost');
-    const run = await runScript(JSON.stringify(NOTIFICATION), { CCH_SLA_WEBHOOK: `http://localhost:${port}/${SECRET}`, NODE_OPTIONS: `--require ${JSON.stringify(prints)}` });
-    await closed(server);
-    fs.rmSync(dir, { recursive: true, force: true });
-    assertOutcome(run, 'SENT');
-    assert.strictEqual(requests.length, 1);
   });
 
   it('looks up a name with the resolver of the machine', async () => {
@@ -807,11 +810,23 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
   });
 
   // One receiver per address family on the same port: which one gets the request shows which
-  // address the name led to.
-  describe('localhost with an IPv4 and an IPv6 receiver', () => {
+  // address the name led to. The questions count too, because a resolver can answer the
+  // second one differently, and one that is meant for other processes must get none.
+  describe('a host name', () => {
     const order = (value) => `--dns-result-order=${value}`;
     const forFamily = (family) => `const dns = require('dns'); const { lookup } = dns; dns.lookup = (name, options, callback) => lookup(name, { ...options, family: ${family} }, callback);`;
     const forOthers = (value) => `process.env.NODE_OPTIONS = ${JSON.stringify(value)};`;
+    // Answers by itself: each question gets the next of the addresses.
+    const resolver = (who, ...addresses) => `
+      const fs = require('fs');
+      require('dns').lookup = (name, options, callback) => {
+        const asked = fs.readFileSync(process.env.QUESTIONS, 'utf8').split('\\n').length - 1;
+        fs.appendFileSync(process.env.QUESTIONS, ${JSON.stringify(who)} + '\\n');
+        const address = ${JSON.stringify(addresses)}[asked % ${addresses.length}];
+        const family = address.includes(':') ? 6 : 4;
+        process.nextTick(() => (options.all ? callback(null, [{ address, family }]) : callback(null, address, family)));
+      };`;
+    const forOthersOnly = forOthers(preload('resolver-for-others.js', resolver('question to the resolver for other processes', '::1')));
     const started = (nodeOptions, name, code) => ({ env: { NODE_OPTIONS: `${nodeOptions} ${preload(name, code)}` } });
 
     // Node tries the other address when the first does not connect in time. Both receivers
@@ -850,13 +865,24 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
       }
     }
 
-    async function receiverOf(script, { env = {}, args = [] }) {
+    async function ask(script, port, { env = {}, args = [] }) {
+      const questions = path.join(fs.mkdtempSync(path.join(dir, 'questions-')), 'questions');
+      fs.writeFileSync(questions, '');
+      const run = await runScript(
+        JSON.stringify(NOTIFICATION),
+        { CCH_SLA_WEBHOOK: `http://localhost:${port}/${SECRET}`, QUESTIONS: questions, ...env },
+        ['--require', COUNT_LOOKUPS_PATH, ...patient, ...args, script],
+      );
+      return { run, questions: fs.readFileSync(questions, 'utf8').split('\n').filter(Boolean) };
+    }
+
+    async function receiverOf(script, settings) {
       const ipv4 = recordingServer();
       const ipv6 = recordingServer();
       const port = await listenOnBoth(ipv4.server, ipv6.server);
-      const run = await runScript(JSON.stringify(NOTIFICATION), { CCH_SLA_WEBHOOK: `http://localhost:${port}/${SECRET}`, ...env }, [...patient, ...args, script]);
+      const { run, questions } = await ask(script, port, settings);
       await Promise.all([closed(ipv4.server), closed(ipv6.server)]);
-      return { run, received: { code: run.code, '127.0.0.1': ipv4.requests.length, '::1': ipv6.requests.length } };
+      return { run, received: { code: run.code, questions, '127.0.0.1': ipv4.requests.length, '::1': ipv6.requests.length } };
     }
 
     // expected: given where every Node agrees, so that both receivers occur.
@@ -876,13 +902,24 @@ describe('Webhook: the alert takes the route of a plain fetch', () => {
       ['code that replaces the lookup, IPv6', started('', 'only6.js', forFamily(6)), '::1'],
       ['code that replaces the lookup and removes NODE_OPTIONS, IPv4', started('', 'hidden4.js', `${forFamily(4)} delete process.env.NODE_OPTIONS;`), '127.0.0.1'],
       ['code that replaces the lookup and removes NODE_OPTIONS, IPv6', started('', 'hidden6.js', `${forFamily(6)} delete process.env.NODE_OPTIONS;`), '::1'],
+      ['a resolver that answers IPv4, then IPv6', started('', 'four-six.js', resolver('question', '127.0.0.1', '::1')), '127.0.0.1'],
+      ['a resolver that answers IPv6, then IPv4', started('', 'six-four.js', resolver('question', '::1', '127.0.0.1')), '::1'],
+      ['ipv4first, and a resolver for other processes only', started(order('ipv4first'), 'others.js', forOthersOnly), '127.0.0.1'],
+      ['a resolver, and another one for other processes', started('', 'both.js', `${resolver('question', '127.0.0.1')} ${forOthersOnly}`), '127.0.0.1'],
     ]) {
-      it(name, async (t) => {
+      // Without a receiver, so that it also runs where localhost has one address.
+      it(`is asked for once: ${name}`, async () => {
+        assert.deepStrictEqual((await ask(PLAIN_FETCH_PATH, 49151, settings)).questions, ['question']);
+        assert.deepStrictEqual((await ask(SCRIPT_PATH, 49151, settings)).questions, ['question']);
+      });
+
+      it(`leads to the same receiver, IPv4 or IPv6: ${name}`, async (t) => {
         const reason = await missing;
         if (reason) return t.skip(reason);
         const plain = await receiverOf(PLAIN_FETCH_PATH, settings);
         const hook = await receiverOf(SCRIPT_PATH, settings);
         assert.deepStrictEqual(hook.received, plain.received);
+        assert.deepStrictEqual(hook.received.questions, ['question']);
         assertOutcome(hook.run, 'SENT');
         if (expected) assert.strictEqual(hook.received[expected], 1);
       });

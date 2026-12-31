@@ -157,8 +157,6 @@ function isWebhookAddress(address) {
 }
 
 const LOOKUP_NOT_RUN = 'LOOKUP_NOT_RUN';
-// Preloaded code may print something of its own around it.
-const LOOKUP_ANSWER = /^lookup answer: (.*)\n/m;
 
 // The webhook address is a secret and Node puts it, or its host name, in error
 // messages. Only the error code, a fixed word such as ENOTFOUND, is safe to log.
@@ -176,29 +174,40 @@ async function readStdin() {
   return input;
 }
 
-// Runs one name lookup in a process of its own and passes on its answer: { result } or
-// { code }. Node cannot cancel a lookup, and even process.exit() waits for one that is
-// stuck. Killing a process works.
-function lookupInOwnProcess(nodeOptions, env, request, done) {
+// Node cannot cancel a name lookup, and even process.exit() waits for one that is stuck.
+// Killing a process works, so Node's own lookup runs in one. The answer depends on the
+// arguments and on the order of addresses in effect here. The other process gets both, and no
+// further option: it must not work them out from the environment, which code can change after
+// Node has read it.
+function lookupInOwnProcess(hostname, options, callback) {
+  if (typeof options === 'function') return lookupInOwnProcess(hostname, {}, options);
+
   let child;
   let stdout = '';
   const kill = () => child?.kill('SIGKILL');
   const finish = () => {
     process.off('exit', kill);
-    const [, answer] = LOOKUP_ANSWER.exec(stdout) || [];
-    done(answer ? JSON.parse(answer) : { code: LOOKUP_NOT_RUN });
+    let answer;
+    try {
+      answer = JSON.parse(stdout);
+    } catch {
+      answer = { code: LOOKUP_NOT_RUN };
+    }
+    if (answer.code) callback(Object.assign(new Error('name lookup failed'), { code: answer.code }));
+    else callback(null, ...answer.result);
   };
 
+  const { CCH_SLA_WEBHOOK, ...env } = process.env;
   try {
-    child = spawn(process.execPath, [...nodeOptions, __filename, '--lookup'], {
-      env,
+    child = spawn(process.execPath, [`--dns-result-order=${dns.getDefaultResultOrder()}`, __filename, '--lookup'], {
+      env: { ...env, NODE_OPTIONS: '' },
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     });
     child.on('error', () => {});
     // Writing to a process that already ended fails here; 'close' reports the outcome.
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify(request));
+    child.stdin.end(JSON.stringify({ hostname, options }));
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.on('close', finish);
     process.on('exit', kill);
@@ -212,46 +221,17 @@ async function answerLookup() {
   const { hostname, options } = JSON.parse(await readStdin());
   dns.lookup(hostname, options, (error, ...result) => {
     const answer = JSON.stringify(error ? { code: error.code || LOOKUP_NOT_RUN } : { result });
-    process.stdout.write(`\nlookup answer: ${answer}\n`, () => process.exit(0));
+    process.stdout.write(answer, () => process.exit(0));
   });
 }
 
-// Node's lookup uses this internal class, which other code cannot reach.
-const isNodesOwn = (lookup) => /\bGetAddrInfoReqWrap\b/.test(Function.prototype.toString.call(lookup));
-
-// The addresses have to be the ones that this process would use now. Another process cannot
-// work that out from the environment, which code can change after Node has read it.
-function makeLookupStoppable() {
-  const lookup = dns.lookup;
-  const canHandOver = isNodesOwn(lookup) && typeof dns.getDefaultResultOrder === 'function';
-
-  dns.lookup = (hostname, options, callback) => {
-    if (typeof options === 'function') return dns.lookup(hostname, {}, options);
-
-    const { CCH_SLA_WEBHOOK, ...env } = process.env;
-    const fail = (code) => callback(Object.assign(new Error('name lookup failed'), { code }));
-
-    if (canHandOver) {
-      // Node's own lookup depends on its arguments and this order. The other process gets
-      // both, and no other option that could change the answer.
-      const order = `--dns-result-order=${dns.getDefaultResultOrder()}`;
-      lookupInOwnProcess([order], { ...env, NODE_OPTIONS: '' }, { hostname, options }, ({ code, result }) => {
-        if (code) fail(code);
-        else callback(null, ...result);
-      });
-    } else {
-      // Code loaded at start replaced the lookup, and only this process has that code as it
-      // is now. The other process just shows that a lookup returns; its answer is not used.
-      lookupInOwnProcess(process.execArgv, env, { hostname, options }, ({ code }) => {
-        if (code === LOOKUP_NOT_RUN) return fail(code);
-        try {
-          lookup.call(dns, hostname, options, callback);
-        } catch (e) {
-          fail(e.code);
-        }
-      });
-    }
-  };
+// Code loaded at start can replace the lookup, and only this process has that code. It stays
+// in place and is asked once: a check in another process first would be a second question,
+// and a resolver may answer that one differently. Such a lookup cannot be stopped.
+function canRunInOwnProcess(lookup) {
+  // Node's lookup uses this internal class, which other code cannot reach.
+  const isNodesOwn = /\bGetAddrInfoReqWrap\b/.test(Function.prototype.toString.call(lookup));
+  return isNodesOwn && typeof dns.getDefaultResultOrder === 'function';
 }
 
 // The request is made in this process and by plain fetch, so Node alone decides whether it
@@ -322,7 +302,7 @@ async function sendAll(data, type) {
 async function main() {
   // Under NODE_DEBUG, Node prints request addresses and the environment of child processes.
   process.stderr.write = () => true;
-  makeLookupStoppable();
+  if (canRunInOwnProcess(dns.lookup)) dns.lookup = lookupInOwnProcess;
 
   const input = await readStdin();
 
