@@ -66,7 +66,7 @@
     {
       "name": "pr-provenance-stamp",
       "source": "./plugins/pr-provenance-stamp",
-      "description": "Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and a truthful agent-authored line split) into your PR body on `gh pr create`. Claude Code only.",
+      "description": "Stamps a provenance receipt (prompts, estimated spend, tests run with exit codes, and the lines tracked as agent edits) into your PR body on `gh pr create`. Claude Code only.",
       "category": "git",
       "tags": [
         "pr",
