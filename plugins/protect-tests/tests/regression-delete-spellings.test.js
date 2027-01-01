@@ -59,7 +59,7 @@ describe('Regression: the folder a delete runs in', () => {
 });
 
 describe('Regression: a project that is kept in a folder called test', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-home-'));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-home-')));
   const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
   after(() => {
     for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
