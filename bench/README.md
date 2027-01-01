@@ -10,7 +10,7 @@ node bench/run.mjs --n=50     # more samples
 node bench/run.mjs --write    # also update bench/RESULTS.md
 ```
 
-No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook logs never touch your real `~/.claude`. Variables of yours that start with `GIT_`, `HOOK_`, `CONFIG_GUARD_`, `SPAWN_CAP_` or `FORMAT_CODE_` are left out of the environment the hooks get, because they can change the work that is timed: with `FORMAT_CODE_STAGE=off` the formatter skips two git calls. `auto-stage` gets a temp git repo with a tracked file, so it exercises its real path up to `git add`.
+No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook logs never touch your real `~/.claude`. Variables of yours that start with `GIT_`, `HOOK_`, `CONFIG_GUARD_`, `SPAWN_CAP_`, `FORMAT_CODE_`, `CLAUDE_` or `CODEX_` are left out of the environment the hooks get, because they can change the work that is timed: with `FORMAT_CODE_STAGE=off` the formatter skips two git calls. `auto-stage` gets a temp git repo with a tracked file, so it exercises its real path up to `git add`.
 
 ## Reading the results
 
