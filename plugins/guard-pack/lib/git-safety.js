@@ -419,7 +419,7 @@ function readShell(src, how = null, outer = 0) {
     if (broken >= 0) edits.push([broken, stop, '']);
     readTexts();
     const [h] = unended;
-    if (quoted && broken < 0 && unended.length === 1 && h.quoted && /^[ \t]*cat[ \t]*$/.test(src.slice(from, h.opAt)) && /^[ \t]*\n$/.test(src.slice(h.wordEnd, h.bodyStart))) {
+    if (quoted && broken < 0 && unended.length === 1 && (h.quoted || !/[$`\\]/.test(src.slice(h.bodyStart, stop))) && /^[ \t]*cat[ \t]*$/.test(src.slice(from, h.opAt)) && /^[ \t]*\n$/.test(src.slice(h.wordEnd, h.bodyStart))) {
       // This cat prints its text up to here, so the word holds that text. Typed out, it is judged
       // as any other message.
       const text = spell(src.slice(0, stop), edits.splice(first), h.bodyStart).replace(/\n+$/, '');

@@ -61,6 +61,7 @@ const RUNS = {
 const TEXT = {
   'brackets in pairs': (x) => message(`fix(api): say why ${x} is refused (see docs)\n\n- (a) b\n- c`),
   'a numbered list': (x) => message(`Why it is refused:\n\n1) ${x}\n2) other`),
+  'a numbered list, with an unquoted delimiter': (x) => message(`1) ${x}\n2) other`, 'EOF'),
   'a smiley': (x) => message(`${x} is refused now :)`),
   'a lone apostrophe': (x) => message(`Don't allow ${x}`),
   'a line that starts with the delimiter': (x) => message(`EOF handling\n\n${x} is refused`),
