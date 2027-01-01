@@ -158,6 +158,8 @@ This hook sees the command string only, so a script that opens files itself is o
 
 From 1.3.0, a guard that cannot finish its check refuses the call instead of allowing it. A check that throws is denied with a `[guard-error]` reason. A timeout (10 s) or a missing `node` is blocked by `"onFailure": "block"` on Claude Code v2.1.295 or later; older versions ignore that key and let the call run. On Codex a missing `node` is blocked by the command's `|| exit 2`, but a timeout still lets the call run, because Codex has no setting for it. Set `HOOK_FAIL_OPEN=true` to let the call through when the check throws; [When a guard fails](../../README.md#-when-a-guard-fails) covers the rest of the way back.
 
+A line that expands to far more text than it holds, such as `a=$a$a` many times over, is refused with a `[too-much-text]` reason at every level. That is a decision of the guard and not a failed check, so neither ask mode nor `HOOK_FAIL_OPEN` changes it. Split such a line up.
+
 ## Data & privacy
 
 Logs each deny/ask decision to `~/.claude/hooks-logs/<date>.jsonl`: pattern id, level, tool, target (the file path for a file tool; for a Bash command only the name of the program it runs, or of a declaration builtin such as `export`, never its arguments, so a token or password typed inline is never logged; input that is not valid JSON is logged with a fixed description), session id, and cwd. Grep decisions record the rule and tool, without a target field. The home directory comes from `HOME`, then `USERPROFILE`, then the operating system. It makes no network calls, so everything stays on your local machine.

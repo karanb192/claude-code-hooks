@@ -220,6 +220,11 @@ describe('the readings of hostile input', () => {
     [4096, (n) => `<<'E' $(a) ; ${'>a ( '.repeat(n)}`],
     [4096, (n) => `<<'E' $(a) ; ${'a=1 ( '.repeat(n)}`],
     [4096, (n) => `<<'E' ${'"$('.repeat(n)}x${')"'.repeat(n)}`],
+    [4096, (n) => `<<'E' ${'$(: # )'.repeat(n)}`],
+    [2048, (n) => '<<E $(\n) '.repeat(n)],
+    [4096, (n) => `x $(cat ${'<<E '.repeat(n)}\n${'E'.repeat(n)})`],
+    [2048, (n) => `for a in b\`${'<<E done "'.repeat(n)}`],
+    [2048, (n) => 'bash <<E ; '.repeat(n)],
   ];
   it('take time that grows in step with it', () => {
     assertInStep(file('git-safety'), (guard, command) => { guard.otherReadings(command); },

@@ -1379,7 +1379,7 @@ function readShell(src, how = null, outer = 0) {
   let unended = []; // heredocs whose text runs to the end of what is read
   let waiting = null; // { list, rest }: heredocs outside the $( ) being read, whose text comes after it
   let inSub = 0;
-  let blind = false; // the second look for a ) has failed in this "..."
+  let gaveUp = false; // a look for a ) has failed in this line, $( ) or "..."
   let endWord = ''; // a short delimiter that is nowhere in src, since every such heredoc gets it
   const gone = new Set(); // each \ that bash drops with the line break after it
   // Something that starts at begin has no end. With how, reading stops there.
@@ -1485,26 +1485,55 @@ function readShell(src, how = null, outer = 0) {
       line += part.slice(0, -1);
     }
   };
+  // Inside $( ), bash 5.2 also takes the delimiter with a ) after it on the line, and the next text
+  // starts right behind it. Of such a line its end and last ) are kept, so that it is read once however
+  // many texts end in it. A quoted text has lines of its own, since it joins none.
+  const shared = new Map();
+  const endsInside = (h) => {
+    const line = shared.get(h.quoted);
+    if (!line || i >= line.end) return false;
+    const next = (p) => {
+      for (; src[p] === '\\' && src[p + 1] === '\n'; p += 2) {
+        let slashes = 1;
+        while (src[p - slashes] === '\\' && p - slashes >= i) slashes++;
+        if (!gone.has(p) && (h.quoted || slashes % 2 === 0)) break;
+      }
+      return p;
+    };
+    let p = next(i);
+    while (h.dash && src[p] === '\t') p = next(p + 1);
+    for (let k = 0; k < h.delim.length; k++) {
+      p = next(p);
+      if (src[p++] !== h.delim[k]) return false;
+    }
+    return p <= line.paren;
+  };
+  const endInside = (h, at) => {
+    i = src.indexOf(h.delim[0], at) + h.delim.length;
+    edits.push([at, i, h.as + '\n']);
+    moved = true;
+    return true;
+  };
   const readTexts = () => {
     for (const h of pending) {
       h.bodyStart = i;
       const first = edits.length;
       let ended = false;
+      const mid = inSub && how === 'bash 5' && h.delim;
       while (i < n && !ended) {
         const at = i;
         const mark = edits.length;
+        if (mid && endsInside(h)) { ended = endInside(h, at); break; }
         const typed = textLine(h);
         const line = h.dash ? typed.replace(/^\t+/, '') : typed;
         ended = line === h.delim || (how !== 'zsh' && typed === h.delim);
         if (ended && h.as !== h.delim) {
           edits.length = mark;
           edits.push([at, at + typed.length, h.as]);
-        } else if (!ended && inSub && how === 'bash 5' && h.delim && line.startsWith(h.delim) && line.includes(')', h.delim.length)) {
-          // Inside $( ), bash 5.2 also takes the delimiter with a ) after it on the line.
+        } else if (!ended && mid && line.startsWith(h.delim) && line.includes(')', h.delim.length)) {
           edits.length = mark;
-          i = src.indexOf(h.delim[0], at) + h.delim.length;
-          edits.push([at, i, h.as + '\n']);
-          moved = ended = true;
+          shared.set(h.quoted, { end: i, paren: src.lastIndexOf(')', i - 1) });
+          ended = endInside(h, at);
         }
       }
       if (!ended && !h.early) unended.push(h);
@@ -1521,12 +1550,16 @@ function readShell(src, how = null, outer = 0) {
     }
     pending = [];
   };
-  // The heredocs that wait outside the next $( ). When the last of a list has its place, all have.
-  const placed = (list) => !list.length || !!list[list.length - 1].early;
-  const outside = () => (placed(pending) ? waiting : { list: pending, rest: waiting });
-  const place = (at) => {
-    for (let w = waiting; w; w = w.rest) if (!placed(w.list)) for (const h of w.list) h.early = h.early || at;
-    waiting = null;
+  // The heredocs that wait outside the next $( ), and the place that the text of each gets. All get one
+  // at the same time, so behind the newest that has one, every other has one as well.
+  const outside = () => (pending.length ? { list: pending, rest: waiting } : waiting);
+  const place = (list, at) => {
+    for (let w = list; w; w = w.rest) {
+      for (let k = w.list.length - 1; k >= 0; k--) {
+        if (w.list[k].early) return;
+        w.list[k].early = at;
+      }
+    }
   };
   // A $( ), <( ) or ` ` in the word that starts at begin; its text starts at i.
   const readSub = (close, kind, depth, begin, quoted) => {
@@ -1541,14 +1574,10 @@ function readShell(src, how = null, outer = 0) {
       // text of a heredoc that waits outside at the first line break.
       const lines = /[\n#]|<</.test(text);
       const held = lines && outside();
+      const waits = held && !held.list[held.list.length - 1].early;
       if (src[from - 2] === '$' && src[from - 3] !== '\\') edits.push([from - 2, from - 2, '\\']); // not $$ and a (
-      edits.push([from - 1, from - 1, held ? '$(\n' : '$(']);
-      if (held) {
-        const before = waiting;
-        waiting = held;
-        place(from - 1);
-        waiting = before;
-      }
+      edits.push([from - 1, from - 1, waits ? '$(\n' : '$(']);
+      if (waits) place(held, from - 1);
       const inner = respell(text.replace(quoted ? /\\([$`"\\\n])/g : /\\([$`\\\n])/g, (m, c) => (c === '\n' ? '' : c)), how, outer + depth + 1);
       edits.push([from - 1, i, inner.text + (lines ? '\n)' : ')')]);
       moved = moved || inner.moved || /\\[$`\\]/.test(text); // \$( ) is $( ) once it is out of the ` `
@@ -1578,16 +1607,17 @@ function readShell(src, how = null, outer = 0) {
     // In "...", bash 3 has found the end of the quotes by now and looks again, with an eye for comments.
     const again = quoted && how === 'bash 3';
     const deep = again || how === 'bash 4';
-    let stop = again && blind ? -1 : pairEnd(i, ')', { notes: deep || kind === 'subst', deep, joins: !again });
+    let stop = gaveUp ? -1 : pairEnd(i, ')', { notes: deep || kind === 'subst', deep, joins: !again });
     if (stop < 0) {
-      // Here bash 3 gives up on the command, so how it would look for a later ) in this "..." is no matter.
-      blind = blind || again;
+      // Here the shell gives up on the text it reads, so how it would look for a later ) in it is no matter.
+      // Each such look goes to the end of the text.
+      gaveUp = true;
       stop = pairEnd(i, ')');
     }
     if (stop < 0) { lost(begin); return; }
-    const around = [n, broken, unended, inSub, waiting];
+    const around = [n, broken, unended, inSub, waiting, gaveUp];
     const first = edits.length;
-    [n, broken, unended, inSub, waiting, pending] = [stop, -1, [], 1, outside(), []];
+    [n, broken, unended, inSub, waiting, gaveUp, pending] = [stop, -1, [], 1, outside(), false, []];
     const { open } = parseFrame(kind, '', depth + 1, null);
     if (open >= 0 && (broken < 0 || open < broken)) broken = open;
     if (broken >= 0) edits.push([broken, stop, '']);
@@ -1605,7 +1635,7 @@ function readShell(src, how = null, outer = 0) {
       edits.push([stop, stop, endLines(src.slice(from, stop), unended)]);
       moved = true;
     }
-    [n, broken, unended, inSub, waiting] = around;
+    [n, broken, unended, inSub, waiting, gaveUp] = around;
     pending = held;
     i = stop + 1;
   };
@@ -1734,8 +1764,8 @@ function readShell(src, how = null, outer = 0) {
           if (end < 0) { lost(w.start); break; }
           n = end;
         }
-        const wasBlind = blind;
-        blind = false;
+        const before = gaveUp;
+        gaveUp = false;
         while (i < n && (src[i] !== '"' || n !== whole)) {
           const d = src[i];
           // The shell took this " for a part of a $( ) that ended before it.
@@ -1755,7 +1785,7 @@ function readShell(src, how = null, outer = 0) {
           n = whole;
           i = broken < 0 ? end : n;
         }
-        blind = wasBlind;
+        gaveUp = before;
         if (i >= n && lost(w.start)) break;
         span.end = i++;
         continue;
@@ -1790,7 +1820,8 @@ function readShell(src, how = null, outer = 0) {
       if (c === '\n') {
         i++;
         end('\n');
-        if (waiting) place(i);
+        place(waiting, i);
+        waiting = null;
         if (pending.length) readBodies();
         if (!depth && !group) unit = i;
         continue;

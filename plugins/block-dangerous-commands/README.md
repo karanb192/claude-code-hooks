@@ -141,6 +141,8 @@ These are guardrails, not a sandbox: see [SECURITY.md](../../SECURITY.md).
 
 From 1.2.0, a guard that cannot finish its check refuses the call instead of allowing it. A check that throws is denied with a `[guard-error]` reason. A timeout (10 s) or a missing `node` is blocked by `"onFailure": "block"` on Claude Code v2.1.295 or later; older versions ignore that key and let the call run. On Codex a missing `node` is blocked by the command's `|| exit 2`, but a timeout still lets the call run, because Codex has no setting for it. Set `HOOK_FAIL_OPEN=true` to let the call through when the check throws; [When a guard fails](../../README.md#-when-a-guard-fails) covers the rest of the way back.
 
+A line that expands to far more text than it holds, such as `a=$a$a` many times over, is refused with a `[too-much-text]` reason at every level. That is a decision of the guard and not a failed check, so neither ask mode nor `HOOK_FAIL_OPEN` changes it. Split such a line up.
+
 ## Data & privacy
 
 Blocked/asked commands are logged (with pattern id, level, decision, and session metadata) to `~/.claude/hooks-logs/<date>.jsonl`. It makes no network calls (the script only uses `fs` and `path`), so everything stays on your local machine.

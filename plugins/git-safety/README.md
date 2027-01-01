@@ -134,6 +134,8 @@ The `SAFETY_LEVEL` constant in the script still exists, but prefer the env var: 
 
 From 1.2.0, a guard that cannot finish its check refuses the call instead of allowing it. A check that throws is denied with a `[guard-error]` reason. A timeout (10 s) or a missing `node` is blocked by `"onFailure": "block"` on Claude Code v2.1.295 or later; older versions ignore that key and let the call run. On Codex a missing `node` is blocked by the command's `|| exit 2`, but a timeout still lets the call run, because Codex has no setting for it. Set `HOOK_FAIL_OPEN=true` to let the call through when the check throws; [When a guard fails](../../README.md#-when-a-guard-fails) covers the rest of the way back.
 
+A line that expands to far more text than it holds, such as `a=$a$a` many times over, is refused with a `[too-much-text]` reason at every level. That is a decision of the guard and not a failed check, so neither ask mode nor `HOOK_FAIL_OPEN` changes it. Split such a line up.
+
 ## Data & privacy
 
 Blocked commands are logged (with timestamp, pattern id, session id, cwd, and permission mode) to `~/.claude/hooks-logs/<date>.jsonl`. It runs `git branch --show-current`, locally, in the folder the command runs in. For another repository the command names it runs nothing and reads that repository's `HEAD` and ref files, with one exception: from a session on `main`, for a line that is one [commit in another folder](#commit-in-another-folder), it starts `git -C <folder> symbolic-ref --quiet HEAD` once, which only reads, with a limit of 3 seconds. It makes no network calls.

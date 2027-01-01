@@ -214,29 +214,31 @@ function log(data) {
 // a quoted refspec side (HEAD:"main") stays.
 function maskQuotedSeparators(cmd) {
   let out = '';
+  let last = ''; // the end of out: to read it there would copy out at every quote
   let q = '';
   let blank = false;
+  const put = (s) => { out += s; last = s; };
   for (let i = 0; i < cmd.length; i++) {
     const ch = cmd[i];
     if (ch === '\\' && q !== "'" && i + 1 < cmd.length) {
       const next = cmd[++i];
-      out += blank || /[;&|]/.test(next) ? '__' : ch + next;
+      put(blank || /[;&|]/.test(next) ? '__' : ch + next);
       continue;
     }
     if (q) {
       if (ch === q) { q = ''; blank = false; }
-      else if (blank) { out += '_'; continue; }
+      else if (blank) { put('_'); continue; }
       // A placeholder, not a space: "topic;main" is one ref word, not topic and main.
-      else if (/[;&|]/.test(ch)) { out += '_'; continue; }
-      else if (ch === '\n') { out += ' '; continue; }
+      else if (/[;&|]/.test(ch)) { put('_'); continue; }
+      else if (ch === '\n') { put(' '); continue; }
     } else if (ch === '"' || ch === "'") {
       q = ch;
-      blank = out[out.length - 1] === '=';
+      blank = last.endsWith('=');
     } else if (ch === '#' && (i === 0 || /\s/.test(cmd[i - 1]))) {
       while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++;
       continue;
     }
-    out += ch;
+    put(ch);
   }
   return out;
 }
@@ -301,7 +303,7 @@ function readShell(src, how = null, outer = 0) {
   let unended = []; // heredocs whose text runs to the end of what is read
   let waiting = null; // { list, rest }: heredocs outside the $( ) being read, whose text comes after it
   let inSub = 0;
-  let blind = false; // the second look for a ) has failed in this "..."
+  let gaveUp = false; // a look for a ) has failed in this line, $( ) or "..."
   let endWord = ''; // a short delimiter that is nowhere in src, since every such heredoc gets it
   const gone = new Set(); // each \ that bash drops with the line break after it
   // Something that starts at begin has no end. With how, reading stops there.
@@ -407,26 +409,55 @@ function readShell(src, how = null, outer = 0) {
       line += part.slice(0, -1);
     }
   };
+  // Inside $( ), bash 5.2 also takes the delimiter with a ) after it on the line, and the next text
+  // starts right behind it. Of such a line its end and last ) are kept, so that it is read once however
+  // many texts end in it. A quoted text has lines of its own, since it joins none.
+  const shared = new Map();
+  const endsInside = (h) => {
+    const line = shared.get(h.quoted);
+    if (!line || i >= line.end) return false;
+    const next = (p) => {
+      for (; src[p] === '\\' && src[p + 1] === '\n'; p += 2) {
+        let slashes = 1;
+        while (src[p - slashes] === '\\' && p - slashes >= i) slashes++;
+        if (!gone.has(p) && (h.quoted || slashes % 2 === 0)) break;
+      }
+      return p;
+    };
+    let p = next(i);
+    while (h.dash && src[p] === '\t') p = next(p + 1);
+    for (let k = 0; k < h.delim.length; k++) {
+      p = next(p);
+      if (src[p++] !== h.delim[k]) return false;
+    }
+    return p <= line.paren;
+  };
+  const endInside = (h, at) => {
+    i = src.indexOf(h.delim[0], at) + h.delim.length;
+    edits.push([at, i, h.as + '\n']);
+    moved = true;
+    return true;
+  };
   const readTexts = () => {
     for (const h of pending) {
       h.bodyStart = i;
       const first = edits.length;
       let ended = false;
+      const mid = inSub && how === 'bash 5' && h.delim;
       while (i < n && !ended) {
         const at = i;
         const mark = edits.length;
+        if (mid && endsInside(h)) { ended = endInside(h, at); break; }
         const typed = textLine(h);
         const line = h.dash ? typed.replace(/^\t+/, '') : typed;
         ended = line === h.delim || (how !== 'zsh' && typed === h.delim);
         if (ended && h.as !== h.delim) {
           edits.length = mark;
           edits.push([at, at + typed.length, h.as]);
-        } else if (!ended && inSub && how === 'bash 5' && h.delim && line.startsWith(h.delim) && line.includes(')', h.delim.length)) {
-          // Inside $( ), bash 5.2 also takes the delimiter with a ) after it on the line.
+        } else if (!ended && mid && line.startsWith(h.delim) && line.includes(')', h.delim.length)) {
           edits.length = mark;
-          i = src.indexOf(h.delim[0], at) + h.delim.length;
-          edits.push([at, i, h.as + '\n']);
-          moved = ended = true;
+          shared.set(h.quoted, { end: i, paren: src.lastIndexOf(')', i - 1) });
+          ended = endInside(h, at);
         }
       }
       if (!ended && !h.early) unended.push(h);
@@ -443,12 +474,16 @@ function readShell(src, how = null, outer = 0) {
     }
     pending = [];
   };
-  // The heredocs that wait outside the next $( ). When the last of a list has its place, all have.
-  const placed = (list) => !list.length || !!list[list.length - 1].early;
-  const outside = () => (placed(pending) ? waiting : { list: pending, rest: waiting });
-  const place = (at) => {
-    for (let w = waiting; w; w = w.rest) if (!placed(w.list)) for (const h of w.list) h.early = h.early || at;
-    waiting = null;
+  // The heredocs that wait outside the next $( ), and the place that the text of each gets. All get one
+  // at the same time, so behind the newest that has one, every other has one as well.
+  const outside = () => (pending.length ? { list: pending, rest: waiting } : waiting);
+  const place = (list, at) => {
+    for (let w = list; w; w = w.rest) {
+      for (let k = w.list.length - 1; k >= 0; k--) {
+        if (w.list[k].early) return;
+        w.list[k].early = at;
+      }
+    }
   };
   // A $( ), <( ) or ` ` in the word that starts at begin; its text starts at i.
   const readSub = (close, kind, depth, begin, quoted) => {
@@ -463,14 +498,10 @@ function readShell(src, how = null, outer = 0) {
       // text of a heredoc that waits outside at the first line break.
       const lines = /[\n#]|<</.test(text);
       const held = lines && outside();
+      const waits = held && !held.list[held.list.length - 1].early;
       if (src[from - 2] === '$' && src[from - 3] !== '\\') edits.push([from - 2, from - 2, '\\']); // not $$ and a (
-      edits.push([from - 1, from - 1, held ? '$(\n' : '$(']);
-      if (held) {
-        const before = waiting;
-        waiting = held;
-        place(from - 1);
-        waiting = before;
-      }
+      edits.push([from - 1, from - 1, waits ? '$(\n' : '$(']);
+      if (waits) place(held, from - 1);
       const inner = respell(text.replace(quoted ? /\\([$`"\\\n])/g : /\\([$`\\\n])/g, (m, c) => (c === '\n' ? '' : c)), how, outer + depth + 1);
       edits.push([from - 1, i, inner.text + (lines ? '\n)' : ')')]);
       moved = moved || inner.moved || /\\[$`\\]/.test(text); // \$( ) is $( ) once it is out of the ` `
@@ -500,16 +531,17 @@ function readShell(src, how = null, outer = 0) {
     // In "...", bash 3 has found the end of the quotes by now and looks again, with an eye for comments.
     const again = quoted && how === 'bash 3';
     const deep = again || how === 'bash 4';
-    let stop = again && blind ? -1 : pairEnd(i, ')', { notes: deep || kind === 'subst', deep, joins: !again });
+    let stop = gaveUp ? -1 : pairEnd(i, ')', { notes: deep || kind === 'subst', deep, joins: !again });
     if (stop < 0) {
-      // Here bash 3 gives up on the command, so how it would look for a later ) in this "..." is no matter.
-      blind = blind || again;
+      // Here the shell gives up on the text it reads, so how it would look for a later ) in it is no matter.
+      // Each such look goes to the end of the text.
+      gaveUp = true;
       stop = pairEnd(i, ')');
     }
     if (stop < 0) { lost(begin); return; }
-    const around = [n, broken, unended, inSub, waiting];
+    const around = [n, broken, unended, inSub, waiting, gaveUp];
     const first = edits.length;
-    [n, broken, unended, inSub, waiting, pending] = [stop, -1, [], 1, outside(), []];
+    [n, broken, unended, inSub, waiting, gaveUp, pending] = [stop, -1, [], 1, outside(), false, []];
     const { open } = parseFrame(kind, '', depth + 1, null);
     if (open >= 0 && (broken < 0 || open < broken)) broken = open;
     if (broken >= 0) edits.push([broken, stop, '']);
@@ -527,7 +559,7 @@ function readShell(src, how = null, outer = 0) {
       edits.push([stop, stop, endLines(src.slice(from, stop), unended)]);
       moved = true;
     }
-    [n, broken, unended, inSub, waiting] = around;
+    [n, broken, unended, inSub, waiting, gaveUp] = around;
     pending = held;
     i = stop + 1;
   };
@@ -656,8 +688,8 @@ function readShell(src, how = null, outer = 0) {
           if (end < 0) { lost(w.start); break; }
           n = end;
         }
-        const wasBlind = blind;
-        blind = false;
+        const before = gaveUp;
+        gaveUp = false;
         while (i < n && (src[i] !== '"' || n !== whole)) {
           const d = src[i];
           // The shell took this " for a part of a $( ) that ended before it.
@@ -677,7 +709,7 @@ function readShell(src, how = null, outer = 0) {
           n = whole;
           i = broken < 0 ? end : n;
         }
-        blind = wasBlind;
+        gaveUp = before;
         if (i >= n && lost(w.start)) break;
         span.end = i++;
         continue;
@@ -712,7 +744,8 @@ function readShell(src, how = null, outer = 0) {
       if (c === '\n') {
         i++;
         end('\n');
-        if (waiting) place(i);
+        place(waiting, i);
+        waiting = null;
         if (pending.length) readBodies();
         if (!depth && !group) unit = i;
         continue;
@@ -1056,6 +1089,9 @@ function programsIn(words) {
   if (words[k]?.value === 'eval') programs.push(words.slice(k + 1).map(w => w.value).join(' '));
   return programs;
 }
+// False when the line ends before the text of h can start. Then the whole line stands for that text, once
+// for all such heredocs.
+const hasText = (h) => h.bodyStart !== undefined;
 // A shell reads the text of h as its program. Kept on the command, which may have many heredocs.
 function feedsShell({ cmd }) {
   if (cmd.isShell === undefined) {
@@ -1081,23 +1117,55 @@ const SHELLS = ['bash 3', 'bash 4', 'bash 5', 'zsh', 'dash'];
 // shell is a command to another, and the line does not say which shell will run it.
 // The programs that the line gives to a shell are read the same way, two deep.
 function otherReadings(typed, cmd = typed.replace(/\\\r?\n/g, ''), depth = 0) {
+  if (room === null) return withRoom(typed, () => otherReadings(typed, cmd, depth));
   if (!typed.includes('<<') || !/\\\r?\n|\r|[$<>]\(|`|<<-?[ \t]*(?:\$['"]|['"]\t)/.test(typed)) return [];
-  const texts = (line) => readShell(line).heredocs.map((h) => line.slice(h.bodyStart, h.bodyEnd).replace(/[\\\s]+/g, '')).join('\n');
+  const plain = (text) => text.replace(/[\\\s]+/g, '');
+  const texts = (line) => {
+    const { heredocs } = readShell(line);
+    const all = heredocs.map((h) => (hasText(h) ? plain(line.slice(h.bodyStart, h.bodyEnd)) : ' ')).join('\n');
+    return heredocs.every(hasText) ? all : all + plain(line);
+  };
   const usual = texts(cmd);
   const lines = new Set();
   for (const how of SHELLS) {
     const { text, moved, tooDeep } = respell(typed, how);
-    if (text !== typed && (moved || texts(text) !== usual)) lines.add(tooDeep ? text : dropMentions(text, undefined, true));
+    if (text !== typed && (moved || texts(text) !== usual)) lines.add(takeRoom(tooDeep ? text : dropMentions(text, undefined, true)));
   }
   if (depth < 2) {
     const read = readShell(typed);
-    const programs = read.frames.flatMap((f) => f.cmds.flatMap((c) => programsIn(argv(c))));
-    for (const h of read.heredocs) if (feedsShell(h)) programs.push(typed.slice(h.bodyStart, h.bodyEnd));
+    const programs = new Set(read.frames.flatMap((f) => f.cmds.flatMap((c) => programsIn(argv(c)))));
+    for (const h of read.heredocs) if (feedsShell(h)) programs.add(hasText(h) ? typed.slice(h.bodyStart, h.bodyEnd) : typed);
     for (const p of programs) for (const line of otherReadings(p, undefined, depth + 1)) lines.add(line);
   }
   return [...lines];
 }
 const OTHER_READING_NOTE = "Shells do not agree on where the text of this line's heredoc ends, and one of them runs the text after that point. Put the text in a file, or give a commit message with git commit -F - <<'EOF'";
+
+// The text that renderShell writes for one line can be far longer than the line: each a=$a$a doubles what
+// $a stands for, as it does in a shell. So all the readings of a line share this much room. A line that
+// needs more is refused as a whole, since a part of its text would not show what it runs.
+const ROOM = 65536;
+const ROOM_PER_CHARACTER = 64;
+const TOO_MUCH_TEXT = { level: 'critical', id: 'too-much-text', neverAsk: true, reason: 'This line expands to more text than the guard follows, so it cannot tell what the line runs. Split it into shorter commands, or write out what its variables stand for' };
+class TooMuchText extends Error {
+  constructor() { super(TOO_MUCH_TEXT.reason); }
+}
+let room = null; // what is left of it, while a line is judged
+// Asked before the text is added to another one.
+function takeRoom(text) {
+  room -= text.length;
+  if (room < 0) throw new TooMuchText();
+  return text;
+}
+// Runs work for a line. refused gives the answer when the room runs out; without it work throws.
+function withRoom(line, work, refused) {
+  if (room !== null) return work();
+  room = ROOM + ROOM_PER_CHARACTER * line.length;
+  try { return work(); } catch (e) {
+    if (refused && e instanceof TooMuchText) return refused();
+    throw e;
+  } finally { room = null; }
+}
 
 // The words as bash will see them: quotes removed ("push", r''m, .e"nv",
 // $'\x72m'), $name replaced by a value assigned earlier in the line, each
@@ -1110,7 +1178,7 @@ function renderShell(src, depth = 0) {
   const read = readShell(src);
   const vars = new Map();
   const programs = [];
-  const sub = (s) => s.replace(/\$\{?([A-Za-z_]\w*)\}?/g, (m, name) => (vars.has(name) ? vars.get(name) : m));
+  const sub = (s) => s.replace(/\$\{?([A-Za-z_]\w*)\}?/g, (m, name) => (vars.has(name) ? takeRoom(vars.get(name)) : m));
   const word = (w) => {
     if (!w.prose) return w.parts.map(p => (typeof p === 'string' ? sub(p) : p.open + p.close)).join('');
     let out = '';
@@ -1127,19 +1195,21 @@ function renderShell(src, depth = 0) {
         const m = /^([A-Za-z_]\w*)\+?=([\s\S]*)$/.exec(w.value);
         if (m) vars.set(m[1], sub(m[2]));
       }
-      out += cmd.words.map(word).join(' ') + (cmd.op && cmd.op !== '\n' ? ' ' + cmd.op + ' ' : '\n');
+      out += takeRoom(cmd.words.map(word).join(' ') + (cmd.op && cmd.op !== '\n' ? ' ' + cmd.op + ' ' : '\n'));
       if (depth < 2) for (const p of programsIn(words)) programs.push(p);
     }
     return out;
   }
   let out = '';
   for (const f of read.frames) out += frame(f);
-  for (const h of read.heredocs) {
-    const body = src.slice(h.bodyStart, h.bodyEnd);
-    if (depth >= 2) continue;
-    if (feedsShell(h)) programs.push(body);
-    // An unquoted body expands like a double-quoted string, so its $(...) runs.
-    else if (!h.quoted && /[$`]/.test(body)) programs.push('"' + body.replace(/"/g, '\\"') + '"');
+  const program = (body) => programs.push(body);
+  // An unquoted body expands like a double-quoted string, so its $(...) runs.
+  const string = (body) => { if (/[$`]/.test(body)) programs.push('"' + body.replace(/"/g, '\\"') + '"'); };
+  const whole = new Set();
+  for (const h of depth < 2 ? read.heredocs : []) {
+    const add = feedsShell(h) ? program : h.quoted ? null : string;
+    if (add && hasText(h)) add(src.slice(h.bodyStart, h.bodyEnd));
+    else if (add && !whole.has(add) && whole.add(add)) add(src);
   }
   for (const p of programs) out += renderShell(p, depth + 1);
   return out;
@@ -1149,6 +1219,7 @@ function renderShell(src, depth = 0) {
 // quotes, escapes or expansions, the same command as bash will split it. Each
 // view carries a masked copy for segment-scoped patterns.
 function shellViews(cmd) {
+  if (room === null) return withRoom(cmd, () => shellViews(cmd));
   if (!/['"\\$`]|<</.test(cmd)) return [{ text: cmd, masked: maskQuotedSeparators(cmd) }];
   const text = dropMentions(cmd);
   const views = [{ text, masked: maskQuotedSeparators(text) }];
@@ -2670,7 +2741,8 @@ function rmTargets(cmd, depth = 0, budget = braceBudget()) {
   return ids;
 }
 
-const isDenied = ({ blocked, pattern }) => blocked && ASK[pattern.level] !== true;
+const asks = (pattern) => ASK[pattern.level] === true && !pattern.neverAsk;
+const isDenied = ({ blocked, pattern }) => blocked && !asks(pattern);
 
 // One reading of a line can match in three ways: the rules on the text as typed, the places its rm operands
 // name, and the other rules on the plain names. The first match that denies decides, since a level
@@ -2689,6 +2761,10 @@ function checkReading(cmd, safetyLevel) {
 // The line as the rules have always read it is judged first. A question about one reading gives way to
 // a denial of another, so an ask set for one level never softens a denial.
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
+  return withRoom(cmd, () => checkReadings(cmd, safetyLevel), () => ({ blocked: true, pattern: TOO_MUCH_TEXT }));
+}
+
+function checkReadings(cmd, safetyLevel) {
   let verdict = checkReading(cmd, safetyLevel);
   if (isDenied(verdict)) return verdict;
   for (const line of otherReadings(cmd)) {
@@ -2769,7 +2845,7 @@ async function main() {
 
     if (result.blocked) {
       const p = result.pattern;
-      const shouldAsk = ASK[p.level] === true;
+      const shouldAsk = asks(p);
       const decision = shouldAsk ? 'ask' : 'deny';
       log({ level: shouldAsk ? 'ASK' : 'BLOCKED', id: p.id, priority: p.level, decision, cmd, session_id, cwd, permission_mode });
       return console.log(JSON.stringify({

@@ -52,7 +52,7 @@ const GUARDS = [
       const r = mod.checkCommand(input?.command || '');
       if (!r.blocked) return null;
       const p = r.pattern;
-      return { id: p.id, level: p.level, ask: mod.ASK[p.level] === true, reason: `[${p.id}] ${p.reason}` };
+      return { id: p.id, level: p.level, ask: mod.ASK[p.level] === true && !p.neverAsk, reason: `[${p.id}] ${p.reason}` };
     },
   },
   {
@@ -65,7 +65,7 @@ const GUARDS = [
       if (!r.blocked) return null;
       const p = r.pattern;
       const action = { Read: 'read', Edit: 'modify', Write: 'write to', Bash: 'execute', Grep: 'search' }[tool];
-      return { id: p.id, level: p.level, ask: mod.ASK[p.level] === true, reason: `[${p.id}] Cannot ${action}: ${p.reason}` };
+      return { id: p.id, level: p.level, ask: mod.ASK[p.level] === true && !p.neverAsk, reason: `[${p.id}] Cannot ${action}: ${p.reason}` };
     },
   },
   {
