@@ -39,6 +39,18 @@ describe('the copies agree', () => {
     const first = block(GUARDS[0]);
     for (const g of GUARDS.slice(1)) assert.strictEqual(block(g), first, `${g} drifted from ${GUARDS[0]}; copy the block over`);
   });
+  it('config-guard carries the same reader', () => {
+    const reader = (g) => {
+      const s = fs.readFileSync(file(g), 'utf8');
+      const a = s.indexOf('function readShell(src) {');
+      const b = s.indexOf('const argv = ', a);
+      assert.ok(a >= 0 && b > a, `${g}: readShell missing`);
+      const tables = ['KEYWORDS', 'OPENERS', 'CLOSERS', 'WRITE_REDIRECT', 'SAFE_TARGET', 'REDIRECT', 'ANSI', 'MAX_DEPTH']
+        .map((name) => new RegExp(`^const ${name} = .*$`, 'm').exec(s)?.[0]);
+      return [...tables, s.slice(a, b)].join('\n');
+    };
+    assert.strictEqual(reader('config-guard'), reader(GUARDS[0]), `config-guard drifted from ${GUARDS[0]}; copy the reader over`);
+  });
   it('each guard answers the same views', () => {
     for (const cmd of ["r''m -rf ~", "cat > a.md <<'EOF'\nx\nEOF", 'git commit -m "a; b"']) {
       const want = JSON.stringify(shellViews(cmd));
