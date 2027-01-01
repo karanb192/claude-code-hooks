@@ -88,6 +88,7 @@ describe('a path below an entry of a temp folder', () => {
       };
       assert.strictEqual(rm(entry + '/data'), false);
       assert.strictEqual(rm(entry), true);
+      assert.strictEqual(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined, 'the link itself is gone');
     } finally { fs.rmSync(base, { recursive: true, force: true }); }
   });
 });

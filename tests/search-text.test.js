@@ -206,6 +206,6 @@ describe('a long line is read in linear time', () => {
     (n) => `git reset --hard; grep ${'-e'.repeat(n)}`,
   ];
   for (const g of ['block-dangerous-commands', 'git-safety']) {
-    it(g, () => assertInStep(file(g), (guard, command) => { guard.checkCommand(command, ...(guard.PROTECTED_BRANCHES ? ['main'] : [])); }, inputs.map((input, n) => ({ id: `input ${n + 1}`, size: 300, input }))));
+    it(g, () => assertInStep(file(g), (guard, command) => guard.checkCommand(command, ...(guard.PROTECTED_BRANCHES ? ['main'] : [])).blocked, inputs.map((input, n) => ({ id: `input ${n + 1}`, size: 300, input, verdict: true }))));
   }
 });

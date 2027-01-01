@@ -193,6 +193,24 @@ describe('after an update from 1.0.7', () => {
     assert.strictEqual(fs.readFileSync(ledgerOf(src), 'utf8'), before);
   });
 
+  it('a path that many older rows have is looked up once', () => {
+    folder('mono/docs');
+    const names = ['a.js', './b.js', '../docs/c.md', path.join(mono, 'README.md')];
+    const code = `
+      const fs = require('node:fs');
+      const { native } = fs.realpathSync;
+      let lookups = 0;
+      fs.realpathSync.native = (...args) => { lookups++; return native(...args); };
+      const { rows } = require(${JSON.stringify(SCRIPT)}).readRepo(process.cwd());
+      process.stdout.write(JSON.stringify([lookups, rows.length, new Set(rows.map((r) => r.path)).size]));`;
+    for (const times of [1, 250]) {
+      older(src, Array(times).fill(names).flat());
+      const r = spawnSync(process.execPath, ['-e', code], { cwd: src, encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+      // one for the folder Claude is in, and one for each of the four files
+      assert.deepStrictEqual(JSON.parse(r.stdout), [5, 4 * times, 4], r.stderr);
+    }
+  });
+
   it('a subfolder with only older rows gets its suggestion in the repo\'s folder', () => {
     older(src, ['a.js']);
     end(src);
