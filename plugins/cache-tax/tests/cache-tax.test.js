@@ -9,7 +9,7 @@
 require('../../../tests/isolate.js');
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -767,6 +767,59 @@ describe('compaction', () => {
     const now = Date.now();
     const p = writeTranscript(tmp, [compactLine({ ts: now - 60000, post: 0 })]);
     assert.strictEqual(statusLine({ transcript_path: p }, now), 'cache reset by /compact · next msg writes the summary fresh');
+  });
+});
+
+// Writes the input in parts with a pause between them, as a slow or busy writer does.
+function runInParts(parts, env = {}, pauseMs = 150) {
+  const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CACHE_TAX_')));
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', [SCRIPT], { env: Object.assign(base, { HOME: tmp, USERPROFILE: tmp }, env) });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
+    child.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, out: out.trim(), err: err.trim() }));
+    child.stdin.on('error', () => {}); // the script may exit before the last part is written
+    const next = (i) => {
+      if (i === parts.length) return child.stdin.end();
+      child.stdin.write(parts[i]);
+      setTimeout(next, pauseMs, i + 1);
+    };
+    setTimeout(next, pauseMs, 0);
+  });
+}
+
+describe('reading the input', () => {
+  const lapsed = () => writeTranscript(tmp, [{ ts: Date.now() - 3 * HOUR, write: 1000, read: 299000 }]);
+  it('warns when the prompt is larger than a pipe holds at once', () => {
+    const r = run({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: 's-large', prompt: 'x'.repeat(1024 * 1024) }, { CACHE_TAX_BLOCK: '' });
+    assert.strictEqual(r.code, 0);
+    assert.match(JSON.parse(r.out).systemMessage, /the 1h prompt cache lapsed 2h00m ago/);
+  });
+  it('warns when the input arrives late and in parts', async () => {
+    const text = JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: 's-late', prompt: 'hi' });
+    const r = await runInParts([text.slice(0, 20), text.slice(20, 60), text.slice(60)], { CACHE_TAX_BLOCK: '' });
+    assert.strictEqual(r.code, 0);
+    assert.match(JSON.parse(r.out).systemMessage, /the 1h prompt cache lapsed 2h00m ago/);
+  });
+  it('keeps a character whole when its bytes arrive in two parts', async () => {
+    const home = fs.mkdtempSync(path.join(tmp, 'home-'));
+    const id = 's-\u{1F680}-cut';
+    const bytes = Buffer.from(JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: id, prompt: 'hi' }), 'utf8');
+    const cut = bytes.indexOf(0xf0) + 2; // inside the four bytes of the emoji
+    const r = await runInParts([bytes.subarray(0, cut), bytes.subarray(cut)], { CACHE_TAX_BLOCK: '', HOME: home, USERPROFILE: home });
+    assert.strictEqual(r.code, 0);
+    const logDir = path.join(home, '.claude', 'hooks-logs');
+    const lines = fs.readdirSync(logDir).flatMap((f) => fs.readFileSync(path.join(logDir, f), 'utf8').trim().split('\n')).map((l) => JSON.parse(l));
+    assert.deepStrictEqual(lines.map((l) => l.session_id), [id]);
+  });
+  it('blocks a large prompt once when blocking is on', () => {
+    const home = fs.mkdtempSync(path.join(tmp, 'home-'));
+    const r = run({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: 's-large-block', prompt: 'x'.repeat(1024 * 1024) }, { CACHE_TAX_BLOCK: '1', HOME: home });
+    assert.strictEqual(r.code, 2);
+    assert.match(r.err, /Resend the same message to proceed/);
   });
 });
 

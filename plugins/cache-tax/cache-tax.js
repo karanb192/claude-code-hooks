@@ -469,15 +469,19 @@ function log(event, extra) {
   } catch (_) { /* logging is best effort */ }
 }
 
-function readStdin() {
-  try { if (process.stdin.isTTY) return {}; } catch (_) { /* fall through */ }
+// Waits for the end of the input. A synchronous read of a pipe gives up when the
+// writer is slower than the reader, which a prompt larger than the pipe's buffer always is.
+async function readStdin() {
   try {
-    const raw = fs.readFileSync(0, 'utf8');
+    if (process.stdin.isTTY) return {};
+    let raw = '';
+    process.stdin.setEncoding('utf8'); // a character split across two reads stays whole
+    for await (const chunk of process.stdin) raw += chunk;
     return raw.trim() ? JSON.parse(raw) : {};
   } catch (_) { return {}; }
 }
 
-function main() {
+async function main() {
   const argv = process.argv.slice(2);
   const nowMs = Date.now();
   if (argv.includes('--render')) {
@@ -487,7 +491,7 @@ function main() {
     process.stdout.write(renderCard(tp, nowMs) + '\n');
     return 0;
   }
-  const payload = readStdin();
+  const payload = await readStdin();
   if (argv.includes('--statusline') || (!payload.hook_event_name && (payload.prompt_cache || payload.context_window))) {
     process.stdout.write(statusLine(payload, nowMs) + '\n');
     return 0;
@@ -502,7 +506,7 @@ function main() {
 }
 
 if (require.main === module) {
-  process.exitCode = main();
+  main().then((code) => { process.exitCode = code; });
 } else {
   module.exports = {
     family, priceFor, prices, normalizeEntry, loadPriceTable, PRICES_FILE,
