@@ -903,9 +903,10 @@ function walk(command, cwd, fsx, plain) {
   const place = (tok, d) => tok.unresolvable || hasGlob(tok) ? null
     : d === LOST[0] && isRelative(tok) ? d + path.sep + path.basename(tok.text)
     : throughLinks(tok.text, d, tok.quoted, fsx) ?? resolveTarget(tok.text, d, tok.quoted);
+  const onDisk = (d) => fsx.isDirectory(d) || !!fsx.listDir(d);
   // Folder d is not on the disk and the name does not lead out of it, so there is
   // nothing it can hit.
-  const nowhere = (tok, d) => !!d && d !== LOST[0] && !fsx.isDirectory(d) && isRelative(tok) && !/(^|\/)\.\.(\/|$)/.test(tok.text);
+  const nowhere = (tok, d) => !!d && d !== LOST[0] && !onDisk(d) && isRelative(tok) && !/(^|\/)\.\.(\/|$)/.test(tok.text);
   const placesIn = (tok, dirs) => (dirs || [null]).map(d => [place(tok, d), d]).filter(([p]) => p);
   // The same, where what the command does to the name matters to a later step.
   const placesHeld = (tok, dirs) => placesIn(tok, (dirs || [null]).filter(d => madeDirs.has(d) || !nowhere(tok, d)));
@@ -914,16 +915,26 @@ function walk(command, cwd, fsx, plain) {
     const dirs = (from || [null]).flatMap(d => tok.unresolvable ? [] : [resolveTarget(tok.text, d), throughLinks(tok.text, d, false, fsx)]).filter(Boolean);
     return dirs.length ? [...new Set(dirs)] : [null];
   };
-  // A folder, read once for all the names in it: its real path, the start of its
-  // keys, and its entries by exact name and by lower case. null entries: not there.
+  // A folder, looked up once for all the names in it: its real path and the start of their keys.
   const folders = new Map();
   const folderOf = (dir) => {
     let folder = folders.get(dir);
     if (!folder) {
-      const real = fsx.realPath ? fsx.realPath(dir) : dir, entries = real && fsx.listDir(real);
-      folder = { real, key: path.join((real ?? dir).toLowerCase(), path.sep), exact: entries && new Set(entries), folded: new Map() };
-      for (const e of entries || []) if (!folder.folded.has(e.toLowerCase())) folder.folded.set(e.toLowerCase(), e);
+      const real = fsx.realPath ? fsx.realPath(dir) : dir;
+      folder = { real, key: path.join((real ?? dir).toLowerCase(), path.sep) };
       folders.set(dir, folder);
+    }
+    return folder;
+  };
+  // The same with its entries, by exact name and by lower case; null: not there. Only
+  // for a name that is compared with them: a folder can hold very many.
+  const listed = (dir) => {
+    const folder = folderOf(dir);
+    if (!folder.folded) {
+      const entries = folder.real && fsx.listDir(folder.real);
+      folder.exact = entries ? new Set(entries) : null;
+      folder.folded = new Map();
+      for (const e of entries || []) if (!folder.folded.has(e.toLowerCase())) folder.folded.set(e.toLowerCase(), e);
     }
     return folder;
   };
@@ -962,7 +973,7 @@ function walk(command, cwd, fsx, plain) {
   const entryCollision = (p) => p.startsWith(LOST[0]) ? { typed: path.basename(p), unknown: true, actualIsDir: false, isParent: false }
     : childCollision(path.dirname(p), path.basename(p));
   const childCollision = (dir, typed) => {
-    const { real, exact, folded } = folderOf(dir);
+    const { real, exact, folded } = listed(dir);
     if (!exact || !typed) return null;
     const now = names.size ? lineName(path.join(dir, typed)) : undefined;
     const actual = now !== undefined ? now : exact.has(typed) ? typed : folded.get(typed.toLowerCase());
@@ -1001,11 +1012,13 @@ function walk(command, cwd, fsx, plain) {
         const inside = w.sources && lineName(at) !== null && (w.into || (!w.direct && !replacesLink && fsx.isDirectory(at)));
         if (!inside) {
           const key = entryKey(at);
-          const hit = entryCollision(at);
+          // A write cannot replace a folder, so a name that opens one is not compared.
+          const spared = !w.empties && fsx.isDirectory(at) && !(replacesLink && fsx.isLink?.(at));
+          const hit = spared ? null : entryCollision(at);
           if (hit && !sources.some(s => isFile(s, key))) judge(hit, () => at);
           if (!w.removes && names.get(key) === null) names.set(key, path.basename(at));
         } else if (at.startsWith(LOST[0])) judge(entryCollision(at), () => at);
-        else if (folderOf(at).exact) {
+        else if (listed(at).exact) {
           const { key: start } = folderOf(at);
           for (const s of sources) {
             if (!s.name) continue;
@@ -1106,8 +1119,8 @@ function walk(command, cwd, fsx, plain) {
         const closed = Math.min(r.at - hi, subStack.length);
         const openedIn = closed > 0 ? subStack[subStack.length - closed].near : near;
         for (const [p] of placesIn(r, (openedIn || [null]).filter(d => !nowhere(r, d)))) {
-          const hit = r.appends ? null : entryCollision(p);
-          if (hit && !hit.actualIsDir) add('high', "a '>' redirect", hit);
+          const hit = r.appends || fsx.isDirectory(p) ? null : entryCollision(p);
+          if (hit) add('high', "a '>' redirect", hit);
           if (names.get(entryKey(p)) === null) names.set(entryKey(p), path.basename(p));
         }
       }
@@ -1209,7 +1222,7 @@ function walk(command, cwd, fsx, plain) {
 
     const dirs = peeled.chdir ? fewShell(inFolder(peeled.chdir, shell)) : shell || [null];
     // Where that folder is missing, the command does not start.
-    const starts = (d) => d === null || d === LOST[0] || madeDirs.has(d) || fsx.isDirectory(d);
+    const starts = (d) => d === null || d === LOST[0] || madeDirs.has(d) || onDisk(d);
     const nearDirs = peeled.chdir ? few(inFolder(peeled.chdir, near).filter(starts)) : near;
     const check = (tok) => {
       if (tok.unresolvable || hasGlob(tok)) return null;

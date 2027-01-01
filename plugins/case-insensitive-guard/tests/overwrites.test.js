@@ -302,6 +302,22 @@ it('each folder of a line is looked up a few times, not once per folder before i
   }
 });
 
+it('a folder is listed only for a name that is compared with what is in it', () => {
+  // Above the folder of the session and the home folder there can be very many entries.
+  const above = path.dirname(os.homedir());
+  const disk = fakeDisk({ disk: { '/': ['repo'], '/repo': ['README.md', 'Content'], '/repo/Content': ['a'], [above]: [path.basename(os.homedir())], [os.homedir()]: ['a'] } });
+  for (const line of ['rm -rf ~', 'rm -rf ~; echo x > /repo/new.md', 'echo x > ~', 'tee ~', 'cp a ~', 'mv a ~/b', 'rm -rf /repo', 'echo x > /repo', 'cp a /repo']) {
+    const seen = [];
+    checkCommand(line, '/repo', 'strict', { ...disk, listDir: (d) => { seen.push(d); return disk.listDir(d); } });
+    assert.deepStrictEqual(seen.filter(d => d === above || d === '/'), [], line);
+  }
+});
+
+it('names are compared in a folder that can be listed, whatever else the disk says about it', () => {
+  const disk = { ...fsx, isDirectory: (p) => p !== '/repo' && fsx.isDirectory(p) };
+  for (const [level, line] of [['critical', 'rm -rf content'], ['high', 'rm readme.md'], ['high', 'echo x > readme.md'], ['high', 'cp a readme.md'], ['high', 'env -C /repo cp a readme.md'], ['pass', 'rm -rf Content']]) assert.deepStrictEqual(levelsOf(line, disk), AT[level], line);
+});
+
 it('a long line is judged in time that grows in step with it', () => {
   const list = (n, item) => Array.from({ length: n }, (_, i) => item(i)).join('');
   const LONG = { 'a long path': (n) => 'nope/../'.repeat(n) + 'b', 'a deep folder that is not there': (n) => 'a/'.repeat(n) + 'b' };
