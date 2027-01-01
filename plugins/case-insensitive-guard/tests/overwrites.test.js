@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+/**
+ * A file that is overwritten, replaced or deleted through a name typed in
+ * another case, by any program, and the lines beside it that lose nothing.
+ *
+ * Run: node --test plugins/case-insensitive-guard/tests/overwrites.test.js
+ * Or:  npm test
+ *
+ * The unit tests use a fake disk, so they run the same on every platform. The
+ * tests with links use a real folder and skip where the disk tells case apart.
+ */
+
+require('../../../tests/isolate.js');
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const SCRIPT = path.join(__dirname, '../case-insensitive-guard.js');
+const { checkCommand, tokenize, splitSegments, LEVELS } = require(SCRIPT);
+
+const DISK = {
+  '/repo': ['README.md', 'other.md', 'Price$.md', 'Content', 'docs', 'src'],
+  '/repo/Content': ['README.md', 'sub'], '/repo/Content/sub': ['a.txt'],
+  '/repo/docs': ['README.md', 'guide.md'], '/repo/src': ['readme.md', 'index.js'],
+};
+function fakeDisk({ foldsCase = true } = {}) {
+  const fold = (p) => foldsCase ? p.toLowerCase() : p;
+  const dirs = new Map(Object.keys(DISK).map(d => [fold(d), d]));
+  const all = new Set(Object.entries(DISK).flatMap(([d, names]) => [fold(d), ...names.map(n => fold(`${d}/${n}`))]));
+  return {
+    listDir: (d) => DISK[dirs.get(fold(d))] ?? null,
+    pathExists: (p) => all.has(fold(p)),
+    isDirectory: (p) => dirs.has(fold(p)),
+    nameIsFree: (p) => !all.has(fold(p)),
+    isLink: () => false,
+    realPath: (p) => all.has(fold(p)) ? [...dirs.values()].find(d => fold(d) === fold(p)) ?? p : null,
+  };
+}
+const fsx = fakeDisk();
+const levelsOf = (line, disk = fsx) => Object.keys(LEVELS).map((level) => {
+  const r = checkCommand(line, '/repo', level, disk);
+  return r.blocked ? r.hit.level : 'pass';
+});
+const AT = { high: ['pass', 'high', 'high'], critical: ['critical', 'critical', 'critical'], strict: ['pass', 'pass', 'strict'], pass: ['pass', 'pass', 'pass'] };
+const all = (level, lines) => { for (const line of lines) assert.deepStrictEqual(levelsOf(line), AT[level], JSON.stringify(line)); };
+
+describe('an overwrite through a miscased name has the level of mv', () => {
+  it('mv itself, for comparison', () => all('high', ['mv other.md readme.md', 'rm readme.md']));
+  it('cp, with its options and by its other names', () => all('high', [
+    'cp other.md readme.md', 'cp -f other.md ./readme.md', 'cp other.md readme.md -v', "cp other.md 'readme.md'", 'cp -n -f other.md readme.md',
+    '/bin/cp other.md readme.md', 'CP other.md readme.md', 'gcp other.md readme.md', 'sudo cp other.md readme.md', 'env A=1 cp other.md readme.md', 'cp other.md docs/readme.md',
+  ]));
+  it('ln with -f', () => all('high', ['ln -sf other.md readme.md', 'ln -f other.md readme.md', 'ln --symbolic --force other.md readme.md', 'ln -sf README.md readme.md']));
+  it('a copy, a move or a link into a folder that has the file', () => all('high', [
+    'cp src/readme.md .', 'cp src/readme.md docs/', 'cp "$SRC/readme.md" docs', 'cp src/index.js src/readme.md docs', 'cp -t docs src/readme.md', 'mv src/readme.md docs',
+    'mv -t docs src/readme.md', 'ln -sf src/readme.md', 'ln -sf ../src/readme.md docs', 'install src/readme.md docs', 'rsync src/readme.md docs', 'scp host:/srv/readme.md .', 'cp README.md src',
+  ]));
+  it('a redirect, wherever it stands', () => all('high', [
+    'echo x > readme.md', 'echo x>readme.md', '> readme.md', 'echo x >| readme.md', 'echo x &> readme.md', 'echo x >& readme.md', 'make 2> readme.md', 'echo x >! readme.md',
+    "echo x > 'readme.md'", 'echo $(date) > readme.md', 'cat > readme.md <<EOF\nx\nEOF', '{ echo a; echo b; } > readme.md', '(cd src; echo a) > readme.md',
+    'for f in a b; do echo $f; done > readme.md', 'if true; then echo x > readme.md; fi', '[[ a ]] && echo x > readme.md', '[[ -f a ]] > readme.md', '((echo x) > readme.md)', 'exec 3> readme.md',
+  ]));
+  it('programs that write to a file named on their command line', () => all('high', [
+    'echo x | tee readme.md', 'echo x | sudo tee out.txt readme.md', 'truncate -s 0 readme.md', 'shred readme.md', 'unlink readme.md', 'dd if=other.md of=readme.md', 'install -m 644 other.md readme.md',
+    'ditto other.md readme.md', 'rsync other.md readme.md', 'sort -o readme.md other.md', 'curl -fsSLo readme.md https://h/x', 'curl -O https://h/readme.md', 'curl --output-dir docs -O https://h/readme.md',
+    'wget -O readme.md https://h/x', 'find . -fprint readme.md', 'git mv -f other.md readme.md',
+  ]));
+  it('through xargs and find -exec', () => all('high', [
+    'echo readme.md | xargs cp other.md', 'echo readme.md | xargs -I{} cp other.md {}', 'ls | xargs -I{} cp {} readme.md', 'find . -name other.md -exec cp {} readme.md \\;',
+  ]));
+  it('rsync --delete empties the folder, so it has the level of rm -r', () => all('critical', ['rsync -a --delete src/ content/', 'rsync -a --delete src/ content']));
+  it('never on a disk that tells case apart', () => {
+    const exact = fakeDisk({ foldsCase: false });
+    for (const line of ['cp other.md readme.md', 'echo x > readme.md', 'ln -sf other.md readme.md', "mv other.md $'readme.md'", 'mkdir -p content; rm -rf content']) assert.deepStrictEqual(levelsOf(line, exact), AT.pass, line);
+  });
+  it('the reason names both spellings', () => {
+    const { hit } = checkCommand('echo x > docs/readme.md', '/repo', 'high', fsx);
+    assert.deepStrictEqual([hit.cmd, hit.typed, hit.actual, hit.isParent], ["a '>' redirect", 'readme.md', 'README.md', false]);
+  });
+});
+
+describe('what loses nothing passes', () => {
+  it('the exact name, and names that are free', () => all('pass', ['cp other.md README.md', 'echo x > README.md', 'ln -sf other.md latest.md', 'cp other.md docs/', 'cp src/index.js docs', 'echo x > new.md', 'curl -o page.html https://h/readme.md']));
+  it('calls that add to the file, or stop when the name is taken', () => all('pass', [
+    'echo x >> readme.md', 'echo x | tee -a readme.md', 'cp -n other.md readme.md', 'cp -f -n other.md readme.md', 'mv -n src/readme.md .', 'ln -s other.md readme.md', 'rsync -n other.md readme.md', 'rsync --ignore-existing other.md readme.md',
+  ]));
+  it('source and target are one file', () => all('pass', ['cp README.md readme.md', 'mv README.md readme.md', 'mv README readme', 'git mv README.md readme.md']));
+  it('reading the file, and text that only looks like a write', () => all('pass', [
+    'cat < readme.md', 'cat readme.md > out.txt', 'diff README.md readme.md', 'sort readme.md', 'dd if=readme.md of=copy.md', 'scp readme.md host:/tmp/', 'rsync docs/ host:readme.md', 'curl https://h/readme.md',
+    'echo "x > readme.md"', 'echo x \\> readme.md', 'git commit -m "cp other.md readme.md"', "grep -rn '> readme.md' docs", '# cp other.md readme.md', 'cat > out.txt <<EOF\necho x > readme.md\nEOF',
+    '[[ a > readme.md ]]', '[[ a > readme.md && b > readme.md ]] && echo x', '(( count > readme.md ))', 'for ((i=9; i > other; i--)); do echo $i; done', 'echo x 2>&1',
+  ]));
+  it('a folder on the way to the file is not judged for a write', () => all('pass', ['cp other.md content/README.md', 'echo x > content/README.md']));
+});
+
+describe('what the line itself did before the write counts', () => {
+  it('a name it has freed or renamed', () => all('pass', [
+    'rm README.md && echo x > readme.md', 'rm README.md; cp other.md readme.md', 'mv README.md old.md && cp other.md readme.md', 'mv README.md readme.md && echo x > readme.md', 'git mv README.md readme.md && echo x > readme.md',
+    'rm -rf docs && mkdir docs && cp other.md docs/readme.md',
+  ]));
+  it('refused when the name may not be free, or is taken again', () => all('high', [
+    'mv README.md old.md; echo x > readme.md', 'mv README.md src/index.js && echo x > readme.md', 'false && rm README.md; echo x > readme.md', 'if false; then rm README.md; fi; echo x > readme.md',
+    'rm README.md; cp other.md README.md; echo x > readme.md', 'rm README.md; git checkout README.md; echo x > readme.md', 'rm docs/README.md; echo x > readme.md', 'mv README.md readme.md && echo x > README.md',
+  ]));
+  it('a folder it has made', () => all('pass', [
+    'mkdir sub && cd sub && echo x > readme.md', 'mkdir sub; cd sub; echo x > readme.md', 'mkdir -p a/b\ncd a/b\ncp /repo/other.md readme.md', 'mkdir sub &&\n  cd sub &&\n  echo x > readme.md',
+    'npm init -y && mkdir sub && cd sub && echo x > readme.md', 'git clone https://h/r.git r && cd r && echo x > readme.md', 'cd "$(mktemp -d)" && echo x > readme.md',
+  ]));
+  it('refused when the write can still land in the folder before', () => all('high', [
+    'cd nope; echo x > readme.md', 'mkdir nope/x; cd nope/x; echo x > readme.md', '(mkdir sub && cd sub); echo x > readme.md', 'mkdir sub && cd sub && echo x > ../readme.md', 'false && mkdir sub; cd sub; echo x > readme.md',
+  ]));
+});
+
+describe('a word with a $ that stands for plain text', () => {
+  it("$'…' and $\"…\" are read as the text they stand for", () => {
+    const text = (line) => tokenize(line).map(t => [t.text, !!t.unresolvable]);
+    assert.deepStrictEqual(text("a $'readme.md' $'\\x72\\145\\u0061d' $'a\\tb\\'c' $\"d e\""), [['a', false], ['readme.md', false], ['read', false], ["a\tb'c", false], ['d e', false]]);
+    assert.deepStrictEqual(text("$'caf\\xc3\\xa9' 'p$x' \"p\\$x\" p\\$x p$"), [['caf\u00e9', false], ['p$x', false], ['p$x', false], ['p$x', false], ['p$', false]]);
+    assert.deepStrictEqual(text('$x "$x" a$(b) `c` ${d} "e`f`"').map(([, unknown]) => unknown), [true, true, true, true, true, true]);
+  });
+  it('refused like the plain name', () => {
+    all('high', ["mv other.md $'readme.md'", "rm $'readme.md'", "cp other.md $'\\x72eadme.md'", "rm 'price$.md'", 'rm price\\$.md', "$'rm' readme.md"]);
+    all('critical', ["rm -rf $'content'", "rm $'-rf' content"]);
+    all('pass', ["rm $'README.md'", "rm 'Price$.md'", "rm '$readme.md'", 'rm "$X"', 'rm $X/readme.md']);
+  });
+  it('a rename that is refused when its first name holds a $ stays refused', () => all('high', ["mv $'README.md' readme.md"]));
+});
+
+describe('the whole line is judged, not only its first collision', () => {
+  it('a delete after a mkdir or touch that only strict refuses', () => {
+    all('critical', ['mkdir -p content; rm -rf content', 'mkdir -p content && rm -rf content/sub', 'touch readme.md; rm -rf content', 'rm readme.md; rm -rf content', 'mkdir -p content; find content -delete']);
+    all('high', ['touch readme.md; rm readme.md', 'touch readme.md && mv other.md readme.md']);
+    all('strict', ['mkdir -p content', 'mkdir -p content; ls', 'touch readme.md; rm other.md']);
+  });
+  const decide = (line, env, cwd) => JSON.parse(spawnSync('node', [SCRIPT], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: line }, cwd }), encoding: 'utf8',
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
+  }).stdout).hookSpecificOutput?.permissionDecision ?? 'pass';
+  it('a level that asks does not soften one that is denied', { skip: !folds() && 'the temp folder tells case apart' }, () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cig-ask-'));
+    try {
+      fs.mkdirSync(path.join(d, 'Content')); fs.writeFileSync(path.join(d, 'README.md'), 'x');
+      for (const line of ['rm readme.md; rm -rf content', 'rm -rf content; rm readme.md']) {
+        assert.strictEqual(decide(line, { HOOK_ASK_HIGH: 'true' }, d), 'deny', line);
+        assert.strictEqual(decide(line, { HOOK_ASK_CRITICAL: 'true' }, d), 'deny', line);
+        assert.strictEqual(decide(line, { HOOK_ASK_CRITICAL: 'true', HOOK_ASK_HIGH: 'true' }, d), 'ask', line);
+      }
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+});
+
+it('splitSegments keeps >| in one command, and the operator before a line break', () => {
+  assert.deepStrictEqual(splitSegments('a >| b | c'), [{ text: 'a >| b', connector: null }, { text: 'c', connector: '|' }]);
+  assert.deepStrictEqual(splitSegments('a &&\n b\nc'), [{ text: 'a', connector: null }, { text: 'b', connector: '\n', joined: '&&' }, { text: 'c', connector: '\n' }]);
+});
+
+function folds() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cig-probe-'));
+  try { fs.writeFileSync(path.join(d, 'a'), ''); return fs.existsSync(path.join(d, 'A')); } finally { fs.rmSync(d, { recursive: true, force: true }); }
+}
+
+describe('a link on the way to the file', { skip: !folds() && 'the temp folder tells case apart' }, () => {
+  let top, repo;
+  before(() => {
+    top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cig-links-'))); repo = path.join(top, 'repo');
+    for (const f of ['repo/notes.txt', 'repo/other.md', 'repo/Alias/a.txt', 'else/in/a.txt', 'else/README.md', 'v1/a.txt']) {
+      fs.mkdirSync(path.dirname(path.join(top, f)), { recursive: true }); fs.writeFileSync(path.join(top, f), f);
+    }
+    fs.symlinkSync('../else/in', path.join(repo, 'link')); fs.symlinkSync('../v1', path.join(repo, 'Current'));
+  });
+  after(() => fs.rmSync(top, { recursive: true, force: true }));
+  const verdict = (line) => { const r = checkCommand(line, repo, 'high'); return r.blocked ? r.hit.level : 'pass'; };
+  it('.. goes up from the folder that the link points to', () => {
+    assert.strictEqual(fs.readFileSync(`${repo}/link/../readme.md`, 'utf8'), 'else/README.md', 'what the system opens');
+    for (const line of ['rm link/../readme.md', 'rm -f ./link/../readme.md', 'cd link && rm ../readme.md', 'env -C link rm ../readme.md', 'mv other.md link/../readme.md', 'cp other.md link/../readme.md', 'echo x > link/../readme.md']) assert.strictEqual(verdict(line), 'high', line);
+    for (const line of ['rm link/../README.md', 'rm link/../notes.txt', 'echo x > link/../new.md', 'cd link/.. && rm notes.txt']) assert.strictEqual(verdict(line), 'pass', line);
+  });
+  it('a rename is not case-only when .. after a link leads to another folder', () => {
+    fs.writeFileSync(path.join(repo, 'README.md'), 'repo');
+    try { assert.strictEqual(verdict('mv link/../README.md readme.md'), 'high'); } finally { fs.rmSync(path.join(repo, 'README.md')); }
+  });
+  it('a link to a folder is deleted or replaced like a file', () => {
+    for (const line of ['rm current', 'unlink current', 'ln -sfn ../v1 current']) assert.strictEqual(verdict(line), 'high', line);
+    for (const line of ['rm Current', 'ln -sfn ../v1 Current', 'rm alias', 'mv other.md current']) assert.strictEqual(verdict(line), 'pass', line);
+  });
+});

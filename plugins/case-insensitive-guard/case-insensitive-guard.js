@@ -13,7 +13,11 @@
  * (also `find … -exec rm/unlink/rmdir`, by any path), and `xargs` fed by a
  * literal `echo` or by `find` (`find content -type f | xargs rm`). Every
  * component of a typed path is compared with the disk, so a miscased parent
- * (`content/sub` for `Content/sub`) counts too. Directory context is modeled
+ * (`content/sub` for `Content/sub`) counts too. Also covered: a file that is
+ * overwritten or replaced through a miscased name, by a redirect (`> readme.md`)
+ * or by a program in WRITERS (`cp`, `ln -sf`, `tee`, `dd of=`, `curl -o`, …),
+ * the file a `cp` or `mv` into a folder lands on included. There only the name of
+ * the file itself is compared. Directory context is modeled
  * as a set of candidate cwds plus the last command's exit status: `cd`/`pushd`
  * move it
  * (honoring whether the target directory exists: including directories a
@@ -23,7 +27,7 @@
  * after failure, `;`/newline/`|`/`&` regardless: with `cd` in a background
  * (`&`) or pipeline (`|`) position not moving the parent shell). Heredoc
  * bodies, `#` comments and backslash-newline continuations are handled before
- * analysis, brace lists (`{a,b}`) are expanded, redirects are not targets, and
+ * analysis, brace lists (`{a,b}`) are expanded, and
  * wrapper prefixes (`sudo`, `doas`, `env`, `exec`, `nohup`, `nice`, `timeout`,
  * `stdbuf`, `ionice`, `xargs`, …) are peeled off together with their options
  * (`sudo -u root`, `timeout 30`; `env -C DIR` moves the command's cwd).
@@ -32,7 +36,7 @@
  *   critical - recursive `rm -r/-rf` (and `find -delete`) onto a case-variant
  *   high     - + non-recursive deletes that really remove something
  *              (`rm` of a case-variant FILE, `rm -d`/`rmdir` of a case-variant
- *              dir, `mv` overwriting a case-variant FILE)
+ *              dir, a case-variant FILE that is overwritten or replaced)
  *   strict   - + mkdir/touch onto an existing case-variant (usually a no-op,
  *              but often a sign the agent has the wrong name in mind)
  * Override via HOOK_SAFETY_LEVEL=critical|high|strict: prefer the env var over
@@ -48,7 +52,11 @@
  *   miscased glob matches nothing and cannot case-collide. (Limitation:
  *   `shopt -s nocaseglob` defeats this; not modeled.)
  * - `$VAR`, `$(…)`, backticks: not statically resolvable → conservatively
- *   allowed rather than guessed at. Literal targets beside them are checked.
+ *   allowed rather than guessed at. Literal targets beside them are checked, and
+ *   `$'readme.md'` is a literal.
+ * - Writes that lose nothing: `>>`, `tee -a`, `cp -n`, `ln` without `-f`.
+ * - A write to a name that the line itself has just freed or given that spelling
+ *   (`rm README.md && cp a.md readme.md`), or in a folder it has just made.
  * - The session cwd as reported, and the home dir, are trusted as spelled:
  *   only path components beyond them are compared with the disk.
  * - Exact-case targets: `rm -rf Content` when `Content` exists as typed is an
@@ -209,13 +217,17 @@ function preprocess(command) {
 // the operator that PRECEDES the segment (null for the first). Operators inside
 // quotes, substitutions or after a backslash are ignored. A single `&`
 // (background) is a separator too: the command after it still runs; `&>`,
-// `>&`, `<&` redirects are not.
-function splitSegments(command) {
+// `>&`, `<&` and `>|` redirects are not. `joined` is set when a line break
+// follows an operator: the shell still reads that operator. With `plain`, `>|`
+// does split (see collisions).
+function splitSegments(command, plain = false) {
   const segments = [];
   let cur = '', connector = null;
+  let joined = null;
   const push = (nextConnector) => {
     const text = cur.trim();
-    if (text) segments.push({ text, connector });
+    if (text) segments.push(joined ? { text, connector, joined } : { text, connector });
+    joined = text || nextConnector !== '\n' ? null : joined || (/^(&&|\|\|?)$/.test(connector) ? connector : null);
     cur = '';
     connector = nextConnector;
   };
@@ -228,6 +240,7 @@ function splitSegments(command) {
     if (c === '&' && command[i + 1] !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<') { push('&'); continue; }
     if (c === '|' && command[i + 1] === '|') { push('||'); i++; continue; }
     if (c === ';') { push(';'); continue; }
+    if (c === '|' && !plain && /(^|[^\\])>$/.test(cur.slice(-2))) { cur += c; continue; }
     if (c === '|') { push('|'); continue; }
     if (c === '\n') { push('\n'); continue; }
     cur += c;
@@ -265,27 +278,57 @@ function expandBraces(word) {
   return [word];
 }
 
+// Does a `$` or a backtick in this text start an expansion? A lone `$`
+// (`price$.md`) does not.
+const EXPANSION = /`|\$[\w{([@*#?!$'"+~=^:-]/;
+
+// The characters that `$'…'` stands for. Bash ends the text at a NUL.
+const ANSI_C = { a: 7, b: 8, e: 27, E: 27, f: 12, n: 10, r: 13, t: 9, v: 11 };
+function ansiCText(body) {
+  const parts = [];
+  for (const m of body.matchAll(/\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|(?:u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))|c([\s\S])|([\s\S]))|[^\\]+|\\$/g)) {
+    const [all, oct, hex, u4, u8, ctrl, ch] = m;
+    const byte = oct ? parseInt(oct, 8) & 255 : hex ? parseInt(hex, 16) : ctrl ? ctrl.charCodeAt(0) & 31 : ANSI_C[ch];
+    const code = u4 || u8 ? parseInt(u4 || u8, 16) : null;
+    if (byte === 0 || code === 0) break;
+    if (byte !== undefined) parts.push(Buffer.from([byte]));
+    else if (code !== null) parts.push(Buffer.from(String.fromCodePoint(Math.min(code, 0x10ffff))));
+    else parts.push(Buffer.from(ch && /[\\'"?]/.test(ch) ? ch : all));
+  }
+  return Buffer.concat(parts).toString('utf8');
+}
+
 // Tokenize one segment into words, respecting quotes, escapes and
 // substitutions. Each token records whether any part was quoted or escaped
-// (quoted globs and `~` are literal to the shell). Substitutions stay raw, so
-// their `$` or backtick marks the word unresolvable, as does a brace list too
-// large to expand (`unresolvable: true`). Unquoted `(` / `)` are
-// shell operators and become standalone tokens even unspaced. Redirections
-// (`>out`, `2>&1`, `<<<word`) and their targets are not arguments: dropped.
-function tokenize(segment) {
+// (quoted globs and `~` are literal to the shell). A word the text cannot settle
+// has `unresolvable: true`: it holds an expansion, which stays raw, or a brace
+// list too large to expand. `$'…'` and `$"…"` are text, and so is a `$` in single
+// quotes or after a backslash; with `plain` they count as unresolvable too.
+// Unquoted `(` / `)` are shell operators and become standalone tokens even
+// unspaced. Redirections (`>out`, `2>&1`, `<<<word`) and their targets are not
+// arguments: dropped. The targets that a redirect empties are added to
+// `redirects`, with `at` the number of tokens before them.
+function tokenize(segment, { plain = false, redirects = [] } = {}) {
   const tokens = [];
-  let text = '', quoted = false, started = false, redirect = false;
+  let text = '', quoted = false, started = false, expands = false, redirect = null, bang = false;
   const push = () => {
     if (started) {
-      if (redirect) redirect = false;
-      else if (quoted || /[$`]/.test(text)) tokens.push({ text, quoted });
-      else {
-        const words = expandBraces(text);
-        if (!words) tokens.push({ text, quoted, unresolvable: true });
-        else for (const t of words) tokens.push({ text: t, quoted });
+      const single = quoted || (plain ? /[$`]/.test(text) : expands);
+      const words = (single ? [text] : expandBraces(text) || [null]).map((t) => {
+        const unresolvable = t === null || (plain ? /[$`]|^[<>]\(/.test(t) : expands);
+        return { text: t ?? text, quoted, ...(unresolvable && { unresolvable }) };
+      });
+      if (redirect !== null || bang) {
+        const empties = bang || (/^>(?!>)/.test(redirect) && !(redirect.includes('&') && /^(\d*-?)$/.test(text)));
+        if (empties) for (const w of words) redirects.push({ ...w, at: tokens.length });
       }
+      // zsh reads `>! file` as `> file`; to bash the file is `!`.
+      bang = redirect !== null && !quoted && text === '!';
+      if (redirect !== null && !quoted && /^!./.test(text)) redirects.push({ text: text.slice(1), quoted, at: tokens.length });
+      if (redirect === null) tokens.push(...words);
+      redirect = null;
     }
-    text = ''; quoted = false; started = false;
+    text = ''; quoted = false; started = false; expands = false;
   };
   for (let i = 0; i < segment.length; i++) {
     const c = segment[i];
@@ -295,21 +338,31 @@ function tokenize(segment) {
     }
     const e = spanEnd(segment, i);
     if (e !== -1) {
-      const closed = e - 1 > i && segment[e - 1] === c;
-      if (c === "'") text += segment.slice(i + 1, closed ? e - 1 : e);
-      else if (c === '"') text += segment.slice(i + 1, closed ? e - 1 : e).replace(/\\([$`"\\\n])/g, (m, ch) => ch === '\n' ? '' : ch);
-      else text += segment.slice(i, e);
-      if (c === "'" || c === '"') quoted = true;
+      const ansi = c === '$' && segment[i + 1] === "'" && !plain;
+      const closed = ansi ? e - 1 > i + 1 && segment[e - 1] === "'" : e - 1 > i && segment[e - 1] === c;
+      const body = segment.slice(i + (ansi ? 2 : 1), closed ? e - 1 : e);
+      if (c === "'") text += body;
+      else if (ansi) text += ansiCText(body);
+      else if (c === '"') {
+        text += body.replace(/\\([$`"\\\n])/g, (m, ch) => ch === '\n' ? '' : ch);
+        if (EXPANSION.test(body.replace(/\\[\s\S]/g, ' '))) expands = true;
+      } else { text += segment.slice(i, e); expands = true; }
+      if (c === "'" || c === '"' || ansi) quoted = true;
       started = true; i = e - 1; continue;
     }
     if (c === '<' || c === '>') {
       if (!quoted && /^(\d+|&)$/.test(text)) { text = ''; started = false; } else push();
+      const from = i;
       while (/[<>&|]/.test(segment[i + 1] || '')) i++;
-      redirect = true;
+      redirect = segment.slice(from, i + 1);
       continue;
     }
     if (c === '(' || c === ')') { push(); tokens.push({ text: c, quoted: false }); continue; }
     if (/\s/.test(c)) { push(); continue; }
+    if (c === '$' && !plain) {
+      if (segment[i + 1] === '"') continue; // bash reads $"…" as "…"
+      if (EXPANSION.test(segment.slice(i, i + 2))) expands = true;
+    }
     text += c; started = true;
   }
   push();
@@ -339,6 +392,13 @@ const WRAPPERS = {
 };
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
+// The program a word runs. The disk that ignores case in `readme.md` ignores it in
+// `/bin/CP` too; `gcp` is how Homebrew names the GNU `cp`.
+const GNU_NAME = /^g(rm|rmdir|unlink|mv|cp|ln|install|mkdir|touch|find|tee|truncate|shred|dd|sort|echo|env|nice|nohup|stdbuf|xargs)$/;
+function programName(word) {
+  return path.basename(word).toLowerCase().replace(/\.exe$/, '').replace(GNU_NAME, '$1');
+}
+
 // Peel env assignments, shell keywords, `!` and wrapper prefixes (with their
 // options) off a token list. Reports a wrapper's working-directory option and,
 // for xargs, its replacement string, since both change what the command hits.
@@ -355,8 +415,8 @@ function peelWrappers(tokens) {
       tokens = tokens.slice(1);
       continue;
     }
-    const name = path.basename(t);
-    const w = WRAPPERS[name];
+    const name = Object.hasOwn(WRAPPERS, path.basename(t)) ? path.basename(t) : programName(t);
+    const w = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : null;
     if (!w) break;
     const opts = [];
     let i = 1;
@@ -368,21 +428,21 @@ function peelWrappers(tokens) {
       if (a.startsWith('--')) {
         const eq = a.indexOf('=');
         const nm = a.slice(0, eq === -1 ? undefined : eq);
-        if (eq !== -1) opts.push([nm, a.slice(eq + 1)]);
-        else if ((w.long || []).includes(nm.slice(2))) { opts.push([nm, tokens[i]?.text]); i++; }
+        if (eq !== -1) opts.push([nm, a.slice(eq + 1), tokens[i - 1]]);
+        else if ((w.long || []).includes(nm.slice(2))) { opts.push([nm, tokens[i]?.text, tokens[i]]); i++; }
         else opts.push([nm, null]);
         continue;
       }
       if (name === 'xargs' && /^-[iel]/.test(a)) { opts.push([a.slice(0, 2), a.slice(2)]); continue; }
       for (let k = 1; k < a.length; k++) {
         if (!(w.arg || '').includes(a[k])) { opts.push(['-' + a[k], null]); continue; }
-        if (k + 1 < a.length) opts.push(['-' + a[k], a.slice(k + 1)]);
-        else { opts.push(['-' + a[k], tokens[i]?.text]); i++; }
+        if (k + 1 < a.length) opts.push(['-' + a[k], a.slice(k + 1), tokens[i - 1]]);
+        else { opts.push(['-' + a[k], tokens[i]?.text, tokens[i]]); i++; }
         break;
       }
     }
     for (let s = 0; s < (w.skip || 0) && i < tokens.length; s++) i++;
-    for (const [f, v] of opts) if ((w.chdir || []).includes(f) && v) chdir = v;
+    for (const [f, v, from] of opts) if ((w.chdir || []).includes(f) && v) chdir = { text: v, quoted: false, unresolvable: from.unresolvable };
     if (name === 'xargs') {
       // How input splits into arguments: on blanks by default (-L and -J
       // too), whole lines for -I/-i/--replace, NULs for -0, a given -d char.
@@ -426,7 +486,7 @@ function findExecs(expr) {
     if (!FIND_EXEC.test(expr[i].text)) continue;
     let j = i + 1;
     while (j < expr.length && expr[j].text !== ';' && expr[j].text !== '+') j++;
-    out.push({ at: i, end: j, cmd: path.basename(expr[i + 1]?.text || ''), args: expr.slice(i + 2, j) });
+    out.push({ at: i, end: j, cmd: programName(expr[i + 1]?.text || ''), args: expr.slice(i + 2, j) });
     i = j;
   }
   return out;
@@ -470,23 +530,45 @@ function xargsItems(echoArgs, mode) {
   else if (mode.split === 'line') records = output.split('\n').flatMap(l => [l.replace(/^[ \t]+/, ''), l.trim()]);
   else records = output.split(/[ \t\n]+/);
   const literal = mode.split === 'nul' || mode.split === 'delim';
+  const expands = args.some(t => t.unresolvable);
   return [...new Set(records)]
     .filter(r => r && !r.includes('\\') && (literal || !/['"]/.test(r)))
-    .map(text => ({ text, quoted: true })); // xargs never globs or expands ~
+    // xargs never globs or expands ~
+    .map(text => ({ text, quoted: true, ...(expands && /[$`]|^[<>]\(/.test(text) && { unresolvable: true }) }));
 }
 
-function hasUnresolvable(text) { return /[$`]|^[<>]\(/.test(text); }
 function hasGlob(tok) { return !tok.quoted && /[*?[]/.test(tok.text); }
 
-function resolveTarget(text, cwd, quoted = false) {
-  if (hasUnresolvable(text)) return null;
+function fullPath(text, cwd, quoted) {
   let t = text;
   if (!quoted) { // a quoted ~ is a literal character to the shell
     if (t === '~') t = os.homedir();
-    else if (t.startsWith('~/')) t = path.join(os.homedir(), t.slice(2));
+    else if (t.startsWith('~/')) t = os.homedir() + t.slice(1);
   }
-  if (!path.isAbsolute(t) && !cwd) return null;
-  return path.resolve(cwd || '/', t);
+  if (path.isAbsolute(t)) return t;
+  return cwd ? `${cwd}/${t}` : null;
+}
+
+function resolveTarget(text, cwd, quoted = false) {
+  const full = fullPath(text, cwd, quoted);
+  return full && path.resolve(full);
+}
+
+// The path the system opens when the text has `..` in it: it follows a link
+// before it goes up, so `link/../a` is beside the folder that `link` points to.
+// null without a `..`, or when a folder on the way is missing (the call fails).
+function throughLinks(text, cwd, quoted, fsx) {
+  const full = fsx.realPath && /(^|\/)\.\.(\/|$)/.test(text) ? fullPath(text, cwd, quoted) : null;
+  if (!full) return null;
+  let at = path.parse(full).root;
+  for (const part of full.slice(at.length).split('/')) {
+    if (part === '..') {
+      const real = fsx.realPath(at);
+      if (!real) return null;
+      at = path.dirname(real);
+    } else if (part && part !== '.') at = path.join(at, part);
+  }
+  return at;
 }
 
 // ─── collision analysis ──────────────────────────────────────────────────────
@@ -498,6 +580,9 @@ const realFsx = {
   isDirectory(p) { try { return fs.statSync(p).isDirectory(); } catch { return false; } },
   // Is the name free? A dangling link takes it, and so does anything unreadable.
   nameIsFree(p) { try { fs.lstatSync(p); return false; } catch (e) { return e.code === 'ENOENT'; } },
+  isLink(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } },
+  // With every link followed and every name spelled as on disk; null when missing.
+  realPath(p) { try { return fs.realpathSync.native(p); } catch { return null; } },
 };
 
 // A collision exists when some component of the typed path is NOT an on-disk
@@ -528,6 +613,146 @@ function findCollision(resolved, fsx, roots = []) {
     return { typed: parts[i], actual: variant, parent, actualIsDir: fsx.isDirectory(resolved), isParent: i < parts.length - 1 };
   }
   return null;
+}
+
+// Programs that empty, replace or delete a file named on their command line.
+// `arg` and `long`: options that take a value, as in WRAPPERS. `out`: options whose
+// value is a file the program writes. `exact`: long names are not shortened.
+const COPY = { arg: 'St', long: ['suffix', 'target-directory'] };
+const WRITERS = {
+  mv: COPY, cp: COPY, ln: COPY,
+  install: { arg: 'gmotB', long: ['group', 'mode', 'owner', 'suffix', 'target-directory'] },
+  rsync: { exact: true, arg: 'efBTM@', long: ['exclude', 'include', 'filter', 'exclude-from', 'include-from', 'files-from', 'rsh', 'rsync-path', 'log-file', 'chmod', 'chown', 'bwlimit', 'timeout', 'port', 'suffix', 'backup-dir', 'temp-dir', 'partial-dir', 'link-dest', 'copy-dest', 'compare-dest', 'max-size', 'min-size', 'max-delete', 'out-format', 'info', 'password-file'] },
+  scp: { exact: true, arg: 'cDFiJloPSX' },
+  ditto: { exact: true, long: ['arch', 'bom', 'lang', 'sequesterRsrc'] },
+  tee: {}, unlink: {}, sponge: {},
+  truncate: { arg: 'sr', long: ['size', 'reference'] },
+  shred: { arg: 'ns', long: ['iterations', 'size', 'random-source'] },
+  dd: {},
+  sort: { arg: 'koStT', long: ['key', 'output', 'buffer-size', 'field-separator', 'temporary-directory', 'parallel', 'batch-size', 'compress-program', 'files0-from'], out: ['-o', '--output'] },
+  curl: { exact: true, arg: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', long: ['output', 'output-dir', 'cookie-jar', 'dump-header', 'header', 'data', 'data-raw', 'data-binary', 'data-urlencode', 'json', 'form', 'request', 'user', 'user-agent', 'url', 'cookie', 'referer', 'proxy', 'cacert', 'cert', 'key', 'write-out', 'upload-file', 'connect-timeout', 'max-time', 'retry', 'retry-delay', 'retry-max-time', 'resolve', 'range', 'continue-at', 'config', 'max-redirs', 'limit-rate'], out: ['-o', '--output', '-c', '--cookie-jar', '-D', '--dump-header'] },
+  wget: { exact: true, arg: 'aoeiBtOTwQPUlARDIX', long: ['output-document', 'output-file', 'append-output', 'input-file', 'tries', 'timeout', 'wait', 'user-agent', 'header', 'directory-prefix', 'level', 'post-data', 'user', 'password'], out: ['-O', '--output-document', '-o', '--output-file'] },
+};
+
+// Split arguments into options, as [name, value token or null], and operands.
+function readOptions(args, { arg = '', long = [], exact = false }) {
+  const opts = [], operands = [];
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i], t = tok.text;
+    if (t === '--') { operands.push(...args.slice(i + 1)); break; }
+    if (!t.startsWith('-') || t === '-') { operands.push(tok); continue; }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      if (eq !== -1) opts.push([t.slice(0, eq), { ...tok, text: t.slice(eq + 1) }]);
+      else opts.push([t, long.some(l => exact ? t === `--${l}` : isOption(t, `--${l}`)) ? args[++i] || null : null]);
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      if (!arg.includes(t[k])) { opts.push([`-${t[k]}`, null]); continue; }
+      opts.push([`-${t[k]}`, k + 1 < t.length ? { ...tok, text: t.slice(k + 1) } : args[++i] || null]);
+      break;
+    }
+  }
+  return { opts, operands };
+}
+
+// Is the option one of these names? GNU programs accept a shortened long name.
+function isOption(name, ...names) {
+  return names.some(n => n === name || (name.startsWith('--') && name.length > 4 && n.startsWith(name)));
+}
+
+// The last part of a source's path: the name it gets in a target folder. null when
+// the text does not settle it. It can, even when the folder is a variable.
+function sourceName(tok) {
+  const name = tok.text.slice(tok.text.lastIndexOf('/') + 1);
+  if (['', '.', '..'].includes(name) || (!tok.quoted && /[*?[]/.test(name))) return null;
+  return tok.unresolvable && /[$`{}()[\]]/.test(name) ? null : name;
+}
+
+// What a program does to the files it names. Each entry has `tok`, the name as
+// typed, and one of:
+//   sources   they are copied, moved or linked to `tok`, or into it when it is a
+//             folder (`into`: always; `direct`: never; `nofollow`: not when it is
+//             a link); with `links`, also when source and target are one file
+//   removes   the entry is deleted, so a link counts even when it leads to a folder
+//   empties   the folder loses what the source does not have
+//   (none)    the file is emptied and written again
+// `appended`: xargs adds names that are not known after these arguments.
+function fileWrites(cmd, args, appended) {
+  const writer = Object.hasOwn(WRITERS, cmd) ? WRITERS[cmd] : null;
+  if (!writer) return [];
+  const { opts, operands } = readOptions(args, writer);
+  const is = (f, names) => writer.exact ? names.includes(f) : isOption(f, ...names);
+  const has = (...names) => opts.some(([f]) => is(f, names));
+  const valueOf = (...names) => opts.filter(([f, v]) => v && is(f, names)).map(([, v]) => v);
+  if (cmd === 'tee' || cmd === 'sponge') return has('-a', '--append') ? [] : operands.map(tok => ({ tok }));
+  if (cmd === 'unlink') return operands.map(tok => ({ tok, removes: true }));
+  if (cmd === 'truncate' || cmd === 'shred') return operands.map(tok => ({ tok }));
+  if (cmd === 'dd') return operands.filter(t => t.text.startsWith('of=')).map(t => ({ tok: { ...t, text: t.text.slice(3) } }));
+  if (writer.out) {
+    if (cmd === 'curl' && (has('--no-clobber') || has('-C', '--continue-at'))) return [];
+    if (cmd === 'wget' && has('-c', '--continue')) return [];
+    const out = valueOf(...writer.out).filter(t => t.text !== '-');
+    // `sort -o a a` sorts a file in place.
+    if (cmd === 'sort') return out.filter(t => !operands.some(o => o.text === t.text)).map(tok => ({ tok }));
+    const dir = cmd === 'curl' ? valueOf('--output-dir').pop() : null;
+    const placed = (t) => dir ? { ...dir, text: `${dir.text}/${t.text}`, unresolvable: dir.unresolvable || t.unresolvable } : t;
+    const remote = cmd === 'curl' && has('-O', '--remote-name', '--remote-name-all')
+      ? operands.map(t => ({ ...t, text: t.text.replace(/[?#].*$/, '') })).filter(t => /^(\w+:\/\/)?[^/]+\/./.test(t.text) || t.unresolvable).map(t => sourceName(t)).filter(Boolean)
+      : [];
+    return [...out, ...remote.map(text => ({ text, quoted: true }))].map(t => ({ tok: placed(t) }));
+  }
+
+  if (cmd === 'ln' && !has('-f', '-F', '-b', '-i', '--force', '--backup', '--interactive')) return []; // fails when the name is taken
+  if (cmd === 'install' && has('-d', '--directory')) return [];
+  if (cmd === 'rsync' && has('-n', '--dry-run', '--list-only', '--ignore-existing')) return [];
+  if (cmd === 'cp' || cmd === 'mv') {
+    // The last of -f, -i and -n decides.
+    const last = opts.map(([f]) => f).filter(f => isOption(f, '-f', '-i', '-n', '--force', '--interactive', '--no-clobber')).pop();
+    if (last && isOption(last, '-n', '--no-clobber')) return [];
+    if (valueOf('--update').some(v => v.text.startsWith('none'))) return [];
+  }
+  const shared = { links: cmd === 'ln', direct: has('-T', '--no-target-directory'), nofollow: cmd === 'ln' ? has('-h', '-n', '--no-dereference') : cmd === 'mv' && has('-h') };
+  const folder = cmd === 'rsync' || cmd === 'scp' || cmd === 'ditto' ? null : valueOf('-t', '--target-directory').pop();
+  if (folder) return [{ tok: folder, sources: operands, into: true, ...shared }];
+  if (appended) return []; // the target is among the names xargs adds
+  if (cmd === 'ln' && operands.length === 1) return [{ tok: { text: '.', quoted: true }, sources: operands, into: true, ...shared }];
+  if (operands.length < 2) return [];
+  const tok = operands[operands.length - 1];
+  let sources = operands.slice(0, -1);
+  if (cmd === 'rsync' || cmd === 'scp') {
+    if (/^[^/]*:/.test(tok.text)) return []; // on another machine
+    sources = sources.map(t => ({ ...t, text: t.text.replace(/^[^/]*:/, '') }));
+  }
+  const writes = [{ tok, sources, ...shared }];
+  // With a slash after the source, its contents become the contents of the target.
+  if (cmd === 'rsync' && opts.some(([f]) => /^--del(ete.*)?$/.test(f)) && sources.some(t => /(^|\/)\.?$/.test(t.text))) writes.push({ tok, empties: true });
+  return writes;
+}
+
+// Blank the `>` inside `(( … ))`, where it compares two numbers.
+function blankArithmetic(command) {
+  if (!command.includes('((')) return command;
+  const open = [], marks = new Map();
+  for (let i = 0; i < command.length; i++) {
+    if (command[i] === '\\') { i++; continue; }
+    const e = spanEnd(command, i);
+    if (e !== -1) { i = e - 1; continue; }
+    if (command[i] === '(') open.push(i);
+    else if (command[i] === ')' && open.length) {
+      const from = open.pop();
+      if (command[i + 1] === ')' && open.length && open[open.length - 1] === from - 1) {
+        marks.set(from, (marks.get(from) || 0) + 1);
+        marks.set(i, (marks.get(i) || 0) - 1);
+      }
+    }
+  }
+  let depth = 0, out = '';
+  for (let i = 0; i < command.length; i++) {
+    depth += marks.get(i) || 0;
+    out += depth > 0 && command[i] === '>' ? ' ' : command[i];
+  }
+  return out;
 }
 
 const RECURSIVE_FLAG = (f) => /^-[A-Za-z]*[rR]/.test(f) || f === '--recursive';
@@ -575,8 +800,11 @@ function twoStepRename(command, cwd, hit, fsx) {
   return typed.every(w => w.startsWith("'")) ? 'literal' : 'rewritable';
 }
 
-// Analyze one full command string. Returns the first destructive collision:
-// { level, cmd, typed, actual, parent }: or null when nothing provable.
+// Commands that do not put a file back under a name the line has freed.
+const LEAVES_NAMES = new Set(['echo', 'printf', 'cat', 'true', ':', 'test', '[', 'ls', 'pwd', 'sleep', 'grep', 'sed', 'awk', 'sort', 'head', 'tail', 'tr', 'cut', 'jq', 'wc']);
+
+// Every destructive collision of one command string, in the order of the line:
+// { level, cmd, typed, actual, parent }.
 //
 // State model: `shell` is the set of candidate cwds the shell could be in
 // (null = unknown), `lastStatus` is the last command's exit status
@@ -584,11 +812,28 @@ function twoStepRename(command, cwd, hit, fsx) {
 // mirrors pushd/popd; `subStack` snapshots the cwd at `(` and restores it at
 // `)`; `createdDirs` remembers `mkdir` targets from earlier in the same line
 // so a following `cd` into a not-yet-existing directory is still tracked.
-function analyzeCommand(command, cwd, fsx = realFsx) {
-  if (typeof command !== 'string' || !command.trim()) return null;
+//
+// Files that a command writes are judged from `near`, a second set of cwds. It
+// takes a `mkdir` that can work, and a `cd` before `&&`, at their word: people
+// make a folder and write files there in one line all day, and the same name one
+// folder up is not what such a line hits. `ifSkipped` holds the cwds that count
+// again once the `&&` chain is over. `names` holds what the line itself did to a
+// name before the write: null when it is free, or its new spelling.
+// `onlyInChain` lists what holds only while every command before `&&` worked.
+function walk(command, cwd, fsx, plain) {
+  const hits = [];
+  const add = (level, cmd, hit, more) => { hits.push({ level, cmd, ...hit, ...more }); };
   let shell = cwd && path.isAbsolute(cwd) ? [cwd] : null;
   let lastStatus = 'ok';
   const dirStack = [], subStack = [], createdDirs = new Set();
+  let near = shell, nearOk = true, ifSkipped = [], inTest = false;
+  const madeDirs = new Set(), names = new Map();
+  let onlyInChain = [];
+  const note = (sure, kept, ...entry) => { // entry: what Set.add or Map.set takes
+    if (kept === names) names.set(...entry); else kept.add(...entry);
+    if (!sure) onlyInChain.push([kept, entry[0]]);
+  };
+  let branches = 0; // open `if`, loops and functions: what is in them may not run
 
   // Merge candidate sets; null means "no further information", so the known
   // side wins (its candidates still get checked: fail-closed).
@@ -599,7 +844,72 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
   };
 
   const roots = [cwd, os.homedir()];
-  const segs = splitSegments(preprocess(command));
+  // The path a token names for the system, from folder d.
+  const place = (tok, d) => tok.unresolvable || hasGlob(tok) ? null
+    : throughLinks(tok.text, d, tok.quoted, fsx) ?? resolveTarget(tok.text, d, tok.quoted);
+  const placesIn = (tok, dirs) => (dirs || [null]).map(d => [place(tok, d), d]).filter(([p]) => p);
+  const inFolder = (tok, from) => { // where `env -C DIR` / `sudo -D DIR` run the command
+    const dirs = (from || [null]).flatMap(d => tok.unresolvable ? [] : [resolveTarget(tok.text, d), throughLinks(tok.text, d, false, fsx)]).filter(Boolean);
+    return dirs.length ? [...new Set(dirs)] : [null];
+  };
+  const realDir = (p) => fsx.realPath ? fsx.realPath(path.dirname(p)) : path.dirname(p);
+  const entryKey = (p) => path.join(realDir(p) ?? path.dirname(p), path.basename(p)).toLowerCase();
+  const lineName = (key) => { // undefined when the line has not touched the name
+    if (!names.size) return undefined;
+    if (names.has(key)) return names.get(key);
+    for (let up = path.dirname(key); up !== path.dirname(up); up = path.dirname(up)) if (names.get(up) === null) return null;
+    return undefined;
+  };
+  // Does the last part of this path name an entry that is spelled in another case?
+  // Folders on the way there are not judged here.
+  const entryCollision = (p) => {
+    const dir = realDir(p), typed = path.basename(p);
+    const entries = dir && typed ? fsx.listDir(dir) : null;
+    if (!entries) return null;
+    const now = lineName(entryKey(p));
+    const actual = now !== undefined ? now : entries.includes(typed) ? typed : entries.find(e => e.toLowerCase() === typed.toLowerCase());
+    if (!actual || actual === typed) return null;
+    const full = path.join(dir, typed);
+    if (!fsx.pathExists(full)) return null; // case-sensitive volume: another file
+    return { typed, actual, parent: dir, actualIsDir: fsx.isDirectory(full), isParent: false };
+  };
+  const judgeWrites = (cmd, args, dirs, appended) => {
+    let known = !appended && !/^(rsync|scp|ditto|curl|wget)$/.test(cmd); // is every written name on the line?
+    for (const w of fileWrites(cmd, args, appended)) {
+      const places = placesIn(w.tok, dirs);
+      known &&= places.length > 0;
+      for (const [at, d] of places) {
+        const replacesLink = w.removes || w.direct || (w.nofollow && !!fsx.isLink?.(at));
+        const inside = w.sources && lineName(entryKey(at)) !== null && (w.into || (!replacesLink && fsx.isDirectory(at)));
+        const files = !inside ? [[at, w.sources || []]]
+          : w.sources.map(s => [sourceName(s), [s]]).filter(([n]) => n).map(([n, s]) => [path.join(at, n), s]);
+        for (const [file, sources] of files) {
+          const key = entryKey(file);
+          // Source and target are one file: a case-only rename, or an error.
+          const sameFile = !w.links && sources.some(s => { const from = place(s, d); return from && entryKey(from) === key; });
+          const hit = sameFile ? null : entryCollision(file);
+          if (hit && w.empties && hit.actualIsDir) add('critical', `${cmd} --delete`, hit);
+          else if (hit && !w.empties && (!hit.actualIsDir || (replacesLink && fsx.isLink?.(file)))) add('high', cmd, hit);
+          if (!w.removes && names.get(key) === null) names.set(key, path.basename(file));
+        }
+        known &&= (w.sources || []).every(s => { const from = place(s, d); return from && sourceName(s) && !fsx.isDirectory(from); });
+      }
+    }
+    if (!known) names.clear();
+  };
+  // A rename frees the old name, when the new one was not taken.
+  const noteRename = (args, dirs, sure) => {
+    const { operands } = readOptions(args, COPY);
+    if (operands.length !== 2 || dirs?.length !== 1) return;
+    const [from, to] = operands.map(t => place(t, dirs[0]));
+    if (!from || !to) return;
+    const old = entryKey(from);
+    const dest = entryKey(to) !== old && fsx.isDirectory(to) ? path.join(to, path.basename(from)) : to;
+    if (entryKey(dest) === old) note(sure, names, old, path.basename(dest));
+    else if (fsx.nameIsFree?.(dest)) note(false, names, old, null);
+  };
+
+  const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
   for (let si = 0; si < segs.length; si++) {
     const { text, connector } = segs[si];
@@ -607,28 +917,68 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
     const src = connector === '|' ? pipeSrc : null;
     pipeSrc = null;
 
+    const link = segs[si].joined || connector; // the operator before this command
+    if (link && link !== '&&' && link !== '|') {
+      if (ifSkipped.length) near = union(near, ifSkipped);
+      ifSkipped = [];
+      for (const [kept, key] of onlyInChain) kept.delete(key);
+      onlyInChain = [];
+    }
+    const before = nearOk;
+    nearOk = false;
+
     const runs = connector === '&&' ? (lastStatus === 'ok' ? true : lastStatus === 'fail' ? false : 'maybe')
                : connector === '||' ? (lastStatus === 'fail' ? true : lastStatus === 'ok' ? false : 'maybe')
                : true;
     if (runs === false) continue; // this segment cannot execute
 
-    const raw = tokenize(text);
+    const redirects = [];
+    const raw = tokenize(text, { plain, redirects });
     let lo = 0, hi = raw.length;
-    while (lo < hi && raw[lo].text === '(') { subStack.push(shell); lo++; }
+    while (lo < hi && raw[lo].text === '(') { subStack.push({ shell, near, ifSkipped }); lo++; }
     let closers = 0;
     while (hi > lo && raw[hi - 1].text === ')') { closers++; hi--; }
     const closeSubshells = () => {
       while (closers-- > 0) {
-        if (subStack.length) shell = subStack.pop(); // `( … )` never moves the parent
-        lastStatus = 'unknown';
+        if (subStack.length) ({ shell, near, ifSkipped } = subStack.pop()); // `( … )` never moves the parent
+        lastStatus = 'unknown'; nearOk = false;
       }
     };
+
+    for (let i = lo; i < hi && !raw[i].quoted && SHELL_KEYWORDS.has(raw[i].text); i++) {
+      if (/^(if|for|while|until|case|function)$/.test(raw[i].text)) branches++;
+      else if (/^(fi|done|esac)$/.test(raw[i].text) && branches) branches--;
+    }
+    if (raw[lo + 1]?.text === '(' && raw[lo + 2]?.text === ')') branches++; // name() { … }
+    const sure = !branches && (link === '&&' || link === '|' ? before : link !== '||');
+    if (raw.some(t => t.unresolvable && /[(`]/.test(t.text))) names.clear();
+
+    if (!plain) {
+      // Inside `[[ … ]]` a `>` compares two texts. Such a test can go on past `&&`.
+      let from = lo;
+      while (from < hi && !raw[from].quoted && (SHELL_KEYWORDS.has(raw[from].text) || raw[from].text === '!')) from++;
+      const begins = raw[from]?.text === '[[' && !raw[from].quoted;
+      const wasInTest = inTest && /^(&&|\|\|?|\n)$/.test(link || '');
+      const end = begins || wasInTest ? raw.findIndex((t, i) => i >= (begins ? from : 0) && t.text === ']]' && !t.quoted) : -1;
+      inTest = (begins || wasInTest) && end === -1;
+      for (const r of redirects) {
+        if (inTest ? !begins || r.at > from : r.at <= end) continue;
+        // A redirect after `)` is opened by the shell outside those brackets.
+        const closed = Math.min(r.at - hi, subStack.length);
+        for (const [p] of placesIn(r, closed > 0 ? subStack[subStack.length - closed].near : near)) {
+          const hit = entryCollision(p);
+          if (hit && !hit.actualIsDir) add('high', "a '>' redirect", hit);
+          if (names.get(entryKey(p)) === null) names.set(entryKey(p), path.basename(p));
+        }
+      }
+    }
 
     const peeled = peelWrappers(raw.slice(lo, hi).filter(t => t.quoted || (t.text !== '(' && t.text !== ')')));
     let tokens = peeled.tokens;
     const negated = peeled.negated;
     if (!tokens.length) { closeSubshells(); continue; }
-    const cmd = path.basename(tokens[0].text);
+    const word = path.basename(tokens[0].text);
+    const cmd = plain || /^(cd|pushd|popd)$/.test(word) ? word : programName(word);
     pipeSrc = { cmd, args: tokens.slice(1) };
 
     // A `cd` followed by `&` (background) or `|` (pipeline) runs in a subshell
@@ -636,90 +986,102 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
     const detached = nextConn === '&' || nextConn === '|';
 
     if (cmd === 'cd' || cmd === 'pushd') {
-      const before = shell;
       const target = tokens[1];
       // `cd "$(git rev-parse --show-toplevel)"` usually lands where we already
       // are, so keep checking the current cwd rather than forgetting it.
-      if (target && /\$\(|`/.test(target.text)) { lastStatus = 'unknown'; closeSubshells(); continue; }
-      let afters = null, exists;
-      if (cmd === 'cd' && !target) { afters = [os.homedir()]; exists = true; }
-      else if (!target || target.unresolvable || hasUnresolvable(target.text) || target.text === '-') { afters = null; exists = undefined; }
-      else {
-        const dirs = shell === null ? [null] : shell;
-        afters = [...new Set(dirs.map(d => resolveTarget(target.text, d, target.quoted)).filter(Boolean))];
-        if (!afters.length) afters = null;
-        if (afters === null) exists = undefined;
-        else {
-          const ex = afters.map(a => fsx.isDirectory(a) ? true : createdDirs.has(a) ? undefined : false);
-          exists = ex.every(v => v === true) ? true : ex.every(v => v === false) ? false : undefined;
-        }
+      if (target?.unresolvable && /\$\(|`/.test(target.text)) {
+        if (/\bmktemp\b/.test(target.text)) near = null;
+        lastStatus = 'unknown'; closeSubshells(); continue;
       }
-      if (cmd === 'pushd') dirStack.push(before);
-      let newShell, newStatus;
-      if (afters === null) { newShell = null; newStatus = 'unknown'; }
-      else if (exists === true) { newShell = afters; newStatus = 'ok'; }
-      else if (exists === false) { newShell = before; newStatus = 'fail'; }
-      else { newShell = union(before, afters); newStatus = 'unknown'; }
-      if (detached) { shell = union(before, newShell); lastStatus = 'ok'; }
-      else if (runs === 'maybe') { shell = union(before, newShell); lastStatus = 'unknown'; }
-      else { shell = newShell; lastStatus = negated ? 'unknown' : newStatus; }
+      const landsIn = (before) => { // null when the text does not say
+        if (cmd === 'cd' && !target) return [os.homedir()];
+        if (!target || target.unresolvable || target.text === '-') return null;
+        const afters = [...new Set((before || [null]).map(d => resolveTarget(target.text, d, target.quoted)).filter(Boolean))];
+        return afters.length ? afters : null;
+      };
+      if (cmd === 'pushd') dirStack.push({ shell, near });
+      const afters = landsIn(shell), newNear = landsIn(near);
+      let newShell = afters, newStatus = 'unknown';
+      if (afters) {
+        const ex = afters.map(a => fsx.isDirectory(a) ? true : createdDirs.has(a) ? undefined : false);
+        if (ex.every(v => v === true)) newStatus = 'ok';
+        else if (ex.every(v => v === false)) { newShell = shell; newStatus = 'fail'; }
+        else newShell = union(shell, afters);
+      }
+      if (detached) { shell = union(shell, newShell); lastStatus = 'ok'; near = union(near, newNear); }
+      else {
+        if (runs === 'maybe') { shell = union(shell, newShell); lastStatus = 'unknown'; }
+        else { shell = newShell; lastStatus = negated ? 'unknown' : newStatus; }
+        nearOk = sure && !negated && !!newNear?.every(a => fsx.isDirectory(a) || madeDirs.has(a));
+        if (newNear && !nearOk) ifSkipped = union(ifSkipped, near) || [];
+        near = newNear;
+      }
       closeSubshells();
       continue;
     }
     if (cmd === 'popd') {
       if (dirStack.length) {
         const popped = dirStack.pop();
-        shell = (runs === true && !detached) ? popped : union(popped, shell);
+        const certain = runs === true && !detached;
+        shell = certain ? popped.shell : union(popped.shell, shell);
+        near = certain ? popped.near : union(popped.near, near);
       } // popd on an empty stack fails: cwd unchanged
       lastStatus = 'unknown';
       closeSubshells();
       continue;
     }
 
-    if (!['rm', 'rmdir', 'mv', 'mkdir', 'touch', 'find'].includes(cmd)) {
+    const judged = ['rm', 'rmdir', 'mv', 'mkdir', 'touch', 'find'].includes(cmd);
+    if (!judged && (plain || !Object.hasOwn(WRITERS, cmd))) {
+      if (cmd === 'git' && tokens[1]?.text === 'mv') {
+        // Without -f, git refuses a name that is taken; -n only says what it would do.
+        const { flags } = splitArgs(tokens.slice(2));
+        const given = (re, long) => flags.some(f => re.test(f) || f === long);
+        if (!plain && given(/^-\w*f/, '--force') && !given(/^-\w*n/, '--dry-run')) judgeWrites('mv', tokens.slice(2), near, false);
+        noteRename(tokens.slice(2), near, sure);
+      } else if (!LEAVES_NAMES.has(cmd)) names.clear();
       lastStatus = 'unknown';
       closeSubshells();
       continue;
     }
 
-    let dirs = shell === null ? [null] : shell;
-    if (peeled.chdir) { // `env -C DIR` / `sudo -D DIR` run the command there
-      dirs = [...new Set(dirs.map(d => resolveTarget(peeled.chdir, d)).filter(Boolean))];
-      if (!dirs.length) dirs = [null];
-    }
+    const dirs = peeled.chdir ? inFolder(peeled.chdir, shell) : shell || [null];
+    const nearDirs = peeled.chdir ? inFolder(peeled.chdir, near) : near;
     const check = (tok) => {
-      if (tok.unresolvable || hasGlob(tok) || hasUnresolvable(tok.text)) return null;
+      if (tok.unresolvable || hasGlob(tok)) return null;
       for (const d of dirs) {
-        const resolved = resolveTarget(tok.text, d, tok.quoted);
-        if (!resolved) continue;
-        const hit = findCollision(resolved, fsx, roots);
-        if (hit) return hit;
+        for (const resolved of [resolveTarget(tok.text, d, tok.quoted), throughLinks(tok.text, d, tok.quoted, fsx)]) {
+          const hit = resolved && findCollision(resolved, fsx, roots);
+          if (hit) return hit;
+        }
       }
       return null;
     };
+    const firstHit = (toks) => { for (const tok of toks) { const hit = check(tok); if (hit) return hit; } return null; };
 
     // xargs appends what the pipe feeds it, or substitutes it for -I's string.
     // Only literal feeds are modeled: `echo WORDS`, and `find PATHS …`, whose
     // output lies under PATHS, so deleting it is a delete under those paths.
+    let appended = !!peeled.xargs && !peeled.xargs.repl;
     if (peeled.xargs && src) {
       const found = src.cmd === 'find' ? findArgs(src.args) : null;
       if (found && DELETERS.test(cmd) && findPrintsPaths(found.expr)) {
-        for (const tok of found.paths) {
-          const hit = check(tok);
-          if (hit) return { level: 'critical', cmd: `find | xargs ${cmd}`, ...hit };
-        }
+        const hit = firstHit(found.paths);
+        if (hit) add('critical', `find | xargs ${cmd}`, hit);
       } else if (src.cmd === 'echo') {
         const items = xargsItems(src.args, peeled.xargs);
         const repl = peeled.xargs.repl;
+        appended = false;
         tokens = repl
           ? [tokens[0], ...tokens.slice(1).flatMap(t => t.text.includes(repl)
-            ? items.map(it => ({ text: t.text.split(repl).join(it.text), quoted: t.quoted || it.quoted }))
+            ? items.map(it => ({ text: t.text.split(repl).join(it.text), quoted: t.quoted || it.quoted, unresolvable: t.unresolvable || it.unresolvable }))
             : [t])]
           : [...tokens, ...items];
       }
     }
 
-    const { flags, operands } = splitArgs(tokens.slice(1));
+    const args = tokens.slice(1);
+    const { flags, operands } = splitArgs(args);
 
     if (cmd === 'rm') {
       const recursive = flags.some(RECURSIVE_FLAG);
@@ -728,14 +1090,21 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
         const hit = check(tok);
         if (!hit) continue;
         // Plain rm cannot remove a directory, so a dir-only collision is a no-op.
-        if (hit.actualIsDir && !removesDirs) continue;
-        return { level: recursive ? 'critical' : 'high', cmd: recursive ? 'rm -r' : 'rm', ...hit };
+        // A link to a directory it does remove.
+        const isLink = () => !hit.isParent && !tok.text.endsWith('/') && fsx.isLink?.(path.join(hit.parent, hit.typed));
+        if (hit.actualIsDir && !removesDirs && !isLink()) continue;
+        add(recursive ? 'critical' : 'high', recursive ? 'rm -r' : 'rm', hit);
+        break;
+      }
+      for (const tok of operands) {
+        for (const [p] of placesIn(tok, nearDirs)) {
+          if (!removesDirs && fsx.isDirectory(p)) continue;
+          if (nearDirs?.length === 1 && link !== '||') note(sure, names, entryKey(p), null);
+        }
       }
     } else if (cmd === 'rmdir') {
-      for (const tok of operands) {
-        const hit = check(tok);
-        if (hit) return { level: 'high', cmd: 'rmdir', ...hit };
-      }
+      const hit = firstHit(operands);
+      if (hit) add('high', 'rmdir', hit);
     } else if (cmd === 'mv' && operands.length >= 2) {
       // `mv -t DIR` / `--target-directory=DIR` moves INTO a directory
       // (contents preserved) and its last operand is a SOURCE: skip.
@@ -743,60 +1112,107 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
       if (!intoDir) {
         const dest = operands[operands.length - 1];
         // A case-only self-rename (source folds to dest) is the intended fix.
-        const selfRename = operands.slice(0, -1).some((src) => {
+        const selfRename = operands.slice(0, -1).some((from) => {
+          if (from.unresolvable || dest.unresolvable) return false;
           for (const d of dirs) {
-            const s = resolveTarget(src.text, d, src.quoted), t = resolveTarget(dest.text, d, dest.quoted);
+            const s = resolveTarget(from.text, d, from.quoted), t = resolveTarget(dest.text, d, dest.quoted);
             if (s && t && path.dirname(s) === path.dirname(t) && path.basename(s).toLowerCase() === path.basename(t).toLowerCase()) return true;
           }
           return false;
         });
-        if (!selfRename) {
-          const hit = check(dest);
-          // Overwriting a case-variant FILE clobbers data; moving INTO a
-          // case-variant directory preserves contents.
-          if (hit && !hit.actualIsDir) {
-            const rename = twoStepRename(command, cwd, hit, fsx);
-            if (rename !== 'literal') return { level: 'high', cmd: 'mv', ...hit, quoteNames: rename === 'rewritable' };
-          }
+        const hit = selfRename ? null : check(dest);
+        // Overwriting a case-variant FILE clobbers data; moving INTO a
+        // case-variant directory preserves contents.
+        if (hit && !hit.actualIsDir) {
+          const rename = twoStepRename(command, cwd, hit, fsx);
+          if (rename !== 'literal') add('high', 'mv', hit, { quoteNames: rename === 'rewritable' });
         }
       }
     } else if (cmd === 'mkdir' || cmd === 'touch') {
-      for (const tok of operands) {
-        const hit = check(tok);
-        if (hit) return { level: 'strict', cmd, ...hit };
-      }
+      const hit = firstHit(operands);
+      if (hit) add('strict', cmd, hit);
       if (cmd === 'mkdir') {
         // Remember what this line creates so a later `cd` into it is tracked.
         for (const tok of operands) for (const d of dirs) {
-          const r = resolveTarget(tok.text, d, tok.quoted);
+          const r = tok.unresolvable ? null : resolveTarget(tok.text, d, tok.quoted);
           if (r) createdDirs.add(r);
         }
+        const parents = flags.some(f => /^-[A-Za-z]*p/.test(f) || f === '--parents');
+        const targets = operands.flatMap(tok => placesIn(tok, nearDirs).map(([p]) => p));
+        const works = (p) => parents || (!fsx.pathExists(p) && (fsx.isDirectory(path.dirname(p)) || madeDirs.has(path.dirname(p))));
+        for (const p of targets.filter(works)) note(sure, madeDirs, p);
+        nearOk = sure && operands.length > 0 && targets.length >= operands.length && targets.every(p => madeDirs.has(p));
       }
     } else if (cmd === 'find') {
       // Only destructive if the expression deletes: -delete, or -exec /
       // -execdir / -ok / -okdir running rm, unlink or rmdir (any path to them)
       // with {} among its arguments; without {} it never sees a matched path.
-      const { paths, expr } = findArgs(tokens.slice(1));
+      const { paths, expr } = findArgs(args);
       const deletes = expr.some(t => t.text === '-delete') ||
         findExecs(expr).some(e => DELETERS.test(e.cmd) && e.args.some(a => a.text.includes('{}')));
       if (deletes) {
-        for (const tok of paths) {
-          const hit = check(tok);
-          if (hit) return { level: 'critical', cmd: 'find -delete', ...hit };
-        }
+        const hit = firstHit(paths);
+        if (hit) add('critical', 'find -delete', hit);
       }
+      if (!plain) {
+        for (const e of findExecs(expr)) {
+          const inner = peelWrappers(expr.slice(e.at + 1, e.end)).tokens;
+          // -execdir and -okdir run in the folder of each match.
+          const from = /dir$/.test(expr[e.at].text) ? null : nearDirs;
+          const name = inner.length ? programName(inner[0].text) : '';
+          judgeWrites(name, inner.slice(1), from, false);
+          if (name === 'rm' || name === 'rmdir') { // names typed beside {}
+            const rm = splitArgs(inner.slice(1)), recursive = rm.flags.some(RECURSIVE_FLAG);
+            const hit = rm.operands.flatMap(tok => placesIn(tok, from)).map(([p]) => entryCollision(p))
+              .find(h => h && (!h.actualIsDir || recursive || name === 'rmdir'));
+            if (hit) add(recursive ? 'critical' : 'high', recursive ? 'rm -r' : name, hit);
+          }
+          names.clear();
+        }
+        expr.forEach((t, i) => {
+          if (/^-f(print0?|printf|ls)$/.test(t.text) && expr[i + 1]) judgeWrites('tee', [expr[i + 1]], nearDirs, false);
+        });
+      }
+    }
+    if (!plain && Object.hasOwn(WRITERS, cmd)) {
+      judgeWrites(cmd, args, nearDirs, appended);
+      if (cmd === 'mv' && !peeled.xargs) noteRename(args, nearDirs, sure);
     }
     lastStatus = 'unknown';
     closeSubshells();
   }
-  return null;
+  return hits;
 }
 
+// One read of each folder per command line: the disk does not change meanwhile.
+function remembered(fsx) {
+  const once = (read) => { const seen = new Map(); return (p) => { if (!seen.has(p)) seen.set(p, read(p)); return seen.get(p); }; };
+  return { ...fsx, listDir: once(fsx.listDir), ...(fsx.realPath && { realPath: once(fsx.realPath) }) };
+}
+
+function collisions(command, cwd, fsx = realFsx) {
+  if (typeof command !== 'string' || !command.trim()) return [];
+  const disk = remembered(fsx);
+  const hits = walk(command, cwd, disk, false);
+  // A word with `$` in it is read twice, as the text it stands for and as unknown,
+  // and so is a line with `>|` or `((`: shells do not all read those alike.
+  return /[$`]|>\||\(\(/.test(preprocess(command)) ? [...hits, ...walk(command, cwd, disk, true)] : hits;
+}
+
+// The first of the hits that `rank` puts lowest.
+const firstBy = (hits, rank) => hits.reduce((best, hit) => best && rank(best) <= rank(hit) ? best : hit, null);
+
+// The most severe collision of a command string, or null when nothing provable.
+function analyzeCommand(command, cwd, fsx = realFsx) {
+  return firstBy(collisions(command, cwd, fsx), h => LEVELS[h.level]);
+}
+
+// A collision that the active level leaves alone does not speak for the rest of
+// the line, and one that only asks does not speak for one that is denied.
 function checkCommand(command, cwd, safetyLevel = SAFETY_LEVEL, fsx = realFsx) {
-  const hit = analyzeCommand(command, cwd, fsx);
-  if (!hit) return { blocked: false };
-  if (LEVELS[hit.level] > LEVELS[safetyLevel]) return { blocked: false };
-  return { blocked: true, hit };
+  const hits = collisions(command, cwd, fsx).filter(h => LEVELS[h.level] <= LEVELS[safetyLevel]);
+  const hit = firstBy(hits, h => LEVELS[h.level] + (ASK[h.level] ? 10 : 0));
+  return hit ? { blocked: true, hit } : { blocked: false };
 }
 
 // A name with every character that does not show, or that can reorder the text,
