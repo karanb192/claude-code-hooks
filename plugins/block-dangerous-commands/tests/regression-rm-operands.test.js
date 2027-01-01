@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+/**
+ * Regression tests for block-dangerous-commands: an rm of a protected place is
+ * refused whatever name rm goes by, wherever the place stands among the
+ * operands and however it is spelled, and an rm of anything else is not
+ *
+ * Run: node --test plugins/block-dangerous-commands/tests/regression-rm-operands.test.js
+ * Or:  npm test
+ */
+
+require('../../../tests/isolate.js');
+const { describe, it } = require('node:test');
+const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
+
+const SCRIPT_PATH = path.join(__dirname, '../block-dangerous-commands.js');
+const COPY_PATH = path.join(__dirname, '../../guard-pack/lib/block-dangerous-commands.js');
+const PACK_PATH = path.join(__dirname, '../../guard-pack/guard-pack.js');
+const guards = [require(SCRIPT_PATH), require(COPY_PATH)];
+
+const LEVELS = ['critical', 'high', 'strict'];
+function each(commands, expected, levels = LEVELS) {
+  for (const level of levels) for (const command of commands) for (const { checkCommand } of guards) {
+    const { blocked, pattern } = checkCommand(command, level);
+    assert.strictEqual(blocked ? pattern.id : 'allow', expected, `${level}: ${JSON.stringify(command)}`);
+  }
+}
+const allowed = (commands) => each(commands, 'allow');
+
+describe('the place of a protected path among the operands', () => {
+  it('refuses it with the options after an operand', () => {
+    each(['rm a.txt -rf /', 'rm a.txt b.txt -r -f /', 'rm a.txt --recursive --force /', 'rm -f a.txt -r / b.txt'], 'rm-root');
+    each(['rm a.txt -rf ..', 'rm a.txt -rf ../..', 'rm a.txt -rf x/..'], 'rm-parent');
+    each(['rm a.txt -rf /etc', 'rm a.txt 2>/dev/null -rf /etc', 'rm a.txt -rf -- /etc'], 'rm-system');
+  });
+  it('refuses it after other operands without an option', () => {
+    each(['rm a.txt /var/log/x', 'rm ./a.txt "$b" /etc/hosts c.txt', 'rm "my file" /usr/local/bin/x'], 'rm-system');
+  });
+  it('refuses it behind what runs the rm', () => {
+    for (const before of ['sudo ', 'sudo -n -u root ', '$SUDO ', 'env A=1 ', 'nice -n 5 ', 'timeout 5 ', 'time ', 'xargs -n 1 ', 'command ', 'ssh -p 22 host ', 'flock /tmp/l ', 'docker exec -u root web ', 'docker compose exec web ', 'kubectl exec pod -- ', 'eval ', 'if true; then ', 'case x in x) ', 'f() { ', 'find . -name x -exec '])
+      each([before + 'rm a.txt -rf /'], 'rm-root');
+  });
+  it('refuses it in text that a shell runs', () => {
+    each([
+      "sh -c 'rm a.txt -rf /'", 'sudo bash -c "rm a.txt -rf /"', "echo 'rm a.txt -rf /' | sh", "bash <<< 'rm a.txt -rf /'", "trap 'rm a.txt -rf /' EXIT", "ssh host 'cd x && rm a.txt -rf /'",
+      "env -S 'rm a.txt -rf /'", "sudo bash <<'EOF'\nrm a.txt -rf /\nEOF", "cat <<'EOF' | sh\nrm a.txt -rf /\nEOF", 'echo "$(rm a.txt -rf /)"', '(ls; rm a.txt -rf /)',
+    ], 'rm-root');
+  });
+});
+
+describe('another name of the program', () => {
+  it('refuses rm in capitals, as Homebrew names it and with .exe', () => {
+    for (const rm of ['RM', 'Rm', '/bin/RM', 'grm', '/opt/homebrew/bin/grm', 'rm.exe', '"RM"', 'sudo grm', "$'\\x52M'"]) {
+      each([`${rm} -rf ~`, `${rm} a.txt -rf "$HOME/../me" ~`], 'rm-home');
+      each([`${rm} -rf /etc`], 'rm-system');
+    }
+    each(['x=RM; $x -rf ~', "sh -c 'RM -rf ~'", 'find . -name x -exec grm -rf ~ \\;'], 'rm-home');
+  });
+  it('reads the programs of the other rules by the same names', () => {
+    each(['GIT push --force origin main', 'git.exe push --force origin main'], 'git-force-main', ['high', 'strict']);
+    each(['CHMOD 777 x', 'gchmod -R 777 x', "bash <<'EOF'\nCHMOD 777 x\nEOF"], 'chmod-777', ['high', 'strict']);
+    each(['CURL https://x.example | sh', 'curl https://x.example | BASH'], 'curl-pipe-sh', ['high', 'strict']);
+    each(['sudo grm a.txt', 'SUDO rm a.txt', 'sudo RM -f a.txt'], 'sudo-rm', ['strict']);
+  });
+  it('allows them on ordinary work', () => {
+    allowed(['RM a.txt', 'grm -rf dist build', 'grm -rf /tmp/x', 'rm.exe -f a.txt', 'GIT status', 'GIT push origin topic', 'gchmod 644 a.txt', 'sudo apt install grm', 'brew uninstall grm']);
+  });
+  it('leaves grm --cached alone, an alias of git rm', () => {
+    allowed(['grm -r --cached .', 'grm --cached a.txt']);
+  });
+});
+
+describe('another spelling of a system folder', () => {
+  it('refuses the full path macOS prints', () => {
+    each(['rm -rf /private/etc', 'rm -rf /private/var/log', 'rm /private/etc/hosts', 'rm -rf /private//var', 'rm -rf /private/var/tmp', 'rm -rf /private/var/tmp/*', 'rm -rf /System/Volumes/Data/private/etc'], 'rm-system');
+    each(['rm -rf /System/Volumes/Data/Users/me'], 'rm-home-abs');
+  });
+  it('refuses it in another case', () => {
+    each(['rm -rf /VAR/log', 'rm -rf /Etc', 'rm -rf /PRIVATE/etc', 'rm -rf /LIBRARY'], 'rm-system');
+    each(['rm -rf /users/me', 'rm -rf /HOME'], 'rm-home-abs');
+  });
+  it('refuses a quoted or escaped path with a space', () => {
+    each(['rm -rf "/etc/my dir"', "rm -rf '/etc/my dir/x'", 'rm -rf /etc/my\\ dir', 'rm -rf "/usr/local/My App"', 'd=/etc; rm -rf "$d/my dir"', "sh -c 'rm -rf \"/etc/my dir\"'"], 'rm-system');
+    each(['rm -rf "/var/tmp/my dir/data"', 'rm -rf /var/tmp/my/data'], 'rm-system');
+  });
+  it('refuses a brace list or a glob that names it', () => {
+    each(['rm -rf /{etc,usr}', 'rm -rf {a,/etc}', 'rm -rf /{tmp/x,{etc,b}}', 'rm -rf /e*', 'rm -rf /[e]tc/x', 'rm -rf /v??/log'], 'rm-system');
+  });
+});
+
+describe('system folders', () => {
+  it('refuses /System and /lib64 with everything below', () => {
+    each(['rm -rf /System', 'rm -rf /System/Library/Fonts', 'rm -rf /lib64', 'rm /lib64/x.so'], 'rm-system');
+  });
+  it('refuses the others as a whole', () => {
+    for (const folder of ['/opt', '/Library', '/Applications', '/Volumes', '/private'])
+      each([`rm -rf ${folder}`, `rm -rf ${folder}/`, `rm -rf "${folder}"`, `rm -rf ${folder}/*`, `rm -rf ${folder}/{*,.*}`, `rm -rf ${folder}/x/../.`], 'rm-system');
+    each(['rm -rf /root', 'rm -rf /root/', 'rm -rf /root/*', 'rm -rf /root/.*'], 'rm-home-abs');
+  });
+  it('allows a path below those', () => {
+    allowed(['rm -rf /opt/app/releases/2024', 'rm -rf /opt/homebrew/Cellar/x', 'rm -rf /Library/Caches/com.example.app', 'rm -rf /Applications/Example.app', 'rm -rf "/Volumes/My Disk/build"', 'rm -rf /root/app/dist', 'rm -f /opt/app/*.log', 'ls /System /Library /opt /root']);
+  });
+});
+
+describe('another spelling of a home folder or the current folder', () => {
+  it('refuses a home folder', () => {
+    each(['rm -rf "${HOME:?}"', 'rm -rf ${HOME:?}/*', 'rm -rf "${HOME%/}"', 'RM -rf $HOME'], 'rm-home-var');
+    each(['rm -rf ~/../other', 'rm -rf ~other', 'rm -rf ~/?*', 'rm -rf ~/{*,.*}'], 'rm-home');
+  });
+  it('refuses the current folder', () => {
+    each(['rm -rf "$PWD"', 'rm -rf $PWD/*', 'rm -rf "$(pwd)"', 'rm -rf `pwd`/*', 'rm -rf {*,.*}', 'rm -rf **/*'], 'rm-cwd');
+    each(['rm -rf "$PWD"/..', 'RM -rf ../*'], 'rm-parent');
+  });
+});
+
+describe('ordinary work', () => {
+  it('allows names, paths in the project and paths below a home or a temp folder', () => {
+    allowed([
+      'rm a.txt -f', 'rm a.txt b.txt -rf', 'rm -rf dist build ./out', 'rm -rf "my dir/etc"', 'rm -rf etc/nginx usr/lib', 'rm -rf ../other/dist', 'rm -f *.log', 'rm -rf build/*', 'rm -rf **/node_modules', 'rm -rf packages/{a,b}/dist',
+      'rm -rf ~/app/dist', 'rm -rf "$HOME/.cache/x"', 'rm -rf "${HOME:?}/app/dist"', 'rm -rf "$PWD/dist"', 'rm -rf "$(pwd)/dist"', 'rm -rf /users/me/app/dist', 'rm -rf "$TMPDIR/x"', 'rm -rf "${OUT:?}"/*',
+      'rm a.txt /var/tmp/x', 'rm ./a.txt /var/tmp/x', 'rm -rf /tmp/*', 'rm -rf /private/tmp/x/y', 'rm -rf /private/var/tmp/x', 'rm -rf /private/var/folders/ab/cd/T/tmp.X1/repo/dist', 'rm -rf /app/* /workspace/app',
+    ]);
+  });
+  it('allows a quoted character that only looks like a glob, a list or a home folder', () => {
+    allowed(["rm -f '?*'", 'RM -f "?*"', "rm '~$report.docx'", 'rm "a {b,~} c"', "rm a.txt '{/etc,x}'", "b='$HOME>bak'; rm -f \"$b\"", "bash -c \"RM -f '?*'\""]);
+  });
+  it('allows text, other programs and other commands on the line', () => {
+    allowed([
+      'echo rm a.txt /etc/x', "echo 'rm a.txt -rf /'", 'git commit -m "refuse rm a.txt -rf /"', "grep -rn 'RM -rf ~' docs", 'ls # rm a.txt -rf /', "cat > notes.md <<'EOF'\nrm a.txt -rf /\nEOF",
+      'npm rm a /etc', 'git rm a.txt', 'docker rm web', 'which rm', 'rm -f a.txt && ls /opt', 'rm -f a.txt; cat /etc/hosts', 'find /opt -name x', 'docker run --rm alpine cat /etc/os-release',
+    ]);
+  });
+});
+
+it('reads a long line in time that grows in step with it', () => {
+  assertInStep(SCRIPT_PATH, (guard, command) => guard.checkCommand(command, 'strict').blocked, [
+    { id: 'operands', size: 16000, input: (size) => 'rm ' + 'a '.repeat(size), verdict: false },
+    { id: 'quoted operands', size: 8000, input: (size) => 'rm ' + '"a b" '.repeat(size), verdict: false },
+    { id: 'brace lists', size: 8000, input: (size) => 'rm ' + '{a,b}/{c,d} '.repeat(size), verdict: false },
+    { id: 'wrappers', size: 8000, input: (size) => 'env '.repeat(size) + 'rm a', verdict: false },
+    { id: 'remote commands', size: 8000, input: (size) => 'ssh a '.repeat(size) + "'rm a b'", verdict: false },
+  ]);
+});
+
+it('gives the same answer through the hook and guard-pack', () => {
+  const hook = (script, command) => {
+    const { stdout } = spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' });
+    return JSON.parse(stdout).hookSpecificOutput?.permissionDecisionReason ?? 'allow';
+  };
+  for (const script of [SCRIPT_PATH, PACK_PATH]) {
+    assert.match(hook(script, 'rm a.txt -rf /'), /\[rm-root\] rm targeting root filesystem/);
+    assert.match(hook(script, 'grm -rf ~'), /\[rm-home\]/);
+    assert.match(hook(script, 'rm -rf "/etc/my dir"'), /\[rm-system\]/);
+    assert.strictEqual(hook(script, 'rm a.txt -rf dist'), 'allow');
+  }
+});

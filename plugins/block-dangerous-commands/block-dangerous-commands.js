@@ -1802,7 +1802,7 @@ function judgedWhole(words) {
 // directly in /tmp, or holds no slash, no .. and no ~ at the start.
 function passesInParts(line, safetyLevel) {
   if (line.length > MAX_LITERAL_LENGTH || checkAsText(line, safetyLevel, OTHER_RULES).blocked) return false;
-  const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel).blocked);
+  const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel, PATTERNS, false).blocked);
   const commands = literalCommands(line);
   const rest = withoutMention(line, commands);
   if (rest !== null) return passes(rest);
@@ -1812,16 +1812,383 @@ function passesInParts(line, safetyLevel) {
   return commands.some(deletesTempEntry) && commands.filter(isRm).every(plainTargets) && eachPasses((c) => (isRm(c) ? spelledUnderTmp(c) : c.text));
 }
 
+// The rules above find a name at a place in the text. What follows finds the programs a line
+// runs, so a program has one name however it is typed, and every operand of an rm is judged as
+// the shell hands it over. Both can only add a refusal to what the rules find.
+
+// A disk that ignores case runs RM and GIT as rm and git, Homebrew installs the GNU tools with a g in
+// front (grm), and Git for Windows adds .exe.
+const PROGRAM_NAMES = new Set(['rm', 'git', 'chmod', 'curl', 'wget', 'docker', 'docker-compose', 'crontab', 'sh', 'bash', 'zsh', 'dash', 'ksh',
+  'sudo', 'doas', 'env', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'setsid', 'busybox', 'toybox', 'xargs', 'find', 'ssh', 'su']);
+const GNU_NAMES = new Set(['rm', 'chmod', 'env', 'nohup', 'nice', 'timeout', 'stdbuf', 'xargs', 'find']);
+function programName(words, k, end) {
+  const typed = base(words[k].value);
+  const name = typed.replace(/^=/, '').toLowerCase().replace(/\.exe$/, '');
+  if (PROGRAM_NAMES.has(name)) return name;
+  if (name[0] !== 'g' || !GNU_NAMES.has(name.slice(1))) return typed;
+  // A common alias makes grm "git rm". Only that one has --cached, which leaves the files.
+  for (let i = k + 1; name === 'grm' && i < end; i++) if (words[i].value === '--cached') return typed;
+  return name.slice(1);
+}
+
+// Programs that run the command after their own options: WRAPPERS, and these. The number is how
+// many operands of their own come first (the host of ssh, the lock file of flock).
+const RUNNERS = {
+  ...WRAPPERS,
+  timeout: [...WRAPPERS.timeout, 1],
+  xargs: ['aEIJLnPRSsd', ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars']],
+  parallel: ['jNnLIPaS', ['jobs', 'arg-file', 'sshlogin', 'max-args']],
+  watch: ['n', ['interval']],
+  flock: ['wE', ['timeout', 'wait', 'conflict-exit-code'], 1],
+  ssh: ['BbcDEeFIiJLlmOoPpQRSWw', [], 1],
+  chroot: ['', [], 1],
+  ionice: ['cn', ['class', 'classdata']],
+  taskset: ['', [], 1],
+  caffeinate: ['tw', []],
+  arch: ['', []],
+  toybox: ['', []],
+  builtin: ['', []],
+  noglob: ['', []],
+  nocorrect: ['', []],
+  coproc: ['', []],
+  eval: ['', []],
+  script: ['tT', [], 1],
+  strace: ['abeoOpPsSuUXEI', []],
+  unshare: ['', []],
+  nsenter: ['tSG', ['target']],
+  pkexec: ['', ['user']],
+  'systemd-run': ['pEtu', ['unit', 'property', 'slice', 'uid', 'gid', 'working-directory', 'setenv', 'description']],
+};
+// docker exec web rm x, docker compose run web rm x, kubectl exec pod -- rm x: the container or the
+// image comes first.
+const CONTAINERS = new Set(['docker', 'docker-compose', 'podman', 'nerdctl', 'kubectl', 'oc']);
+const IN_CONTAINER = ['acehlmnpuvw', ['add-host', 'container', 'context', 'cpus', 'device', 'entrypoint', 'env', 'env-file', 'gpus', 'hostname', 'label', 'memory', 'mount', 'name',
+  'namespace', 'network', 'platform', 'publish', 'restart', 'ulimit', 'user', 'volume', 'workdir'], 1];
+const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
+const FIND_EXEC = /^-(?:exec|execdir|ok|okdir)$/;
+
+// Each program one simple command runs, itself and through wrappers, as { name, at, end }: its place
+// in words and the end of its arguments.
+function programsRun(words) {
+  const found = [];
+  const walk = (k, end, depth) => {
+    while (k < end && depth <= MAX_DEPTH) {
+      if (words[k].value === 'function') { k += 2; continue; }
+      if ((!words[k].spans.length && KEYWORDS.has(words[k].value) && words[k].value !== 'time') || ASSIGNMENT.test(words[k].lead)) { k++; continue; }
+      if (words[k].dynamic) {
+        // $SUDO rm x: a wrapper in a variable, often an empty one.
+        if (words[k].value[0] !== '$' || k + 1 >= end || programName(words, k + 1, end) !== 'rm') return;
+        k++;
+      }
+      const name = programName(words, k, end);
+      found.push({ name, at: k, end });
+      if (name === 'find') {
+        for (let i = k + 1; i < end; i++) {
+          if (!FIND_EXEC.test(words[i].value)) continue;
+          const from = ++i;
+          while (i < end && !/^[;_+]$/.test(words[i].value)) i++;
+          walk(from, i, depth + 1);
+        }
+        return;
+      }
+      let spec = Object.prototype.hasOwnProperty.call(RUNNERS, name) ? RUNNERS[name] : null;
+      if (CONTAINERS.has(name)) {
+        while (++k < end && !/^(?:exec|run)$/.test(words[k].value));
+        spec = IN_CONTAINER;
+      }
+      if (!spec) return;
+      const [shortValue, longValue, operands = 0] = spec;
+      let own = operands;
+      for (k++; k < end; k++) {
+        const w = words[k].value;
+        if (w === '--' || ASSIGNMENT.test(w)) continue;
+        if (!w.startsWith('-') || w === '-') { if (own-- > 0) continue; break; }
+        if (w.startsWith('--')) { if (!w.includes('=') && longValue.includes(w.slice(2))) k++; continue; }
+        const letters = w.slice(1);
+        if ([...letters].findIndex((c) => shortValue.includes(c)) === letters.length - 1) k++;
+      }
+    }
+  };
+  walk(0, words.length, 0);
+  return found;
+}
+
+// The simple commands of a line as lists of words: a parenthesis starts a new one, and redirects are
+// left out.
+function simpleCommands(read) {
+  const lists = [];
+  for (const f of read.frames) {
+    for (const cmd of f.cmds) {
+      let words = [];
+      for (const w of cmd.words) {
+        if (w.op === '(' || w.op === ')') { lists.push({ cmd, words }); words = []; } else if (!w.op && !w.target) words.push(w);
+      }
+      lists.push({ cmd, words });
+    }
+  }
+  return lists.filter(({ words }) => words.length);
+}
+
+// The words of a command that are a program in themselves: the text of sh -c, eval, trap, alias, su -c,
+// env -S, a remote or repeated command in one quoted word, and text handed to a shell on stdin.
+const RUNS_QUOTED_TEXT = new Set(['alias', 'eval', 'trap', 'su', 'ssh', 'watch', 'parallel', 'script']);
+function programTexts({ cmd, words }, programs) {
+  const texts = [];
+  const spaced = (at, end) => words.slice(at + 1, end).filter((w) => /\s/.test(w.value));
+  for (const { name, at, end } of programs) {
+    if (PIPE_SHELL.test(name)) {
+      const { code, readsStdin } = shellInvocation(words, at, true);
+      if (code) texts.push(code);
+      if (readsStdin) texts.push(...cmd.words.filter((w) => w.target === '<<<'));
+    } else if (RUNS_QUOTED_TEXT.has(name) || ((name === 'echo' || name === 'printf') && pipesIntoShell(cmd))) return texts.concat(spaced(at, end));
+    else if (name === 'env') {
+      for (let i = at + 1; i < end && words[i].value.startsWith('-'); i++) {
+        if (/^(?:-S|--split-string)$/.test(words[i].value) && i + 1 < end) texts.push(words[i + 1]);
+      }
+    }
+  }
+  return texts;
+}
+const MAX_STAGES = 32;
+function pipesIntoShell(cmd) {
+  const { cmds } = cmd.frame;
+  for (let k = cmd.index; k < cmd.index + MAX_STAGES && cmds[k + 1] && /^\|&?$/.test(cmds[k].op); k++) {
+    const words = argv(cmds[k + 1]);
+    if (programsRun(words).some(({ name, at }) => PIPE_SHELL.test(name) && shellInvocation(words, at, true).readsStdin)) return true;
+  }
+  return false;
+}
+
+// The heredoc bodies a shell reads as its program.
+function shellBodies(read) {
+  return read.heredocs
+    .filter((h) => pipesIntoShell(h.cmd) || programsRun(argv(h.cmd)).some(({ name }) => PIPE_SHELL.test(name)))
+    .map((h) => ({ from: h.bodyStart, to: h.bodyEnd }));
+}
+
+// The line with each program under the name the rules know: RM -rf x and grm -rf x as rm -rf x. A
+// folder in front of the name stays.
+function plainNames(src, depth = 0) {
+  const edits = [];
+  const read = readShell(src);
+  if (depth < 3) for (const { from, to } of shellBodies(read)) edits.push([from, to, plainNames(src.slice(from, to), depth + 1)]);
+  for (const list of simpleCommands(read)) {
+    const programs = programsRun(list.words);
+    for (const { name, at } of programs) {
+      const w = list.words[at];
+      if (name !== base(w.value)) edits.push([w.start, w.end, /^[\w.\/:-]*$/.test(w.value) ? w.value.slice(0, w.value.lastIndexOf('/') + 1) + name : name]);
+    }
+    if (depth >= 3) continue;
+    for (const w of programTexts(list, programs)) {
+      for (const s of w.spans) {
+        const text = src.slice(s.start, s.end);
+        const plain = plainNames(text, depth + 1);
+        if (plain !== text) edits.push([s.start, s.end, plain]);
+      }
+    }
+  }
+  if (!edits.length) return src;
+  edits.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let at = 0;
+  for (const [from, to, text] of edits) if (from >= at) { out += src.slice(at, from) + text; at = to; }
+  return out + src.slice(at);
+}
+
+// Inside quotes or after a backslash, a glob, a brace, a ~ and a space are characters of a file
+// name. Each becomes _ in the operands of an rm, so what is left is what the shell expands. In a
+// quoted value a redirect or a parenthesis is a character too, and becomes _ before $name is read.
+const LITERAL_IN_OPERAND = /[*?[\]{}\s]/;
+const LITERAL_IN_VALUE = /[<>()]/;
+function literalCharsBlanked(src, depth = 0) {
+  const chars = src.split('');
+  const nestedText = (from, to) => { for (const ch of literalCharsBlanked(src.slice(from, to), depth + 1).split('')) chars[from++] = ch; };
+  const blank = (w, literal, tilde) => {
+    const nested = w.parts.filter((p) => p.frame);
+    let j = 0;
+    for (const s of w.spans) {
+      for (let i = s.start; i < s.end; i++) {
+        while (j < nested.length && nested[j].to <= i) j++;
+        if (j < nested.length && i >= nested[j].from) { i = nested[j].to - 1; continue; }
+        if (s.kind === 'dq' && src[i] === '$' && src[i + 1] === '{') { const close = src.indexOf('}', i); i = close < 0 ? s.end : close; continue; }
+        if (!literal.test(src[i]) && !(tilde && src[i] === '~' && i <= w.start + 1)) continue;
+        chars[i] = '_';
+        if (s.kind === 'esc') chars[s.start] = '_';
+      }
+    }
+  };
+  const read = readShell(src);
+  if (depth < 3) for (const { from, to } of shellBodies(read)) nestedText(from, to);
+  for (const list of simpleCommands(read)) {
+    const { words } = list;
+    const programs = programsRun(words);
+    if (depth < 3) for (const w of programTexts(list, programs)) for (const s of w.spans) nestedText(s.start, s.end);
+    for (const w of words) if (ASSIGNMENT.test(w.lead)) blank(w, LITERAL_IN_VALUE, false);
+    for (const { name, at, end } of programs) {
+      if (name === 'rm') for (const w of words.slice(at + 1, end)) blank(w, LITERAL_IN_OPERAND, true);
+    }
+  }
+  return chars.join('');
+}
+
+// {a,b} as the words it stands for. Past this many words the rest stays as typed.
+const MAX_BRACE_WORDS = 1024;
+function braceWords(word) {
+  const done = [];
+  const todo = [word];
+  while (todo.length) {
+    const w = todo.pop();
+    const list = done.length + todo.length < MAX_BRACE_WORDS ? firstBraceList(w) : null;
+    if (!list || done.length + todo.length + list.items.length > MAX_BRACE_WORDS) done.push(w);
+    else for (const item of list.items) todo.push(w.slice(0, list.from) + item + w.slice(list.to));
+  }
+  return done;
+}
+function firstBraceList(w) {
+  const open = [];
+  for (let i = 0; i < w.length; i++) {
+    if (w[i] === '$' && w[i + 1] === '{') { i = w.indexOf('}', i); if (i < 0) return null; continue; }
+    if (w[i] === '{') open.push({ from: i, commas: [] });
+    else if (w[i] === ',' && open.length) open[open.length - 1].commas.push(i);
+    else if (w[i] === '}' && open.length) {
+      const { from, commas } = open.pop();
+      if (!commas.length) continue;
+      const ends = [...commas, i];
+      return { from, to: i + 1, items: ends.map((end, n) => w.slice((n ? ends[n - 1] : from) + 1, end)) };
+    }
+  }
+  return null;
+}
+
+// Whether a name typed in a path can be this folder. A plain name is compared as a disk that
+// ignores case does; a glob is matched against the folder's own spelling, as the shell does.
+const MAX_NAME = 255;
+function canName(typed, folder) {
+  if (typed.length > MAX_NAME) return false;
+  if (!/[*?[]/.test(typed)) return typed.toLowerCase() === folder.toLowerCase();
+  const tokens = typed.match(/\*+|\[[!^]?\]?(?:\[:[a-z]+:\]|[^\]])*\]|[^]/g);
+  const one = (token, ch) => {
+    if (token === '?') return true;
+    if (token.length < 3) return token === ch;
+    try { return new RegExp('^' + token.replace(/^\[!/, '[^').replace(/\\/g, '\\\\').replace(/\[:[a-z]+:\]/g, 'A-Za-z') + '$').test(ch); } catch { return true; }
+  };
+  let t = 0;
+  let i = 0;
+  let star = -1;
+  let from = 0;
+  while (i < folder.length) {
+    if (t < tokens.length && tokens[t][0] === '*') { star = t++; from = i; }
+    else if (t < tokens.length && one(tokens[t], folder[i])) { t++; i++; }
+    else if (star >= 0) { t = star + 1; i = ++from; }
+    else return false;
+  }
+  while (t < tokens.length && tokens[t][0] === '*') t++;
+  return t === tokens.length;
+}
+
+// Refused with everything below them. An rm of one entry in a temp folder is the exception.
+const SYSTEM_TREES = ['etc', 'usr', 'var', 'bin', 'sbin', 'lib', 'lib32', 'lib64', 'libx32', 'boot', 'dev', 'proc', 'sys', 'System'];
+// Refused as a whole, by name or by a glob of everything in them. People install, build and clean
+// up below these, so a path below one is an ordinary path.
+const SYSTEM_FOLDERS = ['opt', 'private', 'Library', 'Applications', 'Volumes'];
+const TEMP_ENTRY_ANY_CASE = new RegExp(TEMP_ENTRY.source, 'i');
+// What macOS prints as the full path of a temp folder (pwd -P, realpath) starts with /private. A path
+// below an entry in it is the working folder of many a tool, and stays an ordinary path.
+const BELOW_TEMP_ENTRY = new RegExp('^' + TEMP_FOLDER + TEMP_NAME.replace(/\$$/, '(?:\\/|$)'), 'i');
+// A glob of every name, or of every hidden one: the forms rm-cwd and the home rules read.
+const EVERY_NAME = /^(?:\*+(?:\?\**)?|\?\*+|\[[!^]\.\]\*+|\.(?:\?|\*|\[(?:\[:[a-z]+:\]|[^\]\s\/])*\])+)$/;
+const isEveryName = (n) => n.length <= MAX_NAME && EVERY_NAME.test(n);
+// The home folder stands for /home/<someone>, so one reading serves ~, $HOME and ~/../x.
+const HOME_VAR = /^\/*\$(?:HOME(?!\w)|\{HOME(?::?[-=?][^{}]*|%%?\/)?\})/;
+const HOME_TILDE = /^~([A-Za-z][\w-]*)?(?=\/|$)/;
+const CWD_NAME = /^(?:\$PWD|\$\{PWD\}|~\+)(?=\/|$)/;
+
+// The id of the rule that protects the place an operand names, or null.
+function protectedPlace(operand) {
+  if (!operand) return null;
+  let homeRule = 'rm-home-abs';
+  let path = operand;
+  if (HOME_VAR.test(path)) { homeRule = 'rm-home-var'; path = path.replace(HOME_VAR, '/home/me'); }
+  else if (HOME_TILDE.test(path)) { homeRule = 'rm-home'; path = path.replace(HOME_TILDE, (all, user) => (user === 'root' ? '/root' : '/home/me')); }
+  else path = path.replace(CWD_NAME, '.');
+
+  const typed = path.replace(/\*{3,}/g, '**').split('/').filter((p) => p !== '' && p !== '.');
+  const names = [];
+  for (const name of typed) {
+    if (name !== '..') names.push(name);
+    else if (names.length && names[names.length - 1] !== '..') names.pop();
+    else if (path[0] !== '/') names.push('..');
+  }
+  const slash = /\/\.?$/.test(path);
+  const ends = typed[typed.length - 1] === '..' ? 'rm-parent' : null;
+  return path[0] === '/' ? protectedFromRoot(names, slash, homeRule) || ends : ends || protectedFromHere(names, slash);
+}
+
+function protectedFromHere(names, slash) {
+  if (names[0] === '..') return names.every((n) => n === '..' || isEveryName(n)) ? 'rm-parent' : null;
+  // **/* is every name here and below.
+  const rest = names.filter((n, i) => n !== '**' || i === names.length - 1);
+  if (!rest.length) return 'rm-cwd';
+  return rest.length === 1 && isEveryName(rest[0]) && (!slash || rest[0][0] === '.') ? 'rm-cwd' : null;
+}
+
+// Other spellings of the root on macOS. /etc, /var and /tmp are links into /private there.
+const ROOT_LINKS = [['System', 'Volumes', 'Data'], ['Volumes', 'Macintosh HD'], ['Volumes', 'Macintosh_HD']];
+function protectedFromRoot(names, slash, homeRule, tempEntry = TEMP_ENTRY_ANY_CASE) {
+  const within = (k, folders) => names.length > k && folders.some((f) => canName(names[k], f));
+  const everyNameFrom = (k) => names.slice(k).every(isEveryName);
+  if (everyNameFrom(0)) return 'rm-root';
+  for (const link of ROOT_LINKS) {
+    if (link.every((folder, k) => names[k]?.toLowerCase() === folder.toLowerCase())) return protectedFromRoot(names.slice(link.length), slash, homeRule);
+  }
+  if (within(0, SYSTEM_TREES) && !tempEntry.test('/' + names.join('/') + (slash ? '/' : ''))) return 'rm-system';
+  if (within(0, SYSTEM_FOLDERS) && everyNameFrom(1)) return 'rm-system';
+  if (within(0, ['root']) && everyNameFrom(1)) return 'rm-home-abs';
+  if (within(0, ['home', 'Users']) && everyNameFrom(2)) return homeRule;
+  return within(0, ['private']) && within(1, ['etc', 'var', 'tmp']) ? protectedFromRoot(names.slice(1), slash, homeRule, BELOW_TEMP_ENTRY) : null;
+}
+
+// The ids of the rules that protect an operand of any rm the line runs.
+const PWD_CALL = /\$\([ \t]*(?:\/bin\/)?pwd(?:[ \t]+-[LP])?[ \t]*\)|`[ \t]*(?:\/bin\/)?pwd(?:[ \t]+-[LP])?[ \t]*`/g;
+function rmTargets(cmd, depth = 0) {
+  const ids = new Set();
+  if (!/rm/i.test(cmd) && !/["'\\$`]/.test(cmd)) return ids;
+  const src = literalCharsBlanked(cmd.replace(PWD_CALL, '$PWD'));
+  // renderShell writes the body of a heredoc as lines of its own, so its << reads nothing any more.
+  const read = readShell(/["'\\$`]|<</.test(src) ? renderShell(src).replace(/(^|[^<])<<-? /g, '$1< ') : src);
+  for (const list of simpleCommands(read)) {
+    const programs = programsRun(list.words);
+    for (const { name, at, end } of programs) {
+      if (name !== 'rm') continue;
+      for (const w of list.words.slice(at + 1, end)) for (const operand of braceWords(w.value)) ids.add(protectedPlace(operand));
+    }
+    if (depth < 3) for (const w of programTexts(list, programs)) for (const id of rmTargets(w.value.replace(ASSIGNMENT, ''), depth + 1)) ids.add(id);
+  }
+  if (depth < 3 && src.includes('<<')) for (const { from, to } of shellBodies(readShell(src))) for (const id of rmTargets(src.slice(from, to), depth + 1)) ids.add(id);
+  ids.delete(null);
+  return ids;
+}
+
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
-  const verdict = checkAsText(cmd, safetyLevel);
+  const verdict = judge(cmd, safetyLevel);
+  const named = plainNames(cmd);
+  if (named === cmd) return verdict;
+  // rmTargets has read every rm under its own name, so only the other rules are left.
+  const other = judge(named, safetyLevel, OTHER_RULES);
+  return other.blocked && (!verdict.blocked || LEVELS[other.pattern.level] < LEVELS[verdict.pattern.level]) ? other : verdict;
+}
+
+function judge(cmd, safetyLevel, rules = PATTERNS) {
+  const verdict = checkAsText(cmd, safetyLevel, rules);
   if (!verdict.blocked) return verdict;
   const searched = withoutSearchText(cmd);
-  if (searched !== null && !checkAsText(searched, safetyLevel).blocked) return { blocked: false, pattern: null };
+  if (searched !== null && !checkAsText(searched, safetyLevel, rules).blocked) return { blocked: false, pattern: null };
   if (!verdict.pattern.id.startsWith('rm-')) return verdict;
   return passesInParts(cmd, safetyLevel) ? { blocked: false, pattern: null } : verdict;
 }
 
-function checkAsText(cmd, safetyLevel, rules = PATTERNS) {
+// operands: false for a text that is no command line of its own.
+function checkAsText(cmd, safetyLevel, rules = PATTERNS, operands = true) {
   const threshold = LEVELS[safetyLevel] || 2;
   const typed = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
@@ -1837,6 +2204,7 @@ function checkAsText(cmd, safetyLevel, rules = PATTERNS) {
     return out.length ? out : null;
   };
   let reduced;
+  let targets;
   for (const p of rules) {
     if (LEVELS[p.level] > threshold) continue;
     const full = quoted && p.quoted ? p.quoted : p.regex;
@@ -1848,6 +2216,10 @@ function checkAsText(cmd, safetyLevel, rules = PATTERNS) {
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
     if (found) return { blocked: true, pattern: withWholeLineNote(p, cmd) };
+    if (operands && p.id.startsWith('rm-')) {
+      targets ??= rmTargets(cmd);
+      if (targets.has(p.id)) return { blocked: true, pattern: p };
+    }
   }
   return { blocked: false, pattern: null };
 }
