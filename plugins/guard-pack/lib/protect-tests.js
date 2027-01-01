@@ -1483,6 +1483,7 @@ function readVerdict(line, cwd, root) {
   const read = (text, state, depth) => {
     let i = 0;
     let bodies = -1; // where the text of the last heredoc ends
+    let lastBreak; // the last newline, looked for once: many heredocs can open on a line that has none
     let nested = 0;
 
     const nest = (close, from) => {
@@ -1623,7 +1624,8 @@ function readVerdict(line, cwd, root) {
       if (dash) i++;
       while (text[i] === ' ' || text[i] === '\t') i++;
       const mark = word(from);
-      const begin = bodies >= i ? bodies : text.indexOf('\n', i) + 1;
+      lastBreak ??= text.lastIndexOf('\n');
+      const begin = bodies >= i ? bodies : i > lastBreak ? 0 : text.indexOf('\n', i) + 1;
       if (!begin) return '';
       let at = begin;
       while (at < text.length) {
