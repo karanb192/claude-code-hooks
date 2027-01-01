@@ -401,6 +401,7 @@ const endLines = (before, heredocs) => (before.endsWith('\\') ? ' \n' : '\n') + 
 function readShell(src, how = null, outer = 0) {
   const frames = [];
   const heredocs = [];
+  const comments = [];
   let pending = [];
   let sure = true;
   let i = 0;
@@ -410,6 +411,9 @@ function readShell(src, how = null, outer = 0) {
   const edits = []; // [from, to, text to put there]
   let moved = false; // some text is not where the reading without how has it
   let broken = -1; // from here on the shell finds no command it can run
+  let unit = 0; // where the last command that bash reads as a whole starts
+  let tooDeep = false;
+  const hasCase = scans && /\bcase\b/.test(src); // then a ) may end a pattern
   let unended = []; // heredocs whose text runs to the end of what is read
   let waiting = []; // heredocs outside the $( ) being read, whose text comes after it
   let inSub = 0;
@@ -475,6 +479,26 @@ function readShell(src, how = null, outer = 0) {
     return -1;
   };
 
+  // h.delim as this shell reads it. Where readShell reads another one, a word that is nowhere in src
+  // takes its place in the spelling.
+  const shellDelimiter = (h, target, depth, cmd, tick) => {
+    const typed = src.slice(target.start, target.end);
+    const usual = h.delim;
+    // To dash the $ of $'EOF' and $"EOF" is a letter, to zsh that of $"EOF".
+    if (/^\$['"]/.test(typed) && (how === 'dash' || (how === 'zsh' && typed[1] === '"'))) h.delim = '$' + typed.slice(2, -1);
+    if (h.dash && how === 'zsh') h.delim = h.delim.replace(/^\t+/, '');
+    // To a shell the \r of a Windows line end is one more letter.
+    while (src[i] === '\r') h.delim += src[i++] + readWord(depth, cmd, tick).value;
+    if (h.delim === usual) return;
+    if (!endWord) {
+      let longest = -1;
+      for (const [, tail] of src.matchAll(/END_OF_TEXT(_*)/g)) longest = Math.max(longest, tail.length);
+      endWord = 'END_OF_TEXT' + '_'.repeat(longest + 1);
+    }
+    h.as = endWord;
+    edits.push([target.start, target.end, h.quoted ? `'${h.as}'` : h.as], [target.end, i, '']);
+  };
+
   // The next line of the text of h, as the shell compares it with the delimiter. A
   // guard joins every \ and line break, so one the shell joins is joined in edits
   // as well, and one it keeps gets a space.
@@ -507,7 +531,7 @@ function readShell(src, how = null, outer = 0) {
         const mark = edits.length;
         const typed = textLine(h);
         const line = h.dash ? typed.replace(/^\t+/, '') : typed;
-        ended = line === h.delim;
+        ended = line === h.delim || (how !== 'zsh' && typed === h.delim);
         if (ended && h.as !== h.delim) {
           edits.length = mark;
           edits.push([at, at + typed.length, h.as]);
@@ -538,7 +562,7 @@ function readShell(src, how = null, outer = 0) {
   // A $( ), <( ) or ` ` in the word that starts at begin; its text starts at i.
   const readSub = (close, kind, depth, begin, quoted) => {
     const from = i;
-    if (outer + depth >= MAX_DEPTH) { lost(begin); return; }
+    if (outer + depth >= MAX_DEPTH) { tooDeep = true; lost(begin); return; }
     if (close === '`') {
       // Every shell ends this at the first ` without a \, before it reads the text.
       while (i < n && src[i] !== '`') i += src[i] === '\\' ? 2 : 1;
@@ -554,6 +578,7 @@ function readShell(src, how = null, outer = 0) {
       const inner = respell(text.replace(quoted ? /\\([$`"\\\n])/g : /\\([$`\\\n])/g, (m, c) => (c === '\n' ? '' : c)), how, outer + depth + 1);
       edits.push([from - 1, i, inner.text + (lines ? '\n)' : ')')]);
       moved = moved || inner.moved;
+      tooDeep = tooDeep || inner.tooDeep;
       return;
     }
     const held = pending;
@@ -635,7 +660,7 @@ function readShell(src, how = null, outer = 0) {
   };
 
   function readWord(depth, cmd, tick) {
-    const w = { start: i, value: '', lead: '', parts: [], spans: [], dynamic: false, frames: [] };
+    const w = { start: i, value: '', lead: '', parts: [], spans: [], dynamic: false, frames: [], live: [] };
     const push = (s) => {
       if (typeof w.parts[w.parts.length - 1] === 'string') w.parts[w.parts.length - 1] += s;
       else w.parts.push(s);
@@ -646,7 +671,7 @@ function readShell(src, how = null, outer = 0) {
       w.value += s;
       push(quoted ? s.replace(/[\s;&|<>()'"`\\#$]/g, '_') : s);
     };
-    const raw = (s) => { w.value += s; push(s); w.dynamic = true; };
+    const raw = (s) => { w.value += s; push(s); w.dynamic = true; w.live.push([i - s.length, i]); };
     const nested = (close, kind, open, quoted) => {
       w.dynamic = true;
       if (how) {
@@ -660,6 +685,7 @@ function readShell(src, how = null, outer = 0) {
       const f = parseFrame(kind, close, depth + 1, { cmd, word: w });
       w.value += open + src.slice(from, Math.max(from, i - 1)) + close;
       w.parts.push({ frame: f, open, close, from, to: Math.max(from, i - 1) });
+      w.live.push([from - open.length, i]);
       w.frames.push(f);
     };
     const dollar = (quoted) => {
@@ -780,12 +806,20 @@ function readShell(src, how = null, outer = 0) {
         for (const h of waiting) h.early = h.early || i;
         waiting = [];
         if (pending.length) readBodies();
+        if (!depth && !group) unit = i;
         continue;
       }
-      if (c === '#') { while (i < n && src[i] !== '\n') i++; continue; }
+      if (c === '#') {
+        const from = i;
+        while (i < n && src[i] !== '\n') i++;
+        comments.push([from, i]);
+        continue;
+      }
       if (c === ';') { const t = /^;(?:;&|;|&)?/.exec(src.slice(i, i + 3))[0]; i += t.length; end(t); continue; }
       if (c === '|') { const t = /^\|[|&]?/.exec(src.slice(i, i + 2))[0]; i += t.length; end(t); continue; }
       if (c === '&' && src[i + 1] !== '>') { const t = src[i + 1] === '&' ? '&&' : '&'; i += t.length; end(t); continue; }
+      const stray = scans && ((c === '(' && cmd && !cmd.words[cmd.words.length - 1].op && bracketIsError(cmd, src[i - 1])) || (c === ')' && !group && !hasCase));
+      if (stray || (c === ')' && scans && depth > 0 && group === 0)) { lost(i); break; }
       if (c === '(') {
         if (!head) sure = false;
         if (!group++) groupAt = i;
@@ -794,7 +828,6 @@ function readShell(src, how = null, outer = 0) {
         start().group = group;
         continue;
       }
-      if (c === ')' && scans && depth > 0 && group === 0) { lost(i); break; }
       if (c === ')') { i++; if (group > 0) group--; else sure = false; op(')'); continue; }
       const redirect = src[i + 1] === '(' ? null : REDIRECT.exec(src.slice(i, i + 8));
       if (redirect && (c !== '&' || src[i + 1] === '>')) {
@@ -814,16 +847,8 @@ function readShell(src, how = null, outer = 0) {
           const h = { cmd: cur, frame, dash: t === '<<-', delim: target.value, quoted: target.spans.length > 0 };
           h.opAt = opAt;
           h.wordEnd = i;
-          h.odd = /^(?:\$['"]|['"]\t)/.test(src.slice(target.start, target.end));
-          h.as = h.delim;
-          if (how && src[i] === '\r') {
-            // To a shell the \r of a Windows line end is one more letter of the delimiter.
-            const end = i;
-            while (src[i] === '\r') h.delim += src[i++] + readWord(depth, cur, close === '`').value;
-            if (!endWord) for (endWord = 'END_OF_TEXT'; src.includes(endWord);) endWord += '_';
-            h.as = endWord;
-            edits.push([target.start, end, `'${h.as}'`], [end, i, '']);
-          }
+          if (how) shellDelimiter(h, target, depth, cur, close === '`');
+          h.as = h.as || h.delim;
           heredocs.push(h);
           pending.push(h);
         }
@@ -852,7 +877,7 @@ function readShell(src, how = null, outer = 0) {
   const top = parseFrame('top', '', 0, null);
   if (pending.length) sure = false;
   if (how) readTexts();
-  return { top, frames, heredocs, sure, edits, moved, broken, unended };
+  return { top, frames, heredocs, comments, sure, edits, moved, broken, unended, unit, tooDeep };
 }
 
 // Shells do not agree on where the text of a heredoc ends, and readShell without how
@@ -862,7 +887,8 @@ function readShell(src, how = null, outer = 0) {
 //   bash 4 stands for 4.0 to 5.0. Inside $( ), a line that only starts with the
 //     delimiter ends the text.
 //   bash 5 stands for 5.1 and later.
-const SHELLS = ['bash 3', 'bash 4', 'bash 5', 'zsh'];
+//   dash is /bin/sh on Debian and Ubuntu. It differs from zsh only in the delimiter $'EOF'.
+const SHELLS = ['bash 3', 'bash 4', 'bash 5', 'zsh', 'dash'];
 
 // src from at on, with the edits made.
 function spell(src, edits, at = 0) {
@@ -878,15 +904,22 @@ function spell(src, edits, at = 0) {
 // src spelled so that readShell finds in it what this shell finds in src: with an end
 // line where the shell ends a text early, and $( ) for ` `. outer is how many $( ) src
 // is in. Inside one, a part that the shell cannot read goes, or it would hide the ).
+// At the top, bash runs nothing from a command with an error on, so that goes too.
+// Text nested deeper than readShell follows is spelled so that nothing in it is hidden.
 function respell(src, how, outer = 0) {
   const read = readShell(src, how, outer);
-  const { edits, broken, unended, top } = read;
+  const { edits, broken, unended, top, tooDeep } = read;
   let { moved } = read;
+  if (tooDeep) return { text: src.replace(/<</g, '  '), moved: true, tooDeep };
   if (outer) {
     const from = [broken, top.open].filter((x) => x >= 0);
     if (from.length) { edits.push([Math.min(...from), src.length, '']); moved = true; }
-    if (unended.length) edits.push([src.length, src.length, endLines(src, unended)]);
   }
+  if (!outer && broken >= 0 && /^bash [34]$/.test(how)) {
+    const before = edits.filter(([, to]) => to <= read.unit);
+    return { text: before.length ? spell(src, before.concat([[read.unit, src.length, '']])) : src, moved };
+  }
+  if (unended.length) edits.push([src.length, src.length, endLines(src, unended)]);
   return { text: spell(src, edits), moved };
 }
 
@@ -896,13 +929,13 @@ function respell(src, how, outer = 0) {
 // shell is a command to another, and the line does not say which shell will run it.
 // The programs that the line gives to a shell are read the same way, two deep.
 function otherReadings(typed, cmd = typed.replace(/\\\r?\n/g, ''), depth = 0) {
-  if (!typed.includes('<<') || !/\\\r?\n|\r|[$<>]\(|`/.test(typed)) return [];
+  if (!typed.includes('<<') || !/\\\r?\n|\r|[$<>]\(|`|<<-?[ \t]*(?:\$['"]|['"]\t)/.test(typed)) return [];
   const texts = (line) => readShell(line).heredocs.map((h) => line.slice(h.bodyStart, h.bodyEnd).replace(/[\\\s]+/g, '')).join('\n');
   const usual = texts(cmd);
   const lines = new Set();
   for (const how of SHELLS) {
-    const { text, moved } = respell(typed, how);
-    if (text !== typed && (moved || texts(text) !== usual)) lines.add(text);
+    const { text, moved, tooDeep } = respell(typed, how);
+    if (text !== typed && (moved || texts(text) !== usual)) lines.add(tooDeep ? text : dropMentions(text, undefined, true));
   }
   if (depth < 2) {
     const read = readShell(typed);
@@ -913,6 +946,13 @@ function otherReadings(typed, cmd = typed.replace(/\\\r?\n/g, ''), depth = 0) {
   return [...lines];
 }
 const OTHER_READING_NOTE = "Shells do not agree on where the text of this line's heredoc ends, and one of them runs the text after that point. Put the text in a file, or give a commit message with git commit -F - <<'EOF'";
+
+// To bash, a ( after the words of a command is an error: git commit -m "a" (b). A list (a=(b c)), a
+// pattern and the words that take a bracket are left out.
+function bracketIsError(cmd, before) {
+  const words = argv(cmd);
+  return words.length - commandIndex(words) > 1 && !/[=?*+@!]/.test(before) && !words.some((w) => /^(?:for|case|in|select|function|coproc|\[\[)$/.test(w.value));
+}
 
 const base = (s) => s.slice(s.lastIndexOf('/') + 1);
 const argv = (cmd) => cmd.words.filter(w => !w.op && !w.target);
@@ -959,8 +999,10 @@ function pipesToData(cmd) {
 function frameIsData(frame) {
   for (let f = frame; f.parent; f = f.parent.cmd.frame) {
     const { cmd, word } = f.parent;
-    const words = argv(cmd);
-    if (f.kind !== 'subst' || cmd.group || textArgsFrom(cmd) < 0 || words.indexOf(word) <= commandIndex(words) || !pipesToData(cmd)) return false;
+    if (f.kind !== 'subst' || cmd.group) return false;
+    // Kept on the command, which may have many substitutions.
+    if (!cmd.given) cmd.given = new Set(textArgsFrom(cmd) < 0 || !pipesToData(cmd) ? [] : argv(cmd).slice(commandIndex(argv(cmd)) + 1));
+    if (!cmd.given.has(word)) return false;
   }
   return true;
 }
@@ -1010,28 +1052,93 @@ function lineIsPlain(read) {
   return !(writes && (git || moves));
 }
 
+// The same question for a line of otherReadings, where said holds the words of every message. The text
+// has left its heredoc, so ordinary words stand as commands there ("a; b"). Only a command that could get
+// the message back and run it counts: a shell or an interpreter, a git call that is not inert, a name
+// that is expanded. No command may write a file, but for a redirect of git or gh.
+const RUNS_TEXT = /^(?:eval|source|\.|exec|xargs|parallel|make|ssh|osascript|[gmn]?awk|node|deno|bun|php|perl|ruby|python[\d.]*)$/;
+function messagesStayText(read, said) {
+  if (!read.sure) return false;
+  for (const f of read.frames) {
+    if (f.kind === 'proc') return false;
+    for (const cmd of f.cmds) {
+      const words = argv(cmd);
+      const w = words[commandIndex(words)];
+      if (!w) continue;
+      const e = effects(cmd);
+      const own = /^(?:git|gh)$/.test(w.value);
+      if (w.dynamic || (own && e.runs) || (e.writes && (!own || cmd.words.some((x) => scriptPath(x.value))))) return false;
+      if (words.some((x) => !said.has(x) && (SHELL_NAME.test(base(x.value)) || RUNS_TEXT.test(base(x.value))))) return false;
+    }
+  }
+  return true;
+}
+
+// The words of this command that are the text of a message. apart: see dropMentions.
+function messageWords(cmd, apart = false) {
+  const from = textArgsFrom(cmd);
+  if (from < 0 || cmd.group || !pipesToData(cmd)) return [];
+  const words = argv(cmd);
+  const name = words[commandIndex(words)].value;
+  const piped = cmd.op === '|' || cmd.op === '|&';
+  if ((name === 'echo' || name === 'printf') && ((piped && !apart) || cmd.words.some(w => w.target && !SAFE_TARGET.test(w.value)))) return [];
+  return words.slice(from);
+}
+
+// The parts of a message word that the shell hands on as typed. The name of an option stays, and so
+// does a word without spaces after one: it can name a file.
+function lettersOf(src, w, before) {
+  if (!w.prose && before && src[before.start] === '-' && !before.prose && !before.lead.includes('=')) return [];
+  const cuts = [];
+  let at = w.start + (src[w.start] === '-' ? w.lead.length : 0);
+  const letters = (from, to) => {
+    let p = from;
+    for (const [a, b] of w.live) {
+      if (a < from || b > to) continue;
+      cuts.push([p, a]);
+      // In ${NAME:-text} the text is letters too, unless it expands.
+      const name = /^\$\{\w+(?=[^\w}][^$`]*\}$)/.exec(src.slice(a, b));
+      if (name) cuts.push([a + name[0].length, b - 1]);
+      p = b;
+    }
+    cuts.push([p, to]);
+  };
+  for (const s of w.spans) {
+    if (s.kind === 'esc') continue;
+    const open = s.kind === 'ansi' || (s.kind === 'dq' && src[s.start - 2] === '$' && s.start - 2 >= at) ? 2 : 1;
+    letters(at, s.start - open);
+    letters(s.start, s.end);
+    at = s.end + 1;
+  }
+  letters(at, w.end);
+  return cuts.filter(([from, to]) => from < to);
+}
+
 // The command with text that only mentions commands taken out: the body of a
 // heredoc fed to a reader that never runs it, and the quoted text of echo,
 // printf, git commit and gh pr/issue create|edit|comment, on a line where no
 // command can make them run (see INERT). A pipe into a program, echo into a
 // file and a substitution used as the command keep their text too.
-function dropMentions(cmd, read = readShell(cmd)) {
-  if (!lineIsPlain(read)) return cmd;
-  const cuts = [];
+//
+// apart is for otherReadings. A shell that ends a heredoc early finds a message with
+// expansions where the rest of the text is: "1 say $NAME and `date`". What it expands
+// or runs there stays. The letters around that and the comments are left out.
+function dropMentions(cmd, read = readShell(cmd), apart = false) {
+  const said = new Set(apart ? read.frames.filter(frameIsData).flatMap((f) => f.cmds.flatMap((c) => messageWords(c, true))) : []);
+  if (!(apart ? messagesStayText(read, said) : lineIsPlain(read))) return cmd;
+  const cuts = apart ? [...read.comments] : [];
+  const asData = new Map(); // one command may have many heredocs
   for (const h of read.heredocs) {
     if (!h.quoted && /[$`\\]/.test(cmd.slice(h.bodyStart, h.bodyEnd))) continue;
-    if (h.odd || h.cmd.group || !readsAsData(h.cmd) || !pipesToData(h.cmd) || !frameIsData(h.frame)) continue;
-    cuts.push([h.bodyStart, h.bodyEnd]);
+    if (!asData.has(h.cmd)) asData.set(h.cmd, !h.cmd.group && readsAsData(h.cmd) && pipesToData(h.cmd) && frameIsData(h.frame));
+    if (asData.get(h.cmd)) cuts.push([h.bodyStart, h.bodyEnd]);
   }
   for (const f of read.frames) {
     if (!frameIsData(f)) continue;
     for (const c of f.cmds) {
-      const from = textArgsFrom(c);
-      if (from < 0 || c.group || !pipesToData(c) || c.words.some(w => w.frames.length)) continue;
-      const words = argv(c);
-      const name = words[commandIndex(words)].value;
-      if ((name === 'echo' || name === 'printf') && (c.op === '|' || c.op === '|&' || c.words.some(w => w.target && !SAFE_TARGET.test(w.value)))) continue;
-      for (const w of words.slice(from)) {
+      if (apart) { messageWords(c, true).forEach((w, k, all) => cuts.push(...lettersOf(cmd, w, all[k - 1]))); continue; }
+      if (c.words.some(w => w.frames.length)) continue;
+      for (const w of messageWords(c)) {
         for (const s of w.spans) if (s.kind !== 'esc' && !s.exp) cuts.push([s.start, s.end]);
       }
     }
@@ -1792,8 +1899,8 @@ function namesScriptText(cmd, safetyLevel, verdict) {
   return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}: ${verdict.pattern.reason}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
 }
 
-// A question about one reading gives way to the denial of a more severe command in another, so an ask
-// set for one level never softens the denial of a worse one.
+// The line as the rules have always read it is judged first. A question about one reading gives way to
+// a denial of another, so an ask set for one level never softens a denial.
 const isDenied = ({ blocked, pattern }) => blocked && ASK[pattern.level] !== true;
 
 // cwd: the folder the command runs in, when the caller knows it.
@@ -1802,7 +1909,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   if (isDenied(verdict) || !cmd) return verdict;
   for (const line of otherReadings(cmd, cmd.replace(/\\\r?\n\s*/g, ' '))) {
     const other = checkReading(line, safetyLevel, cwd);
-    if (!other.blocked || (verdict.blocked && !(isDenied(other) && LEVELS[other.pattern.level] < LEVELS[verdict.pattern.level]))) continue;
+    if (!other.blocked || (verdict.blocked && !isDenied(other))) continue;
     verdict = { blocked: true, pattern: { ...other.pattern, reason: `${other.pattern.reason}. ${OTHER_READING_NOTE}` } };
     if (isDenied(verdict)) break;
   }
