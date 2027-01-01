@@ -11,6 +11,7 @@
 require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 const { assertInStep } = require('../../../tests/growth.js');
 
@@ -82,6 +83,28 @@ describe('Regression: lines that leave the hooks folder alone pass', () => {
 
   for (const name of ['.bak', '-old', '_old', '2', 's', '.bak*', '*.bak', '{.bak,.old}', '?', '$X.bak', '2>/dev/null'])
     it(`another name: .claude/hooks${name}`, () => { for (const end of ['', ';ls', '&&ls', '|cat']) allowed(`rm -rf .claude/hooks${name}${end}`); });
+});
+
+describe('Regression: ask mode, whatever follows the path', () => {
+  const decision = (command, asks) => {
+    const env = { ...process.env, HOOK_SAFETY_LEVEL: 'strict' };
+    for (const level of asks) env[`HOOK_ASK_${level.toUpperCase()}`] = 'true';
+    const r = spawnSync(process.execPath, [SCRIPT_PATH], { env, encoding: 'utf8', input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }) });
+    assert.ifError(r.error);
+    return JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision ?? 'allow';
+  };
+
+  it('asks or denies by the level of the path', () => {
+    assert.strictEqual(decision('rm -rf .claude/hooks; ls', []), 'deny');
+    assert.strictEqual(decision('rm -rf .claude/hooks; ls', ['critical']), 'ask');
+    assert.strictEqual(decision('rm -rf .claude/hooks; ls', ['high', 'strict']), 'deny');
+    assert.strictEqual(decision('(rm -rf .claude-plugin)', ['high']), 'ask');
+  });
+
+  it('denies the line when one of its commands is denied and another asks', () => {
+    for (const line of ['rm -rf .claude-plugin;rm -rf .claude/hooks;ls', 'rm -rf .claude/hooks;rm -rf .claude-plugin;ls', 'rm -rf .claude-plugin ; rm -rf .claude/hooks;ls', 'rm -rf .claude/rules;(rm -rf .claude/hooks)'])
+      assert.strictEqual(decision(line, ['high', 'strict']), 'deny', line);
+  });
 });
 
 it('judges long lines in time that grows in step with them', () => {

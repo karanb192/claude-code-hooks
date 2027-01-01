@@ -1834,18 +1834,23 @@ function checkBashCommand(rawCmd = '', safetyLevel = SAFETY_LEVEL, cwd = process
   // Whether a move's .claude destination exists depends on the folder the
   // move runs in, so after a cd only the rewritten command judges it.
   const direct = checkCommandText(rawCmd, safetyLevel, cwd, !viaCd);
-  if (direct.blocked) return direct;
+  // In ask mode one command on the line can ask while another is refused
+  // outright, so a refusal that asks does not end the search.
+  const final = (r) => r.blocked && !ASK[r.level];
+  if (final(direct)) return direct;
   const moved = viaCd ? checkCommandText(viaCd, safetyLevel, cwd, true) : direct;
-  if (moved.blocked) return moved;
-  if (!/[;&|<>()`{}$*\\]/.test(rawCmd)) return direct;
+  let found = direct.blocked ? direct : moved;
+  if (final(moved)) return moved;
+  if (!/[;&|<>()`{}$*\\]/.test(rawCmd)) return found;
   const inFolder = viaCd && withCdTargets(plainForCd(rawCmd));
   for (const text of inFolder ? [rawCmd, inFolder] : [rawCmd]) {
     for (const view of pathEndViews(text)) {
       const r = checkCommandText(view, safetyLevel, cwd, !viaCd || text === inFolder);
-      if (r.blocked) return r;
+      if (final(r)) return r;
+      if (!found.blocked) found = r;
     }
   }
-  return direct;
+  return found;
 }
 
 // MOVE_COPY_VERB matches its words anywhere in the text, so a search term, a
