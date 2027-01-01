@@ -672,12 +672,14 @@ function optionsFrom(args, from, { values = '', optional = '', long = {}, exact 
 //   isNull    whether a name is the null device, or an input that is empty
 //   sameWord  every name that the word of a name stands for, as $f does in a loop
 const withGnuNames = (table) => new Map(Object.entries(table).flatMap(([name, value]) => [[name, value], ['g' + name, value]]));
-// These print nothing, so a redirect of theirs leaves an empty file.
-const SILENT = new Set([':', 'true', 'gtrue', 'false', 'gfalse', 'test', 'gtest', '[', 'sleep', 'gsleep', 'wait', 'unset', 'shift', 'touch', 'gtouch']);
-// These print what they read, so they print nothing when that is nothing.
-const PASSES_ON = withGnuNames({ cat: {}, tac: {}, rev: {}, head: { values: 'nc', long: { lines: 'n', bytes: 'c' } }, tail: { values: 'nc', long: { lines: 'n', bytes: 'c' } }, sort: { values: 'kotST' }, uniq: { values: 'fsw' } });
-// These write what they read to their operands.
-const WRITES_ON = new Set(['tee', 'gtee', 'sponge']);
+// Programs that may print nothing: true for those that never print anything, so a
+// redirect of theirs leaves an empty file, 'input' for those that print their input
+// and take files to write, and the options of those that print the files they read.
+const PRINTS = new Map([
+  ...[':', 'true', 'gtrue', 'false', 'gfalse', 'test', 'gtest', '[', 'sleep', 'gsleep', 'wait', 'unset', 'shift', 'touch', 'gtouch'].map(name => [name, true]),
+  ...['tee', 'gtee', 'sponge'].map(name => [name, 'input']),
+  ...withGnuNames({ cat: {}, tac: {}, rev: {}, head: { values: 'nc', long: { lines: 'n', bytes: 'c' } }, tail: { values: 'nc', long: { lines: 'n', bytes: 'c' } }, sort: { values: 'kotST' }, uniq: { values: 'fsw' } }),
+]);
 // Text that leaves a file with no content: blanks, and the escapes and formats that print none.
 const BLANK = /^(?:\s|\\[nrtc]|%[sb])*$/;
 const ZERO_SIZE = /^<?0+[a-z]*$/i;
@@ -772,6 +774,7 @@ const REMOVES = new Map(Object.entries({
   gzip: compressor('S'), pigz: compressor('pbSIJ'), bzip2: compressor(''), pbzip2: compressor(''), lbzip2: compressor('n'), xz: compressor('STFCM'), lzma: compressor('STFCM'), lzip: compressor('bmsSo'), compress: compressor('b'), p7zip: compressor(''),
   zstd: compressor('oD', ['rm']), zstdmt: compressor('oD', ['rm']), pzstd: compressor('oDp', ['rm']), lz4: compressor('', ['rm']), brotli: compressor('oqwSD', ['j', 'rm']), lzop: compressor('oSp', ['U', 'delete', 'unlink']),
 }));
+const TAKES = new Map([...EMPTIES, ...REMOVES]);
 const TAR = { values: 'fCXTbgKLNVIH', long: { file: 'f', directory: 'C', 'exclude-from': 'X', 'files-from': 'T', 'blocking-factor': 'b', 'listed-incremental': 'g', 'starting-file': 'K', 'tape-length': 'L', newer: 'N', label: 'V', 'use-compress-program': 'I',
   format: 'H', create: 'c', append: 'r', update: 'u', 'remove-files': 'remove-files', exclude: '=', transform: '=', xform: '=', owner: '=', group: '=', mode: '=', mtime: '=', sort: '=', 'newer-mtime': '=', 'strip-components': '=', suffix: '=', warning: '=' } };
 
@@ -787,6 +790,7 @@ const TEST_ITEM = '\x01';
 const TEST_NAME_ITEM = '\x06';
 const ITEM = /[\x01\x05\x06]/;
 const [OPEN, COMMA, CLOSE] = ['\x02', '\x03', '\x04'];
+const withBraces = (name) => name.replace(/[\x02-\x04]/g, c => '{,}'[c.charCodeAt(0) - 2]);
 // A name that a loop reads from a list given after its done.
 const LATER = '\x05';
 // How much one line may hold: scripts inside scripts, $( ) inside $( ), and
@@ -1316,14 +1320,15 @@ function readVerdict(line, cwd, root) {
         if (deletes(del ? operands.filter(w => w[0] !== '!') : operands, state.folder) && !(del && args.includes('--dry-run'))) report('delete-test');
         return {};
       }
-      const takes = EMPTIES.get(program) ?? REMOVES.get(program);
-      if (takes) {
+      const takes = TAKES.get(program);
+      if (program === 'tar' || program === 'gtar') readTar(args, state, io);
+      else if (takes !== undefined) {
         const names = takes(args, {
           nothing: io.nothing, feed: io.feed, isNull: (name) => isNull(state.folder, name, io.nothing),
           sameWord: (name) => { const word = io.words?.find(w => typeof w !== 'string' && w.names.length > 1 && w.bare.includes('$') && w.names.includes(name)); return word ? word.names.filter(n => n !== '') : [name]; },
         });
         (EMPTIES.has(program) ? empties : loses)(names, state.folder, state);
-      } else if (program === 'tar' || program === 'gtar') readTar(args, state, io);
+      }
       if (Object.hasOwn(STARTERS, program)) {
         if (program === 'command' && /^-[vV]$/.test(args[0])) return { output: args[1] };
         const spec = STARTERS[program];
@@ -1464,9 +1469,10 @@ function readVerdict(line, cwd, root) {
         }
         default:
           if (Object.hasOwn(SEARCHERS, program)) return readSearch(args, SEARCHERS[program], state, io);
+          const prints = PRINTS.get(program);
           return {
             get feed() { return io.feed || (!io.piped && args.some(w => kindOfText(w) === 'test') && TEST_ITEM); },
-            nothing: SILENT.has(program) || (PASSES_ON.has(program) ? passesNothing(PASSES_ON.get(program), args, state.folder, io) : WRITES_ON.has(program) && io.nothing),
+            nothing: prints === undefined ? false : typeof prints === 'object' ? passesNothing(prints, args, state.folder, io) : prints === true || io.nothing,
           };
       }
     }
@@ -1570,6 +1576,7 @@ function readVerdict(line, cwd, root) {
       const start = i;
       let names = [''];
       let braces = false;
+      let marks = false;
       while (i < text.length && !/[\s;&|<>()]/.test(text[i])) {
         const run = runAt(WORD_RUN, text, i);
         if (run) { i = WORD_RUN.lastIndex; names = combine(names, [run[0]], budget); continue; }
@@ -1583,20 +1590,21 @@ function readVerdict(line, cwd, root) {
         else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [text[i + 1] ?? ''], budget); i += 2; }
         else if (ch === '$') {
           if (text[i + 1] === "'" || text[i + 1] === '"') { i++; continue; }
-          names = put(names, dollar(from).flatMap(v => v.split(/\s+/)));
+          const values = dollar(from);
+          names = put(names, values.some(v => /\s/.test(v)) ? values.flatMap(v => v.split(/\s+/)) : values);
         } else if (ch === '~') {
           const home = i === start && /[\s;&|)/]|$/.test(text[i + 1] ?? '') && !/[\w.-]/.test(text[i + 1] ?? '');
           names = combine(names, [home ? homeFolder() || HIDDEN : ch], budget);
           i++;
         } else {
           braces ||= ch === '{';
+          marks = true;
           names = combine(names, [ch === '{' ? OPEN : ch === ',' ? COMMA : CLOSE], budget);
           i++;
         }
       }
-      const literal = (n) => n.replace(/[\x02-\x04]/g, c => '{,}'[c.charCodeAt(0) - 2]);
       if (braces) names = names.flatMap(n => expandBraces(n, budget, [OPEN, COMMA, CLOSE]));
-      return { names: names.map(literal), bare: text.slice(start, i) };
+      return { names: marks ? names.map(withBraces) : names, bare: text.slice(start, i) };
     };
 
     // The same for most words: nothing in them is special, so the text is the name.
