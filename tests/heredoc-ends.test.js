@@ -54,6 +54,7 @@ const RUNS = {
   'a delimiter split by a \\ and a line break, inside $( )': (x) => message(`x\nEO\\\nF\n${x}\ntrue`),
   'a Windows line end after the delimiter': (x) => `cat > notes.md <<'EOF'\r\nfoo\nEOF\r\n${x}\nEOF`,
   'a heredoc with no text before the )': (x) => `git commit -m "$(cat <<'EOF')"\n${x}\nEOF`,
+  'the same at the very end of the line': (x) => `echo <<'EOF' "$(\n${x}\nEOF\n)"\nx\nEOF`,
   'a $( ) between a heredoc and its text': (x) => `cat <<'EOF' "$(\n${x}\nEOF\n)"\necho "\nEOF\n"`,
 };
 // Each of these holds the same command as text that no shell runs.
@@ -90,7 +91,7 @@ for (const [guard, [danger, check]] of Object.entries(GUARDS)) {
 }
 
 // HOOK_ASK_<LEVEL>=true turns the denials of a level into questions.
-describe('a denial in one reading outranks a question in another', () => {
+describe('the denial of a more severe command in one reading outranks a question about another', () => {
   const decision = (g, command, asks) => {
     const env = { ...process.env, HOOK_SAFETY_LEVEL: 'high' };
     for (const level of ['CRITICAL', 'HIGH', 'STRICT']) env[`HOOK_ASK_${level}`] = String(asks.includes(level));
@@ -107,6 +108,12 @@ describe('a denial in one reading outranks a question in another', () => {
       assert.strictEqual(decision(g, `${message('x')} && ${seen}`, ['HIGH']), 'ask');
     });
   }
+  it('a milder rule that reads the same text in another way does not', () => {
+    const line = `sudo ${message('1) say why base64 .env is refused :)')}`;
+    const env = { ...process.env, HOOK_SAFETY_LEVEL: 'strict', HOOK_ASK_CRITICAL: 'true' };
+    const r = spawnSync(process.execPath, [file('protect-secrets')], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: line } }), encoding: 'utf8', env });
+    assert.strictEqual(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, 'ask');
+  });
 });
 
 describe('the readings', () => {

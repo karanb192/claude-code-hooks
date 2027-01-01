@@ -409,7 +409,9 @@ function readShell(src, how = null, outer = 0) {
       if (h.early) {
         // readShell looks for the text at the first line break, so it goes there.
         const own = edits.splice(first);
-        edits.push([h.early, h.early, spell(src.slice(0, i), own, h.bodyStart) + (ended ? '' : endLines(src.slice(0, i), [h]))], [h.bodyStart, i, '']);
+        const text = spell(src.slice(0, i), own, h.bodyStart);
+        const tail = !ended ? endLines(text, [h]) : text.endsWith('\n') ? '' : '\n';
+        edits.push([h.early, h.early, text + tail], [h.bodyStart, i, '']);
         moved = true;
       }
     }
@@ -2132,15 +2134,15 @@ function passesInParts(line, safetyLevel) {
   return commands.some(deletesTempEntry) && commands.filter(isRm).every(plainTargets) && eachPasses((c) => (isRm(c) ? spelledUnderTmp(c) : c.text));
 }
 
-// A reading that is denied outranks one that is only asked about, so an ask set for one level never
-// softens the denial of another.
+// A question about one reading gives way to the denial of a more severe command in another, so an ask
+// set for one level never softens the denial of a worse one.
 const isDenied = ({ blocked, pattern }) => blocked && ASK[pattern.level] !== true;
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
   let verdict = checkReading(cmd, safetyLevel);
   if (isDenied(verdict)) return verdict;
   for (const line of otherReadings(cmd)) {
     const other = checkReading(line, safetyLevel);
-    if (!other.blocked || (verdict.blocked && !isDenied(other))) continue;
+    if (!other.blocked || (verdict.blocked && !(isDenied(other) && LEVELS[other.pattern.level] < LEVELS[verdict.pattern.level]))) continue;
     verdict = { blocked: true, pattern: { ...other.pattern, reason: `${other.pattern.reason}. ${OTHER_READING_NOTE}` } };
     if (isDenied(verdict)) break;
   }

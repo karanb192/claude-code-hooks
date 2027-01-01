@@ -525,7 +525,9 @@ function readShell(src, how = null, outer = 0) {
       if (h.early) {
         // readShell looks for the text at the first line break, so it goes there.
         const own = edits.splice(first);
-        edits.push([h.early, h.early, spell(src.slice(0, i), own, h.bodyStart) + (ended ? '' : endLines(src.slice(0, i), [h]))], [h.bodyStart, i, '']);
+        const text = spell(src.slice(0, i), own, h.bodyStart);
+        const tail = !ended ? endLines(text, [h]) : text.endsWith('\n') ? '' : '\n';
+        edits.push([h.early, h.early, text + tail], [h.bodyStart, i, '']);
         moved = true;
       }
     }
@@ -1790,8 +1792,8 @@ function namesScriptText(cmd, safetyLevel, verdict) {
   return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}: ${verdict.pattern.reason}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
 }
 
-// A reading that is denied outranks one that is only asked about, so an ask set for one level never
-// softens the denial of another.
+// A question about one reading gives way to the denial of a more severe command in another, so an ask
+// set for one level never softens the denial of a worse one.
 const isDenied = ({ blocked, pattern }) => blocked && ASK[pattern.level] !== true;
 
 // cwd: the folder the command runs in, when the caller knows it.
@@ -1800,7 +1802,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
   if (isDenied(verdict) || !cmd) return verdict;
   for (const line of otherReadings(cmd, cmd.replace(/\\\r?\n\s*/g, ' '))) {
     const other = checkReading(line, safetyLevel, cwd);
-    if (!other.blocked || (verdict.blocked && !isDenied(other))) continue;
+    if (!other.blocked || (verdict.blocked && !(isDenied(other) && LEVELS[other.pattern.level] < LEVELS[verdict.pattern.level]))) continue;
     verdict = { blocked: true, pattern: { ...other.pattern, reason: `${other.pattern.reason}. ${OTHER_READING_NOTE}` } };
     if (isDenied(verdict)) break;
   }

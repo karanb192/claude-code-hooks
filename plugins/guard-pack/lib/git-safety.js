@@ -358,7 +358,9 @@ function readShell(src, how = null, outer = 0) {
       if (h.early) {
         // readShell looks for the text at the first line break, so it goes there.
         const own = edits.splice(first);
-        edits.push([h.early, h.early, spell(src.slice(0, i), own, h.bodyStart) + (ended ? '' : endLines(src.slice(0, i), [h]))], [h.bodyStart, i, '']);
+        const text = spell(src.slice(0, i), own, h.bodyStart);
+        const tail = !ended ? endLines(text, [h]) : text.endsWith('\n') ? '' : '\n';
+        edits.push([h.early, h.early, text + tail], [h.bodyStart, i, '']);
         moved = true;
       }
     }
