@@ -20,9 +20,10 @@ it('takes the limit away from a program started with spawnSync too', () => {
     const late = ['-e', 'setTimeout(() => console.log("late"), 300)'];
     const a = spawnSync(process.execPath, late, { timeout: 1, encoding: 'utf8' });
     const b = spawnSync(process.execPath, { timeout: 1 });
-    console.log(a.stdout.trim(), a.status, a.error, b.error && b.error.code);`;
+    const c = spawnSync(process.execPath, undefined, { input: 'console.log("options kept")', encoding: 'utf8' });
+    console.log(a.stdout.trim(), a.status, a.error, b.error && b.error.code, c.stdout.trim());`;
   const { status, stdout, stderr } = run(program);
-  assert.deepStrictEqual([status, stdout, stderr], [0, 'late 0 undefined undefined\n', '']);
+  assert.deepStrictEqual([status, stdout, stderr], [0, 'late 0 undefined undefined options kept\n', '']);
 });
 
 it('ends the script, with the reason, when a program started with spawnSync never answers', () => {

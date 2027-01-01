@@ -32,7 +32,8 @@ childProcess.execFileSync = (file, args, options) => {
 // spawnSync reports a timeout in its result and does not throw.
 childProcess.spawnSync = (file, args, options) => {
   const list = Array.isArray(args) ? args : [];
-  const result = spawnSync(file, list, { ...(Array.isArray(args) ? options : args), timeout: limits.stalledMs });
+  const given = Array.isArray(args) || args == null ? options : args;
+  const result = spawnSync(file, list, { ...given, timeout: limits.stalledMs });
   if (result.error && result.error.code === 'ETIMEDOUT') stuck(file, list);
   return result;
 };
