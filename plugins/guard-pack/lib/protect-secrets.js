@@ -65,16 +65,14 @@ const ASK = {
 // each pair once. It knows the syntax the rules use, and its first test throws on any other.
 class RuleRegExp extends RegExp {
   // Private: a pattern is part of what check returns, and may be printed or serialized.
-  #rule;
+  #parsed;
   #needs;
-  // needs: a plain regex that every text the rule matches also matches, to answer most texts at once.
-  constructor(source, flags, needs = null) {
-    super(source, flags);
-    this.#needs = needs;
-  }
+  #rule;
   test(text) {
-    if (this.#needs && !this.#needs.test(text)) return false;
-    this.#rule ??= buildRule(this.source, this.flags);
+    this.#parsed ??= parseRule(this.source);
+    this.#needs ??= neededBy(this.#parsed).map((words) => new RegExp(words.join('|'), this.flags));
+    if (!this.#needs.every((words) => words.test(text))) return false;
+    this.#rule ??= buildRule(this.#parsed, this.flags);
     return ruleMatches(this.#rule, String(text));
   }
 }
@@ -154,11 +152,36 @@ function parseRule(source) {
   return rule;
 }
 
+// The words a text must hold to match: lists, of each of which it holds at least one. The engine looks for
+// them first, which answers most texts.
+function neededBy(part) {
+  if (part.look) return part.not ? [] : neededBy(part.look);
+  if (part.atomic) return neededBy(part.atomic);
+  if (part.body) return part.min > 0 ? neededBy(part.body) : [];
+  if (part.either) {
+    // One list of each branch makes a list for the whole: all first ones, all second ones and so on.
+    const each = part.either.map(neededBy);
+    if (!each.every((lists) => lists.length)) return [];
+    const most = Math.max(...each.map((lists) => lists.length));
+    return Array.from({ length: most }, (_, k) => [...new Set(each.flatMap((lists) => lists[Math.min(k, lists.length - 1)]))]);
+  }
+  const lists = [];
+  let word = '';
+  const end = () => { if (word.replace(/\\/g, '').length > 1) lists.push([word]); word = ''; };
+  for (const p of part.all || []) {
+    if (p.set && /^(?:[^\\[.]|\\[^A-Za-z0-9])$/.test(p.set)) { word += p.set; continue; }
+    end();
+    lists.push(...neededBy(p));
+  }
+  end();
+  return lists;
+}
+
 // The states of a rule. back: the text is read from right to left, for (?<= ) and (?<! ).
-function buildRule(source, flags) {
+function buildRule(parsed, flags) {
   if (/[^i]/.test(flags)) throw new Error(`a rule has a flag RuleRegExp does not know: ${flags}`);
   let ids = 0;
-  const branch = (outs, atomic) => ({ op: BRANCH, id: ids++, outs, by: new Array(130), atomic, seen: null });
+  const branch = (outs, atomic) => ({ op: BRANCH, id: ids++, outs, by: new Array(130), goesOn: new Uint8Array(130), atomic, seen: null });
   const build = (part, next, back, atomic) => {
     if (part.set) return { op: CHAR, takes: ruleSet(part.set, flags), source: part.set, next };
     if (part.assert) return { op: ASSERT, kind: part.assert, next };
@@ -181,7 +204,7 @@ function buildRule(source, flags) {
     return to;
   };
   const program = (part, back, atomic) => branch([build(part, { op: MATCH }, back, atomic)], atomic);
-  const start = program(parseRule(source), false, false);
+  const start = program(parsed, false, false);
   return { start, opening: openingOf(start, flags) };
 }
 
@@ -254,12 +277,23 @@ function runRule(start, text, from, back, part) {
     for (;;) {
       if (s.op === BRANCH) {
         if (!s.seen) { s.seen = s.atomic ? new Int32Array(n + 1) : new Uint8Array(n + 1); inUse.push(s); }
-        const known = s.seen[p];
+        let known;
+        let c;
+        // Where the next character leads only back to this branch, as in the middle of [^;]*, the walk goes on.
+        for (;; p += back ? -1 : 1) {
+          known = s.seen[p];
+          if (known) break;
+          s.seen[p] = 1;
+          c = kindAt(text, back ? p - 1 : p);
+          if (!s.by[c]) {
+            s.by[c] = waysOn(s, c);
+            s.goesOn[c] = !part && c < NOT_ASCII && s.by[c].length === 1 && s.by[c][0].op === CHAR && s.by[c][0].next === s ? 1 : 0;
+          }
+          if (!s.goesOn[c]) break;
+        }
         if (known === 1) break;
         if (known) return done(known - 2, parent);
-        s.seen[p] = 1;
-        const c = kindAt(text, back ? p - 1 : p);
-        const ways = s.by[c] ??= waysOn(s, c);
+        const ways = s.by[c];
         if (!ways.length) break;
         if (part) { passed.push(s, p, parent); parent = passed.length - 3; }
         for (let k = ways.length - 1; k > 0; k--) { states.push(ways[k]); places.push(p); parents.push(parent); }
@@ -308,7 +342,7 @@ class SharedStart {
   #points = new Map();
   #ids = new Map();
   constructor(rules) {
-    this.#starts = rules.map((rule, k) => ({ rule: k, state: buildRule(rule.source, rule.flags).start }));
+    this.#starts = rules.map((rule, k) => ({ rule: k, state: buildRule(parseRule(rule.source), rule.flags).start }));
     this.begin = this.#point([], new Set(), true);
   }
   #id(state) {
@@ -376,8 +410,8 @@ const SENSITIVE_FILES = [
   // HIGH
   { level: 'high', id: 'credentials-json',       regex: /(?:^|\/)credentials\.json$/i,                   reason: 'Credentials file' },
   { level: 'high', id: 'secrets-file',           regex: /(?:^|\/)(secrets?|credentials?)\.(json|ya?ml|toml)$/i, reason: 'Secrets configuration file' },
-  { level: 'high', id: 'service-account',        regex: new RuleRegExp(/service[_-]?account.*\.json$/i, 'i', /\.json$/i), reason: 'GCP service account key' },
-  { level: 'high', id: 'gcloud-creds',           regex: new RuleRegExp(/(?:^|\/)\.config\/gcloud\/.*(credentials|tokens)/i, 'i', /credentials|tokens/i), reason: 'GCloud credentials' },
+  { level: 'high', id: 'service-account',        regex: new RuleRegExp(/service[_-]?account.*\.json$/i), reason: 'GCP service account key' },
+  { level: 'high', id: 'gcloud-creds',           regex: new RuleRegExp(/(?:^|\/)\.config\/gcloud\/.*(credentials|tokens)/i), reason: 'GCloud credentials' },
   { level: 'high', id: 'azure-creds',            regex: /(?:^|\/)\.azure\/(credentials|accessTokens)/i,  reason: 'Azure credentials' },
   { level: 'high', id: 'docker-config',          regex: /(?:^|\/)\.docker\/config\.json$/,               reason: 'Docker config may contain registry auth' },
   { level: 'high', id: 'netrc',                  regex: /(?:^|\/)\.netrc$/,                              reason: '.netrc contains credentials' },
@@ -1099,6 +1133,16 @@ function shellViews(cmd) {
 }
 // <<< shell-reading
 
+// Several checks below ask about the same few texts. What they get is never changed.
+const lastRead = new Map();
+function readOnce(text) {
+  if (!lastRead.has(text)) {
+    if (lastRead.size > 7) lastRead.clear();
+    lastRead.set(text, readShell(text));
+  }
+  return lastRead.get(text);
+}
+
 // Normalize tool paths only; backslashes in Bash commands can be shell escapes.
 function toPosixPath(filePath) {
   return typeof filePath === 'string' ? filePath.replace(/\\/g, '/') : filePath;
@@ -1230,7 +1274,7 @@ function replaceSpots(text, spots, word) {
 function setAsideStdinGrep(text) {
   if (!/grep/.test(text)) return text;
   const spots = [];
-  for (const f of readShell(text).frames) {
+  for (const f of readOnce(text).frames) {
     for (const cmd of f.cmds) {
       const words = argv(cmd);
       const k = grepWordIndex(words);
@@ -1275,7 +1319,7 @@ function grepRecurses(ops) {
 function recursiveGrepAsReader(text) {
   if (!/grep/.test(text)) return text;
   const spots = [];
-  for (const f of readShell(text).frames) {
+  for (const f of readOnce(text).frames) {
     for (const cmd of f.cmds) {
       const words = argv(cmd);
       const k = grepWordIndex(words);
@@ -1287,19 +1331,21 @@ function recursiveGrepAsReader(text) {
   }
   return replaceSpots(text, spots, 'cat');
 }
+// Each text as it is and with its quoted separators masked, which is often the same text.
+const bothViews = (texts) => [...new Set(texts.flatMap(t => [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))]))];
 function recursiveGrepMatch(id, text) {
   const p = BASH_PATTERNS.find(x => x.id === id);
   // The rule needs a sink name, so a command without one is not parsed again.
   if (p.pre && !p.pre.test(text)) return false;
   const t = recursiveGrepAsReader(text);
   if (t === text) return false;
-  return [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))].some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v));
+  return bothViews([t]).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v));
 }
 
 function stdinGrepMatch(p, texts) {
   const aside = texts.map(setAsideStdinGrep);
   if (aside.every((t, i) => t === texts[i])) return true;
-  return aside.flatMap(t => [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))]).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v));
+  return bothViews(aside).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v));
 }
 
 // The bash-split view writes a quoted ; | or & as _, so "$USER;TOKEN" reads as $USER_TOKEN although
@@ -1458,7 +1504,7 @@ function partIsHarmless(stages, text, safetyLevel, cwd) {
 
 function listReachesNoCat(cmd, safetyLevel, cwd) {
   if (!LIST_LINE.test(cmd)) return false;
-  const read = readShell(cmd);
+  const read = readOnce(cmd);
   if (!read.sure || read.frames.length !== 1) return false;
   // Another rule that wants the line keeps it, and with it the level of the first rule.
   if (judgeBashCommand(cmd, safetyLevel, BASH_PATTERNS.filter(p => !p.unseen)).blocked) return false;
@@ -1505,7 +1551,7 @@ function plainWords(cmd, line) {
 // its pipeline, or null when the line is not plain.
 function plainParts(line, characters = PLAIN_LINE) {
   if (line.length > MAX_PLAIN_LENGTH || !characters.test(line) || OTHER_DESCRIPTOR.test(line)) return null;
-  const read = readShell(line);
+  const read = readOnce(line);
   if (!read.sure || read.frames.length !== 1) return null;
   const parts = [];
   let stages = [];
@@ -1754,7 +1800,7 @@ function writtenScript(h, src) {
 function namesScriptText(cmd, safetyLevel, verdict) {
   const rule = BASH_PATTERNS.find(p => p.id === verdict.pattern.id);
   if (!rule || cmd.length > MAX_SCRIPT_LENGTH) return verdict;
-  const read = readShell(cmd);
+  const read = readOnce(cmd);
   if (!read.sure) return verdict;
   const scripts = [];
   let rest = '';
@@ -1797,8 +1843,8 @@ function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
   // Each view is read as is and with a ; | & or newline inside quotes blanked, so quoted text before a
   // secret variable does not end a match early. quoted: the rule also reads the shared masked copy.
   // also: a check in code.
-  const views = texts.flatMap(t => [maskTemplates(t), maskTemplates(maskSeparatorsApart(t))]);
-  const quoted = views.concat(read.map(v => maskTemplates(v.masked)));
+  const views = bothViews(texts);
+  const quoted = [...new Set([...views, ...read.map(v => maskTemplates(v.masked))])];
   let rule = rules.find(p => LEVELS[p.level] <= threshold
     && ((p.quoted ? quoted : views).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v)) || (p.also && texts.some(t => p.also(t))))
     && (!p.stdinGrep || stdinGrepMatch(p, texts))
@@ -1891,7 +1937,7 @@ const activeGlob = (word, src) => standsOutside(word, src, '*?',
 // expand them again; a program run by sh -c or eval adds words of its own.
 function literalGlobs(text) {
   const out = new Map();
-  const read = readShell(text);
+  const read = readOnce(text);
   for (const f of read.frames) for (const cmd of f.cmds) for (const w of cmd.words) {
     if (!w.op && /[*?]/.test(w.value) && GLOB_SECRET.test(w.value) && !activeGlob(w, text)) out.set(w.value, (out.get(w.value) || 0) + 1);
   }
@@ -2527,7 +2573,7 @@ function commandFileAccess(cmd, ctx) {
 // literal: the typed command's quoted glob words; a view that has no more
 // words of that value than the typed command has quoted ones does not expand them.
 function secretFileAccess(text, safetyLevel, literal) {
-  const read = readShell(text);
+  const read = readOnce(text);
   const skip = new Set();
   if (literal && literal.size) {
     const seen = new Map();
@@ -2560,7 +2606,7 @@ function base64ReadsSecret(text) {
     return parts.some(p => p && (checkFilePath(p, 'high').blocked || checkFilePath(p.replace(BACKUP_SUFFIX, ''), 'high').blocked));
   };
   if (!/base64/.test(text)) return false;
-  for (const f of readShell(text).frames) {
+  for (const f of readOnce(text).frames) {
     for (const cmd of f.cmds) {
       const at = cmd.words.findIndex(w => !w.op && !w.target && base(w.value) === 'base64');
       if (at < 0) continue;
@@ -2590,7 +2636,7 @@ const inProc = (dir) => !!dir && dir.head === 'proc';
 const NAMES_ENVIRON = new RuleRegExp(/(?<![\w.\/-])(?:[^\s\/'"`]+\/+)*environ(?![\w.-])/);
 function procEnvironRead(text) {
   if (!/environ/.test(text)) return false;
-  const read = readShell(text);
+  const read = readOnce(text);
   const heredocs = heredocsByCommand(read);
   // stack: the directories pushd left, each { dir, rest }, so a scope is copied without copying them.
   let state = { dir: null, prev: null, stack: null };
@@ -2701,7 +2747,7 @@ function commandDumpsEnvironment(cmd) {
 }
 
 function dumpsEnvironment(text) {
-  return readShell(text).frames.some(f => f.cmds.some(commandDumpsEnvironment));
+  return readOnce(text).frames.some(f => f.cmds.some(commandDumpsEnvironment));
 }
 
 // Mask each allowlisted file name on its own; matching the allowlist against
@@ -2727,7 +2773,7 @@ const LOG_PASS = new Set(['!', '{', '(', 'if', 'then', 'else', 'elif', 'do', 'wh
 const LOG_DECLARATIONS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
 function commandName(command) {
   if (typeof command !== 'string' || !command.trim()) return undefined;
-  const cmd = readShell(command).top.cmds[0];
+  const cmd = readOnce(command).top.cmds[0];
   if (!cmd) return undefined;
   for (const w of argv(cmd)) {
     if (w.dynamic || w.spans.length) return undefined;
