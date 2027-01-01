@@ -587,13 +587,13 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">Notification</span><span class="tag">permission · idle · choice</span><span class="tag rt">Node · webhook</span></div>
         <h3><span class="no">06</span>notify-permission</h3>
-        <p>Pings a Slack channel when Claude is stuck on a permission prompt, needs a choice, or has gone idle waiting on you. The alert says that Claude needs you, not what it wants to run. It sends nothing until you set <em>CCH_SLA_WEBHOOK</em> to a Slack webhook URL: <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/notify-permission#configuration" style="color:var(--pass)">setup</a>.</p>
+        <p>Pings a Slack channel when Claude is stuck on a permission prompt, needs a choice, or has gone idle waiting on you. For a permission prompt the alert names the tool, never the command or the file. It sends nothing until you set <em>CCH_SLA_WEBHOOK</em> to a Slack webhook URL: <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/notify-permission#configuration" style="color:var(--pass)">setup</a>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">notify-permission</div></div>
         <div class="term-body">
           <span class="l"><span class="key">event</span> <span class="val">permission_prompt</span></span>
-          <span class="l"><span class="key">title</span> <span class="val">Claude needs your attention</span></span>
+          <span class="l"><span class="key">title</span> <span class="val">Claude needs permission (Bash)</span></span>
           <span class="l verdict pass"><span class="badge">↗ slack</span><span class="code">#claude-runs</span></span>
           <span class="l verdict-note">"Claude needs your permission"</span>
         </div>
