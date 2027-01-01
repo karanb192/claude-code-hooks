@@ -647,8 +647,8 @@ function spend(budget, amount) {
 // Every start with every end.
 function combine(starts, ends, budget) {
   if (starts.length === 1 && ends.length === 1) return [starts[0] + ends[0]];
-  // At least one for each name, so that empty names are counted too.
-  spend(budget, Math.max(starts.length * ends.length, starts.length * lengthOf(ends) + ends.length * lengthOf(starts)));
+  // At least four for each name: a short or an empty name costs as much to hold as its characters do.
+  spend(budget, Math.max(4 * starts.length * ends.length, starts.length * lengthOf(ends) + ends.length * lengthOf(starts)));
   return starts.flatMap(a => ends.map(b => a + b));
 }
 
