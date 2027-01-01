@@ -4,7 +4,7 @@
 
 A `Notification` hook fires on `permission_prompt`, `idle_prompt`, and `elicitation_dialog`, classifies the notification (from `notification_type` when the payload carries it, otherwise from keywords in the message), and posts a Slack Block Kit card to your webhook: an emoji plus a title (Claude needs permission and for which tool, Claude is waiting, or there is a choice to make), the project name, a short session id, the message truncated to 200 chars, the full cwd, and a timestamp. Kick off a long task, walk away, and Slack pings you the moment Claude is blocked on you.
 
-For a permission prompt the title names the tool, for example "Claude needs permission (Bash)" or "Claude needs permission (mcp__github__create_issue)". It does not say which command or file: that text can hold a secret, and the alert leaves your machine. Other titles for a permission prompt:
+For a permission prompt the title names the tool, for example "Claude needs permission (Bash)" or "Claude needs permission (mcp__github__create_issue)". The hook does not read what the tool was given, so it adds no command or file of its own: that text can hold a secret, and the alert leaves your machine. The card still carries the notification message as Claude Code wrote it, and that message can name a file or a command. Other titles for a permission prompt:
 
 | Title | When |
 |-------|------|
@@ -78,7 +78,7 @@ No safety levels, no ask mode; this is a notifier, not a guard. Discord and Tele
 
 ## Data & privacy
 
-The only network call is the POST to the webhook you configure, and only when `CCH_SLA_WEBHOOK` is set. The card carries the notification message (truncated to 200 chars), the name of the tool that needs permission, the project directory path, and a 6-char session id prefix; everything else stays in the local log. The command, file or other input of the tool is not sent, logged or noted.
+The only network call is the POST to the webhook you configure, and only when `CCH_SLA_WEBHOOK` is set. The card carries the notification message (truncated to 200 chars), the name of the tool that needs permission, the project directory path, and a 6-char session id prefix; everything else stays in the local log. The hook does not read the input of the tool, so it sends, logs and notes none of it; the notification message is passed on as Claude Code wrote it and can name a file or a command.
 
 ## Uninstall
 

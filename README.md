@@ -193,7 +193,7 @@ The agent needs Node 18 or later on its `PATH`: every plugin's hook is a Node sc
 | [standup-autopilot](plugins/standup-autopilot) | Writes your daily standup from what your agents actually did across repos: captures tasks, tests, PRs, and blockers from session transcripts and re-injects yesterday's open blockers next session | `/standup-autopilot:standup` renders today's card on demand |
 | [dead-end-registry](plugins/dead-end-registry) | Remembers approaches you tried and reverted (reason + estimated token cost) and warns before you retry them: a prompt-submit card plus an ask-before-edit guard | `/dead-end-registry:dead-ends` renders the registry on demand |
 | [bounty-board](plugins/bounty-board) | Prices your repo's TODO/FIXME/HACK/skip debt as aging XP bounties, injects the top 3 as opportunistic side quests, and pays a bounty when it finds the marker gone | `/bounty-board:board` renders the board on demand |
-| [guard-pack](plugins/guard-pack) | **All seven guards below in one Node process**: one Node process per tool call for every guard that applies, where the separate plugins start one each (six for a Bash call). The first deny wins and a later deny outranks an earlier ask, in that guard's own format. Do not install alongside the individual guards. Also runs in Codex CLI from 1.3.0, edits included; see [its README](plugins/guard-pack#codex-cli). | `HOOK_SAFETY_LEVEL` applies to the six pattern guards uniformly; `HOOK_ASK_*`, `CONFIG_GUARD_ALLOW`, and `SPAWN_CAP_*` pass through |
+| [guard-pack](plugins/guard-pack) | **The seven guards below in one Node process** per matching tool call, where the separate plugins start one for every guard that matches (six for a Bash call). It does not include config-watch or instructions-audit. The first deny wins and a later deny outranks an earlier ask, in that guard's own format. Do not install alongside the individual guards. Also runs in Codex CLI from 1.3.0, edits included; see [its README](plugins/guard-pack#codex-cli). | `HOOK_SAFETY_LEVEL` applies to the six pattern guards uniformly; `HOOK_ASK_*`, `CONFIG_GUARD_ALLOW`, and `SPAWN_CAP_*` pass through |
 | [block-dangerous-commands](plugins/block-dangerous-commands) | Blocks dangerous shell commands (rm -rf ~, fork bombs, curl\|sh, force push to main) before they run | `HOOK_SAFETY_LEVEL` picks critical/high/strict (default high); `HOOK_ASK_*` prompts instead of denying |
 | [protect-secrets](plugins/protect-secrets) | Prevents reading, modifying, or exfiltrating sensitive files (.env, SSH keys, cloud creds, keystores), including feeding them to an external model CLI or model API, by denying or asking before the tool call runs | `HOOK_SAFETY_LEVEL` (critical/high/strict, default high), `HOOK_ASK_CRITICAL/HIGH/STRICT` ask mode; `/plugin install protect-secrets@claude-code-hooks` |
 | [git-safety](plugins/git-safety) | Branch-aware git guardrails + destructive gh CLI protection: blocks pushes to main/master, protected-branch deletion, direct changes on a protected branch, and gh pr merge/close, issue close, release/repo delete | `HOOK_SAFETY_LEVEL` = `critical`/`high`/`strict` (default `high`); `/plugin install git-safety@claude-code-hooks` |
@@ -285,7 +285,7 @@ cp -R plugins/guard-pack/guard-pack.js plugins/guard-pack/lib ~/.claude/hooks/gu
 
 Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its hooks.json](plugins/guard-pack/hooks/hooks.json). dead-rules-audit loads two files from its own `lib/`, so copy it the same way, into a directory of its own.
 
-**2. Add to `.claude/settings.json`:**
+**2. Go to your own project, not the clone, and add this to its `.claude/settings.json`** (or to `~/.claude/settings.json`, for every project):
 
 ```json
 {
@@ -307,7 +307,15 @@ Register `~/.claude/hooks/guard-pack/guard-pack.js` with the matcher from [its h
 }
 ```
 
-**3. Restart Claude Code**: the hook is now active.
+**3. Restart Claude Code in that project and open `/hooks`**: the command must be listed under `PreToolUse`. That shows it is registered.
+
+To see the script refuse, hand it a sample call. This runs nothing, and it does not show that the hook is registered:
+
+```bash
+echo '{"tool_name":"Bash","tool_input":{"command":"git reset --hard"}}' | node ~/.claude/hooks/block-dangerous-commands.js
+```
+
+It prints a JSON answer with `"permissionDecision":"deny"` and exits 0.
 
 `"onFailure": "block"` makes Claude Code (v2.1.295 or later) refuse the call when the guard times out or cannot start. Leave it out to let the call through instead; see [When a guard fails](#-when-a-guard-fails).
 
