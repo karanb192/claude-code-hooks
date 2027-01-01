@@ -23,19 +23,19 @@ const path = require('node:path');
 const tempFolder = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
 
 const SCRIPT = path.join(__dirname, '../case-insensitive-guard.js');
-const { checkCommand, tokenize, splitSegments, LEVELS } = require(SCRIPT);
+const { checkCommand, formatReason, tokenize, splitSegments, LEVELS } = require(SCRIPT);
 
 const DISK = {
   '/repo': ['README.md', 'other.md', 'Price$.md', 'Content', 'docs', 'src'],
   '/repo/Content': ['README.md', 'sub'], '/repo/Content/sub': ['a.txt'],
   '/repo/docs': ['README.md', 'guide.md'], '/repo/src': ['readme.md', 'index.js'],
 };
-function fakeDisk({ foldsCase = true } = {}) {
+function fakeDisk({ foldsCase = true, disk = DISK } = {}) {
   const fold = (p) => foldsCase ? p.toLowerCase() : p;
-  const dirs = new Map(Object.keys(DISK).map(d => [fold(d), d]));
-  const all = new Set(Object.entries(DISK).flatMap(([d, names]) => [fold(d), ...names.map(n => fold(`${d}/${n}`))]));
+  const dirs = new Map(Object.keys(disk).map(d => [fold(d), d]));
+  const all = new Set(Object.entries(disk).flatMap(([d, names]) => [fold(d), ...names.map(n => fold(`${d}/${n}`))]));
   return {
-    listDir: (d) => DISK[dirs.get(fold(d))] ?? null,
+    listDir: (d) => disk[dirs.get(fold(d))] ?? null,
     pathExists: (p) => all.has(fold(p)),
     isDirectory: (p) => dirs.has(fold(p)),
     nameIsFree: (p) => !all.has(fold(p)),
@@ -237,6 +237,64 @@ describe('the whole line is judged, not only its first collision', () => {
       }
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
+});
+
+describe('no limit turns a refusal into a pass', () => {
+  // Folders that hold one another until the path of the file has `length` characters.
+  const deepDisk = (length) => {
+    const disk = {};
+    let at = '/repo';
+    while (at.length + 202 < length - 10) { disk[at] = ['d'.repeat(200)]; at += `/${'d'.repeat(200)}`; }
+    const last = 'e'.repeat(length - at.length - '//README.md'.length);
+    disk[at] = [last];
+    at += `/${last}`;
+    disk[at] = ['README.md', 'Content']; disk[`${at}/Content`] = ['a'];
+    return { at, disk: fakeDisk({ disk }) };
+  };
+  it('a path that is on the disk is compared, whatever its length', () => {
+    for (const length of [4095, 4096, 4097, 4098, 9000, 40000]) {
+      const { at, disk } = deepDisk(length);
+      assert.strictEqual(`${at}/README.md`.length, length);
+      for (const [level, line] of [
+        ['strict', `touch ${at}/readme.md`], ['strict', `mkdir ${at}/content`], ['high', `rm ${at}/readme.md`], ['critical', `rm -r ${at}/content`], ['high', `mv /repo/a ${at}/readme.md`], ['critical', `find ${at}/content -delete`],
+        ['high', `cp /repo/a ${at}/readme.md`], ['high', `echo x > ${at}/readme.md`], ['high', `cp /repo/readme.md ${at}`], ['high', `cd ${at} && echo x > readme.md`], ['high', `echo x > ${at}/Content/../readme.md`],
+        ['pass', `touch ${at}/README.md`], ['pass', `rm ${at}/README.md && echo x > ${at}/readme.md`], ['pass', `mkdir -p ${at}/new && cd ${at}/new && echo x > readme.md`],
+      ]) assert.deepStrictEqual(levelsOf(line, disk), AT[level], `${length}: ${line.replace(at, 'DEEP').slice(0, 80)}`);
+    }
+  });
+  it('a relative write is refused once the folder is no longer followed', () => {
+    const gone = (n) => Array.from({ length: n }, (_, i) => `cd gone${i}; `).join('');
+    for (const n of [1, 5, 6, 7, 8, 40]) all('high', [`${gone(n)}echo x > readme.md`, `${gone(n)}cp other.md readme.md`, `${gone(n)}cd docs; echo x > readme.md`, `make; cd made; ${gone(n)}cd ..; echo x > readme.md`]);
+    all('pass', [`${gone(40)}echo x > /repo/new.md`, `${gone(40)}cd /repo/src; echo x > readme.md`, `${gone(40)}cd /repo/src && echo x > new.md`, `${gone(40)}ls > /dev/null`, `${gone(40)}cat readme.md`, `${gone(40)}mv README.md readme.md`]);
+    all('critical', [`${gone(40)}rsync -a --delete src/ content/`, `${gone(40)}rm -rf content`]);
+    const { hit } = checkCommand(`${gone(40)}echo x > new.md`, '/repo', 'high', fsx);
+    assert.match(formatReason(hit), /^\[case-collision\] a '>' redirect writes to 'new\.md' after more changes of folder than this guard follows/);
+  });
+});
+
+it('each folder of a line is looked up a few times, not once per folder before it', () => {
+  const count = (n, line) => {
+    const names = Array.from({ length: n }, (_, i) => `f${i}`);
+    const disk = fakeDisk({ disk: { '/repo': ['README.md', ...names], ...Object.fromEntries(names.map(d => [`/repo/${d}`, []])) } });
+    let calls = 0;
+    const counted = Object.fromEntries(Object.entries(disk).map(([name, read]) => [name, (p) => { calls++; return read(p); }]));
+    checkCommand(line(names), '/repo', 'strict', counted);
+    return calls;
+  };
+  const lines = {
+    'pushd': (d) => d.map(f => `pushd /repo/${f}; `).join(''),
+    'pushd, then popd': (d) => d.map(f => `pushd /repo/${f}; `).join('') + 'popd; '.repeat(d.length),
+    'pushd, one that fails, then popd': (d) => d.map(f => `pushd /repo/${f}; `).join('') + 'pushd nope; ' + 'popd; '.repeat(d.length),
+    'pushd and popd with writes': (d) => d.map(f => `pushd /repo/${f}; echo x > a; popd; `).join(''),
+    'cd with writes': (d) => d.map(f => `cd /repo/${f}; echo x > a; `).join(''),
+    'cd in one chain': (d) => 'make && ' + d.map(f => `cd /repo/${f} && `).join('') + 'echo x > a',
+    'cd -': (d) => d.map(f => `cd /repo/${f}; cd -; `).join(''),
+    'removed and made again': (d) => d.map(f => `rm -r ${f}; mkdir ${f}; cd ${f}; cd ..; `).join(''),
+  };
+  for (const [id, line] of Object.entries(lines)) {
+    const small = count(128, line), large = count(1024, line);
+    assert.ok(large <= small * 8 * 1.2 && large <= 1024 * 40, `${id}: ${small} looks at the disk for 128 folders, ${large} for 1024`);
+  }
 });
 
 it('a long line is judged in time that grows in step with it', () => {
