@@ -28,7 +28,9 @@ fs.mkdirSync(repoDir);
 // such as GIT_INDEX_FILE, would point it at another repository, and a guard's own
 // setting, such as CONFIG_GUARD_ALLOW, would have it skip the work that is timed.
 // So would FORMAT_CODE_STAGE=off: the formatter then leaves out two git calls.
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT_|HOOK_|CONFIG_GUARD_|SPAWN_CAP_|FORMAT_CODE_)/i.test(name)));
+// CLAUDE_CONFIG_DIR, CLAUDE_PROJECT_DIR and CODEX_HOME would send a hook to the
+// caller's real folders, past the HOME set here.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT_|HOOK_|CONFIG_GUARD_|SPAWN_CAP_|FORMAT_CODE_|CLAUDE_|CODEX_)/i.test(name)));
 Object.assign(env, { HOME: sandbox, USERPROFILE: sandbox, GIT_CONFIG_NOSYSTEM: '1' });
 execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir, env });
 const stagedFile = path.join(repoDir, 'file.js');

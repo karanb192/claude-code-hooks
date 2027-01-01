@@ -15,6 +15,25 @@ it('takes the limit away from a program that a script starts', () => {
   assert.deepStrictEqual([status, stdout, stderr], [0, 'late\n', '']);
 });
 
+it('takes the limit away from a program started with spawnSync too', () => {
+  const program = `const { spawnSync } = require('child_process');
+    const late = ['-e', 'setTimeout(() => console.log("late"), 300)'];
+    const a = spawnSync(process.execPath, late, { timeout: 1, encoding: 'utf8' });
+    const b = spawnSync(process.execPath, { timeout: 1 });
+    console.log(a.stdout.trim(), a.status, a.error, b.error && b.error.code);`;
+  const { status, stdout, stderr } = run(program);
+  assert.deepStrictEqual([status, stdout, stderr], [0, 'late 0 undefined undefined\n', '']);
+});
+
+it('ends the script, with the reason, when a program started with spawnSync never answers', () => {
+  const program = `require(${JSON.stringify(NO_TIME_LIMITS)}).limits.stalledMs = 1000;
+    require('child_process').spawnSync(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    console.log('went on');`;
+  const { status, stdout, stderr } = run(program);
+  assert.deepStrictEqual([status, stdout], [1, '']);
+  assert.match(stderr, /no answer for 1000 ms, so it is stuck and not slow/);
+});
+
 it('ends the script, with the reason, when the program never answers', () => {
   const program = `require(${JSON.stringify(NO_TIME_LIMITS)}).limits.stalledMs = 1000;
     const { execFileSync } = require('child_process');

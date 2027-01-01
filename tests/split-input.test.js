@@ -295,7 +295,7 @@ function filesIn(dir, home) {
   return fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)).flatMap((entry) => {
     const full = path.join(dir, entry.name);
     if (entry.name === '.git') return [['index', git(dir, 'ls-files', '--stage', '-z')]];
-    return entry.isDirectory() ? filesIn(full, home) : [[path.relative(home, full), fs.readFileSync(full, 'utf8')]];
+    return entry.isDirectory() ? filesIn(full, home) : [[path.relative(home, full).split(path.sep).join('/'), fs.readFileSync(full, 'utf8')]];
   });
 }
 
