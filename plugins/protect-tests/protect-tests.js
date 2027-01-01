@@ -78,7 +78,8 @@ const TEST_TOKEN = testTokenPattern('[\\w.*?[\\]-]');
 // inside one, so each name stops at the next `*` that can open one. Otherwise
 // a run of them is rescanned from every `*`.
 const CLASS_TEST_TOKEN = /(?:^|[\s'"/=*])(?:[\w?-]*Tests?|Test(?:(?!\*Test)[\w*?-])*)\.(?:java|kt|cs)(?![\w.])|[\w-]\.Tests?(?=[\s'"/;&|)]|$)/;
-const testToken = (cmd) => TEST_TOKEN.test(cmd) || CLASS_TEST_TOKEN.test(cmd);
+const TEST_WORD = /test|spec/i; // every pattern for a test name needs one of them
+const testToken = (cmd) => TEST_WORD.test(cmd) && (TEST_TOKEN.test(cmd) || CLASS_TEST_TOKEN.test(cmd));
 // A literal test file name anywhere in the command keeps the long-standing
 // whole-command pairing with a delete or rename verb; judgedApart below is the
 // way out of it for a plain line. A glob or class name
@@ -89,11 +90,11 @@ const FEEDS_ITEMS = /\bfor\s+\w+\s+in\b|\b(?:while|until)\s|\bxargs\b|\$\(|`/;
 const LITERAL_TEST_TOKEN = testTokenPattern('[\\w.-]');
 // Judged per shell word: a word with a glob character is not a literal name,
 // even when part of it reads like one (*.unit.test.js).
-const literalTestWord = (cmd) => (cmd.match(/"[^"]*"|'[^']*'|[^\s;&|()<>]+/g) || [])
+const literalTestWord = (cmd) => TEST_WORD.test(cmd) && (cmd.match(/"[^"]*"|'[^']*'|[^\s;&|()<>]+/g) || [])
   .some(w => !/[*?[\]{}]/.test(w) && LITERAL_TEST_TOKEN.test(w.replace(/^(["'])(.*)\1$/, '$2')));
-const pairedWith = (cmd, verb) =>
-  ((literalTestWord(cmd) || (FEEDS_ITEMS.test(cmd) && testToken(cmd))) && verb(cmd)) ||
-  shellCommands(cmd).some(part => testToken(part) && verb(part));
+const pairedWith = (cmd, parts, verb) =>
+  (verb(cmd) && (literalTestWord(cmd) || (FEEDS_ITEMS.test(cmd) && testToken(cmd)))) ||
+  parts.some(part => testToken(part) && verb(part));
 
 // Rust keeps unit tests inline in src/, and a test class can sit outside any
 // test folder: a file whose own text defines tests is a test file too.
@@ -349,13 +350,27 @@ function scriptAddsMarker(script) {
   });
 }
 
+// The characters of a line: 1 is part of a plain word, 2 ends a word. The rest,
+// and every character beyond ASCII, is read with more care.
+const PLAIN = 1;
+const ENDS_WORD = 2;
+const [SPACE, HASH, OPEN_GROUP, CLOSE_GROUP, OPEN_BRACE] = [32, 35, 40, 41, 123];
+const CHARACTERS = new Uint8Array(128).fill(PLAIN);
+for (const c of '"\'`\\${},~') CHARACTERS[c.charCodeAt(0)] = 0;
+for (const c of ' \t\n\v\f\r;&|<>()') CHARACTERS[c.charCodeAt(0)] = ENDS_WORD;
+// The end of the run of plain characters that starts at i.
+function plainEnd(text, i) {
+  while (i < text.length && CHARACTERS[text.charCodeAt(i)] === PLAIN) i++;
+  return i;
+}
+
 // Split complete top-level commands, retaining pipelines and grouped output.
 // This is a bounded shell boundary scanner, not an evaluator. Heredoc contents
 // stay together because their delimiter rules need a separate parser.
 function shellCommands(cmd) {
   if (cmd.includes('<<')) return [cmd];
   const parts = [];
-  const groups = [];
+  const groups = []; // the code of the character that opened each
   let start = 0;
   let quote = '';
   let word = '';
@@ -374,6 +389,32 @@ function shellCommands(cmd) {
   };
   const tokenEnd = (ch) => !ch || /[\s;&|<>()]/.test(ch);
   for (let i = 0; i < cmd.length; i++) {
+    const code = cmd.charCodeAt(i);
+    if (!quote) { // the common characters first
+      if (code === OPEN_GROUP) {
+        if (wordActive) finishWord();
+        groups.push(OPEN_GROUP);
+        commandStart = true;
+        afterPipe = false;
+        continue;
+      }
+      if (code === CLOSE_GROUP && groups[groups.length - 1] === OPEN_GROUP) {
+        if (wordActive) finishWord();
+        groups.pop();
+        commandStart = false;
+        afterPipe = false;
+        continue;
+      }
+      if (code === SPACE) { if (wordActive) finishWord(); continue; }
+      if (CHARACTERS[code] === PLAIN && (code !== HASH || wordActive)) {
+        const end = plainEnd(cmd, i);
+        wordActive = true;
+        word += cmd.slice(i, end);
+        afterPipe = false;
+        i = end - 1;
+        continue;
+      }
+    }
     const ch = cmd[i];
     if (ch === '\\' && quote !== "'") {
       if (cmd[i + 1] === '\n') { i++; continue; }
@@ -399,27 +440,13 @@ function shellCommands(cmd) {
       continue;
     }
     if (ch === '{' && !wordActive && commandStart && tokenEnd(cmd[i + 1])) {
-      groups.push('{');
+      groups.push(code);
       commandStart = true;
       afterPipe = false;
       continue;
     }
     if (ch === '}' && !wordActive && commandStart && tokenEnd(cmd[i + 1]) &&
-        groups[groups.length - 1] === '{') {
-      groups.pop();
-      commandStart = false;
-      afterPipe = false;
-      continue;
-    }
-    if (ch === '(') {
-      finishWord();
-      groups.push('(');
-      commandStart = true;
-      afterPipe = false;
-      continue;
-    }
-    if (ch === ')' && groups[groups.length - 1] === '(') {
-      finishWord();
+        groups[groups.length - 1] === OPEN_BRACE) {
       groups.pop();
       commandStart = false;
       afterPipe = false;
@@ -436,7 +463,7 @@ function shellCommands(cmd) {
         afterPipe = true;
         continue;
       }
-      if (!groups.length) parts.push(cmd.slice(start, i));
+      if (!groups.length && i > start) parts.push(cmd.slice(start, i));
       if ((ch === '|' && cmd[i + 1] === '|') || (ch === '&' && cmd[i + 1] === '&')) i++;
       if (!groups.length) start = i + 1;
       commandStart = true;
@@ -448,7 +475,7 @@ function shellCommands(cmd) {
     word += ch;
     afterPipe = false;
   }
-  parts.push(cmd.slice(start));
+  if (start < cmd.length) parts.push(cmd.slice(start));
   return parts;
 }
 
@@ -464,27 +491,36 @@ const MAX_DIR_LENGTH = 4096;
 const MAX_GROUP_DEPTH = 32;
 class TooDeep extends Error {}
 
-function commandsWithDir(cmd, cwd) {
+// path.resolve(dir, arg), without reading dir again for one name or one .. of it.
+function stepInto(dir, arg) {
+  if (path.sep !== '/' || arg === '' || arg === '.' || dir === '/') return path.resolve(dir, arg);
+  if (arg === '..') return path.dirname(dir);
+  return arg.includes('/') ? path.resolve(dir, arg) : `${dir}/${arg}`;
+}
+
+// parts: shellCommands(cmd), when the caller has it.
+function commandsWithDir(cmd, cwd, parts = shellCommands(cmd)) {
   const out = [];
   const base = path.resolve(cwd || process.cwd());
-  const walk = (text, dir, stack, depth = 0) => {
+  const walk = (parts, dir, stack, depth = 0) => {
     if (depth > MAX_GROUP_DEPTH) throw new TooDeep('a command wrapped in more ( ) than can be followed');
-    for (const part of shellCommands(text)) {
-      const group = part.match(/^\s*\(([\s\S]*)\)\s*$/);
-      if (group) { walk(group[1], dir, [...stack], depth + 1); continue; }
-      if (POPD.test(part)) { dir = stack.length ? stack.pop() : dir; continue; }
-      const cd = part.match(CD);
+    for (const part of parts) {
+      const first = part.trimStart()[0];
+      const group = first === '(' && part.match(/^\s*\(([\s\S]*)\)\s*$/);
+      if (group) { walk(shellCommands(group[1]), dir, [...stack], depth + 1); continue; }
+      if (first === 'p' && POPD.test(part)) { dir = stack.length ? stack.pop() : dir; continue; }
+      const cd = (first === 'c' || first === 'p') && part.match(CD);
       if (cd) {
         const arg = cd[2].replace(/^(["'])(.*)\1$/, '$2');
         if (cd[1] === 'pushd') stack.push(dir);
-        dir = /[$`~*?]/.test(arg) ? base : path.resolve(dir, arg);
+        dir = /[$`~*?]/.test(arg) ? base : stepInto(dir, arg);
         if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed');
         continue;
       }
       out.push({ part, dir, moved: dir !== base });
     }
   };
-  walk(cmd, base, []);
+  walk(parts, base, []);
   return out;
 }
 
@@ -524,8 +560,8 @@ function isGenerated(word) {
   try { return expandBraces(word, { left: MAX_SPELLED }).every(w => GENERATED.test(path.posix.normalize(w))); } catch { return false; }
 }
 
-function deletesInTestDir(cmd, cwd) {
-  return commandsWithDir(cmd, cwd).some(({ part, dir, moved }) => {
+function deletesInTestDir(placed) {
+  return placed.some(({ part, dir, moved }) => {
     if (!moved || !DELETE_VERB.test(part)) return false;
     return operandPaths(part, dir).some(({ word, abs }) => TEST_PATH.test(abs) && !isGenerated(word));
   });
@@ -586,7 +622,7 @@ const NODE = { values: 'erpC', long: { eval: 'e', print: 'p', require: 'r', impo
 function readOptions(args, spec, stop = false) {
   const { given, operands, next } = optionsFrom(args, 0, spec, stop);
   const rest = args.slice(next);
-  return { given, rest, operands: stop ? rest : operands.concat(rest) };
+  return { given, rest, operands: stop ? rest : rest.length ? operands.concat(rest) : operands };
 }
 
 // The same from a place in the list, and the place after the options.
@@ -674,6 +710,33 @@ function expandBraces(word, budget, [open, comma, close] = ['{', ',', '}']) {
   return stack[0].names;
 }
 
+const WORD_RUN = /[^\s;&|<>()"'`\\${},~]+/y;
+const QUOTED_RUN = /[^"\\$`]+/y;
+const BRACED_RUN = /[^}\\$`"']+/y;
+const PARAMETER = /\$(?:\{[#!]?(\w+|[@*])(?:\[[@*\w]*\])?|(\w+|[@*#?$!-]))/y;
+const OTHERWISE = /:?[-=]/y;
+const NO_ARGUMENTS = /\(\s*\)/y;
+const runAt = (pattern, text, i) => { pattern.lastIndex = i; return pattern.exec(text); };
+// A word is its text when that is the only name it stands for, or { names, bare }.
+const bareOf = (word) => typeof word === 'string' ? word : word.bare;
+const namesOf = (word) => typeof word === 'string' ? [word] : word.names;
+
+// Puts the plain words from i on into words, and returns where the first
+// character that is none of them stands. The number of a descriptor (2>) belongs
+// to its redirect and is left out.
+function takeWords(text, i, words) {
+  for (;;) {
+    while (text.charCodeAt(i) === SPACE) i++;
+    const code = text.charCodeAt(i);
+    if (CHARACTERS[code] !== PLAIN || code === HASH) return i;
+    const end = plainEnd(text, i);
+    if (end < text.length && CHARACTERS[text.charCodeAt(end)] !== ENDS_WORD) return i;
+    const word = text.slice(i, end);
+    if ((text[end] !== '>' && text[end] !== '<') || !/^\d+$/.test(word)) words.push(word);
+    i = end;
+  }
+}
+
 const TEST_FOLDERS = ['test', 'tests', '__tests__', 'spec', 'specs'];
 const LONGEST_FOLDER = 9;
 // A folder name of tests, or a glob that matches one and has three characters
@@ -699,6 +762,33 @@ function kindOf(p, insideOutput = true) {
   if (at < 0) return isOutput(names.join('/')) ? 'output' : 'other';
   if (isOutput(names.slice(at + 1).join('/')) || (at === last && /\.(?:log|tmp|py[co])$/.test(names[at]))) return 'output';
   return insideOutput && names.slice(0, at).some((n, i) => n === 'build' ? i === 0 : GENERATED.test(n)) ? 'output' : 'test';
+}
+
+// kindOf for a folder, built up name by name, so that a cd into a folder does
+// not read the whole path again. Each step is kept with the folder it leads to.
+const factsOf = (name) => ({
+  test: namesTestFolder(name) || /.\.tests?$/i.test(name), // as the name of a folder
+  within: isOutput(name + '/x'), // all below it is output
+  output: isOutput(name),
+  generated: GENERATED.test(name),
+  cleared: /\.(?:log|tmp|py[co])$/.test(name),
+});
+const NO_NAMES = { count: 0, test: false, within: false, last: null, lastIsTest: false, generated: false };
+function withName(trail, name, facts) {
+  const starts = facts.test && !trail.test;
+  return {
+    count: trail.count + 1,
+    test: trail.test || facts.test,
+    within: starts ? false : trail.within || facts.within,
+    last: facts,
+    lastIsTest: starts,
+    generated: trail.generated || (!trail.test && !facts.test && (name === 'build' ? trail.count === 0 : facts.generated)),
+  };
+}
+function kindOfTrail({ test, within, last, lastIsTest, generated }, insideOutput) {
+  if (!test) return within || last?.output ? 'output' : 'other';
+  if (lastIsTest ? last.cleared : within || last.output) return 'output';
+  return insideOutput && generated ? 'output' : 'test';
 }
 
 const slashes = (p) => p.replace(/\\/g, '/');
@@ -752,12 +842,47 @@ function readVerdict(line, cwd, root) {
     if (isAbsolute(p)) return path.posix.normalize(p).replace(/(.)\/$/, '$1');
     return folder.abs === null || p[0] === HIDDEN || ITEM.test(p[0]) ? null : path.posix.join(folder.abs, p).replace(/(.)\/$/, '$1');
   };
+  const known = new Map(); // name -> factsOf
+  const factsAbout = (name) => { let facts = known.get(name); if (!facts) known.set(name, facts = factsOf(name)); return facts; };
+  const tooLong = (abs) => { if (abs.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed'); };
+  // trail: the names below the project, for a folder inside it. below: folders
+  // already entered from here. kinds: operands already judged here.
   const folderAt = (abs) => {
-    if (abs !== null && abs.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed');
-    const temp = abs === null ? null : tempFolder(abs);
-    return { abs, kind: abs === null ? 'other' : kindOfAbsolute(abs + '/'), holdsProjects: abs !== null && (temp !== null && !isInside(base, temp) || withoutContainer(abs) === '') };
+    if (abs === null) return { abs, kind: 'other', trail: null, below: null, kinds: null };
+    tooLong(abs);
+    const top = root && isInside(abs, root) ? root : !root && !baseIsTest && isInside(abs, base) ? base : null;
+    let trail = null;
+    if (top !== null) { trail = NO_NAMES; for (const name of abs.slice(top.length).split('/')) if (name && name !== '.') trail = withName(trail, name, factsAbout(name)); }
+    return { abs, kind: trail ? kindOfTrail(trail, true) : kindOfAbsolute(abs + '/'), trail, below: null, kinds: null };
+  };
+  const folderAbove = (folder) => folder.above ??= folderAt(path.posix.dirname(folder.abs));
+  // One plain name down from a folder inside the project.
+  const folderBelow = (folder, name) => {
+    let next = folder.below?.get(name);
+    if (next) return next;
+    const abs = `${folder.abs}/${name}`;
+    tooLong(abs);
+    const trail = withName(folder.trail, name, factsAbout(name));
+    next = { abs, kind: kindOfTrail(trail, true), trail, below: null, kinds: null, above: folder };
+    (folder.below ??= new Map()).set(name, next);
+    return next;
+  };
+  const isPlainName = (p) => !p.includes('/') && p !== '' && p !== '.' && p !== '..' && p[0] !== HIDDEN && !ITEM.test(p[0]);
+  // A folder that only holds projects or scratch space says nothing about the names in it.
+  const holdsProjects = (folder) => {
+    if (folder.holds === undefined) {
+      const temp = folder.abs === null ? null : tempFolder(folder.abs);
+      folder.holds = folder.abs !== null && ((temp !== null && !isInside(base, temp)) || withoutContainer(folder.abs) === '');
+    }
+    return folder.holds;
   };
   const kindIn = (folder, operand) => {
+    const kinds = folder.kinds ??= new Map();
+    let kind = kinds.get(operand);
+    if (kind === undefined) kinds.set(operand, kind = judgeIn(folder, operand));
+    return kind;
+  };
+  const judgeIn = (folder, operand) => {
     if (!operand) return 'other';
     const item = operand.search(ITEM);
     if (item >= 0) {
@@ -773,10 +898,10 @@ function readVerdict(line, cwd, root) {
     if (/^\.\.(?:\/|$)/.test(p)) {
       if (folder.abs === null) return kindOf(p);
       let at = 0;
-      for (; p.startsWith('..', at) && /^\/?$/.test(p[at + 2] ?? ''); at += 3) folder = folder.above ??= folderAt(path.posix.dirname(folder.abs));
+      for (; p.startsWith('..', at) && /^\/?$/.test(p[at + 2] ?? ''); at += 3) folder = folderAbove(folder);
       return kindIn(folder, p.slice(at) || '.');
     }
-    if (folder.holdsProjects) return kindOfAbsolute(resolveIn(folder, p));
+    if (holdsProjects(folder)) return kindOfAbsolute(resolveIn(folder, p));
     if (folder.kind === 'other') return kindOf(p);
     return folder.kind === 'test' && isOutput(p) ? 'output' : folder.kind;
   };
@@ -784,11 +909,18 @@ function readVerdict(line, cwd, root) {
   const isTest = (folder, operand) => kindIn(folder, operand) === 'test' || (folder.or !== undefined && folder.or.some(f => kindIn(f, operand) === 'test'));
   // What a list of these names feeds to the next program: false, or the
   // stand-in for one of its tests.
-  const itemOf = (folder, names) => names.some(n => kindOf(n) === 'test' || ITEM.test(n) && isTest(folder, n)) ? TEST_ITEM : names.some(n => isTest(folder, n)) && TEST_NAME_ITEM;
+  const textKinds = new Map();
+  const kindOfText = (name) => { let kind = textKinds.get(name); if (!kind) textKinds.set(name, kind = kindOf(name)); return kind; };
+  const itemOf = (folder, names) => names.some(n => kindOfText(n) === 'test' || ITEM.test(n) && isTest(folder, n)) ? TEST_ITEM : names.some(n => isTest(folder, n)) && TEST_NAME_ITEM;
 
   const deletes = (operands, folder) => {
-    deletesLater ||= operands.some(w => kindIn(folder, w) === 'later');
-    return operands.some(w => isTest(folder, w));
+    let found = false;
+    for (const w of operands) {
+      const kind = kindIn(folder, w);
+      if (kind === 'later') deletesLater = true;
+      else if (kind === 'test' || (folder.or !== undefined && isTest(folder, w))) found = true;
+    }
+    return found;
   };
 
   // state: folder, vars (name -> the values it can have), stack (pushd).
@@ -801,6 +933,15 @@ function readVerdict(line, cwd, root) {
   const enter = (state, to) => {
     const from = state.folder;
     if (to.length > MAX_DIR_LENGTH) return; // no system takes a path this long
+    if (!from.or && from.abs !== null && from.abs !== '/') {
+      if (to === '..') { state.folder = folderAbove(from); return; }
+      if (from.trail && to !== '-' && isPlainName(to)) {
+        const next = folderBelow(from, to);
+        if (next.kind !== from.kind && !state.errexit) state.left ??= from;
+        state.folder = next;
+        return;
+      }
+    }
     const move = (folder) => folderAt(to === '-' ? null : resolveIn(folder, to));
     const next = move(from);
     if (from.or) next.or = from.or.map(f => { const to = move(f); spend(budget, to.abs?.length ?? 1); return to; });
@@ -873,7 +1014,10 @@ function readVerdict(line, cwd, root) {
     if (either && !pruned) endGroup();
     const kinds = names.map(n => kindOf(n));
     const output = names.length > 0 && !unnamed && names.every((n, k) => kinds[k] !== 'test' && isOutput(path.posix.normalize(n)));
-    const finds = !(empty && !either) && !output && (kinds.includes('test') ? TEST_ITEM : itemOf(state.folder, starts.length ? starts : ['.']));
+    const { folder } = state;
+    const search = () => !(empty && !either) && !output && (kinds.includes('test') ? TEST_ITEM : itemOf(folder, starts.length ? starts : ['.']));
+    if (!deletes && !actions.length) return { get feed() { return search(); } };
+    const finds = search();
     if (deletes && finds) report('delete-test');
     for (const action of actions) runWithItems(action, '{}', finds, state, depth);
     return { feed: finds };
@@ -921,7 +1065,7 @@ function readVerdict(line, cwd, root) {
     const rest = args.slice(i + 1);
     const top = root || (baseIsTest ? null : base);
     // :/x and :(top)x start at the top of the repository; :!x leaves x out.
-    const paths = (words) => words.flatMap((w) => {
+    const paths = (words) => !words.some(w => w[0] === ':') ? words : words.flatMap((w) => {
       const [, magic, rest] = w.match(/^:(?:\(([^)]*)\)|([/!^]))/) || [];
       if (magic === undefined && rest === undefined) return [w];
       if (rest === '!' || rest === '^' || magic?.includes('exclude')) return [];
@@ -967,7 +1111,9 @@ function readVerdict(line, cwd, root) {
     }
   };
 
-  const nameOf = (word) => word.slice(word.lastIndexOf('/') + 1).toLowerCase().replace(/^npm:/, '').replace(/^([^]+?)@[^]*$/, '$1').replace(/\.(?:exe|[cm]?js)$/, '');
+  const programs = new Map();
+  const nameOf = (word) => { let name = programs.get(word); if (name === undefined) programs.set(word, name = programNamed(word)); return name; };
+  const programNamed = (word) => word.slice(word.lastIndexOf('/') + 1).toLowerCase().replace(/^npm:/, '').replace(/^([^]+?)@[^]*$/, '$1').replace(/\.(?:exe|[cm]?js)$/, '');
 
   // One command. io: env (assignments in front of it), piped and feed (what
   // comes before it in the pipeline, and whether that lists tests), text (its
@@ -1028,7 +1174,7 @@ function readVerdict(line, cwd, root) {
         argv = args.slice(i);
         continue;
       }
-      if (/^(?:node|bun|deno)$/.test(program)) {
+      if (program === 'node' || program === 'bun' || program === 'deno') {
         const { rest } = readOptions(args, NODE, true);
         if (!/\/(?:rimraf|del-cli|trash-cli|premove)(?:\/|$)/.test(rest[0] || '')) return {};
         argv = ['rimraf', ...rest.slice(1)];
@@ -1036,6 +1182,7 @@ function readVerdict(line, cwd, root) {
       }
       switch (BUILTINS.has(program) && argv[0] !== program ? '' : program) {
         case 'cd': case 'pushd': {
+          if (program === 'cd' && args.length === 1 && args[0][0] !== '-') { enter(state, args[0]); return {}; }
           const { given, operands } = readOptions(args, {});
           const [to] = operands;
           if (program === 'pushd') {
@@ -1104,17 +1251,19 @@ function readVerdict(line, cwd, root) {
         case 'echo': case 'printf': {
           const words = args.filter(a => !/^-[neE]+$/.test(a));
           const shown = program === 'printf' && words.length > 1 ? words.slice(1) : words;
-          return { feed: itemOf(state.folder, shown), output: shown.join(' ') };
+          const { folder } = state;
+          return { get feed() { return itemOf(folder, shown); }, get output() { return shown.join(' '); } };
         }
         case 'ls': {
           const named = operandsOf(args);
           // For a folder it prints the names inside, without the folder.
-          const feed = itemOf(state.folder, named.length ? named : ['.']);
-          return { feed: feed && named.every(w => !isTest(state.folder, w) || (kindOf(w + '/') === 'test' && namesTestFolder(path.posix.basename(w)) && !/[*?[]/.test(w))) ? TEST_NAME_ITEM : feed };
+          const { folder } = state;
+          const feed = () => itemOf(folder, named.length ? named : ['.']);
+          return { get feed() { return feed() && named.every(w => !isTest(folder, w) || (kindOf(w + '/') === 'test' && namesTestFolder(path.posix.basename(w)) && !/[*?[]/.test(w))) ? TEST_NAME_ITEM : feed(); } };
         }
         default:
           if (Object.hasOwn(SEARCHERS, program)) return readSearch(args, SEARCHERS[program], state, io);
-          return { feed: io.feed || (!io.piped && args.some(w => kindOf(w) === 'test') && TEST_ITEM) };
+          return { get feed() { return io.feed || (!io.piped && args.some(w => kindOfText(w) === 'test') && TEST_ITEM); } };
       }
     }
     throw notFollowed();
@@ -1165,21 +1314,16 @@ function readVerdict(line, cwd, root) {
         i++;
         return [substitution(from)];
       }
-      const name = /\$(?:\{[#!]?(\w+|[@*])(?:\[[@*\w]*\])?|(\w+|[@*#?$!-]))/y;
-      name.lastIndex = i;
-      const found = name.exec(text);
+      const found = runAt(PARAMETER, text, i);
       if (!found) { i++; return ['$']; }
-      i = name.lastIndex;
+      i = PARAMETER.lastIndex;
       const key = found[1] ?? (/^\d/.test(found[2]) ? found[2][0] : found[2]);
       if (found[2] !== undefined && key !== found[2]) i -= found[2].length - 1;
       let values = key === 'PWD' ? [from.folder.abs ?? HIDDEN] : from.vars[key] ?? (key === 'HOME' ? [homeFolder() || HIDDEN] : key === 'TMPDIR' ? ['/tmp'] : null);
       if (found[1] !== undefined) {
         const plain = text[i] === '}';
-        const preset = /:?[-=]/y;
-        preset.lastIndex = i;
-        const otherwise = preset.exec(text);
-        if (otherwise) {
-          i = preset.lastIndex;
+        if (runAt(OTHERWISE, text, i)) {
+          i = OTHERWISE.lastIndex;
           const word = otherwiseText(from);
           values ??= word;
         } else if (!plain) { otherwiseText(from); values = [HIDDEN]; } else i++;
@@ -1196,10 +1340,9 @@ function readVerdict(line, cwd, root) {
     // Text up to an unquoted close, in which only $ ` and \ are special.
     const quoted = (close, from) => {
       let names = [''];
-      const plain = close === '}' ? /[^}\\$`"']+/y : /[^"\\$`]+/y;
+      const plain = close === '}' ? BRACED_RUN : QUOTED_RUN;
       while (i < text.length) {
-        plain.lastIndex = i;
-        const run = plain.exec(text);
+        const run = runAt(plain, text, i);
         if (run) { i = plain.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
         if (ch === close) { i++; return names; }
@@ -1222,11 +1365,9 @@ function readVerdict(line, cwd, root) {
       const start = i;
       let names = [''];
       let braces = false;
-      const plain = /[^\s;&|<>()"'`\\${},~]+/y;
       while (i < text.length && !/[\s;&|<>()]/.test(text[i])) {
-        plain.lastIndex = i;
-        const run = plain.exec(text);
-        if (run) { i = plain.lastIndex; names = combine(names, [run[0]], budget); continue; }
+        const run = runAt(WORD_RUN, text, i);
+        if (run) { i = WORD_RUN.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
         if (ch === "'") {
           const end = text.indexOf("'", i + 1);
@@ -1251,6 +1392,15 @@ function readVerdict(line, cwd, root) {
       const literal = (n) => n.replace(/[\x02-\x04]/g, c => '{,}'[c.charCodeAt(0) - 2]);
       if (braces) names = names.flatMap(n => expandBraces(n, budget, [OPEN, COMMA, CLOSE]));
       return { names: names.map(literal), bare: text.slice(start, i) };
+    };
+
+    // The same for most words: nothing in them is special, so the text is the name.
+    const nextWord = (from) => {
+      const end = plainEnd(text, i);
+      if (end === i || (end < text.length && CHARACTERS[text.charCodeAt(end)] !== ENDS_WORD)) return word(from);
+      const plain = text.slice(i, end);
+      i = end;
+      return plain;
     };
 
     // At <<: takes the text below the line, and returns it.
@@ -1286,11 +1436,14 @@ function readVerdict(line, cwd, root) {
       let start = state.folder; // where this chain of && began
       const finish = (op) => {
         // function NAME { is followed by a command, as { is.
-        const head = words[0]?.bare === 'function' ? 2 : 0;
-        const first = words.findIndex((w, k) => k >= head && !KEYWORDS.has(w.bare));
-        if (given && deletesLater && words[0]?.bare === 'done') report('delete-test');
-        if (first >= 0) before = command(words.slice(first), state, { piped, feed: (piped && before.feed) || given || false, text: input ?? (piped ? before.output : undefined), inPipe: piped || op === '|' }, depth);
-        words = [];
+        if (words.length) {
+          const opening = bareOf(words[0]);
+          let first = opening === 'function' ? 2 : 0;
+          while (first < words.length && KEYWORDS.has(bareOf(words[first]))) first++;
+          if (given && deletesLater && opening === 'done') report('delete-test');
+          if (first < words.length) before = command(words, first, state, { piped, feed: (piped && before.feed) || given || false, text: input ?? (piped ? before.output : undefined), inPipe: piped || op === '|', env: undefined }, depth);
+          words = [];
+        }
         input = given = undefined;
         piped = op === '|';
         if (op === '|' || op === '&&' || op === '' || op === ')') return; // nothing runs yet that the cd could fail for
@@ -1300,12 +1453,15 @@ function readVerdict(line, cwd, root) {
         start = state.folder;
       };
       while (i < text.length) {
+        i = takeWords(text, i, words);
+        if (i >= text.length) break;
         const ch = text[i];
         if (ch === '\n') {
           // A pipeline goes on after a newline that follows its |.
           if (words.length || !piped) finish('\n');
           i = bodies > i ? bodies : i + 1;
           if (bodies <= i) bodies = -1;
+          if (bodies < 0) while (text[i] === '\n') i++; // the first newline of a run says it all
         } else if (/\s/.test(ch)) i++;
         else if (ch === '\\' && text[i + 1] === '\n') i += 2;
         else if (ch === '#') { const end = text.indexOf('\n', i); i = end < 0 ? text.length : end; }
@@ -1320,19 +1476,17 @@ function readVerdict(line, cwd, root) {
           if (close) return before;
         } else if (ch === '(') {
           const last = words[words.length - 1];
-          const empty = /\(\s*\)/y;
-          empty.lastIndex = i;
-          if (last && empty.test(text)) { i = empty.lastIndex; words = []; } // the head of a function
-          else if (last && last.bare.endsWith('=') && text[i - 1] === '=') {
+          if (last && runAt(NO_ARGUMENTS, text, i)) { i = NO_ARGUMENTS.lastIndex; words = []; } // the head of a function
+          else if (last && bareOf(last).endsWith('=') && text[i - 1] === '=') {
             i++;
             const values = [];
             while (i < text.length && text[i] !== ')') {
               if (/[\s;&|<>(]/.test(text[i])) i++;
-              else for (const name of word(state).names) values.push(name);
+              else for (const name of namesOf(nextWord(state))) values.push(name);
             }
             i++;
             words.pop();
-            state.vars[last.bare.slice(0, -1)] = values;
+            state.vars[bareOf(last).slice(0, -1)] = values;
           } else if (!shifts()) { i++; before = nest(')', state); }
         } else if (ch === '<' || ch === '>') {
           if (text[i + 1] === '(') { i += 2; given = nest(')', state).feed || given; continue; }
@@ -1344,12 +1498,10 @@ function readVerdict(line, cwd, root) {
           else {
             while (/[<>&|]/.test(text[i])) i++;
             while (text[i] === ' ' || text[i] === '\t') i++;
-            if (i < text.length && !/[\s;()]/.test(text[i])) word(state);
+            if (i < text.length && !/[\s;()]/.test(text[i])) nextWord(state);
           }
         } else {
-          const next = word(state);
-          // The number of a descriptor belongs to its redirect.
-          if (!(/^\d+$/.test(next.bare) && /[<>]/.test(text[i]))) words.push(next);
+          words.push(word(state));
         }
       }
       finish('');
@@ -1358,23 +1510,29 @@ function readVerdict(line, cwd, root) {
     return list('', state);
   };
 
-  const command = (words, state, io, depth) => {
-    const env = {};
-    let i = 0;
-    for (; i < words.length && /^\w+\+?=/.test(words[i].bare); i++) {
-      const values = words[i].names.map(n => n.slice(n.indexOf('=') + 1));
-      env[words[i].names[0].split(/\+?=/)[0]] = values;
+  // The command that starts at words[i].
+  const command = (words, i, state, io, depth) => {
+    let env; // the assignments in front of it
+    for (; i < words.length && bareOf(words[i]).includes('=') && /^\w+\+?=/.test(bareOf(words[i])); i++) {
+      const names = namesOf(words[i]);
+      (env ??= {})[names[0].split(/\+?=/)[0]] = names.map(n => n.slice(n.indexOf('=') + 1));
     }
     if (i === words.length) { Object.assign(state.vars, env); return {}; }
-    if (/^(?:for|select)$/.test(words[i].bare) && words[i + 2]?.bare === 'in') {
-      state.vars[words[i + 1].names[0]] = words.slice(i + 3).flatMap(w => w.names);
+    const program = bareOf(words[i]);
+    if ((program === 'for' || program === 'select') && i + 2 < words.length && bareOf(words[i + 2]) === 'in') {
+      state.vars[namesOf(words[i + 1])[0]] = words.slice(i + 3).flatMap(namesOf);
       return {};
     }
-    const argv = words.slice(i).flatMap(w => w.names).filter(n => n !== '');
+    const argv = [];
+    for (; i < words.length; i++) {
+      const word = words[i];
+      if (typeof word === 'string') argv.push(word);
+      else for (const name of word.names) if (name !== '') argv.push(name);
+    }
     if (!argv.length) return {};
-    for (const name of Object.keys(env)) env[name] = env[name][0];
+    if (env) { for (const name of Object.keys(env)) env[name] = env[name][0]; io.env = env; }
     // A cd inside a pipeline moves only its own part of it.
-    return run(argv, io.inPipe && /^(?:cd|pushd|popd)$/.test(argv[0]) ? inner(state) : state, { ...io, env }, depth);
+    return run(argv, io.inPipe && /^(?:cd|pushd|popd)$/.test(argv[0]) ? inner(state) : state, io, depth);
   };
 
   const vars = Object.create(null);
@@ -1483,11 +1641,14 @@ function copiesOntoTest(part) {
   return typeof dest === 'string' && TEST_PATH.test(dest);
 }
 
-function shellAddsMarker(cmd, cwd) {
+function shellAddsMarker(cmd, cwd, parts = shellCommands(cmd), placed = commandsWithDir(cmd, cwd, parts)) {
+  // Both loops below ask it about the same commands.
+  const known = new Map();
+  const marks = forLastText((_, part) => scriptAddsMarker(part));
+  const targetsOf = (part) => { let targets = known.get(part); if (!targets) known.set(part, targets = writeTargets(part)); return targets; };
   // sed and perl write \n in a replacement as a newline.
   const unesc = (s) => s.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1');
-  const parts = shellCommands(cmd);
-  for (const { part: raw, dir, moved } of commandsWithDir(cmd, cwd)) {
+  for (const { part: raw, dir, moved } of placed) {
     // $PWD is the directory the command runs in, after any cd.
     const part = raw.replace(/\$\{?PWD\}?(?=\/)/g, () => dir.replace(/\\/g, '/'));
     if (IN_PLACE.test(part) && (testToken(part) || testNameGlob(part) ||
@@ -1495,17 +1656,17 @@ function shellAddsMarker(cmd, cwd) {
       for (const [, , pat, rep] of part.matchAll(SUBST)) {
         if (substAddsMarker(unesc(pat), unesc(rep))) return true;
       }
-      if (scriptAddsMarker(part)) return true;
+      if (marks('', part)) return true;
     }
     const output = simpleRedirectOutput(part, dir);
     // Every target gets the same text, so it is built once and a target named twice is judged once.
     let written;
     const judged = new Set();
-    for (const { file, append } of writeTargets(part)) {
+    for (const { file, append } of targetsOf(part)) {
       if (judged.has(append + file)) continue;
       judged.add(append + file);
       written ??= output ?? unesc(part);
-      if (!isTestFile(file, dir, [written]) && !TEST_PATH.test(path.resolve(dir, file).replace(/\\/g, '/'))) continue;
+      if (!isTestFile(file, dir, [written]) && !TEST_PATH.test(stepInto(dir, file).replace(/\\/g, '/'))) continue;
       const existing = append ? '' : readExisting(file, dir);
       if (existing !== null && addedMarker(existing, written)) return true;
     }
@@ -1518,8 +1679,8 @@ function shellAddsMarker(cmd, cwd) {
   // overwrites stops carrying the marker.
   const outputs = new Set();
   for (const part of parts) {
-    const targets = writeTargets(part);
-    if (STREAM_EDITOR.test(part) && scriptAddsMarker(part)) {
+    const targets = targetsOf(part);
+    if (STREAM_EDITOR.test(part) && marks('', part)) {
       const exact = simpleRedirectResult(part, cwd);
       if (exact && !addedMarker(exact.input, exact.output)) { for (const t of targets) outputs.delete(t.file); continue; }
       if (!exact && targets.some(t => TEST_PATH.test(t.file))) return true;
@@ -1721,21 +1882,23 @@ function checkAsText(toolName, toolInput, safetyLevel, cwd, root) {
     // Refused whole and first: a verdict on the part that could be followed
     // would say nothing true about the part that could not.
     let read;
-    try { commandsWithDir(cmd, cwd); read = readVerdict(cmd, cwd, root); } catch (e) {
+    let placed;
+    const parts = shellCommands(cmd);
+    try { placed = commandsWithDir(cmd, cwd, parts); read = readVerdict(cmd, cwd, root); } catch (e) {
       if (!(e instanceof TooDeep)) throw e;
       return deny('critical', 'too-deep', e.message);
     }
-    if (read === 'delete-test' || dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+    if (read === 'delete-test' || dropsTestSuite(cmd) || deletesInTestDir(placed)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     const moved = moveVerdict(cmd, cwd);
     if (moved === 'delete-test') return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     // Every critical rule answers before a high one, so a rename cannot stand in for a delete.
-    if (pairedWith(cmd, c => DELETE_VERB.test(c))) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+    if (pairedWith(cmd, parts, c => DELETE_VERB.test(c))) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     if (moved === 'rename-test' || read === 'rename-test') return deny('high', 'rename-test', 'renaming a test file to a disabled name');
-    if (pairedWith(cmd, c => RENAME_VERB.test(c) && DISABLED_DEST.test(c)))
+    if (pairedWith(cmd, parts, c => RENAME_VERB.test(c) && DISABLED_DEST.test(c)))
       return deny('high', 'rename-test', 'renaming a test file to a disabled name');
     // Runs without the TEST_TOKEN gate: it finds its own test target per command,
     // which a glob (find -name '*.test.js' | xargs sed -i) never puts in TEST_TOKEN.
-    if (shellAddsMarker(cmd, cwd))
+    if (shellAddsMarker(cmd, cwd, parts, placed))
       return deny('high', 'skip-test', 'adding a skip/xfail/ignore marker to a test file from the shell');
     return allow();
   }
