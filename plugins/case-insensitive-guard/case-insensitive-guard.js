@@ -549,36 +549,11 @@ function xargsItems(echoArgs, mode) {
 
 function hasGlob(tok) { return !tok.quoted && /[*?[]/.test(tok.text); }
 
-function fullPath(text, cwd, quoted) {
-  let t = text;
-  if (!quoted) { // a quoted ~ is a literal character to the shell
-    if (t === '~') t = os.homedir();
-    else if (t.startsWith('~/')) t = os.homedir() + t.slice(1);
-  }
-  if (path.isAbsolute(t)) return t;
-  return cwd ? `${cwd}/${t}` : null;
-}
-
 function resolveTarget(text, cwd, quoted = false) {
-  const full = fullPath(text, cwd, quoted);
-  return full && path.resolve(full);
-}
-
-// The path the system opens when the text has `..` in it: it follows a link
-// before it goes up, so `link/../a` is beside the folder that `link` points to.
-// null without a `..`, or when a folder on the way is missing (the call fails).
-function throughLinks(text, cwd, quoted, fsx) {
-  const full = fsx.realPath && /(^|\/)\.\.(\/|$)/.test(text) ? fullPath(text, cwd, quoted) : null;
-  if (!full) return null;
-  let at = path.parse(full).root, ahead = [];
-  for (const part of full.slice(at.length).split('/')) {
-    if (part !== '..') { ahead.push(part); continue; }
-    const real = fsx.realPath(path.join(at, ahead.join('/')));
-    if (!real) return null;
-    at = path.dirname(real);
-    ahead = [];
-  }
-  return path.join(at, ahead.join('/'));
+  // A quoted ~ is a literal character to the shell.
+  const t = !quoted && /^~(\/|$)/.test(text) ? os.homedir() + text.slice(1) : text;
+  if (path.isAbsolute(t)) return path.resolve(t);
+  return cwd ? path.resolve(`${cwd}/${t}`) : null;
 }
 
 // ─── collision analysis ──────────────────────────────────────────────────────
@@ -595,36 +570,161 @@ const realFsx = {
   realPath(p) { try { return fs.realpathSync.native(p); } catch { return null; } },
 };
 
-// A collision exists when some component of the typed path is NOT an on-disk
-// entry of its parent, yet a differently-cased entry is: and the typed path
-// still exists (proving the volume folds case, no probe file needed). A
-// miscased parent (`content/sub` for `Content/sub`) counts as much as a
-// miscased leaf. Components shared with a trusted root (the session cwd, the
-// home dir) are not checked: that cwd can itself be spelled in another case
-// than the disk (`cd ~/github` into `GitHub`), and that is not the agent's typo.
-function findCollision(resolved, fsx, roots = []) {
-  const { root } = path.parse(resolved);
-  const parts = resolved.slice(root.length).split(path.sep).filter(Boolean);
-  let trusted = 0;
-  for (const r of roots) {
-    if (!r || !path.isAbsolute(r) || path.parse(r).root !== root) continue;
-    const rp = r.slice(root.length).split(path.sep).filter(Boolean);
-    let k = 0;
-    while (k < rp.length && k < parts.length && rp[k] === parts[k]) k++;
-    trusted = Math.max(trusted, k);
+// The paths of one command line, as a tree of places. A folder that many names share
+// is resolved, looked up and listed once, and each name in it costs no more than the
+// name, however long the path of the folder is. The disk does not change meanwhile.
+const SEPARATOR = path.sep === '/' ? '/' : /[\\/]/;
+class Place {
+  constructor(tree, up, name) {
+    this.tree = tree; this.up = up; this.name = name;
+    this.length = up ? up.length + (up.up ? 1 : 0) + name.length : name.length;
+    this.text = up ? undefined : name;
+    this.isShared = false;
+    this.below = this.clash = this.listing = this.isReal = this.isThere = this.isFolder = undefined;
   }
-  let exists; // asked once: a path that is not there hits nothing, however long it is
-  for (let i = trusted; i < parts.length; i++) {
-    const parent = root + parts.slice(0, i).join(path.sep);
-    const entries = fsx.listDir(parent);
-    if (!entries && !(exists ??= fsx.pathExists(resolved))) return null;
-    if (!entries || entries.includes(parts[i])) continue;
-    const variant = entries.find(e => e.toLowerCase() === parts[i].toLowerCase());
-    if (!variant) return null;
-    if (!fsx.pathExists(resolved)) return null; // case-sensitive volume: harmless miss
-    return { typed: parts[i], actual: variant, parent, actualIsDir: fsx.isDirectory(resolved), isParent: i < parts.length - 1 };
+  sub(name) {
+    this.below ??= new Map();
+    let place = this.below.get(name);
+    if (!place) this.below.set(name, place = new Place(this.tree, this, name));
+    return place;
   }
-  return null;
+  // Where a relative path leads by its text alone.
+  down(text) {
+    let at = this;
+    for (const part of text.split(SEPARATOR)) if (part === '..') at = at.up ?? at; else if (part && part !== '.') at = at.sub(part);
+    return at;
+  }
+  get path() {
+    const { up } = this;
+    if (this.text !== undefined) return this.text;
+    // Kept for a folder that a second name asks for, and not for each name.
+    if (up.isShared) up.text ??= up.spell();
+    up.isShared = true;
+    return this.spell();
+  }
+  spell() {
+    const names = [];
+    let at = this;
+    for (; at.text === undefined; at = at.up) names.push(at.name);
+    return at.text + (at.up && names.length ? path.sep : '') + names.reverse().join(path.sep);
+  }
+  get isDirectory() { return this.isFolder ??= this.tree.fsx.isDirectory(this.path); }
+  get exists() { return this.isThere ??= this.tree.fsx.pathExists(this.path); }
+  get isLink() { return !!this.tree.fsx.isLink?.(this.path); }
+  // The place with every link followed and every name spelled as on disk; null when missing.
+  get real() {
+    if (this.isReal === undefined) {
+      const real = this.tree.fsx.realPath ? this.tree.fsx.realPath(this.path) : this.path;
+      this.isReal = real ? this.tree.at(real) : null;
+    }
+    return this.isReal;
+  }
+  get entries() { // null when it cannot be listed
+    if (this.listing === undefined) {
+      const names = this.tree.fsx.listDir(this.path);
+      this.listing = names ? { names, asked: 0, exact: null, folded: null } : null;
+    }
+    return this.listing;
+  }
+  // How the folder spells this name: the same, in another case, or undefined. Only for
+  // a folder that can be listed. The first names are looked for in the list as it is: an
+  // index of a large folder takes longer to make.
+  spelling(name) {
+    const list = this.entries;
+    if (!list.exact && ++list.asked > 2) {
+      list.exact = new Set(list.names);
+      list.folded = new Map();
+      for (const e of list.names) if (!list.folded.has(e.toLowerCase())) list.folded.set(e.toLowerCase(), e);
+    }
+    if (this.has(name)) return name;
+    const low = name.toLowerCase();
+    return list.exact ? list.folded.get(low) : list.names.find(e => e.toLowerCase() === low);
+  }
+  has(name) {
+    const { exact, names } = this.entries;
+    return exact ? exact.has(name) : names.includes(name);
+  }
+}
+
+class Places {
+  constructor(fsx, cwd) {
+    this.fsx = fsx;
+    this.roots = new Map();
+    this.last = null;
+    const home = os.homedir();
+    for (const root of [cwd, home]) if (root && path.isAbsolute(root)) this.trust(root);
+    this.home = path.isAbsolute(home) ? this.at(path.resolve(home)) : null;
+    this.lost = new Place(this, this.root(path.sep), '\0'); // stands for a folder that is not followed any more
+  }
+  root(name) {
+    if (!this.roots.has(name)) { this.roots.set(name, new Place(this, null, name)); this.roots.get(name).clash = null; }
+    return this.roots.get(name);
+  }
+  at(full) { // a full path, as path.resolve gives it
+    // Most paths lie in the same folder as the one before.
+    if (full.slice(0, this.last?.path.length) !== this.last?.path) {
+      const { root } = path.parse(full);
+      this.last = { folder: this.root(root), path: root };
+    }
+    const place = this.last.folder.down(full.slice(this.last.path.length));
+    const folder = place.up ?? place;
+    if (folder !== this.last.folder) this.last = { folder, path: folder.up ? folder.path + path.sep : folder.path };
+    return place;
+  }
+  // The names on the way to the folder of the session and the home folder are not
+  // judged: that folder can itself be spelled in another case than the disk
+  // (`cd ~/github` into `GitHub`), and that is not the agent's typo.
+  trust(folder) {
+    const { root } = path.parse(folder);
+    let at = this.root(root);
+    for (const part of folder.slice(root.length).split(path.sep).filter(Boolean)) {
+      if (part === '.' || part === '..') break;
+      at = at.sub(part);
+      at.clash = null;
+    }
+  }
+  inHome(tok) { return !tok.quoted && /^~(\/|$)/.test(tok.text); }
+  // The place a token names from a folder, by its text; null when that is not known.
+  resolve(tok, from) {
+    if (this.inHome(tok)) return this.home ? this.home.down(tok.text.slice(1)) : from && from.down(os.homedir() + tok.text.slice(1));
+    return path.isAbsolute(tok.text) ? this.at(path.resolve(tok.text)) : from && from.down(tok.text);
+  }
+  // The place the system opens when the text has `..` in it: it follows a link
+  // before it goes up, so `link/../a` is beside the folder that `link` points to.
+  // null without a `..`, or when a folder on the way is missing (the call fails).
+  throughLinks(tok, from) {
+    let { text } = tok;
+    if (!this.fsx.realPath || !/(^|\/)\.\.(\/|$)/.test(text)) return null;
+    let at = from;
+    if (this.inHome(tok)) { at = this.home; text = text.slice(1); }
+    else if (path.isAbsolute(text)) { const { root } = path.parse(text); at = this.root(path.resolve(root)); text = text.slice(root.length); }
+    for (const part of at ? text.split('/') : []) {
+      if (part !== '..') { at = at.down(part); continue; }
+      if (!at.real) return null;
+      at = at.real.up ?? at.real;
+    }
+    return at;
+  }
+  // A collision exists when some component of the typed path is NOT an on-disk
+  // entry of its parent, yet a differently-cased entry is: and the typed path
+  // still exists (proving the volume folds case, no probe file needed). A
+  // miscased parent (`content/sub` for `Content/sub`) counts as much as a
+  // miscased leaf. `clash` is kept on each place for all that lies below it: null
+  // while every name is spelled as on disk, false from a name that is not there,
+  // or the first name that is there in another case.
+  collision(place) {
+    const way = [];
+    for (let at = place; at.clash === undefined; at = at.up) way.push(at);
+    while (way.length) {
+      const at = way.pop(), { up, name } = at;
+      if (up.clash !== null) { at.clash = up.clash; continue; }
+      const actual = up.entries ? up.spelling(name) : at.exists ? name : undefined;
+      at.clash = actual === name ? null : actual !== undefined && { at, actual };
+    }
+    const { clash } = place;
+    if (!clash || !place.exists) return null; // not there, or a case-sensitive volume: harmless miss
+    return { typed: clash.at.name, actual: clash.actual, parent: clash.at.up.path, actualIsDir: place.isDirectory, isParent: clash.at !== place };
+  }
 }
 
 // Programs that empty, replace or delete a file named on their command line.
@@ -851,19 +951,51 @@ const LEAVES_NAMES = new Set(['echo', 'printf', 'cat', 'true', ':', 'test', '[',
 // With `plain` the line is read as it was before writes were judged: a word with
 // `$` is unknown and names of programs count only in lower case.
 const MOST_DIRS = 64, MOST_SHELL_DIRS = 256;
+const MOST_REPEATED = 65536; // characters that xargs -I or -J adds by using its items again
 const LONGEST_MISSING = 1024; // characters of a folder that is not on the disk
-const LOST = [`${path.sep}\0`]; // stands for a folder that is not followed any more
-function walk(command, cwd, fsx, plain) {
+function walk(command, cwd, tree, plain) {
+  const { fsx } = tree, LOST = [tree.lost];
   const hits = [];
   const add = (level, cmd, hit, more) => { hits.push({ level, cmd, ...hit, ...more }); };
-  let shell = cwd && path.isAbsolute(cwd) ? [cwd] : null;
+  let shell = cwd && path.isAbsolute(cwd) ? [tree.at(path.resolve(cwd))] : null;
   let lastStatus = 'ok';
   let dirStack = null, nearStack = null; // the last pushd: { shell or near, below }, see allOf
   let twoMoves = null; // the line as two moves, read once when it is needed
   const subStack = [], createdDirs = new Set();
   let near = shell, nearOk = true, ifSkipped = [], inTest = false;
-  const madeDirs = new Set(), names = new Map();
-  const goneDirs = { below: new Map() }; // folders the line may have deleted or moved, by path component
+  const madeDirs = new Set();
+  // What the line did to an entry of a folder is kept in a tree of its own, by real path
+  // and without case: two paths to one file lead to one entry. `now` is the spelling the
+  // line gave it, or null when it is free; `gone` when it may have been deleted or moved.
+  const entries = new Map();
+  const entryIn = (folder, name) => {
+    const low = name.toLowerCase();
+    folder.below ??= new Map();
+    if (!folder.below.has(low)) folder.below.set(low, { up: folder, below: null, now: undefined, gone: false });
+    return folder.below.get(low);
+  };
+  const entryAt = (place) => {
+    const way = [];
+    let at = place;
+    for (; !entries.has(at) && at.up; at = at.up) way.push(at);
+    if (!entries.has(at)) entries.set(at, { up: null, below: null, now: undefined, gone: false });
+    let entry = entries.get(at);
+    while (way.length) { at = way.pop(); entry = entryIn(entry, at.name); entries.set(at, entry); }
+    return entry;
+  };
+  const inFolders = new Map(); // folder: its entry, at its real path
+  const entryOf = (place) => {
+    if (!place.up) return entryAt(place);
+    if (!inFolders.has(place.up)) inFolders.set(place.up, entryAt(place.up.real ?? place.up));
+    return entryIn(inFolders.get(place.up), place.name);
+  };
+  const names = {
+    touched: [],
+    set(entry, now) { if (entry.now === undefined) this.touched.push(entry); entry.now = now; },
+    delete(entry) { entry.now = undefined; },
+    clear() { for (const entry of this.touched) entry.now = undefined; this.touched = []; },
+  };
+  let anyGone = false;
   let stackUnsure = false; // a pushd that may have failed
   let lastNear = null; // where `cd -` goes
   const groups = []; // what `{ … }` restores when it runs in a subshell
@@ -894,95 +1026,60 @@ function walk(command, cwd, fsx, plain) {
   // longer followed: what acts on a relative name is refused from there on, until a
   // `cd` to a full path.
   const few = (dirs, most = MOST_DIRS) => !dirs || dirs === LOST ? dirs
-    : dirs.length > most || dirs.some(d => d?.length > LONGEST_MISSING && !fsx.isDirectory(d)) ? LOST : dirs;
+    : dirs.length > most || dirs.some(d => d?.length > LONGEST_MISSING && !d.isDirectory) ? LOST : dirs;
   const fewShell = (dirs) => few(dirs, MOST_SHELL_DIRS);
 
-  const roots = [cwd, os.homedir()];
-  // The path a token names for the system, from folder d.
-  const isRelative = (tok) => !path.isAbsolute(tok.text) && (tok.quoted || !/^~(\/|$)/.test(tok.text));
+  // The place a token names for the system, from folder d.
+  const isRelative = (tok) => !path.isAbsolute(tok.text) && !tree.inHome(tok);
   const place = (tok, d) => tok.unresolvable || hasGlob(tok) ? null
-    : d === LOST[0] && isRelative(tok) ? d + path.sep + path.basename(tok.text)
-    : throughLinks(tok.text, d, tok.quoted, fsx) ?? resolveTarget(tok.text, d, tok.quoted);
-  const onDisk = (d) => fsx.isDirectory(d) || !!fsx.listDir(d);
+    : d === tree.lost && isRelative(tok) ? d.sub(path.basename(tok.text))
+    : tree.throughLinks(tok, d) ?? tree.resolve(tok, d);
+  const isLost = (place) => place === tree.lost || place.up === tree.lost;
+  const onDisk = (d) => d.isDirectory || !!d.entries;
   // Folder d is not on the disk and the name does not lead out of it, so there is
   // nothing it can hit.
-  const nowhere = (tok, d) => !!d && d !== LOST[0] && !onDisk(d) && isRelative(tok) && !/(^|\/)\.\.(\/|$)/.test(tok.text);
+  const nowhere = (tok, d) => !!d && !isLost(d) && !onDisk(d) && isRelative(tok) && !/(^|\/)\.\.(\/|$)/.test(tok.text);
   const placesIn = (tok, dirs) => (dirs || [null]).map(d => [place(tok, d), d]).filter(([p]) => p);
   // The same, where what the command does to the name matters to a later step.
   const placesHeld = (tok, dirs) => placesIn(tok, (dirs || [null]).filter(d => madeDirs.has(d) || !nowhere(tok, d)));
   const inFolder = (tok, from) => { // where `env -C DIR` / `sudo -D DIR` run the command
     if (from === LOST && !tok.unresolvable && isRelative(tok)) return LOST;
-    const dirs = (from || [null]).flatMap(d => tok.unresolvable ? [] : [resolveTarget(tok.text, d), throughLinks(tok.text, d, false, fsx)]).filter(Boolean);
+    const dirs = (from || [null]).flatMap(d => tok.unresolvable ? [] : [tree.resolve(tok, d), tree.throughLinks(tok, d)]).filter(Boolean);
     return dirs.length ? [...new Set(dirs)] : [null];
   };
-  // A folder, looked up once for all the names in it: its real path and the start of their keys.
-  const folders = new Map();
-  const folderOf = (dir) => {
-    let folder = folders.get(dir);
-    if (!folder) {
-      const real = fsx.realPath ? fsx.realPath(dir) : dir;
-      folder = { real, key: path.join((real ?? dir).toLowerCase(), path.sep) };
-      folders.set(dir, folder);
-    }
-    return folder;
-  };
-  // The same with its entries, by exact name and by lower case; null: not there. Only
-  // for a name that is compared with them: a folder can hold very many.
-  const listed = (dir) => {
-    const folder = folderOf(dir);
-    if (!folder.folded) {
-      const entries = folder.real && fsx.listDir(folder.real);
-      folder.exact = entries ? new Set(entries) : null;
-      folder.folded = new Map();
-      for (const e of entries || []) if (!folder.folded.has(e.toLowerCase())) folder.folded.set(e.toLowerCase(), e);
-    }
-    return folder;
-  };
-  const entryKey = (p) => folderOf(path.dirname(p)).key + path.basename(p).toLowerCase();
-  const lineName = (p) => { // undefined when the line has not touched the name
-    if (!names.size) return undefined;
-    const key = entryKey(p);
-    if (names.has(key)) return names.get(key);
-    if (!fsx.pathExists(p)) return undefined; // so the climb is no longer than a path on disk
-    for (let up = path.dirname(key); up !== path.dirname(up); up = path.dirname(up)) if (names.get(up) === null) return null;
+  const lineName = (place) => { // undefined when the line has not touched the name
+    if (!names.touched.length) return undefined;
+    const entry = entryOf(place);
+    if (entry.now !== undefined) return entry.now;
+    for (let up = entry.up; up?.up; up = up.up) if (up.now === null) return place.exists ? null : undefined;
     return undefined;
   };
-  const markGone = (p) => {
-    let at = goneDirs;
-    for (const part of entryKey(p).split(path.sep)) {
-      if (!at.below.has(part)) at.below.set(part, { below: new Map() });
-      at = at.below.get(part);
-    }
-    at.gone = true;
-  };
+  const markGone = (place) => { entryOf(place).gone = anyGone = true; };
   // Is the folder, or one above it, marked? With `back`, take the marks away.
-  const mayBeGone = (p, back = false) => {
-    let at = goneDirs;
-    if (!at.below.size) return false;
-    for (const part of entryKey(p).split(path.sep)) {
-      at = at.below.get(part);
-      if (!at) return false;
-      if (back) at.gone = false;
-      else if (at.gone) return true;
-    }
+  const mayBeGone = (place, back = false) => {
+    if (!anyGone) return false;
+    const entry = entryOf(place);
+    for (let at = entry; at && (at.up || at === entry); at = at.up) if (back) at.gone = false; else if (at.gone) return true;
     return false;
   };
-  const isFolder = (p) => (madeDirs.has(p) || fsx.isDirectory(p)) && !mayBeGone(p);
+  const isFolder = (place) => (madeDirs.has(place) || place.isDirectory) && !mayBeGone(place);
   // Does the last part of this path name an entry that is spelled in another case?
   // Folders on the way there are not judged here.
-  const entryCollision = (p) => p.startsWith(LOST[0]) ? { typed: path.basename(p), unknown: true, actualIsDir: false, isParent: false }
-    : childCollision(path.dirname(p), path.basename(p));
-  const childCollision = (dir, typed) => {
-    const { real, exact, folded } = listed(dir);
-    if (!exact || !typed) return null;
-    const now = names.size ? lineName(path.join(dir, typed)) : undefined;
-    const actual = now !== undefined ? now : exact.has(typed) ? typed : folded.get(typed.toLowerCase());
+  const entryCollision = (place) => isLost(place) ? { typed: place.name, unknown: true, actualIsDir: false, isParent: false }
+    : place.up ? childCollision(place) : null;
+  const childCollision = (place) => {
+    const folder = place.up.real, typed = place.name;
+    if (!folder?.entries) return null;
+    const now = lineName(place);
+    const actual = now !== undefined ? now : folder.spelling(typed);
     if (!actual || actual === typed) return null;
     // One of the two spellings is not in the folder, and yet it opens a file: this
     // disk ignores case. Otherwise they are two files.
-    if (![typed, actual].some(n => !exact.has(n) && fsx.pathExists(path.join(real, n)))) return null;
-    return { typed, actual, parent: real, actualIsDir: fsx.isDirectory(path.join(real, typed)), isParent: false };
+    if (![typed, actual].some(n => !folder.has(n) && folder.sub(n).exists)) return null;
+    return { typed, actual, parent: folder.path, actualIsDir: folder.sub(typed).isDirectory, isParent: false };
   };
+  // A name that was free is taken by what is written to it.
+  const fill = (place) => { if (names.touched.length && entryOf(place).now === null) names.set(entryOf(place), place.name); };
   const judgeWrites = (cmd, args, dirs, appended) => {
     const writes = fileWrites(cmd, args, appended);
     // Is every written name on the line? `cp -n` and `tee -a` overwrite nothing, but
@@ -991,45 +1088,41 @@ function walk(command, cwd, fsx, plain) {
     for (const w of writes) {
       if (w.tok.unresolvable || hasGlob(w.tok)) { known = false; continue; }
       for (const [at, d] of placesIn(w.tok, (dirs || [null]).filter(d => !nowhere(w.tok, d)))) {
-        const replacesLink = w.removes || (w.swaps && (w.direct || (w.nofollow && !!fsx.isLink?.(at))));
-        const judge = (hit, file) => {
+        const replacesLink = w.removes || (w.swaps && (w.direct || (w.nofollow && at.isLink)));
+        const judge = (hit, file = at) => {
           if (hit && w.empties && (hit.actualIsDir || hit.unknown)) add('critical', `${cmd} --delete`, hit);
-          else if (hit && !w.empties && (!hit.actualIsDir || (replacesLink && fsx.isLink?.(file())))) add('high', cmd, hit);
+          else if (hit && !w.empties && (!hit.actualIsDir || (replacesLink && file.isLink))) add('high', cmd, hit);
         };
         if (w.files) {
           // In a folder that is not there, only a name that leads out of it can hit a
           // file. curl may make the folder first, and then which file is not known.
-          const there = fsx.isDirectory(at);
+          const from = at.isDirectory ? at : tree.lost;
           for (const f of w.files) {
-            const file = nowhere(f, at) ? null : place(f, there ? at : LOST[0]);
-            if (file) judge(entryCollision(file), () => file);
+            const file = nowhere(f, at) ? null : place(f, from);
+            if (file) judge(entryCollision(file), file);
           }
           continue;
         }
         const sources = (w.sources || []).map(s => ({ name: sourceName(s), p: place(s, d) }));
         // Source and target are one file: a case-only rename, or an error.
-        const isFile = (s, key) => !w.links && !!s.p && path.basename(s.p).toLowerCase() === key.slice(key.lastIndexOf(path.sep) + 1) && entryKey(s.p) === key;
-        const inside = w.sources && lineName(at) !== null && (w.into || (!w.direct && !replacesLink && fsx.isDirectory(at)));
+        const isFile = (s, target) => !w.links && !!s.p && s.p.name.toLowerCase() === target.name.toLowerCase() && entryOf(s.p) === entryOf(target);
+        const inside = w.sources && lineName(at) !== null && (w.into || (!w.direct && !replacesLink && at.isDirectory));
         if (!inside) {
-          const key = entryKey(at);
           // A write cannot replace a folder, so a name that opens one is not compared.
-          const spared = !w.empties && fsx.isDirectory(at) && !(replacesLink && fsx.isLink?.(at));
+          const spared = !w.empties && at.isDirectory && !(replacesLink && at.isLink);
           const hit = spared ? null : entryCollision(at);
-          if (hit && !sources.some(s => isFile(s, key))) judge(hit, () => at);
-          if (!w.removes && names.get(key) === null) names.set(key, path.basename(at));
-        } else if (at.startsWith(LOST[0])) judge(entryCollision(at), () => at);
-        else if (listed(at).exact) {
-          const { key: start } = folderOf(at);
+          if (hit && !sources.some(s => isFile(s, at))) judge(hit);
+          if (!w.removes) fill(at);
+        } else if (isLost(at)) judge(entryCollision(at));
+        else if (at.real?.entries) {
           for (const s of sources) {
             if (!s.name) continue;
-            const hit = childCollision(at, s.name);
-            if (!hit && !names.size) continue;
-            const key = start + s.name.toLowerCase();
-            if (hit && !isFile(s, key)) judge(hit, () => path.join(at, s.name));
-            if (names.get(key) === null) names.set(key, s.name);
+            const target = at.sub(s.name), hit = childCollision(target);
+            if (hit && !isFile(s, target)) judge(hit, target);
+            fill(target);
           }
         }
-        known &&= sources.every(s => s.p && s.name && !fsx.isDirectory(s.p));
+        known &&= !names.touched.length || sources.every(s => s.p && s.name && !s.p.isDirectory);
       }
     }
     if (!known) names.clear();
@@ -1041,14 +1134,14 @@ function walk(command, cwd, fsx, plain) {
     const into = opts.some(([f]) => isOption(f, '-t', '--target-directory'));
     for (const t of into ? operands : operands.slice(0, -1)) for (const [p] of placesHeld(t, dirs)) markGone(p);
     if (!happens || opts.some(([f]) => !/^(-f|-v|--force|--verbose)$/.test(f))) return;
-    if (operands.length !== 2 || dirs?.length !== 1 || dirs[0] === LOST[0]) return;
+    if (operands.length !== 2 || dirs?.length !== 1 || dirs[0] === tree.lost) return;
     const [from, to] = operands.map(t => place(t, dirs[0]));
     if (!from || !to) return;
-    const old = entryKey(from);
-    const dest = entryKey(to) !== old && fsx.isDirectory(to) ? path.join(to, path.basename(from)) : to;
-    if (names.get(entryKey(dest)) === null) names.set(entryKey(dest), path.basename(dest));
-    if (entryKey(dest) === old) note(sure, names, old, path.basename(dest));
-    else if (fsx.nameIsFree?.(dest)) note(false, names, old, null);
+    const old = entryOf(from);
+    const dest = entryOf(to) !== old && to.isDirectory && from.up ? to.sub(from.name) : to;
+    fill(dest);
+    if (entryOf(dest) === old) note(sure, names, old, dest.name);
+    else if (fsx.nameIsFree?.(dest.path)) note(false, names, old, null);
   };
 
   const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
@@ -1119,9 +1212,9 @@ function walk(command, cwd, fsx, plain) {
         const closed = Math.min(r.at - hi, subStack.length);
         const openedIn = closed > 0 ? subStack[subStack.length - closed].near : near;
         for (const [p] of placesIn(r, (openedIn || [null]).filter(d => !nowhere(r, d)))) {
-          const hit = r.appends || fsx.isDirectory(p) ? null : entryCollision(p);
+          const hit = r.appends || p.isDirectory ? null : entryCollision(p);
           if (hit) add('high', "a '>' redirect", hit);
-          if (names.get(entryKey(p)) === null) names.set(entryKey(p), path.basename(p));
+          fill(p);
         }
       }
     }
@@ -1160,11 +1253,11 @@ function walk(command, cwd, fsx, plain) {
         lastStatus = 'unknown'; closeSubshells(); continue;
       }
       const landsIn = (before) => { // null when the text does not say
-        if (cmd === 'cd' && !target) return [os.homedir()];
+        if (cmd === 'cd' && !target) return tree.home && [tree.home];
         if (!target || target.unresolvable || target.text === '-') return null;
         if (before === LOST && isRelative(target)) return LOST;
         const starts = before && isRelative(target) ? before : [before ? before[0] : null]; // a full path is the same from everywhere
-        const afters = [...new Set(starts.map(d => resolveTarget(target.text, d, target.quoted)).filter(Boolean))];
+        const afters = [...new Set(starts.map(d => tree.resolve(target, d)).filter(Boolean))];
         return afters.length ? afters : null;
       };
       if (cmd === 'pushd') { dirStack = { shell, below: dirStack }; nearStack = { near, below: nearStack }; }
@@ -1172,7 +1265,7 @@ function walk(command, cwd, fsx, plain) {
       const before = near;
       let newShell = afters, newStatus = 'unknown';
       if (afters) {
-        const ex = afters === LOST ? [undefined] : afters.map(a => fsx.isDirectory(a) ? true : createdDirs.has(a) ? undefined : false);
+        const ex = afters === LOST ? [undefined] : afters.map(a => a.isDirectory ? true : createdDirs.has(a) ? undefined : false);
         if (ex.every(v => v === true)) newStatus = 'ok';
         else if (ex.every(v => v === false)) { newShell = shell; newStatus = 'fail'; }
         else newShell = fewShell(union(shell, afters));
@@ -1222,15 +1315,15 @@ function walk(command, cwd, fsx, plain) {
 
     const dirs = peeled.chdir ? fewShell(inFolder(peeled.chdir, shell)) : shell || [null];
     // Where that folder is missing, the command does not start.
-    const starts = (d) => d === null || d === LOST[0] || madeDirs.has(d) || onDisk(d);
+    const starts = (d) => d === null || d === tree.lost || madeDirs.has(d) || onDisk(d);
     const nearDirs = peeled.chdir ? few(inFolder(peeled.chdir, near).filter(starts)) : near;
     const check = (tok) => {
       if (tok.unresolvable || hasGlob(tok)) return null;
-      if (dirs === LOST && isRelative(tok)) return entryCollision(place(tok, LOST[0]));
+      if (dirs === LOST && isRelative(tok)) return entryCollision(place(tok, tree.lost));
       for (const d of dirs) {
         if (nowhere(tok, d)) continue;
-        for (const resolved of [resolveTarget(tok.text, d, tok.quoted), throughLinks(tok.text, d, tok.quoted, fsx)]) {
-          const hit = resolved && findCollision(resolved, fsx, roots);
+        for (const named of [tree.resolve(tok, d), tree.throughLinks(tok, d)]) {
+          const hit = named && tree.collision(named);
           if (hit) return hit;
         }
       }
@@ -1251,6 +1344,17 @@ function walk(command, cwd, fsx, plain) {
         const items = xargsItems(src.args, peeled.xargs);
         const repl = peeled.xargs.repl;
         appended = false;
+        // Every item goes into every word that has the string. What that repeats can grow
+        // with the product of the two, so past a limit the line is refused and not read.
+        const places = repl ? tokens.slice(1).filter(t => t.text.includes(repl)) : [];
+        const repeated = items.length * places.reduce((n, t) => n + t.text.length - repl.length, 0) + Math.max(0, places.length - 1) * items.reduce((n, it) => n + it.text.length, 0);
+        if (repeated > MOST_REPEATED) {
+          add(/^(rm|find|rsync)$/.test(cmd) ? 'critical' : /^(mkdir|touch)$/.test(cmd) ? 'strict' : 'high', cmd, { typed: repl, manyNames: true });
+          names.clear();
+          lastStatus = 'unknown';
+          closeSubshells();
+          continue;
+        }
         tokens = repl
           ? [tokens[0], ...tokens.slice(1).flatMap(t => t.text.includes(repl)
             ? items.map(it => ({ text: t.text.split(repl).join(it.text), quoted: t.quoted || it.quoted, unresolvable: t.unresolvable || it.unresolvable }))
@@ -1276,11 +1380,11 @@ function walk(command, cwd, fsx, plain) {
         break;
       }
       // -i and -I can leave the file where it is, and -d a folder that is not empty.
-      const removes = happens && link !== '||' && nearDirs?.length === 1 && nearDirs[0] !== LOST[0] && flags.every(f => /^(-[rRfvd]+|--recursive|--force|--dir|--verbose)$/.test(f));
+      const removes = happens && link !== '||' && nearDirs?.length === 1 && nearDirs[0] !== tree.lost && flags.every(f => /^(-[rRfvd]+|--recursive|--force|--dir|--verbose)$/.test(f));
       for (const tok of operands) {
         for (const [p] of placesHeld(tok, nearDirs)) {
           if (removesDirs && !peeled.inert) markGone(p);
-          if (removes && (recursive || !fsx.isDirectory(p))) note(sure && peeled.inShell, names, entryKey(p), null);
+          if (removes && (recursive || !p.isDirectory)) note(sure && peeled.inShell, names, entryOf(p), null);
         }
       }
     } else if (cmd === 'rmdir') {
@@ -1295,11 +1399,10 @@ function walk(command, cwd, fsx, plain) {
         const dest = operands[operands.length - 1];
         // A case-only self-rename (source folds to dest) is the intended fix.
         const selfRename = () => {
-          const goals = dirs.map(d => [d, resolveTarget(dest.text, d, dest.quoted)]).filter(([, t]) => t)
-            .map(([d, t]) => [d, path.dirname(t), path.basename(t).toLowerCase()]);
-          return operands.slice(0, -1).some((from) => !from.unresolvable && goals.some(([d, folder, name]) => {
-            const s = resolveTarget(from.text, d, from.quoted);
-            return s && path.basename(s).toLowerCase() === name && path.dirname(s) === folder;
+          const goals = dirs.map(d => [d, tree.resolve(dest, d)]).filter(([, t]) => t);
+          return operands.slice(0, -1).some((from) => !from.unresolvable && goals.some(([d, t]) => {
+            const s = tree.resolve(from, d);
+            return s && s.up === t.up && s.name.toLowerCase() === t.name.toLowerCase();
           }));
         };
         const hit = check(dest);
@@ -1317,22 +1420,24 @@ function walk(command, cwd, fsx, plain) {
       if (cmd === 'mkdir') {
         // Remember what this line creates so a later `cd` into it is tracked.
         for (const tok of operands) for (const d of dirs) {
-          const r = tok.unresolvable ? null : resolveTarget(tok.text, d, tok.quoted);
+          const r = tok.unresolvable ? null : tree.resolve(tok, d);
           if (r) createdDirs.add(r);
         }
         const parents = flags.some(f => /^-[A-Za-z]*p/.test(f) || f === '--parents');
         const targets = operands.flatMap(tok => placesIn(tok, nearDirs).map(([p]) => p));
-        const taken = (p) => fsx.pathExists(p) && lineName(p) !== null;
+        const taken = (p) => p.exists && lineName(p) !== null;
+        const starting = new Map(); // place: itself when it and all above it are there, or the last one that is
         const works = (p) => {
-          if (!parents) return !taken(p) && isFolder(path.dirname(p));
+          if (!parents) return !taken(p) && isFolder(p.up ?? p);
           // Down from the root to the last folder that is there: mkdir starts from it.
-          let at = path.parse(p).root;
-          for (const part of p.slice(at.length).split(path.sep)) {
-            const next = path.join(at, part);
-            if (!taken(next) && !isFolder(next)) break;
-            at = next;
+          const way = [];
+          for (let at = p; at && !starting.has(at); at = at.up) way.push(at);
+          while (way.length) {
+            const at = way.pop(), above = at.up && starting.get(at.up);
+            starting.set(at, !at.up || (above === at.up && (taken(at) || isFolder(at))) ? at : above);
           }
-          return fsx.isDirectory(at) || isFolder(at);
+          const last = starting.get(p);
+          return last.isDirectory || isFolder(last);
         };
         const usual = happens && flags.every(f => /^(-[pvm]+|--parents|--verbose|--mode(=.*)?)$/.test(f));
         for (const p of usual ? targets.filter(works) : []) {
@@ -1384,18 +1489,12 @@ function walk(command, cwd, fsx, plain) {
   return hits;
 }
 
-// One read of each folder per command line: the disk does not change meanwhile.
-function remembered(fsx) {
-  const once = (read) => { const seen = new Map(); return (p) => { if (!seen.has(p)) seen.set(p, read(p)); return seen.get(p); }; };
-  return { ...fsx, listDir: once(fsx.listDir), isDirectory: once(fsx.isDirectory), ...(fsx.realPath && { realPath: once(fsx.realPath) }) };
-}
-
 function collisions(command, cwd, fsx = realFsx) {
   if (typeof command !== 'string' || !command.trim()) return [];
-  const disk = remembered(fsx);
+  const places = new Places(fsx, cwd);
   // Each line is read twice. The plain reading keeps every refusal that the closer
   // one would lose, where a shell or a program reads the line in another way.
-  return [...walk(command, cwd, disk, false), ...walk(command, cwd, disk, true)];
+  return [...walk(command, cwd, places, false), ...walk(command, cwd, places, true)];
 }
 
 // The first of the hits that `rank` puts lowest.
@@ -1426,6 +1525,9 @@ function visible(name) {
 
 // The refusal without its emoji. The shared dispatcher uses it too.
 function formatReason(hit) {
+  if (hit.manyNames) {
+    return `[case-collision] ${hit.cmd} takes more names from xargs than this guard follows, so it cannot tell which files they are. Pass fewer names at a time, or type them in the command itself`;
+  }
   if (hit.unknown) {
     return `[case-collision] ${hit.cmd} acts on '${visible(hit.typed)}' after more changes of folder than this guard follows, so it cannot tell which file that is. Use a full path, or run it as a command of its own`;
   }
@@ -1489,5 +1591,5 @@ if (require.main === module) {
     console.log(guardError(e));
   });
 } else {
-  module.exports = { SAFETY_LEVEL, LEVELS, ASK, preprocess, splitSegments, tokenize, peelWrappers, resolveTarget, findCollision, analyzeCommand, checkCommand, formatReason, realFsx };
+  module.exports = { SAFETY_LEVEL, LEVELS, ASK, preprocess, splitSegments, tokenize, peelWrappers, resolveTarget, analyzeCommand, checkCommand, formatReason, realFsx };
 }

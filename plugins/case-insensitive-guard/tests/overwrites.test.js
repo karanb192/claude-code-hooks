@@ -264,7 +264,7 @@ describe('no limit turns a refusal into a pass', () => {
   });
   it('a relative write is refused once the folder is no longer followed', () => {
     const gone = (n) => Array.from({ length: n }, (_, i) => `cd gone${i}; `).join('');
-    for (const n of [1, 5, 6, 7, 8, 40]) all('high', [`${gone(n)}echo x > readme.md`, `${gone(n)}cp other.md readme.md`, `${gone(n)}cd docs; echo x > readme.md`, `make; cd made; ${gone(n)}cd ..; echo x > readme.md`]);
+    for (const n of [1, 5, 6, 7, 8, 40]) all('high', [`${gone(n)}echo x > readme.md`, `${gone(n)}cp other.md readme.md`, `${gone(n)}cd docs; echo x > readme.md`, ...(n > 6 ? [`${gone(n)}curl --output-dir docs -o readme.md https://h/x`, `${gone(n)}curl --output-dir docs -O https://h/readme.md`] : []), `make; cd made; ${gone(n)}cd ..; echo x > readme.md`]);
     all('pass', [`${gone(40)}echo x > /repo/new.md`, `${gone(40)}cd /repo/src; echo x > readme.md`, `${gone(40)}cd /repo/src && echo x > new.md`, `${gone(40)}ls > /dev/null`, `${gone(40)}cat readme.md`, `${gone(40)}mv README.md readme.md`]);
     all('critical', [`${gone(40)}rsync -a --delete src/ content/`, `${gone(40)}rm -rf content`]);
     // The folders that the delete rules follow have a limit of their own.
@@ -342,6 +342,67 @@ it('a long line is judged in time that grows in step with it', () => {
   };
   assertInStep(SCRIPT, (guard, command, cwd) => { guard.checkCommand(command, cwd, 'strict'); },
     Object.entries(cases).map(([id, [size, input]]) => ({ id, size, input, given: path.dirname(__dirname) })));
+});
+
+it('a name costs the same in a long folder as in a short one', () => {
+  // Both grow at once: the path of the folder, and the names in it. It is longer than some
+  // systems open, so the disk is simulated, and it answers from the end of the path.
+  const judge = (guard, { folder, line, inside }) => {
+    const names = ['README.md', 'docs', ...Array.from({ length: 1024 }, (_, i) => `f${i}`), ...Array.from({ length: 1024 }, (_, i) => `A${i}.md`)];
+    globalThis.entries ??= new Map(names.map((name) => [name.toLowerCase(), name]));
+    const find = (p) => {
+      if (p === folder) return { dir: true, real: p, names };
+      if (p.length < folder.length) return p === '/' || (folder[p.length] === '/' && folder.slice(0, p.length) === p) ? { dir: true, real: p, names: [folder.slice(p.length).split('/', 2).join('')] } : null;
+      if (p[folder.length] !== '/' || p.slice(0, folder.length) !== folder) return null;
+      const name = globalThis.entries.get(p.slice(folder.length + 1).toLowerCase());
+      return name ? { dir: !name.endsWith('.md'), real: `${folder}/${name}`, names: name.endsWith('.md') ? null : [] } : null;
+    };
+    guard.checkCommand(line, inside ? folder : '/w', 'strict', {
+      listDir: (p) => find(p)?.names ?? null, pathExists: (p) => !!find(p), isDirectory: (p) => !!find(p)?.dir,
+      nameIsFree: (p) => !find(p), isLink: () => false, realPath: (p) => find(p)?.real ?? null,
+    });
+  };
+  const list = (n, item) => Array.from({ length: n }, (_, i) => item(i)).join('');
+  const file = (i) => `a${i % 1024}.md `, missing = (i) => `n${i} `, sub = (i) => `f${i % 1024} `;
+  const cases = {
+    // the folder is named once in the command
+    'curl --output-dir with -O': (n, d) => `curl --output-dir ${d} -O ` + list(n, (i) => `https://h/n${i} `),
+    'curl --output-dir with -o': (n, d) => `curl --output-dir ${d} ` + list(n, (i) => `-o ${file(i)}`) + 'https://h/x',
+    'cp -t': (n, d) => `cp -t ${d} ` + list(n, file),
+    'mv into it': (n, d) => 'mv ' + list(n, file) + d,
+    'ln into it': (n, d) => 'ln -sf ' + list(n, file) + d,
+    'env -C': (n, d) => `env -C ${d} tee ` + list(n, missing),
+    'cd, then a list': (n, d) => `cd ${d} && truncate -s 0 ` + list(n, missing),
+    'xargs, each name after the folder': (n, d) => 'echo ' + list(n, (i) => `n${i},`) + `| xargs -I{} -d, touch ${d}/{}`,
+  };
+  const inside = {
+    // the session is in the folder
+    'rm': (n) => 'rm ' + list(n, (i) => `A${i % 1024}.md `),
+    'rm of folders': (n) => 'rm -r ' + list(n, sub),
+    'touch': (n) => 'touch ' + list(n, (i) => `A${i % 1024}.md `),
+    'mkdir': (n) => 'mkdir ' + list(n, missing),
+    'mkdir -p': (n) => 'mkdir -p ' + list(n, missing),
+    'redirects': (n) => 'echo ' + list(n, (i) => `> ${missing(i)}`),
+    'names through ..': (n) => 'tee ' + list(n, (i) => `f0/../${missing(i)}`),
+    'mv into a folder in it': (n) => 'mv ' + list(n, missing) + 'docs',
+    'a write for each name after rm': (n) => 'rm README.md; ' + list(n / 4, (i) => `cp a ${missing(i)}; `),
+    'cd to each folder': (n) => list(n / 4, (i) => `cd f${i % 1024}; cd ..; `),
+    'find paths': (n) => 'find ' + list(n, sub) + '-delete',
+  };
+  const folder = (length) => '/w' + `/${'d'.repeat(15)}`.repeat(Math.ceil(length / 16));
+  const grown = (lines, inFolder) => Object.entries(lines).map(([id, line]) => ({ id, size: 4800, input: (n) => { const d = folder(n * 3); return { folder: d, line: line(n, d), inside: inFolder }; } }));
+  assertInStep(SCRIPT, judge, [...grown(cases, false), ...grown(inside, true),
+    { id: 'xargs, many items in many places', size: 800, input: (n) => ({ folder: '/w/d', line: 'echo ' + list(n, missing) + '| xargs -J % rm ' + '% '.repeat(n), inside: true }) }]);
+});
+
+it('xargs that repeats its names more often than is followed is refused at the level of its command', () => {
+  const line = (n, places) => `echo ${Array.from({ length: n }, (_, i) => `new${i}`).join(' ')} | xargs -J % ${places}`;
+  for (const [level, cmd] of [['critical', 'rm -rf'], ['high', 'cp'], ['high', 'mv'], ['strict', 'touch']]) {
+    all('pass', [line(20, `${cmd} ${'% '.repeat(20)}`), line(3000, `${cmd} % /repo/docs/new`)]);
+    all(level, [line(400, `${cmd} ${'% '.repeat(400)}`), line(400, `${cmd} %${'x'.repeat(4000)}`)]);
+  }
+  const { hit } = checkCommand(line(400, `cp ${'% '.repeat(400)}`), '/repo', 'high', fsx);
+  assert.match(formatReason(hit), /^\[case-collision\] cp takes more names from xargs than this guard follows/);
 });
 
 it('splitSegments keeps >| in one command, and the operator before a line break', () => {
