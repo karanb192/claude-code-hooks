@@ -216,6 +216,12 @@ describe('Regression: a line that holds more than can be followed', () => {
     each([scripts(16, 'rimraf'), substitutions(200), `echo ${'{a,b}'.repeat(12)}`], 'allow');
     each([scripts(17, 'rimraf'), substitutions(201), `echo ${'{a,b}'.repeat(20)}`, `D=ab; ${'D=$D$D; '.repeat(40)}ls`], 'too-deep');
   });
+
+  it('counts the names of a brace list that are empty', () => {
+    each([`echo ${'{,}'.repeat(12)}`, `rimraf ${'{,}'.repeat(12)}dist`], 'allow');
+    each([`rimraf ${'{,}'.repeat(12)}tests`], 'delete-test');
+    each([`echo ${'{,}'.repeat(22)}`, `echo ${'{,}'.repeat(22)}x`, `E=; echo ${'{$E,$E}'.repeat(22)}`, `rimraf ${'{,}'.repeat(40)}tests`], 'too-deep');
+  });
 });
 
 describe('Regression: words the shell puts together', () => {
@@ -249,7 +255,7 @@ describe('Regression: reading a line as words', () => {
   it('reads 100,000 characters in time that grows in step with them', () => {
     const repeat = (unit, before = '', tail = '') => (size) => before + unit.repeat(size / unit.length) + tail;
     const cases = [
-      ['brace lists', repeat('{a,b}', 'rm '), 'too-deep'], ['open braces', repeat('{a,', 'rm '), 'allow'], ['globs', repeat('te*x ', 'rm '), 'allow'], ['heredocs', repeat('cat <<a\nx\na\n'), 'allow'], ['open heredocs', repeat('<<a '), 'allow'],
+      ['brace lists', repeat('{a,b}', 'rm '), 'too-deep'], ['empty brace lists', repeat('{,}', 'rm '), 'too-deep'], ['open braces', repeat('{a,', 'rm '), 'allow'], ['globs', repeat('te*x ', 'rm '), 'allow'], ['heredocs', repeat('cat <<a\nx\na\n'), 'allow'], ['open heredocs', repeat('<<a '), 'allow'],
       ['substitutions', repeat('$(a) '), 'allow'], ['nested substitutions', repeat('$('), 'too-deep'], ['nested defaults', repeat('${a:-', 'echo '), 'too-deep'], ['a variable that holds itself', repeat('D=$D$D; '), 'too-deep'], ['groups with a cd', repeat('{ cd a; rm x; }; '), 'too-deep'],
       ['nested xargs', repeat('xargs '), 'too-deep'], ['nested find', repeat('find . -exec '), 'too-deep'], ['pipes into xargs', repeat('ls | xargs rm | '), 'allow'],
 ['package runners', repeat('npm ', 'corepack '), 'allow'], ['package runners, then a delete of tests', repeat('yarn run ', '', 'rimraf tests'), 'delete-test'],
