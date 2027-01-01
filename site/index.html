@@ -365,7 +365,7 @@
       <div class="hero-stats">
         <div class="s"><b>22</b><span>Plugins</span></div>
         <div class="s"><a href="https://github.com/karanb192/claude-code-hooks/actions/workflows/test.yml"><b class="accent">CI</b><span>On every PR</span></a></div>
-        <div class="s"><b>&lt;12<small style="font-size:.7rem">ms</small></b><span>Added per guard</span></div>
+        <div class="s"><a href="https://github.com/karanb192/claude-code-hooks/blob/main/bench/RESULTS.md"><b>4-11<small style="font-size:.7rem">ms</small></b><span>Median above Node</span></a></div>
         <div class="s"><b>deny</b><span>+ a reason</span></div>
       </div>
     </div>
@@ -587,7 +587,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div>
         <div class="entry-meta"><span class="tag evt">Notification</span><span class="tag">permission · idle · choice</span><span class="tag rt">Node · webhook</span></div>
         <h3><span class="no">06</span>notify-permission</h3>
-        <p>Pings a Slack channel when Claude is stuck on a permission prompt, needs a choice, or has gone idle waiting on you. For a permission prompt the alert names the tool, never the command or the file. It sends nothing until you set <em>CCH_SLA_WEBHOOK</em> to a Slack webhook URL: <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/notify-permission#configuration" style="color:var(--pass)">setup</a>.</p>
+        <p>Pings a Slack channel when Claude is stuck on a permission prompt, needs a choice, or has gone idle waiting on you. For a permission prompt the title names the tool when the hook knows it. The hook does not read what the tool was given. It sends nothing until you set <em>CCH_SLA_WEBHOOK</em> to a Slack webhook URL: <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/notify-permission#configuration" style="color:var(--pass)">setup</a>.</p>
       </div>
       <div class="term">
         <div class="term-bar"><div class="term-dots"><i></i><i></i><i></i></div><div class="term-title">notify-permission</div></div>
@@ -905,7 +905,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="spec obs">
         <div class="lbl">Runtime</div>
         <h4>Where the time goes</h4>
-        <div class="row"><b>guards</b><span class="d">on top of Node's own start (<a href="https://github.com/karanb192/claude-code-hooks/blob/main/bench/RESULTS.md">measured</a>)</span><span class="n">+4 to 11ms</span></div>
+        <div class="row"><b>guards</b><span class="d">median, on top of Node's own start (<a href="https://github.com/karanb192/claude-code-hooks/blob/main/bench/RESULTS.md">measured</a>)</span><span class="n">+4 to 11ms</span></div>
         <div class="row"><b>auto-stage</b><span class="d">with its git checks and staging</span><span class="n">+58.7ms</span></div>
         <div class="row"><b>recorders</b><span class="d">tool events in the background</span><span class="n">async</span></div>
       </div>
