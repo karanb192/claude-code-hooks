@@ -70,12 +70,33 @@ value, and keep a sane default.
 ### `.claude-plugin/plugin.json` is metadata-only
 
 It carries **only** these keys: `name`, `description`, `version`, `author`
-(`{ name, url }`), `homepage`, `license`, `keywords`. Nothing else.
+(`{ name, url }`), `homepage`, `license`, `keywords`, and in the one case below `hooks`.
+Nothing else.
 
-> ⚠️ **Do NOT** add `hooks`, `skills`, or `commands` keys here. Hooks are
-> auto-discovered from `hooks/hooks.json` and skills from `skills/`. Declaring them
-> in `plugin.json` double-registers them and breaks loading with
-> **"Duplicate hooks file detected"**.
+> ⚠️ **Do NOT** add `skills` or `commands` keys here, and do not name `hooks/hooks.json`
+> in a `hooks` key. Claude Code finds `skills/` and `hooks/hooks.json` by itself. When the
+> key names that file too, its hooks still run once, but older versions (seen on 2.0.44 and
+> 2.1.50) report a load error, **"Duplicate hooks file detected"**.
+
+**When a `hooks` key is right:** only to name an extra hooks file for an event that older
+Claude Code versions do not know. Such a version ignores a whole hooks file that names an
+unknown event, so in `hooks/hooks.json` the new event would switch off the plugin's other
+hooks there. Put it in a file of its own, for example `hooks/instructions-loaded.json`, and
+name that file: `"hooks": "./hooks/instructions-loaded.json"`. An event that only makes
+sense together with the new one moves with it
+([`nerf-receipts`](plugins/nerf-receipts) moves `PostToolUse` with `PostToolUseFailure`).
+
+**Such a plugin also needs a Codex manifest**, even if it does not support Codex. Codex
+reads `.claude-plugin/plugin.json` when there is no `.codex-plugin/plugin.json`, and a file
+named in `hooks` replaces `hooks/hooks.json` there, so the hooks in that file would stop
+running. Add `.codex-plugin/plugin.json` with the same name and version, and name
+`./hooks/hooks.json` in its `hooks`, plus the extra file if Codex has one of its events. It
+is not needed when Codex has none of the events in `hooks/hooks.json`, as in
+[`notify-permission`](plugins/notify-permission).
+
+[`tests/hook-events.test.js`](tests/hook-events.test.js) checks all three: the separate
+file, the key and the Codex manifest. It has the version that introduced each event; add
+yours there.
 
 ### `hooks/hooks.json` conventions
 

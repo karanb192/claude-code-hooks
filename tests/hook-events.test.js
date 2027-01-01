@@ -102,6 +102,11 @@ describe('hook events and the versions that know them', () => {
       }
     });
 
+    it(`${name}: plugin.json does not name hooks/hooks.json, which is found without it`, () => {
+      const named = listed(readJson(name, '.claude-plugin/plugin.json').hooks);
+      assert.ok(!named.some((file) => path.posix.normalize(file) === 'hooks/hooks.json'));
+    });
+
     it(`${name}: runs in Codex what hooks/hooks.json has for it`, () => {
       const inFile = Object.keys(readJson(name, 'hooks/hooks.json').hooks).filter((event) => IN_CODEX.has(event));
       if (codexFiles(name).includes('./hooks/codex-hooks.json')) return;
