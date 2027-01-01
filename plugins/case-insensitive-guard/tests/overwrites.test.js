@@ -18,6 +18,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// Resolved, because TMPDIR can be relative or lead through a link.
+const tempFolder = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
+
 const SCRIPT = path.join(__dirname, '../case-insensitive-guard.js');
 const { checkCommand, tokenize, splitSegments, LEVELS } = require(SCRIPT);
 
@@ -140,13 +143,19 @@ describe('the whole line is judged, not only its first collision', () => {
     env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
   }).stdout).hookSpecificOutput?.permissionDecision ?? 'pass';
   it('a level that asks does not soften one that is denied', { skip: !folds() && 'the temp folder tells case apart' }, () => {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cig-ask-'));
+    const d = tempFolder('cig-ask-');
     try {
       fs.mkdirSync(path.join(d, 'Content')); fs.writeFileSync(path.join(d, 'README.md'), 'x');
       for (const line of ['rm readme.md; rm -rf content', 'rm -rf content; rm readme.md']) {
         assert.strictEqual(decide(line, { HOOK_ASK_HIGH: 'true' }, d), 'deny', line);
         assert.strictEqual(decide(line, { HOOK_ASK_CRITICAL: 'true' }, d), 'deny', line);
         assert.strictEqual(decide(line, { HOOK_ASK_CRITICAL: 'true', HOOK_ASK_HIGH: 'true' }, d), 'ask', line);
+      }
+      // The touch is denied at strict, and the overwrite beside it only asks.
+      for (const line of ['touch readme.md; cp other.md readme.md', 'echo x > readme.md; touch readme.md']) {
+        assert.strictEqual(decide(line, { HOOK_SAFETY_LEVEL: 'strict', HOOK_ASK_HIGH: 'true' }, d), 'deny', line);
+        assert.strictEqual(decide(line, { HOOK_SAFETY_LEVEL: 'strict', HOOK_ASK_STRICT: 'true' }, d), 'deny', line);
+        assert.strictEqual(decide(line, { HOOK_ASK_HIGH: 'true' }, d), 'ask', line);
       }
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
@@ -158,14 +167,14 @@ it('splitSegments keeps >| in one command, and the operator before a line break'
 });
 
 function folds() {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cig-probe-'));
+  const d = tempFolder('cig-probe-');
   try { fs.writeFileSync(path.join(d, 'a'), ''); return fs.existsSync(path.join(d, 'A')); } finally { fs.rmSync(d, { recursive: true, force: true }); }
 }
 
 describe('a link on the way to the file', { skip: !folds() && 'the temp folder tells case apart' }, () => {
   let top, repo;
   before(() => {
-    top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cig-links-'))); repo = path.join(top, 'repo');
+    top = tempFolder('cig-links-'); repo = path.join(top, 'repo');
     for (const f of ['repo/notes.txt', 'repo/other.md', 'repo/Alias/a.txt', 'else/in/a.txt', 'else/README.md', 'v1/a.txt']) {
       fs.mkdirSync(path.dirname(path.join(top, f)), { recursive: true }); fs.writeFileSync(path.join(top, f), f);
     }
