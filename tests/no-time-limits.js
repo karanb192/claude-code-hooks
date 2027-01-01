@@ -15,15 +15,27 @@ const childProcess = require('node:child_process');
 // It is not read from the environment, where the caller could have set it.
 const limits = { stalledMs: 120000 };
 
-const { execFileSync } = childProcess;
+const stuck = (file, args) => {
+  console.error(`${[file, ...args].join(' ')}: no answer for ${limits.stalledMs} ms, so it is stuck and not slow`);
+  process.exit(1);
+};
+
+const { execFileSync, spawnSync } = childProcess;
 childProcess.execFileSync = (file, args, options) => {
   try {
     return execFileSync(file, args, { ...options, timeout: limits.stalledMs });
   } catch (error) {
     if (error.code !== 'ETIMEDOUT') throw error;
-    console.error(`${file} ${args.join(' ')}: no answer for ${limits.stalledMs} ms, so it is stuck and not slow`);
-    process.exit(1);
+    stuck(file, args);
   }
+};
+// spawnSync reports a timeout in its result and does not throw.
+childProcess.spawnSync = (file, args, options) => {
+  const list = Array.isArray(args) ? args : [];
+  const given = Array.isArray(args) || args == null ? options : args;
+  const result = spawnSync(file, list, { ...given, timeout: limits.stalledMs });
+  if (result.error && result.error.code === 'ETIMEDOUT') stuck(file, list);
+  return result;
 };
 
 const loadedAt = Date.now();

@@ -285,6 +285,16 @@ test('session Git metadata is computed only when the note is first created', () 
   assert.equal(fs.readFileSync(calls, 'utf8'), first);
 });
 
+test('a shortened command in the session note ends on a whole character', () => {
+  const dir = repo(), notes = path.join(dir, 'notes'), rocket = '\u{1F680}';
+  const extra = { CC_SESSION_LOG_DIR: notes, CC_SESSION_BASH_TRUNCATE: '5' };
+  for (const command of ['abcd' + rocket + 'tail', rocket.repeat(5)]) run('session-logger', { cwd: dir, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command } }, extra);
+  const note = fs.readFileSync(path.join(notes, fs.readdirSync(notes)[0]), 'utf8');
+  assert.ok(note.includes(`command ${JSON.stringify('abcd' + rocket)}…\n`));
+  assert.ok(note.includes(`command ${JSON.stringify(rocket.repeat(5))}\n`));
+  assert.doesNotMatch(note, /\\ud83d|\uFFFD/);
+});
+
 test('session notes cover lifecycle, patch paths and redacted commands without patch contents', () => {
   const dir = repo(), notes = path.join(dir, 'notes');
   const extra = { CC_SESSION_LOG_DIR: notes };

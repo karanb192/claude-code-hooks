@@ -423,6 +423,33 @@ describe('Env override: CC_SESSION_BASH_TRUNCATE', () => {
     assert.ok(!body.includes('a'.repeat(201)), 'should not log past 200 chars');
   });
 
+  it('never ends the shortened command in half a character', async () => {
+    const rocket = '\u{1F680}';
+    await runHook({ hook_event_name: 'SessionStart', session_id: 'trunc-emoji', cwd: '/tmp' });
+    await runHook({
+      hook_event_name: 'PostToolUse',
+      session_id: 'trunc-emoji',
+      tool_name: 'Bash',
+      tool_input: { command: 'a'.repeat(199) + rocket + 'b'.repeat(20) },
+    });
+    const f = fs.readdirSync(TMP_SESSIONS).find(x => x.endsWith('.md'));
+    const body = fs.readFileSync(path.join(TMP_SESSIONS, f), 'utf8');
+    assert.ok(body.includes('`' + 'a'.repeat(199) + rocket + '…`'), 'the 200th character is logged whole');
+    assert.ok(!body.includes('\uFFFD'), 'no replacement character');
+  });
+
+  it('counts the limit in characters, not in UTF-16 units', async () => {
+    const rocket = '\u{1F680}';
+    const env = { CC_SESSION_BASH_TRUNCATE: '5' };
+    await runHook({ hook_event_name: 'SessionStart', session_id: 'trunc-count', cwd: '/tmp' }, env);
+    await runHook({ hook_event_name: 'PostToolUse', session_id: 'trunc-count', tool_name: 'Bash', tool_input: { command: rocket.repeat(5) } }, env);
+    await runHook({ hook_event_name: 'PostToolUse', session_id: 'trunc-count', tool_name: 'Bash', tool_input: { command: 'x' + rocket.repeat(5) } }, env);
+    const f = fs.readdirSync(TMP_SESSIONS).find(x => x.endsWith('.md'));
+    const body = fs.readFileSync(path.join(TMP_SESSIONS, f), 'utf8');
+    assert.ok(body.includes('`' + rocket.repeat(5) + '`'), 'five characters fit the limit of five');
+    assert.ok(body.includes('`x' + rocket.repeat(4) + '…`'), 'six characters are cut to five');
+  });
+
   it('respects a valid positive-integer override', async () => {
     const env = { CC_SESSION_BASH_TRUNCATE: '50' };
     await runHook({ hook_event_name: 'SessionStart', session_id: 'trunc-ovr', cwd: '/tmp' }, env);
