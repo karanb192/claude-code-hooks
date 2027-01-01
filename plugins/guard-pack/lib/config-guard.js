@@ -1593,6 +1593,50 @@ const READS = new Set(['cat', 'head', 'tail', 'wc', 'nl', 'cut', 'tr', 'fold', '
 const GIT_READS = /^(?:log|show|diff|status|grep|blame|ls-files|ls-tree|rev-parse|cat-file|add|commit)$/;
 // Options that make one of those write a file or run a program.
 const READ_RUNS = /^--(?:pre(?:=|$)|output|ext-diff|open-files)|^-O/;
+// sed, awk and find can also write or run programs, so they count as readers
+// only in a form that plainly does not. Their arguments are the words after the
+// name; anything not recognised here keeps the command's text in view.
+const SED_ADDRESS = '(?:[+~]?\\d+|\\$|/(?:[^/\\\\\\n]|\\\\.)*/I?)';
+const SED_PRINTS = new RegExp(`^(?:${SED_ADDRESS}(?:,${SED_ADDRESS})?!?)?(?:[pdq=]|s([^\\w\\s\\\\])(?:(?!\\1)[^\\\\\\n]|\\\\.)*\\1(?:(?!\\1)[^\\\\\\n]|\\\\.)*\\1[gpI\\d]*)$`);
+const SED_SWITCH = /^(?:-[nErsuz]+e?|-e|--quiet|--silent|--regexp-extended)$/;
+function onlyPrints(name, args) {
+  if (name === 'find') return !args.some((a) => /^-(?:delete|exec|ok|f?printf?|fprint0|fls)/.test(a) && a !== '-print' && a !== '-print0');
+  // A bar or > in an awk program can be a pipe or a redirect as well as a pattern.
+  if (name === 'awk') return !args.some((a) => a !== '|' && !a.startsWith('-F') && (/^-(?!v)/.test(a) || /system|getline|[>@]|(?<!\|)\|(?!\|)/.test(a)));
+  if (name !== 'sed') return false;
+  const scripts = args.filter((a, i) => /^-[nErsuz]*e$/.test(args[i - 1] || '') && !a.startsWith('-'));
+  return args.every((a) => !a.startsWith('-') || SED_SWITCH.test(a)) && (scripts.length ? scripts : args.filter((a) => !a.startsWith('-')).slice(0, 1)).every((a) => SED_PRINTS.test(a));
+}
+// An xargs option whose last letter takes the next word, in GNU or BSD xargs,
+// and any long one: the word after it may not be the program.
+const XARGS_TAKES_NEXT = /^-[^aEIJLnPRSsdeil]*[aEIJLnPRSsd]$|^--./;
+// env takes a whole command as the value of this option.
+const ENV_COMMAND = /^(?:-[A-Za-z0]*S|--s)/;
+// An unquoted brace list can put an option together ({-n,-i}).
+const buildsWords = (w) => {
+  let bare = '', at = w.start;
+  for (const q of w.spans) { bare += w.raw.slice(at - w.start, q.start - w.start); at = q.end; }
+  return BRACE_LIST.test(bare + w.raw.slice(at - w.start));
+};
+// Where the program a command runs is, past wrappers and xargs; -1 when the
+// wrapper's options leave that open.
+function programIndex(words) {
+  const k = commandIndex(words);
+  const wraps = (w) => Object.hasOwn(WRAPPER_VALUE, base(w.value));
+  if (!words[k] || !wraps(words[k])) return k;
+  const starts = commandStarts(words, k);
+  const last = starts[starts.length - 1] ?? -1;
+  const before = words.slice(k, last);
+  if (before.some(buildsWords) || (before.some((w) => base(w.value) === 'env') && before.some((w) => ENV_COMMAND.test(w.value)))) return -1;
+  if (starts.every((i) => i === last)) return last;
+  // Several readings: the last one takes every option it does not know as a
+  // switch, which is checked here for xargs alone.
+  let x = last - 1;
+  while (x > k && !wraps(words[x])) x--;
+  const plain = base(words[x].value) === 'xargs' && commandStarts(words.slice(0, x + 1), k).every((i) => i > x)
+    && !words.slice(x + 1, last).some((w) => w.value.startsWith('-') && !WRAPPER_VALUE.xargs.test(w.value) && (w.dynamic || XARGS_TAKES_NEXT.test(w.value)));
+  return plain ? last : -1;
+}
 // Programs that read stdin as data, never as names to act on or as commands.
 const takesData = (cmd) => cmd.reads || /^(?:tee|sort|uniq)$/.test(cmd.name);
 const VERB_WORD = /\b(?:rm|unlink|shred|trash|mv|cp|rsync|install|ln|ditto|tee|truncate|dd|sponge|touch|patch)\b/gi;
@@ -1688,16 +1732,27 @@ function pathEndViews(src, depth = 0) {
   function text(cmd) {
     if (cmd.text !== undefined) return cmd.text;
     const words = argv(cmd);
+    for (const x of words) x.raw = src.slice(x.start, x.end);
     const shown = new Map(cmd.words.map((w) => [w, render(w)]));
     cmd.text = cmd.words.map((w) => shown.get(w)).join(' ');
     const k = commandIndex(words);
     const w = words[k];
-    const git = w && /^git$/i.test(w.value) ? gitHead(words.slice(k).map((x) => x.value.replace(/\s/g, '_') || '_').join(' ')) : null;
-    cmd.name = w && !w.dynamic ? base(w.value) : '';
-    cmd.reads = !words.some((x) => READ_RUNS.test(x.value)) && (git
-      ? GIT_READS.test(git.sub) && !git.other
-      : READS.has(cmd.name) || (cmd.name === 'gh' && /^(?:pr|issue)$/.test(words[k + 1]?.value || '')));
     const value = (x) => (x.frames.length ? shown.get(x) : fill(x.value));
+    cmd.name = w && !w.dynamic ? base(w.value) : '';
+    // The same question for the command itself and for the one xargs or another
+    // wrapper runs: does it only read?
+    const at = programIndex(words);
+    const program = words[at] && !words[at].dynamic ? base(words[at].value) : '';
+    const git = /^git$/i.test(words[at]?.value || '') ? gitHead(words.slice(at).map((x) => x.value.replace(/\s/g, '_') || '_').join(' ')) : null;
+    const args = words.slice(at + 1);
+    const reads = !words.some((x) => READ_RUNS.test(x.value)) && (git
+      ? GIT_READS.test(git.sub) && !git.other
+      : READS.has(program) || (program === 'gh' && /^(?:pr|issue)$/.test(args[0]?.value || '')));
+    const prints = !reads && !!program && !args.some((x) => x.dynamic || buildsWords(x)) && !(program === 'find' && at !== k) && onlyPrints(program, args.map(value));
+    cmd.reads = reads || prints;
+    // What sed and awk print is made from their own text, so a later command
+    // that acts on it is judged with that text.
+    cmd.rewrites = prints && program !== 'find';
     const rest = (from) => words.slice(from).map(value).join(' ');
     for (const x of words) {
       const m = /^([A-Za-z_]\w*)(\+?)=/.exec(x.lead);
@@ -1740,7 +1795,7 @@ function pathEndViews(src, depth = 0) {
     // Commands that hand names to each other through a pipe or a file are
     // judged together. A group hands over what all its commands print or read.
     const together = (list) => {
-      const text = list.filter((c) => c.reads || !takesData(c)).map((c) => (c.reads ? c.text.replace(VERB_WORD, '_') : c.text)).join(' | ');
+      const text = list.filter((c) => c.reads || !takesData(c)).map((c) => (c.reads && !c.rewrites ? c.text.replace(VERB_WORD, '_') : c.text)).join(' | ');
       if (views.has(text)) return;
       views.add(text);
       const runs = (c) => runsShell(c) || files.has(filePath(commandWord(c)));

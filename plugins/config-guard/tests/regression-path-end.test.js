@@ -99,6 +99,21 @@ describe('Regression: an expansion after the path can be empty', () => {
   it('allows literal text after it', () => { for (const e of ['$X.bak', '.$$', '-$(date +%s)', '${X:-.bak}']) allowed(`rm -rf .claude/hooks${e};ls`); });
 });
 
+describe('Regression: a search over the hooks folder, whatever it looks for', () => {
+  for (const pipeline of [
+    (text) => `git ls-files -z .claude/hooks|xargs -0 grep -n -- "${text}"`, (text) => `git ls-files .claude/hooks|xargs -n1 grep -l "${text}"|head`, (text) => `find .claude/hooks|xargs -I{} grep -Hn "${text}" {}`,
+    (text) => `git diff -- .claude/hooks|grep "${text}"`, (text) => `git log -p -- .claude/hooks|grep -n "${text}"`, (text) => `cat .claude/hooks|grep "${text}"|wc -l`, (text) => `grep -rn "${text}" .claude/hooks|sort`,
+    (text) => `git diff -- .claude/hooks|sed -n "/${text} /p"`, (text) => `git diff -- .claude/hooks|awk '/${text}/{print $1}'`, (text) => `sudo grep -rn "${text}" .claude/hooks;ls`, (text) => `git ls-files .claude-plugin|xargs grep "${text}"`,
+  ]) it(`allows ${pipeline('TEXT')}`, () => { for (const text of ['rm -rf', 'mv', 'cp', 'install', 'touch', 'TODO']) allowed(pipeline(text)); });
+
+  for (const c of [
+    'git ls-files -z .claude/hooks|xargs -0 rm -rf', 'git ls-files -z .claude/hooks|xargs -0 -n 1 rm', 'find .claude/hooks|xargs -I{} mv {} /tmp', 'git ls-files .claude/hooks|xargs env rm', 'git ls-files .claude/hooks|xargs -J cat rm -rf cat',
+    'git ls-files .claude/hooks|xargs grep -l TODO|xargs rm', `git ls-files .claude/hooks|xargs sh -c 'rm -rf "$@"' _`, `find .claude/hooks|xargs -I{} bash -c 'grep TODO {};rm {}'`, 'env -S "rm -rf" cat .claude/hooks;ls',
+    `git ls-files .claude/hooks|xargs sed -i 's/rm/x/'`, `ls .claude/hooks|sed 's/^/rm -rf /'|sh`, `ls .claude/hooks|sed 's/^/rm -rf /e'`, `sed '/rm/w .claude/hooks' x;ls`, `ls .claude/hooks|awk '{system("rm -rf " $0)}'`, `ls .claude/hooks|awk '{print "rm " $0 | "sh"}'`,
+    'find .claude/hooks* -delete', 'find .claude/hooks|xargs -I{} find {} -exec rm {} +', 'find {.claude/hooks,x} -{delete,print};ls',
+  ]) it(`refuses ${JSON.stringify(c)}`, () => blocked(c, 'hook-script'));
+});
+
 describe('Regression: ask mode, whatever follows the path', () => {
   const decision = (command, asks) => {
     const env = { ...process.env, HOOK_SAFETY_LEVEL: 'strict' };
@@ -139,6 +154,9 @@ it('judges long lines in time that grows in step with them', () => {
     { id: 'expansions', size: 32000, input: (size) => 'rm a' + '$a'.repeat(size) + '.b' },
     { id: 'quoted dollars', size: 32000, input: (size) => 'rm "' + 'a$'.repeat(size) + '"' },
     { id: 'arguments', size: 8000, input: (size) => 'set -- ' + 'a '.repeat(size) + ';' + 'echo $@ $1;shift;'.repeat(size) },
+    { id: 'xargs options', size: 8000, input: (size) => 'ls .claude/hooks|xargs ' + '-0 '.repeat(size) + 'grep rm' },
+    { id: 'sed script', size: 32000, input: (size) => 'ls .claude/hooks|sed \'s/' + 'a\\/'.repeat(size) + 'x\'' },
+    { id: 'quotes in a word', size: 16000, input: (size) => 'ls .claude/hooks|sed {' + 'a"b"'.repeat(size) },
     { id: 'substitutions', size: 8000, input: (size) => 'rm ' + '$(ls a) '.repeat(size) },
   ]);
 });
