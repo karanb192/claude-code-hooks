@@ -27,7 +27,8 @@ fs.mkdirSync(repoDir);
 // Every command of the run gets this environment. A GIT_ variable of the caller,
 // such as GIT_INDEX_FILE, would point it at another repository, and a guard's own
 // setting, such as CONFIG_GUARD_ALLOW, would have it skip the work that is timed.
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT_|HOOK_|CONFIG_GUARD_|SPAWN_CAP_)/i.test(name)));
+// So would FORMAT_CODE_STAGE=off: the formatter then leaves out two git calls.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:GIT_|HOOK_|CONFIG_GUARD_|SPAWN_CAP_|FORMAT_CODE_)/i.test(name)));
 Object.assign(env, { HOME: sandbox, USERPROFILE: sandbox, GIT_CONFIG_NOSYSTEM: '1' });
 execSync('git init -q && git config user.email bench@bench && git config user.name bench', { cwd: repoDir, env });
 const stagedFile = path.join(repoDir, 'file.js');
