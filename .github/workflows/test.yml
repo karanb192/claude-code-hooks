@@ -75,4 +75,4 @@ jobs:
           touch "$d/casetest"
           test -e "$d/CASETEST"
       - name: Run the case-insensitive-guard tests
-        run: node tests/run.js plugins/case-insensitive-guard/tests/*.test.js
+        run: node tests/run.js plugins/case-insensitive-guard/tests/*.test.js tests/split-input.test.js tests/growth.test.js tests/no-time-limits.test.js
