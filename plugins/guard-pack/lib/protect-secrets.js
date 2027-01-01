@@ -64,9 +64,18 @@ const ASK = {
 // same answer, but keeps for each place in the rule where in the text it cannot match, so it looks at
 // each pair once. It knows the syntax the rules use, and its first test throws on any other.
 class RuleRegExp extends RegExp {
+  // Private: a pattern is part of what check returns, and may be printed or serialized.
+  #rule;
+  #needs;
+  // needs: a plain regex that every text the rule matches also matches, to answer most texts at once.
+  constructor(source, flags, needs = null) {
+    super(source, flags);
+    this.#needs = needs;
+  }
   test(text) {
-    this.rule ??= buildRule(this.source, this.flags);
-    return ruleMatches(this.rule, String(text));
+    if (this.#needs && !this.#needs.test(text)) return false;
+    this.#rule ??= buildRule(this.source, this.flags);
+    return ruleMatches(this.#rule, String(text));
   }
 }
 
@@ -291,6 +300,55 @@ function ruleMatches({ start, opening }, text) {
   return matches;
 }
 
+// Reads a text for several rules at once and can go on from any point of it, so that what many texts
+// begin with is read once. A point holds the states the rules can be in there, and points with the same
+// states are one. Only for rules without a \b or a look ahead or behind.
+class SharedStart {
+  #starts;
+  #points = new Map();
+  #ids = new Map();
+  constructor(rules) {
+    this.#starts = rules.map((rule, k) => ({ rule: k, state: buildRule(rule.source, rule.flags).start }));
+    this.begin = this.#point([], new Set(), true);
+  }
+  #id(state) {
+    if (!this.#ids.has(state)) this.#ids.set(state, this.#ids.size);
+    return this.#ids.get(state);
+  }
+  #point(states, matched, first = false) {
+    const key = `${first} ${states.map(({ state }) => this.#id(state)).sort((a, b) => a - b)} ${[...matched].sort((a, b) => a - b)}`;
+    if (!this.#points.has(key)) this.#points.set(key, { states, matched, first, next: new Map(), ends: null });
+    return this.#points.get(key);
+  }
+  // The point after the character c, or the rules that match when the text ends here (c is AT_END).
+  #follow({ states, matched, first }, c) {
+    const after = new Map();
+    const done = new Set(matched);
+    const seen = new Set();
+    const go = (rule, state) => {
+      if (done.has(rule) || seen.has(state)) return;
+      seen.add(state);
+      if (state.op === MATCH) done.add(rule);
+      else if (state.op === BRANCH) for (const out of state.outs) go(rule, out);
+      else if (state.op === CHAR) { if (c !== AT_END && state.takes(c)) after.set(state.next, { rule, state: state.next }); }
+      else if (state.op === ASSERT && state.kind !== 'b') { if (state.kind === '^' ? first : c === AT_END) go(rule, state.next); }
+      else throw new Error('SharedStart does not read a rule with a \\b or a look ahead or behind');
+    };
+    for (const { rule, state } of [...states, ...this.#starts]) go(rule, state);
+    return c === AT_END ? done : this.#point([...after.values()].filter(({ rule }) => !done.has(rule)), done);
+  }
+  read(text, point = this.begin) {
+    for (let p = 0; p < text.length; p++) {
+      const c = text.charCodeAt(p);
+      if (!point.next.has(c)) point.next.set(c, this.#follow(point, c));
+      point = point.next.get(c);
+    }
+    return point;
+  }
+  // The positions in rules of those that match the text up to this point.
+  matchedAt(point) { return (point.ends ??= this.#follow(point, AT_END)); }
+}
+
 // Files explicitly safe to access (templates, examples)
 const ALLOWLIST = [
   /\.env\.example$/i, /\.env\.sample$/i, /\.env\.template$/i,
@@ -318,8 +376,8 @@ const SENSITIVE_FILES = [
   // HIGH
   { level: 'high', id: 'credentials-json',       regex: /(?:^|\/)credentials\.json$/i,                   reason: 'Credentials file' },
   { level: 'high', id: 'secrets-file',           regex: /(?:^|\/)(secrets?|credentials?)\.(json|ya?ml|toml)$/i, reason: 'Secrets configuration file' },
-  { level: 'high', id: 'service-account',        regex: new RuleRegExp(/service[_-]?account.*\.json$/i), reason: 'GCP service account key' },
-  { level: 'high', id: 'gcloud-creds',           regex: new RuleRegExp(/(?:^|\/)\.config\/gcloud\/.*(credentials|tokens)/i), reason: 'GCloud credentials' },
+  { level: 'high', id: 'service-account',        regex: new RuleRegExp(/service[_-]?account.*\.json$/i, 'i', /\.json$/i), reason: 'GCP service account key' },
+  { level: 'high', id: 'gcloud-creds',           regex: new RuleRegExp(/(?:^|\/)\.config\/gcloud\/.*(credentials|tokens)/i, 'i', /credentials|tokens/i), reason: 'GCloud credentials' },
   { level: 'high', id: 'azure-creds',            regex: /(?:^|\/)\.azure\/(credentials|accessTokens)/i,  reason: 'Azure credentials' },
   { level: 'high', id: 'docker-config',          regex: /(?:^|\/)\.docker\/config\.json$/,               reason: 'Docker config may contain registry auth' },
   { level: 'high', id: 'netrc',                  regex: /(?:^|\/)\.netrc$/,                              reason: '.netrc contains credentials' },
@@ -463,7 +521,8 @@ const PIPE_HTTP = '(?:(?<=\\|\\s*)(?:curl|wget)(?=\\s)(?=[^;|&\\n]*' + STDIN_ARG
 // Every branch of the rules with pre names a sink CLI or a model API host. Testing for that name first
 // spares a command without one the work of building these large rules.
 const SINK_NAME = new RegExp(SINK_CLI, 'i');
-const SINK_HOST_NAME = new RuleRegExp(SINK_HOST, 'i');
+// One character in front of .openai is enough to know that a name is there.
+const SINK_HOST_NAME = new RegExp(SINK_HOST.replace('[\\w.-]+', '[\\w.-]'), 'i');
 
 // What precedes a secret variable fed to a reader by <<<. Escapes are read as pairs, so a \\$ never
 // starts a variable. A ; | & < > or paren glued to the word ends the herestring, but the next command
@@ -1059,13 +1118,12 @@ function isAllowlisted(filePath) {
 function checkFilePath(filePath, safetyLevel = SAFETY_LEVEL) {
   const target = toPosixPath(filePath);
   if (!target || isAllowlisted(target)) return { blocked: false, pattern: null };
+  const pattern = sensitiveFile((regex) => regex.test(target), safetyLevel);
+  return { blocked: !!pattern, pattern };
+}
+function sensitiveFile(matches, safetyLevel) {
   const threshold = LEVELS[safetyLevel] || 2;
-  for (const p of SENSITIVE_FILES) {
-    if (LEVELS[p.level] <= threshold && p.regex.test(target)) {
-      return { blocked: true, pattern: p };
-    }
-  }
-  return { blocked: false, pattern: null };
+  return SENSITIVE_FILES.find((p) => LEVELS[p.level] <= threshold && matches(p.regex)) || null;
 }
 
 // The shared mask writes _ for a quoted ; | or &, which can join two words into a
@@ -1842,15 +1900,48 @@ function literalGlobs(text) {
 
 function secretPath(value, word, ctx, dirs) {
   if (!value) return null;
-  const { safetyLevel } = ctx;
-  const file = checkFilePath(value, safetyLevel);
-  if (file.blocked) return file.pattern;
-  const threshold = LEVELS[safetyLevel] || 2;
-  if (word && /[*?]/.test(value) && GLOB_SECRET.test(value) && activeGlob(word, ctx.src) && !ctx.literal.has(value)) {
+  const file = checkFilePath(value, ctx.safetyLevel);
+  return file.blocked ? file.pattern : secretFolder(value, word && /[*?]/.test(value) ? word : null, ctx, dirs, (regex) => regex.test(value));
+}
+function secretFolder(value, word, ctx, dirs, matches) {
+  const threshold = LEVELS[ctx.safetyLevel] || 2;
+  if (word && matches(GLOB_SECRET) && activeGlob(word, ctx.src) && !(ctx.literal.size && ctx.literal.has(value))) {
     return { level: 'critical', reason: 'A glob that can match a secret file' };
   }
-  if (dirs) return SECRET_DIRS.find(d => LEVELS[d.level] <= threshold && d.regex.test(value)) || null;
+  if (dirs) return SECRET_DIRS.find(d => LEVELS[d.level] <= threshold && matches(d.regex)) || null;
   return null;
+}
+
+// secretPath for the names in one folder. A command can name one long folder and many files in it, so a
+// long folder is read once and each name goes on from its end. tidy: /. parts and slashes at the end of a
+// path go, and a name with ~ is not in the folder.
+const LONG_FOLDER = 256; // a shorter one costs less to read again than the rules cost to prepare
+let fileRules = null;
+let folderRules = null;
+function inFolder(dir, tidy = false) {
+  const plain = (path) => (tidy ? path.replace(/\/\.(?=\/|$)/g, '') : path);
+  const folder = dir ? plain(withoutEndSlashes(dir)) : '';
+  let ends = null; // where the rules are after the folder
+  return (name, word, ctx, dirs) => {
+    if (!dir || name.startsWith('/') || (tidy && name.startsWith('~'))) return secretPath(tidy ? withoutEndSlashes(plain(name)) || name : name, word, ctx, dirs);
+    const rest = tidy ? withoutEndSlashes(plain(`/${name}`)) : `/${name}`;
+    if (folder.length <= LONG_FOLDER) return secretPath((rest ? folder + rest : withoutEndSlashes(folder)) || name, word, ctx, dirs);
+    if (!ends) {
+      fileRules ??= { rules: [...ALLOWLIST, ...SENSITIVE_FILES.map((p) => p.regex)] };
+      folderRules ??= { rules: [GLOB_SECRET, ...SECRET_DIRS.map((d) => d.regex)] };
+      for (const of of [fileRules, folderRules]) of.start ??= new SharedStart(of.rules);
+      ends = { file: fileRules.start.read(toPosixPath(folder)), folder: folderRules.start.read(folder) };
+    }
+    // The folder itself, which no more than one answer is needed for.
+    if (!rest) return (ends.itself ??= { is: secretPath(withoutEndSlashes(folder) || name, word, ctx, dirs) }).is;
+    const at = ({ start, rules }, point, text) => {
+      const matched = start.matchedAt(start.read(text, point));
+      return (regex) => matched.has(rules.indexOf(regex));
+    };
+    const isFile = at(fileRules, ends.file, toPosixPath(rest));
+    const file = ALLOWLIST.some(isFile) ? null : sensitiveFile(isFile, ctx.safetyLevel);
+    return file || secretFolder(folder + rest, word, ctx, dirs, at(folderRules, ends.folder, rest));
+  };
 }
 
 // The file named by a curl or wget upload argument: -T file, -d @file,
@@ -2165,11 +2256,12 @@ function downloadTargets(name, ops) {
     // Without -O, wget saves each URL under its last name; -o only names the log.
     for (const u of urls) { const n = remoteName(u); if (n) names.push(n); }
   }
+  const saved = [];
   for (const n of names) {
     if (!n || n === '-') continue;
-    out.push({ value: dir && !n.startsWith('/') ? `${withoutEndSlashes(dir)}/${n}` : n, word: null, dir: false });
+    saved.push(n);
   }
-  return out.filter(t => t.value && t.value !== '-');
+  return { named: out.filter(t => t.value && t.value !== '-'), saved, dir };
 }
 
 // Archivers: what goes into an archive is copied, the archive written, and an extraction writes its
@@ -2181,17 +2273,15 @@ const TAR_LONG_VALUE = /^--(?:file|directory|files-from|exclude-from|exclude|tra
 const TAR_LONG_MODE = { '--create': 'c', '--append': 'r', '--update': 'u', '--concatenate': 'A', '--catenate': 'A', '--extract': 'x', '--get': 'x', '--list': 't', '--diff': 'd', '--compare': 'd', '--delete': 'D' };
 const COMPRESSORS = new Set(['gzip', 'gunzip', 'pigz', 'bzip2', 'bunzip2', 'pbzip2', 'xz', 'unxz', 'lzma', 'unlzma', 'zstd', 'unzstd', 'lz4', 'lzip', 'compress']);
 function archiveAccess(name, ops, take, ctx) {
-  const path = (dir, v) => withoutEndSlashes((dir && !v.startsWith('/') && !v.startsWith('~') ? `${withoutEndSlashes(dir)}/${v}` : v)
-    .replace(/\/\.(?=\/|$)/g, '')) || v;
   if (name === 'tar' || name === 'bsdtar') {
     let mode = null;
-    let dir = null;
+    let check = inFolder(null, true);
     let archive = null;
     const operands = [];
     const dirs = [];
     const value = (letter, v, word) => {
       if (letter === 'f') archive = { v, word };
-      else if (letter === 'C') { dir = v; dirs.push({ v, word }); }
+      else if (letter === 'C') { check = inFolder(v, true); dirs.push({ v, word }); }
       else if (letter === 'T' || letter === 'X') take('read', secretPath(v, word, ctx));
     };
     let j = 0;
@@ -2230,7 +2320,7 @@ function archiveAccess(name, ops, take, ctx) {
         }
         continue;
       }
-      operands.push({ v: path(dir, v), word: ops[j] });
+      operands.push({ v, word: ops[j], check });
     }
     const extracting = mode === 'x';
     // -C is where an extraction writes, where a new archive reads from, and where a compare reads the
@@ -2239,7 +2329,7 @@ function archiveAccess(name, ops, take, ctx) {
     if (archive && archive.v !== '-') take(extracting || mode === 't' || mode === 'd' ? 'read' : 'write', secretPath(archive.v, archive.word, ctx));
     if (mode === 't') return;
     // A compare reads each named local file to set it against the archived copy.
-    for (const o of operands) take(extracting ? 'write' : mode === 'd' ? 'read' : 'copy', secretPath(o.v, o.word, ctx, true));
+    for (const o of operands) take(extracting ? 'write' : mode === 'd' ? 'read' : 'copy', o.check(o.v, o.word, ctx, true));
     return;
   }
   if (name === 'zip') {
@@ -2289,7 +2379,8 @@ function archiveAccess(name, ops, take, ctx) {
       if (archive === null) { archive = v; take('read', secretPath(v, ops[j], ctx)); continue; }
       members.push(v);
     }
-    if (writes) for (const m of members) take('write', secretPath(path(dir, m), null, ctx));
+    const check = inFolder(dir, true);
+    if (writes) for (const m of members) take('write', check(m, null, ctx));
     return;
   }
   if (/^7z[ar]?$|^7zz$/.test(name)) {
@@ -2306,7 +2397,8 @@ function archiveAccess(name, ops, take, ctx) {
       else members.push(v);
     }
     // x keeps a member's folders, e writes it by its last name; both write into -o or here.
-    if (/^[ex]$/.test(command)) for (const m of members) take('write', secretPath(path(out, command === 'e' ? base(m) : m), null, ctx));
+    const check = inFolder(out, true);
+    if (/^[ex]$/.test(command)) for (const m of members) take('write', check(command === 'e' ? base(m) : m, null, ctx));
     return;
   }
   // A compressor replaces the file it is given, or prints it with -c.
@@ -2353,7 +2445,10 @@ function commandFileAccess(cmd, ctx) {
   const ops = words.slice(k + 1);
   if (name === 'curl' || name === 'wget') {
     for (const u of uploadArgs(name, ops)) take('send', secretPath(u.value, u.word, ctx));
-    for (const t of downloadTargets(name, ops)) take('write', secretPath(t.value, t.word, ctx, t.dir));
+    const { named, saved, dir } = downloadTargets(name, ops);
+    for (const t of named) take('write', secretPath(t.value, t.word, ctx, t.dir));
+    const check = inFolder(dir);
+    for (const n of saved) take('write', check(n, null, ctx, false));
     return best;
   }
   if (ARCHIVERS.test(name) || COMPRESSORS.has(name)) {

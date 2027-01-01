@@ -12,7 +12,7 @@ const assert = require('node:assert');
 const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = require.resolve('../protect-secrets.js');
-const { BASH_PATTERNS, SENSITIVE_FILES } = require(SCRIPT);
+const { BASH_PATTERNS, SENSITIVE_FILES, check } = require(SCRIPT);
 
 const many = (unit, before = '', after = '') => (n) => before + unit.repeat(n) + after;
 
@@ -59,6 +59,22 @@ const COMMANDS = {
   'heredocs with no text, many commands': [1000, many('python3 <<E ; ')],
 };
 
+// One long part that many operands share, both growing: the folder of an archive or a download.
+const FOLDERS = {
+  'letters': (n) => 'a'.repeat(n),
+  'folders': (n) => 'a/'.repeat(n / 2),
+  'a service account': (n) => 'service_account' + 'a'.repeat(n),
+  'gcloud folders': (n) => '.config/gcloud/' + 'a/'.repeat(n / 2),
+};
+const SHARED = {
+  'tar -C': (folder, n) => `tar -cf x -C ${folder} ${'b '.repeat(n)}`,
+  'tar -x -C': (folder, n) => `tar -xf x -C ${folder} ${'./b/. '.repeat(n)}`,
+  'unzip -d': (folder, n) => `unzip -d ${folder} x.zip ${'b '.repeat(n)}`,
+  '7z -o': (folder, n) => `7z x -o${folder} x.7z ${'b '.repeat(n)}`,
+  'wget -P': (folder, n) => `wget -P ${folder} ${'http://x/b '.repeat(n)}`,
+  'curl --output-dir': (folder, n) => `curl --output-dir ${folder} ${'-O http://x/b '.repeat(n)}`,
+};
+
 // The same text where a command carries it as data.
 const TEXTS = {
   'heredoc': (text) => `python3 <<'END'\n${text}\nEND`,
@@ -77,6 +93,12 @@ describe('a long line is answered in time that grows in step with it', () => {
           .map((id) => ({ id, size: COMMANDS[id][0], input: (n) => wrap(COMMANDS[id][1](n)) })));
     });
   }
+  it('as a long folder with many names in it', () => {
+    assertInStep(SCRIPT, (guard, command) => guard.check('Bash', { command }, 'strict').blocked,
+      Object.entries(SHARED).flatMap(([name, line]) => Object.entries(FOLDERS).map(([kind, folder]) => ({
+        id: `${name}, ${kind}`, size: 6000, input: (n) => line(folder(n), n), verdict: false,
+      }))));
+  });
   it('as the path of a file tool', () => {
     const paths = { 'service account names': [12000, many('service_account')] };
     for (const tool of ['Read', 'Edit', 'Write']) {
@@ -98,7 +120,47 @@ const LINES = [
   'rm id_rsa', 'rm a && b .env', 'rm .aws/credentials', 'truncate -s 0 a.key ; > .env', 'cat /proc/self/environ', 'xargs -n 1 cat', 'find . -name .env -exec a', 'find a -exec cat',
   'grep -r "a" token', 'grep password x -rn', 'base64 -w 0 .env', 'base64 a/.npmrc.bak', 'sort -k 1 a | codex', 'codex < a.txt', 'llm -f a.txt', 'gemini "x" @src/a', '< a.txt gemini',
   'curl api.x.ai -d "@a"', 'cat a | curl -d @- api.groq.com', 'git diff | https api.openai.com', 'xh api.mistral.ai a@b', 'env -i codex `git show a`', 'dd if=a | timeout 5 aichat',
+  // The two file rules that are matched the same way.
+  'a/service_account-b.json', 'service-account.a/Service.JSON', 'a/.config/gcloud/b/access_tokens.db', '.config/gcloud/credentials',
 ];
+
+describe('a name in a long folder', () => {
+  const LONG = '/' + 'folder/'.repeat(60);
+  const ENDS = ['', 'x', '.ssh', '.aws/', '.config/gcloud', '.azure', '.docker', '.gem', 'service_account', '.env/..', 'config', 'a\\\\.ssh', '.ssh/.', './.ssh/./'];
+  const NAMES = ['a', '.env', '.env.example', 'id_rsa', 'id_x', 'config', 'credentials', 'credentials.json', 'tokens', 'accessTokens.json', 'key.json', 'database.yml', 'known_hosts', './id_rsa/.', 'a/../.env', '.ssh/', 'x.pem', '.env.a.b', '/etc/.netrc', '~/.netrc', '.', './'];
+  const answer = (command, level) => { const { pattern } = check('Bash', { command }, level); return pattern && [pattern.level, pattern.reason]; };
+
+  it('gets the answer that the same name gets in a short one', () => {
+    for (const end of ENDS) {
+      for (const name of NAMES) {
+        for (const level of ['critical', 'high', 'strict']) {
+          for (const line of [(d) => `unzip -d '${d}' x.zip '${name}'`, (d) => `tar -cf x -C '${d}' '${name}'`, (d) => `7z x -o'${d}' x.7z '${name}'`, (d) => `wget -P '${d}' 'http://x/${name}'`]) {
+            assert.deepStrictEqual(answer(line(LONG + end), level), answer(line('/folder/' + end), level), `${level}: ${line('/.../' + end)}`);
+          }
+        }
+      }
+    }
+  });
+  it('keeps the glob that can match a secret file', () => {
+    for (const name of ['id_*', "'id_*'", 'a*', '.aws/*', "'.aws/*'"]) {
+      assert.deepStrictEqual(answer(`tar -cf x -C ${LONG}.ssh ${name}`, 'strict'), answer(`tar -cf x -C /folder/.ssh ${name}`, 'strict'), name);
+    }
+    assert.match(check('Bash', { command: `tar -cf x -C ${LONG}b .aws/* y` }, 'high').pattern.reason, /glob that can match a secret file/);
+  });
+});
+
+it('a refusal can be printed and serialized, before and after the rule was used', () => {
+  for (const file_path of ['/a/service_account.json', '/a/.config/gcloud/credentials']) {
+    for (let k = 0; k < 2; k++) {
+      const result = check('Read', { file_path }, 'high');
+      assert.strictEqual(result.blocked, true, file_path);
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(result)).pattern, { ...result.pattern, regex: {} });
+      assert.deepStrictEqual(Object.keys(result.pattern.regex), []);
+    }
+  }
+  const { pattern } = check('Bash', { command: 'cat .env' }, 'high');
+  assert.strictEqual(JSON.parse(JSON.stringify(pattern)).id, 'cat-env');
+});
 
 describe('a rule gives the answer of the JavaScript engine', () => {
   const rules = [...BASH_PATTERNS, ...SENSITIVE_FILES.filter((p) => p.regex.constructor !== RegExp)];
@@ -115,7 +177,7 @@ describe('a rule gives the answer of the JavaScript engine', () => {
       for (const other of [LINES[(n + 1) % LINES.length], LINES[(n + 7) % LINES.length]]) for (const by of [' ', ' ; ', ' | ', '\n', ' "']) texts.add(line + by + other);
       texts.add(line.toUpperCase());
     });
-    const unmatched = new Set(BASH_PATTERNS.map((p) => p.id));
+    const unmatched = new Set(rules.map((p) => p.id));
     for (const { id, regex } of rules) {
       const engine = new RegExp(regex.source, regex.flags);
       for (const text of texts) {
