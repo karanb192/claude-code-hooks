@@ -35,18 +35,20 @@ const SINCE = {
   SessionEnd: WITH_PLUGINS,
   PermissionRequest: '2.0.45',
   PostToolUseFailure: '2.0.56',
-  ConfigChange: '2.1.48',
+  // The changelog names 2.1.49; the 2.1.48 package already holds the name.
+  ConfigChange: '2.1.49',
   InstructionsLoaded: '2.1.69',
 };
 const CURRENT = '2.1.358';
 
-// Plugins that need a newer version as a whole, with the reason. Their README names it.
+// Plugins that need a newer version as a whole: the first version that loads their
+// hooks, and the version their README names.
 const NEEDS = {
   // Its one hook is for ConfigChange.
-  'config-watch': '2.1.48',
+  'config-watch': { loads: '2.1.49', readme: '2.1.49' },
   // Before 2.1.2 Claude Code runs an approved command without the receipt, so loading
   // the stamping hook on its own there would only add a permission prompt.
-  'pr-provenance-stamp': '2.0.56',
+  'pr-provenance-stamp': { loads: '2.0.56', readme: '2.1.2' },
 };
 
 // https://learn.chatgpt.com/docs/hooks, read on 2027-01-01.
@@ -119,8 +121,9 @@ describe('hook events and the versions that know them', () => {
     const silent = NAMES.filter((name) => claudeHooks(name, WITH_PLUGINS).length === 0);
     assert.deepStrictEqual(silent, Object.keys(NEEDS));
     for (const name of silent) {
-      assert.notDeepStrictEqual(claudeHooks(name, NEEDS[name]), []);
-      assert.match(fs.readFileSync(path.join(PLUGINS, name, 'README.md'), 'utf8'), /^Needs Claude Code 2\.\d+\.\d+ or later/m);
+      assert.notDeepStrictEqual(claudeHooks(name, NEEDS[name].loads), []);
+      const needs = new RegExp(`^Needs Claude Code ${NEEDS[name].readme.replaceAll('.', '\\.')} or later`, 'm');
+      assert.match(fs.readFileSync(path.join(PLUGINS, name, 'README.md'), 'utf8'), needs);
     }
   });
 });
@@ -173,7 +176,8 @@ describe('the split hooks files', () => {
 describe('what the plugins do on a version without the newer event', () => {
   /** A session of that version: each event goes to the hooks the version loaded, through their command. */
   function session(name, version, run) {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cch-events-'));
+    // Resolved: a hook started with a relative HOME would look for it from its own folder.
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cch-events-')));
     const cwd = path.join(home, 'project');
     fs.mkdirSync(cwd);
     const hooks = claudeHooks(name, version);

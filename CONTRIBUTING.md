@@ -25,7 +25,7 @@ plugins/<name>/
 ├── .claude-plugin/
 │   └── plugin.json                 # metadata, and in one case a `hooks` key (see below)
 ├── .codex-plugin/                  # OPTIONAL: if the plugin also runs in Codex CLI, or names a hooks file above
-│   └── plugin.json                 # same version; its `hooks` key names codex-hooks.json
+│   └── plugin.json                 # same version; its `hooks` key names codex-hooks.json, or hooks/hooks.json (see below)
 ├── codex.js                        # OPTIONAL: the Codex entry point
 ├── hooks/
 │   ├── hooks.json                  # event → command wiring
