@@ -15,6 +15,8 @@ Claude Code only. It reads the transcript Claude Code writes and counts lines fr
 
 Restart Claude Code, done. (Or from a shell: `claude plugin install pr-provenance-stamp@claude-code-hooks`.)
 
+Needs Claude Code 2.1.2 or later. Before that, Claude Code runs the command you approve without the receipt, and before 2.0.56 it does not load the plugin's hooks.
+
 ## What it does
 
 | Event | Runs | What happens |
