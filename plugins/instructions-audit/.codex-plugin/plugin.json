@@ -1,7 +1,7 @@
 {
   "name": "instructions-audit",
   "description": "Supported on Claude Code only. This manifest is here so that Codex keeps loading the hooks file it loaded before; InstructionsLoaded, the event that audits each instruction file as Claude Code loads it, does not exist in Codex. See the README.",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "author": {
     "name": "Karan Bansal",
     "url": "https://github.com/karanb192"
