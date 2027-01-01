@@ -32,7 +32,7 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 |------|--------------|-------|---------|
 | `Bash` | `rm` / `unlink` / `shred` / `trash` / `git rm` targets a test file or test directory (`tests/` or a bare `tests`), `find` deletes test files (`-delete`, `-exec rm`), or `mv` / `git mv` moves tests into `/tmp`, `/var/tmp`, `/private/var/tmp`, `$TMPDIR`, `$(mktemp -d)`, `~/.Trash` or `/dev/null` (including `mv -t DIR`) | `critical` | `delete-test` |
 | `Bash` | another program deletes tests, or the delete names them from inside their folder: see [Ways to delete a test](#ways-to-delete-a-test) | `critical` | `delete-test` |
-| `Bash` | the command cannot be followed: it changes into a directory more than 4,096 characters deep, or wraps a command in more than 32 pairs of `( )` (nested subshells or arithmetic; parentheses inside a command's words, such as `$( )`, are not counted). It is refused whole, whatever else it holds | `critical` | `too-deep` |
+| `Bash` | the command cannot be followed: it changes into a directory more than 4,096 characters deep, or wraps a command in more than 32 pairs of `( )` (nested subshells or arithmetic; parentheses inside a command's words, such as `$( )`, are not counted there), or holds more than 200 `$( )` inside each other, more than 16 scripts inside scripts (`sh -c`, `eval`, `xargs`), or brace lists and variables that stand for more than 2 million characters of names. It is refused whole, whatever else it holds | `critical` | `too-deep` |
 | `Bash` | `mv` / `git mv` renames a test file to a disabled name (`.bak`, `.backup`, `.old`, `.orig`, `.disabled`, `.off`, `.skip`, `.skipped`, `.ignore`, `.ignored`, `.tmp`, `~`, also as `a.test.js{,.bak}`), renames it from a test name to a name the runner does not collect (`a.test.js` to `a.js`), or renames a test folder to a non-test name | `high` | `rename-test` |
 | `Edit` / `MultiEdit` | the edit adds a skip/xfail/ignore marker to an existing test file, judged on the file as it will be after the edit (so `.skip` inserted right after `it` counts) | `high` | `skip-test` |
 | `Write` | it rewrites an existing test file and the new content has more skip/xfail/ignore markers than the file on disk | `high` | `skip-test` |
@@ -55,14 +55,12 @@ Besides looking for a delete in the text, the hook reads a line the way a shell 
 | `git clean -f` of a test folder (not `-n`, and not `-X`, which removes ignored files only) | `git clean -fdx tests` |
 | A delete that another program runs on what it finds: `find`, `fd`, `xargs`, `parallel`, a loop, `git grep -O` | `git ls-files tests \| xargs rimraf`, `git grep -Orm x tests/a.test.js` |
 | Names and programs put together from quotes, variables, brace lists or globs | `T=tests; rm -rf "$T"`, `rm -rf te"st"s` |
-| A delete call in the text given to `python -c`, `node -e`, `ruby -e`, `perl -e` or `php -r`, or in a heredoc for them | `python3 -c "import shutil; shutil.rmtree('tests')"` |
 
 Inside a test folder, `mv` to a temp folder is also a delete, and `mv` to a disabled name is a rename.
 
 - **When the session's folder is a test folder**, deleting anything in it is refused except build output, caches, lock files and editor leftovers (`__pycache__`, `*.pyc`, `node_modules`, `coverage`, `dist`, `build`, `bin`, `obj`, `*.log`, `.DS_Store` and the like). A name the hook cannot see, such as `"$TMPFILE"`, is allowed.
 - **A project kept in a folder called `test` is not a test folder.** Folder names above the git repository do not count. Without a repository, a folder directly in the home or temp folder counts as a project, whatever its name.
 - **A `cd` counts only when the shell makes it.** Inside a test folder, `cd ../src; rm old.js` is allowed when `../src` exists, or when the line stops without it (`cd ../src && ...`, `cd ../src || exit 1`, `set -e`). Otherwise the delete may still run in the test folder, and it is judged there too.
-- In inline code only calls count. A delete in a comment or in quoted text is not one.
 - Output folders above a test folder are output too, so `npx rimraf dist/test` is allowed. `packages/build/tests` is refused, because a package can be called `build`.
 
 A test file name in one command and `rm` or `mv` in another are read as a delete or rename of that test, and the line is refused. There are three exceptions. In all of them a plain line has at most 4,096 characters, only literal words (no variable, substitution, glob or brace list), and no redirect but `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null`, written without a space:

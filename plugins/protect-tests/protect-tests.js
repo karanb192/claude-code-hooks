@@ -519,8 +519,10 @@ const GENERATED = /(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|coverage|\
 
 // Judged on the path the word leads to: build/../unit is unit, and every name of
 // a brace list has to be output.
-const isGenerated = (word) => GENERATED.test(word) &&
-  expandBraces(word).every(w => GENERATED.test(path.posix.normalize(w)));
+function isGenerated(word) {
+  if (!GENERATED.test(word)) return false;
+  try { return expandBraces(word, { left: MAX_SPELLED }).every(w => GENERATED.test(path.posix.normalize(w))); } catch { return false; }
+}
 
 function deletesInTestDir(cmd, cwd) {
   return commandsWithDir(cmd, cwd).some(({ part, dir, moved }) => {
@@ -574,53 +576,8 @@ const GIT_OPTIONS = {
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}', 'coproc']);
 const XARGS = { values: 'adEIJLnPRSs', optional: 'iel', long: { 'arg-file': 'a', delimiter: 'd', 'max-args': 'n', 'max-procs': 'P', 'max-chars': 's', 'max-lines': 'l', replace: 'i', eof: 'e', 'process-slot-var': '=' } };
 const PARALLEL = { values: 'jPnNISa', long: { jobs: 'j', 'max-args': 'n', 'max-procs': 'P', 'arg-file': 'a', colsep: '=', delay: '=', timeout: '=', joblog: '=', retries: '=' } };
-// Programs that take code on the line. code: the options that hold it.
-const PYTHON = { values: 'cmWX', code: 'c' };
-const NODE = { values: 'erC', long: { eval: 'e', print: 'p', require: 'r', import: '=', 'input-type': '=', loader: '=', conditions: 'C', 'env-file': '=' }, code: 'ep' };
-const INTERPRETERS = {
-  python: PYTHON, pypy: PYTHON, node: NODE, bun: NODE, deno: NODE, perl: { values: 'eEI', optional: 'MmFDxCi', code: 'eE' },
-  ruby: { values: 'eIrCE', optional: 'iFKTWx', code: 'e' }, php: { values: 'rBREFdczf', long: { run: 'r' }, code: 'rBRE' },
-};
-const interpreterOf = (program) => { const name = program.replace(/[\d.]+$/, ''); return Object.hasOwn(INTERPRETERS, name) ? INTERPRETERS[name] : null; };
-// In code whose texts are taken out, ‹n› stands for the n-th text.
-const CODE_DELETE = /\b(?:os\.(?:remove|removedirs|rmdir)|shutil\.rmtree|(?:rm|rmdir|unlink)(?:Sync)?(?=\s*\()|unlink(?=\s+\S)|File\.(?:delete|unlink)|FileUtils\.(?:rm|remove)\w*|rmtree|remove_tree|rimraf(?:\.sync)?)(?![\w=])\s*\(?\s*/g;
-const CODE_START = /\b(?:exec\w*|spawn\w*|system|popen\w*|run|call|check_call|check_output|getoutput)\s*\(?\s*(?:\[\s*)?((?:‹\d+›[\s,[]*)+)/gi;
-const CODE_EVAL = /\b(?:exec|eval)\s*\(\s*‹(\d+)›/g;
-
-// The pieces of code that are not plain: a text, a comment, a pattern between
-// slashes, and the signs that stand for a text. The limit keeps a run of quotes
-// that never end from being read to the end from each of them.
-const QUOTED = '("""|\'\'\')[^]*?\\1|"(?:\\\\[^]|[^"\\\\\\n]){0,2000}"|\'(?:\\\\[^]|[^\'\\\\\\n]){0,2000}\'|`(?:\\\\[^]|[^`\\\\]){0,2000}`';
-const SLASHED = '/(?:\\\\.|\\[(?:\\\\.|[^\\]\\\\\\n]){0,200}\\]|[^/\\\\\\n[])+/|#[^\\n]*|[‹›]';
-const SLASH_CODE = new RegExp(`${QUOTED}|//[^\\n]*|/\\*[^]*?(?:\\*/|$)|${SLASHED}`, 'g');
-const HASH_CODE = new RegExp(`${QUOTED}|${SLASHED}`, 'g');
-
-// Splits code into what runs and the texts it holds: comments go, and each
-// quoted text becomes ‹n›. A quote with no end on its line is no text.
-function splitCode(code, language) {
-  const slashComments = /^(?:node|bun|deno|php)/.test(language);
-  const hashComments = !/^(?:node|bun|deno)/.test(language);
-  const texts = [];
-  const piece = slashComments ? SLASH_CODE : HASH_CODE;
-  piece.lastIndex = 0;
-  let runs = '';
-  let from = 0;
-  for (let m; (m = piece.exec(code));) {
-    const [text] = m;
-    const before = (code.slice(Math.max(0, m.index - 16), m.index).match(/(\S)\s*$/) || [, ''])[1];
-    const comment = text[0] === '#' ? hashComments && !(/^(?:perl|ruby)/.test(language) && /[\w$]/.test(code[m.index - 1] ?? ''))
-      : /^\/[/*]/.test(text) && slashComments;
-    const pattern = text[0] === '/' && !comment && !/^python/.test(language) && !/^\/[/*]/.test(text) && /^[(,=:[!&|?{};~]?$/.test(before);
-    if (!comment && !pattern && /^[/#]/.test(text)) { piece.lastIndex = m.index + 1; continue; }
-    runs += code.slice(from, m.index);
-    from = piece.lastIndex;
-    if (comment || pattern || /[‹›]/.test(text[0])) { runs += ' '; continue; }
-    const quote = m[1] ? 3 : 1;
-    runs += `‹${texts.length}›`;
-    texts.push({ text: text.slice(quote, -quote).replace(/\\(.)/g, (all, c) => c === 'n' ? '\n' : c === 't' ? '\t' : c), quote: text[0] });
-  }
-  return { runs: runs + code.slice(from), texts };
-}
+// Options of the programs that can run a package's script by its path.
+const NODE = { values: 'erpC', long: { eval: 'e', print: 'p', require: 'r', import: '=', 'input-type': '=', loader: '=', conditions: 'C', 'env-file': '=' } };
 
 // Options as a program reads them. values: letters that take the rest of their
 // word or the next one. optional: letters that take the rest of their word.
@@ -668,36 +625,58 @@ const ITEM = /[\x01\x05\x06]/;
 const [OPEN, COMMA, CLOSE] = ['\x02', '\x03', '\x04'];
 // A name that a loop reads from a list given after its done.
 const LATER = '\x05';
-const MAX_NAMES = 64;
-const MAX_NAMES_LENGTH = 16384;
+// How much one line may hold: scripts inside scripts, $( ) inside $( ), and
+// characters of all the names that its brace lists and variables stand for. A
+// line beyond that is refused, because what it does was not read to the end.
 const MAX_SCRIPTS = 16;
 const MAX_NESTED = 200;
+const MAX_SPELLED = 2 * 1024 * 1024;
+const notFollowed = () => new TooDeep('a command that holds more scripts, substitutions or names than can be followed');
+const lengthOf = (names) => names.reduce((sum, n) => sum + n.length + 1, 0);
+function spend(budget, amount) {
+  budget.left -= amount;
+  if (budget.left < 0) throw notFollowed();
+}
 
-// Every name a brace list stands for. A list that is too long to write out
-// stays one name.
-function expandBraces(word, [open, comma, close] = ['{', ',', '}']) {
-  const names = [];
-  const queue = [word];
-  while (queue.length) {
-    if (names.length + queue.length > MAX_NAMES || queue.length * word.length > MAX_NAMES_LENGTH) return [word];
-    const name = queue.pop();
-    const end = name.indexOf(close);
-    const start = end < 0 ? -1 : name.lastIndexOf(open, end);
-    const list = start < 0 ? '' : name.slice(start + 1, end);
-    if (!list.includes(comma)) { names.push(name); continue; }
-    for (const item of list.split(comma)) queue.push(name.slice(0, start) + item + name.slice(end + 1));
+// Every start with every end.
+function combine(starts, ends, budget) {
+  if (starts.length === 1 && ends.length === 1) return [starts[0] + ends[0]];
+  spend(budget, starts.length * lengthOf(ends) + ends.length * lengthOf(starts));
+  return starts.flatMap(a => ends.map(b => a + b));
+}
+
+// Every name a word with brace lists stands for. Braces without a comma, or
+// without an end, are characters of the name.
+function expandBraces(word, budget, [open, comma, close] = ['{', ',', '}']) {
+  if (!word.includes(comma)) return [word];
+  const stack = [{ lists: [], names: [''] }];
+  const add = (names) => { const top = stack[stack.length - 1]; top.names = combine(top.names, names, budget); };
+  for (const part of word.split(new RegExp(`([${open}${comma}${close}])`))) {
+    const top = stack[stack.length - 1];
+    if (part === open) stack.push({ lists: [], names: [''] });
+    else if (part === comma && stack.length > 1) { top.lists.push(top.names); top.names = ['']; } else if (part === close && stack.length > 1) {
+      stack.pop();
+      add(top.lists.length ? [...top.lists, top.names].flat() : top.names.map(n => open + n + close));
+    } else if (part) add([part]);
   }
-  return names;
+  while (stack.length > 1) {
+    const { lists, names } = stack.pop();
+    add([open]);
+    for (const list of [...lists, names]) { if (list !== lists[0] && lists.length) add([comma]); add(list); }
+  }
+  return stack[0].names;
 }
 
 const TEST_FOLDERS = ['test', 'tests', '__tests__', 'spec', 'specs'];
+const LONGEST_FOLDER = 9;
 // A folder name of tests, or a glob that matches one and has three characters
 // of its own, so that * and t* are not read as tests.
 function namesTestFolder(name) {
   if (TEST_DIR_NAME.test(name)) return true;
-  if (name.length > MAX_NAMES || !/[*?[]/.test(name) || name.replace(/\[[^\]]*\]|[*?]/g, '').length + (name.match(/\[/g) || []).length < 3) return false;
-  const pattern = name.toLowerCase().replace(/\*+|\?|\[[!^]?[\w-]+\]|[^\w]/g, (m) =>
-    m[0] === '*' ? '.*' : m === '?' ? '.' : m.length > 1 ? m.replace('[!', '[^') : '\\' + m);
+  if (!/[*?[]/.test(name)) return false;
+  const parts = name.toLowerCase().match(/\*+|\[[!^]?[\w-]+\]|[^]/g);
+  if (parts.filter(p => p[0] !== '*').length > LONGEST_FOLDER || parts.filter(p => !/^[*?]/.test(p)).length < 3) return false;
+  const pattern = parts.map(p => p[0] === '*' ? '.*' : p === '?' ? '.' : p.length > 1 ? p.replace('[!', '[^') : /\w/.test(p) ? p : '\\' + p).join('');
   try { const re = new RegExp(`^${pattern}$`); return TEST_FOLDERS.some(f => re.test(f)); } catch { return false; }
 }
 
@@ -716,7 +695,7 @@ function kindOf(p, insideOutput = true) {
 }
 
 const slashes = (p) => p.replace(/\\/g, '/');
-const homeFolder = () => slashes(process.env.HOME || process.env.USERPROFILE || '').replace(/\/+$/, '');
+const homeFolder = () => { const home = slashes(process.env.HOME || process.env.USERPROFILE || ''); return home && path.posix.normalize(home).replace(/\/$/, ''); };
 const isInside = (p, folder) => p === folder || p.startsWith(folder === '/' ? '/' : folder + '/');
 const TEMP_FOLDER = /^(?:(?:\/private)?\/(?:var\/)?tmp|(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/T)(?=\/|$)/;
 function tempFolder(p) {
@@ -751,6 +730,8 @@ function readVerdict(line, cwd, root) {
   const baseIsTest = !root && kindOf(withoutContainer(base) + '/', false) === 'test';
   let verdict = null;
   let deletesLater = false;
+  const budget = { left: MAX_SPELLED };
+  const deeper = (depth) => { if (depth >= MAX_SCRIPTS) throw notFollowed(); return depth + 1; };
   const report = (found) => { if (found && verdict !== 'delete-test') verdict = found; };
 
   const kindOfAbsolute = (abs) => {
@@ -765,7 +746,7 @@ function readVerdict(line, cwd, root) {
     return folder.abs === null || p[0] === HIDDEN || ITEM.test(p[0]) ? null : path.posix.join(folder.abs, p).replace(/(.)\/$/, '$1');
   };
   const folderAt = (abs) => {
-    if (abs !== null && abs.length > MAX_DIR_LENGTH) abs = null;
+    if (abs !== null && abs.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed');
     const temp = abs === null ? null : tempFolder(abs);
     return { abs, kind: abs === null ? 'other' : kindOfAbsolute(abs + '/'), holdsProjects: abs !== null && (temp !== null && !isInside(base, temp) || withoutContainer(abs) === '') };
   };
@@ -812,9 +793,10 @@ function readVerdict(line, cwd, root) {
   // goes on all the same; finish() in read settles that.
   const enter = (state, to) => {
     const from = state.folder;
+    if (to.length > MAX_DIR_LENGTH) return; // no system takes a path this long
     const move = (folder) => folderAt(to === '-' ? null : resolveIn(folder, to));
     const next = move(from);
-    if (from.or) next.or = from.or.map(move);
+    if (from.or) next.or = from.or.map(f => { const to = move(f); spend(budget, to.abs?.length ?? 1); return to; });
     const sure = state.errexit || next.abs === null || from.abs === null || isInside(from.abs, next.abs) || (next.kind === from.kind && !from.or);
     if (!sure) state.left ??= from;
     state.folder = next;
@@ -823,59 +805,23 @@ function readVerdict(line, cwd, root) {
     const { left, folder } = state;
     state.left = null;
     if (!left || isDirectory(folder.abs ?? '')) return;
-    state.folder = { ...folder, or: [...(folder.or || []), left, ...(left.or || [])].slice(0, 8) };
+    state.folder = { ...folder, or: [...new Map([...(folder.or || []), left, ...(left.or || [])].map(f => [f.abs, f])).values()] };
   };
 
   // A command started once per item of a list: {} or the -I word is the item,
   // and without one the items follow the other words.
   const runWithItems = (argv, item, feed, state, depth) => {
-    if (!argv.length || depth > MAX_SCRIPTS) return;
+    if (!argv.length) return;
     const mark = feed || HIDDEN;
     const filled = item ? argv.map(w => w.includes(item) ? w.split(item).join(mark) : w) : argv;
-    run(filled.some((w, i) => w !== argv[i]) ? filled : [...argv, mark], inner(state), {}, depth + 1);
+    run(filled.some((w, i) => w !== argv[i]) ? filled : [...argv, mark], inner(state), {}, deeper(depth));
   };
 
   const runScript = (text, args, state, depth) => {
-    if (depth > MAX_SCRIPTS) return;
     const nested = inner(state);
-    args.slice(0, MAX_NAMES).forEach((w, i) => { nested.vars[i] = [w]; });
+    args.forEach((w, i) => { nested.vars[i] = [w]; });
     nested.vars['@'] = nested.vars['*'] = args.length > 1 ? args.slice(1) : [HIDDEN];
-    read(text, nested, depth + 1);
-  };
-
-  // Inline code. Only calls count: what a comment or a text says is data.
-  const readCode = (code, language, state, depth) => {
-    if (depth > MAX_SCRIPTS) return;
-    const { folder } = state;
-    const { runs, texts } = splitCode(code, language);
-    const text = (n) => texts[n]?.text ?? '';
-    const numbers = (part) => [...part.matchAll(/‹(\d+)›/g)].map(m => text(m[1]));
-    const values = new Map(); // name -> whether a text it is set to is a test, or null when the code does not show it
-    for (const [, name, n] of runs.matchAll(/([$\w]+)\s*=(?!=)\s*(?:‹(\d+)›(?=\s*(?:[;\n),]|$)))?/g)) {
-      values.set(name, n === undefined || values.get(name) === null ? null : values.get(name) || isTest(folder, text(n)));
-    }
-    let unseen = false; // a delete of something the code does not name there
-    for (const call of runs.matchAll(CODE_DELETE)) {
-      const after = runs.slice(call.index + call[0].length, call.index + call[0].length + 400);
-      const before = runs.slice(Math.max(0, call.index - 40), call.index);
-      const joined = after.match(/^(?:[\w.]*\b(?:join|resolve|normalize)|(?:pathlib\.)?Path)\(\s*((?:‹\d+›[\s,]*)+)\)/);
-      const direct = after.match(/^\[?\s*((?:‹\d+›[\s,]*)+)(\+?)/);
-      const name = after.match(/^([$\w]+)\s*(?:[,);\n]|$)/);
-      const receiver = before.match(/‹(\d+)›\s*\)\s*\.$/) || before.match(/([$\w]+)\.$/);
-      let names = null;
-      let known = null;
-      if (joined) names = [numbers(joined[1]).join('/')];
-      else if (direct) names = direct[2] && !direct[1].match(/‹(\d+)›/g).some(n => numbers(n)[0].includes('/')) ? null : /^\[/.test(after) ? numbers(direct[1]) : [numbers(direct[1])[0]];
-      else if (/^\)/.test(after) && receiver) names = /^\d+$/.test(receiver[1]) && receiver[0][0] === '‹' ? [text(receiver[1])] : null;
-      if (!names) known = values.get((name || (/^\)/.test(after) && receiver) || [])[1]);
-      if (known || names?.some(n => isTest(folder, n))) return report('delete-test');
-      if (!names && known !== false) unseen = true;
-    }
-    if (unseen && texts.some(t => kindOf(t.text) === 'test')) return report('delete-test');
-    // A program the code starts: one text, or a list of words.
-    for (const [, words] of [...runs.matchAll(CODE_START)].slice(0, MAX_NAMES)) runScript(numbers(words).join(' '), [], state, depth);
-    if (/^(?:perl|ruby|php)/.test(language)) for (const t of texts.slice(0, MAX_NAMES)) if (t.quote === '`') runScript(t.text, [], state, depth);
-    for (const [, n] of [...runs.matchAll(CODE_EVAL)].slice(0, MAX_NAMES)) readCode(text(n), language, state, depth + 1);
+    read(text, nested, deeper(depth));
   };
 
   // The name a search pattern looks for: \.test\.js$ is x.test.js.
@@ -968,8 +914,13 @@ function readVerdict(line, cwd, root) {
     const rest = args.slice(i + 1);
     const top = root || (baseIsTest ? null : base);
     // :/x and :(top)x start at the top of the repository; :!x leaves x out.
-    const paths = (words) => words.filter(w => !/^:(?:[!^]|\([^)]*exclude)/.test(w))
-      .map(w => w.replace(/^:(?:\/|\([^)]*\btop\b[^)]*\))/, () => (top === null ? HIDDEN : top) + '/').replace(/^:\([^)]*\)/, ''));
+    const paths = (words) => words.flatMap((w) => {
+      const [, magic, rest] = w.match(/^:(?:\(([^)]*)\)|([/!^]))/) || [];
+      if (magic === undefined && rest === undefined) return [w];
+      if (rest === '!' || rest === '^' || magic?.includes('exclude')) return [];
+      const name = w.slice(rest ? 2 : magic.length + 3);
+      return [rest || magic.split(',').includes('top') ? `${top === null ? HIDDEN : top}/${name}` : name];
+    });
     const at = { ...state, folder };
     const { given, operands } = readOptions(rest, Object.hasOwn(GIT_OPTIONS, sub ?? '') ? GIT_OPTIONS[sub] : {});
     if (given.has('n') && /^(?:rm|clean|mv)$/.test(sub)) return {}; // a dry run
@@ -994,28 +945,28 @@ function readVerdict(line, cwd, root) {
     const { operands, target, flagged } = moveOperands(args);
     if (!target) return;
     const home = homeFolder();
-    const at = resolveIn(folder, target) ?? target;
+    const at = resolveIn(folder, target) ?? path.posix.normalize(target);
     const temp = tempFolder(at);
     const discards = TEMP_DEST.test(target) || (temp !== null && !isInside(base, temp)) || (home && isInside(at, `${home}/.Trash`));
     for (const source of operands.filter(w => isTest(folder, w))) {
       if (discards) return report('delete-test');
-      const src = source.replace(/(.)\/+$/, '$1');
+      const src = path.posix.normalize(source).replace(/(.)\/$/, '$1');
       const file = TEST_NAME.test(src);
       const isFolder = TEST_DIR_NAME.test(resolveIn(folder, src) ?? src);
-      const moved = `${at.replace(/\/+$/, '')}/${path.posix.basename(src)}`;
+      const moved = `${at.replace(/\/$/, '')}/${path.posix.basename(src)}`;
       const keeps = (to) => !DISABLED_NAME.test(to) && (!file || TEST_NAME.test(to) || /(?:^|\/)__tests__\//.test(to)) && (!isFolder || TEST_DIR_NAME.test(to));
       const intoDir = flagged || operands.length > 1 || /\/$/.test(target);
       if (!keeps(intoDir ? moved : at) && (intoDir || !keeps(moved) || !isDirectory(at))) report('rename-test');
     }
   };
 
-  const nameOf = (word) => word.slice(word.lastIndexOf('/') + 1).toLowerCase().replace(/^npm:/, '').replace(/(.)@.*$/, '$1').replace(/\.(?:exe|[cm]?js)$/, '');
+  const nameOf = (word) => word.slice(word.lastIndexOf('/') + 1).toLowerCase().replace(/^npm:/, '').replace(/^([^]+?)@[^]*$/, '$1').replace(/\.(?:exe|[cm]?js)$/, '');
 
   // One command. io: env (assignments in front of it), piped and feed (what
   // comes before it in the pipeline, and whether that lists tests), text (its
   // input, when the line shows it). Returns feed and, when known, output.
   const run = (argv, state, io, depth) => {
-    for (let guard = 0; guard < MAX_NESTED; guard++) {
+    for (let starters = 0; starters < MAX_NESTED; starters++) {
       const program = nameOf(argv[0] || '');
       const args = argv.slice(1);
       if (FILE_DELETERS.has(program)) {
@@ -1071,16 +1022,11 @@ function readVerdict(line, cwd, root) {
         argv = words;
         continue;
       }
-      const interpreter = interpreterOf(program);
-      if (interpreter) {
-        const { given, rest } = readOptions(args, interpreter, true);
-        const code = [...interpreter.code].flatMap(c => given.get(c) || []).filter(Boolean);
-        if (!code.length && (given.has('p') || rest[0] === 'eval') && interpreter === NODE) code.push(operandsOf(rest[0] === 'eval' ? rest.slice(1) : rest)[0] || '');
-        if (program === 'ruby' && given.has('C')) state = { ...inner(state), folder: folderAt(resolveIn(state.folder, given.get('C')[0])) };
-        if (code.length) readCode(code.join('\n'), program, state, depth);
-        else if (/\/(?:rimraf|del-cli|trash-cli|premove)(?:\/|$)/.test(rest[0] || '')) { argv = ['rimraf', ...rest.slice(1)]; continue; }
-        else if (io.text && (!rest.length || rest[0] === '-')) readCode(io.text, program, state, depth);
-        return {};
+      if (/^(?:node|bun|deno)$/.test(program)) {
+        const { rest } = readOptions(args, NODE, true);
+        if (!/\/(?:rimraf|del-cli|trash-cli|premove)(?:\/|$)/.test(rest[0] || '')) return {};
+        argv = ['rimraf', ...rest.slice(1)];
+        continue;
       }
       switch (BUILTINS.has(program) && argv[0] !== program ? '' : program) {
         case 'cd': case 'pushd': {
@@ -1109,7 +1055,7 @@ function readVerdict(line, cwd, root) {
           if (state.stack) { state.folder = state.stack.folder; state.stack = state.stack.next; }
           return {};
         case 'eval': case 'concurrently':
-          if (depth < MAX_SCRIPTS) for (const text of program === 'eval' ? [(args[0] === '--' ? args.slice(1) : args).join(' ')] : args) read(text, state, depth + 1);
+          for (const text of program === 'eval' ? [(args[0] === '--' ? args.slice(1) : args).join(' ')] : args) read(text, state, deeper(depth));
           return {};
         case 'trap': runScript(operandsOf(args)[0] || '', [], state, depth); return {};
         case 'export': case 'declare': case 'local': case 'typeset': case 'readonly':
@@ -1124,7 +1070,6 @@ function readVerdict(line, cwd, root) {
         case 'mapfile': case 'readarray':
           state.vars[operandsOf(args, { values: 'dnOsuCc' })[0] || 'MAPFILE'] = [io.feed || HIDDEN];
           return {};
-        case 'awk': case 'gawk': readCode(operandsOf(args, { values: 'Fvf' })[0] || '', 'awk', state, depth); return { feed: io.feed };
         case 'sed': case 'gsed':
           // s/^tests/dist/ hands on other names than it was given.
           return { feed: io.feed && !args.some(a => [...a.matchAll(/s([^\w\s\\])(?:\\.|(?!\1)[^\\])*\1((?:\\.|(?!\1)[^\\])*)\1/g)].some(m => isOutput(m[2]))) && io.feed };
@@ -1166,7 +1111,7 @@ function readVerdict(line, cwd, root) {
           return { feed: io.feed || (!io.piped && args.some(w => kindOf(w) === 'test') && TEST_ITEM) };
       }
     }
-    return {};
+    throw notFollowed();
   };
 
   const read = (text, state, depth) => {
@@ -1175,7 +1120,7 @@ function readVerdict(line, cwd, root) {
     let nested = 0;
 
     const nest = (close, from) => {
-      if (++nested > MAX_NESTED) { i = text.length; nested--; return {}; }
+      if (++nested > MAX_NESTED) throw notFollowed();
       const result = list(close, inner(from));
       nested--;
       return result;
@@ -1190,16 +1135,22 @@ function readVerdict(line, cwd, root) {
     };
     const substitution = (from) => {
       const { feed, output } = nest(')', from);
-      return output !== undefined ? output.replace(/\n+$/, '') : feed || HIDDEN;
+      if (output === undefined) return feed || HIDDEN;
+      let end = output.length;
+      while (output[end - 1] === '\n') end--;
+      return output.slice(0, end);
     };
 
     // At a $: the values it stands for.
     const dollar = (from) => {
-      if (nested >= MAX_NESTED) { i = text.length; return [HIDDEN]; }
-      nested++;
       const values = dollarValues(from);
-      nested--;
       return values.length ? values : [''];
+    };
+    const otherwiseText = (from) => {
+      if (++nested > MAX_NESTED) throw notFollowed();
+      const names = quoted('}', from);
+      nested--;
+      return names;
     };
     const dollarValues = (from) => {
       if (text[i + 1] === '(') {
@@ -1223,21 +1174,15 @@ function readVerdict(line, cwd, root) {
         const otherwise = preset.exec(text);
         if (otherwise) {
           i = preset.lastIndex;
-          const word = quoted('}', from);
+          const word = otherwiseText(from);
           values ??= word;
-        } else if (!plain) { quoted('}', from); values = [HIDDEN]; } else i++;
+        } else if (!plain) { otherwiseText(from); values = [HIDDEN]; } else i++;
       }
       return values ?? [HIDDEN];
     };
 
-    const combine = (names, more) => {
-      if (more.length === 1) return names.map(n => n + more[0]);
-      if (names.length * more.length > MAX_NAMES || names.length * more.length * (names[0].length + (more[0] || '').length) > MAX_NAMES_LENGTH) return [names[0] + HIDDEN];
-      return names.flatMap(n => more.map(m => n + m));
-    };
-
-    // A variable that holds itself twice over grows without end.
-    const put = (names, values) => combine(names, names[0].length + values[0].length > MAX_NAMES_LENGTH ? [HIDDEN] : values);
+    // What a variable stands for is paid for each time it is used.
+    const put = (names, values) => { spend(budget, lengthOf(values)); return combine(names, values, budget); };
 
     // Text up to an unquoted close, in which only $ ` and \ are special.
     const quoted = (close, from) => {
@@ -1246,12 +1191,12 @@ function readVerdict(line, cwd, root) {
       while (i < text.length) {
         plain.lastIndex = i;
         const run = plain.exec(text);
-        if (run) { i = plain.lastIndex; names = combine(names, [run[0]]); continue; }
+        if (run) { i = plain.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
         if (ch === close) { i++; return names; }
         if (ch === '$') names = put(names, dollar(from));
-        else if (ch === '`') names = combine(names, [backticks(from)]);
-        else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [/[$`"\\}]/.test(text[i + 1]) ? text[i + 1] : text.slice(i, i + 2)]); i += 2; } else i++;
+        else if (ch === '`') names = put(names, [backticks(from)]);
+        else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [/[$`"\\}]/.test(text[i + 1]) ? text[i + 1] : text.slice(i, i + 2)], budget); i += 2; } else i++;
       }
       return names;
     };
@@ -1259,8 +1204,7 @@ function readVerdict(line, cwd, root) {
       const start = ++i;
       while (i < text.length && text[i] !== '`') i += text[i] === '\\' ? 2 : 1;
       const script = text.slice(start, i++).replace(/\\([`$\\])/g, '$1');
-      if (depth >= MAX_SCRIPTS) return HIDDEN;
-      const { feed, output } = read(script, inner(from), depth + 1);
+      const { feed, output } = read(script, inner(from), deeper(depth));
       return output !== undefined ? output : feed || HIDDEN;
     };
 
@@ -1273,31 +1217,31 @@ function readVerdict(line, cwd, root) {
       while (i < text.length && !/[\s;&|<>()]/.test(text[i])) {
         plain.lastIndex = i;
         const run = plain.exec(text);
-        if (run) { i = plain.lastIndex; names = combine(names, [run[0]]); continue; }
+        if (run) { i = plain.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
         if (ch === "'") {
           const end = text.indexOf("'", i + 1);
-          names = combine(names, [text.slice(i + 1, end < 0 ? text.length : end)]);
+          names = combine(names, [text.slice(i + 1, end < 0 ? text.length : end)], budget);
           i = end < 0 ? text.length : end + 1;
-        } else if (ch === '"') { i++; names = combine(names, quoted('"', from)); }
-        else if (ch === '`') names = combine(names, backticks(from).split(/\s+/));
-        else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [text[i + 1] ?? '']); i += 2; }
+        } else if (ch === '"') { i++; names = combine(names, quoted('"', from), budget); }
+        else if (ch === '`') names = put(names, backticks(from).split(/\s+/));
+        else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [text[i + 1] ?? ''], budget); i += 2; }
         else if (ch === '$') {
           if (text[i + 1] === "'" || text[i + 1] === '"') { i++; continue; }
           names = put(names, dollar(from).flatMap(v => v.split(/\s+/)));
         } else if (ch === '~') {
           const home = i === start && /[\s;&|)/]|$/.test(text[i + 1] ?? '') && !/[\w.-]/.test(text[i + 1] ?? '');
-          names = combine(names, [home ? homeFolder() || HIDDEN : ch]);
+          names = combine(names, [home ? homeFolder() || HIDDEN : ch], budget);
           i++;
         } else {
           braces ||= ch === '{';
-          names = combine(names, [ch === '{' ? OPEN : ch === ',' ? COMMA : CLOSE]);
+          names = combine(names, [ch === '{' ? OPEN : ch === ',' ? COMMA : CLOSE], budget);
           i++;
         }
       }
       const literal = (n) => n.replace(/[\x02-\x04]/g, c => '{,}'[c.charCodeAt(0) - 2]);
-      if (braces) names = names.flatMap(n => expandBraces(n, [OPEN, COMMA, CLOSE]));
-      return { names: names.slice(0, MAX_NAMES).map(literal), bare: text.slice(start, i) };
+      if (braces) names = names.flatMap(n => expandBraces(n, budget, [OPEN, COMMA, CLOSE]));
+      return { names: names.map(literal), bare: text.slice(start, i) };
     };
 
     // At <<: takes the text below the line, and returns it.
@@ -1319,7 +1263,7 @@ function readVerdict(line, cwd, root) {
       }
       if (at >= text.length) bodies = text.length;
       const body = text.slice(begin, at);
-      if (!/["'\\]/.test(mark.bare) && depth < MAX_SCRIPTS) read(`: "${body.replace(/"/g, '\\"')}"`, inner(from), depth + 1);
+      if (!/["'\\]/.test(mark.bare) && /[$`]/.test(body)) read(`: "${body.replace(/"/g, '\\"')}"`, inner(from), deeper(depth));
       return body;
     };
 
@@ -1379,7 +1323,7 @@ function readVerdict(line, cwd, root) {
             }
             i++;
             words.pop();
-            state.vars[last.bare.slice(0, -1)] = values.slice(0, MAX_NAMES);
+            state.vars[last.bare.slice(0, -1)] = values;
           } else if (!shifts()) { i++; before = nest(')', state); }
         } else if (ch === '<' || ch === '>') {
           if (text[i + 1] === '(') { i += 2; given = nest(')', state).feed || given; continue; }
@@ -1414,7 +1358,7 @@ function readVerdict(line, cwd, root) {
     }
     if (i === words.length) { Object.assign(state.vars, env); return {}; }
     if (/^(?:for|select)$/.test(words[i].bare) && words[i + 2]?.bare === 'in') {
-      state.vars[words[i + 1].names[0]] = words.slice(i + 3).flatMap(w => w.names).slice(0, MAX_NAMES);
+      state.vars[words[i + 1].names[0]] = words.slice(i + 3).flatMap(w => w.names);
       return {};
     }
     const argv = words.slice(i).flatMap(w => w.names).filter(n => n !== '');

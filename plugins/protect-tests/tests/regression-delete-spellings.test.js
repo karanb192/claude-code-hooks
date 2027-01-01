@@ -114,14 +114,6 @@ describe('Regression: programs that delete', () => {
     each(['git clean -fdx tests', 'git clean -f -d -- tests/unit', 'git -C tests clean -fdx'], 'delete-test');
     each(['git clean -nd tests', 'git clean -fdX tests', 'git clean -fd src', 'git clean -fdx node_modules dist'], 'allow');
   });
-
-  it('denies a delete by inline code', () => {
-    each([`python3 -c "import shutil; shutil.rmtree('tests')"`, `python3 -c "import os; os.remove('tests/a.py')"`, `python3 - <<'EOF'\nimport shutil\nshutil.rmtree("tests")\nEOF`, `node -e "require('fs').rmSync('tests', { recursive: true })"`,
-      `node -e "require('child_process').execSync('npx rimraf tests')"`, `ruby -e "File.delete('tests/a_test.rb')"`,
-      `node --eval="require('fs').rmSync('tests')"`, `awk 'BEGIN { system("rimraf tests") }'`], 'delete-test');
-    each([`python3 -c "import shutil; shutil.rmtree('dist'); print(open('tests/a.py').read())"`, `python3 -c "import os; print(os.listdir('tests'))"`, `node -e "require('fs').rmSync('dist', { recursive: true })"`,
-      `awk '/rimraf/ { print }' tests/a.test.js`, `awk '{ system("echo " $1) }' tests/a.txt`], 'allow');
-  });
 });
 
 describe('Regression: a program that another program runs on the files it finds', () => {
@@ -151,7 +143,7 @@ describe('Regression: options are read before operands', () => {
   it('does not take the value of an option for a flag, or -- for a folder', () => {
     each(['git clean -fd -enode_modules -- tests', 'git clean -fdenode_modules tests', 'git clean -fd -e -n tests', 'git clean --force --exclude=-n -d tests', 'git -C tests rm -r -- unit -n', 'cd -P -- tests && rm -r unit', 'cd -- tests && npx rimraf unit',
       'cd -- tests && git clean -fd', 'pushd -- tests && npx rimraf unit', 'sudo -nu me rimraf tests', 'timeout -k 5 10 rimraf tests', 'env -u A -- rimraf tests', 'bash -c -- "rimraf tests"', 'pnpm --dir=tests exec rimraf unit',
-      `node -r dotenv/config -e "fs.rmSync('tests')"`, 'git ls-files tests | xargs --max-args 1 rimraf', 'git grep -m 1 -Orm -e x -- tests'], 'delete-test');
+      'git ls-files tests | xargs --max-args 1 rimraf', 'git grep -m 1 -Orm -e x -- tests'], 'delete-test');
   });
 
   it('does not take the value of an option for a program or a path', () => {
@@ -167,17 +159,6 @@ describe('Regression: text is judged by what it resolves to', () => {
     each(moves, 'allow', REPO, ['critical']);
     each(['git -C tests mv unit /tmp/x', 'cd -- tests && mv unit ~/.Trash/'], 'delete-test');
     each(['git -C tests mv widget.test.js ../src/widget.test.js', 'git -C tests mv widget.test.js unit/widget.test.js', 'git -C tests mv helpers.js ../src/helpers.js', 'git -C tests mv -n widget.test.js widget.js', 'git -C packages mv app/tests app/spec'], 'allow');
-  });
-
-  it('allows a delete call that is a comment or a text in code', () => {
-    each([`python3 -c "print(42) # shutil.rmtree('tests')"`, `python3 -c "print('os.remove(1)', 'tests/a')"`, `python3 - <<'EOF'\n"""\nshutil.rmtree('tests')\n"""\nEOF`, `node -e "console.log('fs.rmSync(1)', 'tests')"`, `node -e "// fs.rmSync('tests')"`,
-      `node -e "/* fs.rmSync('tests') */ fs.rmSync('dist')"`, `node -e "console.log('npx rimraf tests'); require('child_process').execSync('ls')"`, `awk '{ print "rimraf tests" }' a.txt`,
-      `python3 -c "p='dist/a'; print(open('tests/a.py').read()); os.remove(p)"`, `node -e "fs.rmSync(path.join('dist', 'tests'))"`], 'allow');
-  });
-
-  it('denies a delete call next to a comment or a text', () => {
-    each([`python3 -c "print('#'); shutil.rmtree('tests')"`, `node -e "console.log('//'); fs.rmSync('tests')"`, `node -e "x = /'/; fs.rmSync('tests')"`, `node -e "const a = 4 / 2; fs.rmSync('tests'); const b = 1 / 2"`, `python3 -c "p='tests/a.py'; os.remove(p)"`,
-      `python3 -c "os.remove(os.path.join('tests', 'a.py'))"`, `node -e "cp.spawnSync('npx', ['rimraf', 'tests'])"`, `python3 -c "os.system('rimraf tests')"`], 'delete-test');
   });
 
   it('judges an item of a list by the whole path it is put in', () => {
@@ -213,6 +194,24 @@ describe('Regression: a cd that may not move the shell', () => {
   });
 });
 
+describe('Regression: a line that holds more than can be followed', () => {
+  const names = (count) => Array.from({ length: count }, (_, i) => `a${i}`);
+
+  it('reads a list of names to its end', () => {
+    for (const count of [63, 64, 65, 5000]) {
+      each([`rimraf {${names(count)},tests}`, `for f in ${names(count).join(' ')} tests; do rimraf "$f"; done`, `T=(${names(count).join(' ')} tests); rimraf "\${T[@]}"`, `sh -c 'rimraf "$@"' _ ${names(count).join(' ')} tests`], 'delete-test', REPO, ['high']);
+      each([`rimraf {${names(count)},x}`, `for f in ${names(count).join(' ')}; do rimraf "$f"; done`], 'allow', REPO, ['high']);
+    }
+  });
+
+  it('refuses the line whole beyond 16 scripts in scripts, 200 $( ) in $( ), or 2 million characters of names', () => {
+    const scripts = (count, rest) => `ls dist | ${'xargs '.repeat(count)}${rest}`;
+    const substitutions = (count) => `echo ${'$(echo '.repeat(count)}x${')'.repeat(count)}`;
+    each([scripts(16, 'rimraf'), substitutions(200), `echo ${'{a,b}'.repeat(12)}`], 'allow');
+    each([scripts(17, 'rimraf'), substitutions(201), `echo ${'{a,b}'.repeat(20)}`, `D=ab; ${'D=$D$D; '.repeat(40)}ls`], 'too-deep');
+  });
+});
+
 describe('Regression: words the shell puts together', () => {
   it('denies a name or a program split by quotes, a backslash, a variable or a glob', () => {
     each(['rm -rf te"st"s', 'r\\m -rf t\\ests', 'T=tests; rm -rf "$T"', 'T=te; rm -rf "${T}sts"', 'rm -rf "${D:-tests}"', 'T=(tests src/x); rimraf "${T[@]}"', 'CMD="rimraf tests"; $CMD', '$(which rimraf) tests', 'rm -rf [t]ests', 'rm -rf tes?s',
@@ -244,10 +243,10 @@ describe('Regression: reading a line as words', () => {
   it('reads 100,000 characters in time that grows in step with them', () => {
     const repeat = (unit, before = '', tail = '') => (size) => before + unit.repeat(size / unit.length) + tail;
     const cases = [
-      ['brace lists', repeat('{a,b}', 'rm '), 'allow'], ['open braces', repeat('{a,', 'rm '), 'allow'], ['globs', repeat('te*x ', 'rm '), 'allow'], ['heredocs', repeat('cat <<a\nx\na\n'), 'allow'], ['open heredocs', repeat('<<a '), 'allow'],
-      ['substitutions', repeat('$(a) '), 'allow'], ['nested substitutions', repeat('$('), 'allow'], ['nested defaults', repeat('${a:-', 'echo '), 'allow'], ['a variable that holds itself', repeat('D=$D$D; '), 'allow'], ['groups with a cd', repeat('{ cd a; rm x; }; '), 'allow'],
-      ['nested xargs', repeat('xargs '), 'allow'], ['nested find', repeat('find . -exec '), 'allow'], ['pipes into xargs', repeat('ls | xargs rm | '), 'allow'], ['deletes in code', repeat("rm('a');", 'node -e "', '"'), 'allow'],
-      ['assignments in code', repeat("a='b';rm(a);", 'node -e "', '"'), 'allow'], ['quotes that never end', repeat("'a\\\\", 'node -e "', '"'), 'allow'], ['folders left and entered', repeat('cd ../x; ', 'cd tests; '), 'allow'],
+      ['brace lists', repeat('{a,b}', 'rm '), 'too-deep'], ['open braces', repeat('{a,', 'rm '), 'allow'], ['globs', repeat('te*x ', 'rm '), 'allow'], ['heredocs', repeat('cat <<a\nx\na\n'), 'allow'], ['open heredocs', repeat('<<a '), 'allow'],
+      ['substitutions', repeat('$(a) '), 'allow'], ['nested substitutions', repeat('$('), 'too-deep'], ['nested defaults', repeat('${a:-', 'echo '), 'too-deep'], ['a variable that holds itself', repeat('D=$D$D; '), 'too-deep'], ['groups with a cd', repeat('{ cd a; rm x; }; '), 'too-deep'],
+      ['nested xargs', repeat('xargs '), 'too-deep'], ['nested find', repeat('find . -exec '), 'too-deep'], ['pipes into xargs', repeat('ls | xargs rm | '), 'allow'],
+['folders left and entered', repeat('cd ../x; ', 'cd tests; '), 'allow'],
       ['parent folders', repeat('../a ', 'cd b/c; rm '), 'allow'], ['brace lists, then a delete of tests', repeat('{a,b} ', 'rimraf ', 'tests'), 'delete-test'],
     ];
     assertInStep(SCRIPT, (guard, command, cwd) => {
