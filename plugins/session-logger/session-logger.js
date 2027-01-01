@@ -253,7 +253,8 @@ function handlePostToolUse(data) {
   } else if (tool_name === 'Bash') {
     let cmd = tool_input?.command || '';
     cmd = redactSecrets(cmd.split('\n')[0]);
-    if (cmd.length > BASH_TRUNCATE) cmd = cmd.slice(0, BASH_TRUNCATE) + '…';
+    const chars = [...cmd]; // whole characters: a cut by length can end in half an emoji
+    if (chars.length > BASH_TRUNCATE) cmd = chars.slice(0, BASH_TRUNCATE).join('') + '…';
     entry = `- \`${ts}\` \`${cmd}\``;
     section = '## Commands Run';
   }
