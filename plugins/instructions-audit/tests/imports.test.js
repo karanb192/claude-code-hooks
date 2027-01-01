@@ -271,6 +271,58 @@ describe('the time grows in step with what is read', () => {
     ]);
   });
 
+  // Here a long folder and the number of files or imports grow together.
+  const isRead = (guard, root, temp) => guard.startupFiles(root, temp, 'none', temp).length >= 0;
+  const DEEP = (length) => 'a/'.repeat(length / 2);
+
+  it('with many imports from one deep folder', () => {
+    const imports = (length, join) => {
+      const names = Array.from({ length: length * 1.5 }, (_, i) => `**@${DEEP(length)}n${i}.md**`);
+      return project({ 'CLAUDE.md': names.join(join), [`${DEEP(length)}n1.md`]: CLEAN });
+    };
+    assertInStep(SCRIPT, isRead, [
+      { id: 'on lines of their own', input: (size) => imports(Math.sqrt(size), '\n'), size: 640000, given: TEMP, verdict: true },
+      { id: 'on one line', input: (size) => imports(Math.sqrt(size), ' '), size: 640000, given: TEMP, verdict: true },
+      { id: 'in one word', input: (size) => imports(Math.sqrt(size), ''), size: 640000, given: TEMP, verdict: true },
+    ]);
+  });
+
+  it('with many files in one deep folder', () => {
+    const chain = (size) => {
+      const files = { 'CLAUDE.md': `@${DEEP(size)}f0.md\n` };
+      for (let i = 0; i < size / 4; i++) files[`${DEEP(size)}f${i}.md`] = Array.from({ length: 8 }, (_, n) => `@f${i * 8 + n + 1}.md\n`).join('');
+      return project(files);
+    };
+    const rules = (size) => {
+      const files = {};
+      for (let i = 0; i < size / 4; i++) files[`${DEEP(size)}.claude/rules/r${i}.md`] = CLEAN;
+      return path.join(project(files), DEEP(size));
+    };
+    assertInStep(SCRIPT, isRead, [
+      { id: 'each imports the next', input: chain, size: 704, given: TEMP, limitMs: 600, verdict: true },
+      { id: 'rules', input: rules, size: 704, given: TEMP, limitMs: 400, verdict: true },
+    ]);
+  });
+
+  it('with a deep working folder', () => {
+    const folder = (size) => {
+      const root = path.join(project({}), DEEP(size));
+      fs.mkdirSync(root, { recursive: true });
+      return root;
+    };
+    assertInStep(SCRIPT, isRead, [{ id: 'parents', input: folder, size: 704, given: TEMP, limitMs: 250, verdict: true }]);
+  });
+
+  it('with one large folder under many links', POSIX_ONLY, () => {
+    const links = (size) => {
+      const root = project({ 'CLAUDE.md': Array.from({ length: size / 10 }, (_, i) => `**@l${i}/z.md**\n`).join(''), 'large/n': '' });
+      for (let i = 0; i < size; i++) fs.writeFileSync(path.join(root, `large/n${i}`), '');
+      for (let i = 0; i < size / 10; i++) fs.symlinkSync('large', path.join(root, `l${i}`));
+      return root;
+    };
+    assertInStep(SCRIPT, isRead, [{ id: 'names', input: links, size: 4000, given: TEMP, limitMs: 200, verdict: true }]);
+  });
+
   it('with links that lead back to their own folder', POSIX_ONLY, () => {
     const loop = (links) => {
       const root = project({ 'CLAUDE.md': Array.from({ length: links }, (_, i) => `@s${i}/CLAUDE.md\n`).join('') });

@@ -433,10 +433,11 @@ const MANAGED_FILES = {
   linux: ['/etc/claude-code/CLAUDE.md'],
   win32: ['C:\\Program Files\\ClaudeCode\\CLAUDE.md'],
 };
-// Work on imports in one audit: looks at paths and folders, and the characters
-// past 255 in all paths together. Only files made to be slow come near either.
+// Looks at paths and folders for the imports in one audit, and steps from one
+// part of a path to the next for each text, besides two for each character.
+// Only files made to be slow come near either.
 const MAX_LOOKUPS = 30000;
-const MAX_EXCESS = 250000;
+const SPARE_STEPS = 10000;
 const MAX_NAME = 255;
 // A name can be longer in the text than on the disk: "\ " for a space, and a letter with its accents apart.
 const NAME_SLACK = 4;
@@ -655,7 +656,8 @@ function stopsIn(line, at, end, anywhere) {
   places.push(end);
   bares.push(bare);
   // "/." can be "/../", which makes a path shorter again.
-  return { end, hasOneEnd, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
+  const isPlain = !/[^\0-\x7f]/.test(line.slice(at, end));
+  return { end, hasOneEnd, isPlain, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
 }
 
 // Some versions make a link of an address, and the text before it ends there.
@@ -668,46 +670,46 @@ function linksIn(text) {
   return new Set(starts);
 }
 
-// Calls use() with the spellings of each path that a mention can be, the
-// shortest first. It stops where a longer one leads nowhere, unless a "/../" is
-// still to come: folderOf() returns what is in the folder named so far.
-function eachPath({ line, start, word, next }, use, folderOf) {
+// Follows the paths that a mention can be, the shortest first, one part at a
+// time: into(folder, part) goes a folder further, namesIn() tells what is there
+// or null, and take(folder, part) is for a path that can end in this part. It
+// stops where a longer path leads nowhere, unless a "/../" is still to come.
+function followMention({ line, start, word, next }, spell, { from, into, namesIn, take }) {
   let hasSection = false;
+  let folder = from;
   let name = start; // where the last part of the path starts
-  let folder = folderOf('');
+  const isName = (end) => end >= name && end - name <= MAX_NAME * NAME_SLACK;
   for (let n = next; n < word.places.length; n++) {
     const at = word.places[n];
     const bare = word.bares[n];
     if (bare === SLASH) {
+      const part = spell(line.slice(name, at - 1));
+      const outer = folder;
+      folder = into(folder, part, name === start);
       name = at;
-      folder = null;
-      for (const text of spellingsOf(line.slice(start, at))) folder ||= folderOf(text);
-      if (folder) continue;
-      use(spellingsOf(line.slice(start, at))); // "@a.md/" is a.md
+      if (namesIn(folder)) continue;
+      take(outer, part); // "@a.md/" is a.md
     } else {
       // With and without the punctuation behind it, which goes before a #section does.
       for (const end of hasSection || bare === at ? [at] : [at, bare]) {
-        if (end > start && end - name <= MAX_NAME * NAME_SLACK) use(spellingsOf(line.slice(start, end)));
+        if (isName(end)) take(folder, spell(line.slice(name, end)).trimEnd());
       }
       hasSection ||= line[at] === '#';
-      if (folder && at - name <= MAX_NAME * NAME_SLACK && folder.canGrow(line.slice(name, at))) continue;
+      if (isName(at) && namesIn(folder)?.canGrow(line.slice(name, at))) continue;
     }
     if (word.lastTurn < name - 1) return;
   }
 }
 
+// How a part of a path is spelled on the disk: without its backslashes, and
+// with each letter and its accents as it is written or as one.
+const withoutBackslashes = (part) => (part.includes('\\') ? part.replace(/\\([ [\]])/g, '$1') : part);
+const composed = (part) => withoutBackslashes(part).normalize('NFC');
+const spellingsIn = (word) => (word.isPlain ? [withoutBackslashes] : [withoutBackslashes, composed]);
+
 // The path of a mention that can be read in one way only, as most are.
 function onlyPath({ line, start, word }) {
-  if (!word.hasOneEnd || word.end - start > MAX_NAME) return null;
-  const spellings = spellingsOf(line.slice(start, word.end));
-  return spellings.length === 1 ? spellings[0] : null;
-}
-
-// A path without its backslashes, also with each letter and its accents as one.
-function spellingsOf(name) {
-  if (!/[^\x21-\x5b\x5d-\x7e]/.test(name)) return [name];
-  const path = name.replace(/\\([ [\]])/g, '$1').trim();
-  return [...new Set([path, path.normalize('NFC')])];
+  return word.hasOneEnd && word.isPlain && word.end - start <= MAX_NAME ? withoutBackslashes(line.slice(start, word.end)) : null;
 }
 
 // A rule with a non-empty paths: list in its frontmatter loads only when
@@ -744,6 +746,21 @@ function yamlValue(text) {
 
 const NOT_THERE = new Set(['missing', 'unreadable']);
 
+// The real path of a folder that is there. Every folder is looked at once,
+// however many files are in it.
+function realFolders() {
+  const known = new Map();
+  return function realFolder(dir) {
+    if (!known.has(dir)) known.set(dir, path.dirname(dir) === dir ? fs.realpathSync(dir) : realFile(dir, realFolder));
+    return known.get(dir);
+  };
+}
+
+function realFile(file, realFolder) {
+  const at = path.join(realFolder(path.dirname(file)), path.basename(file));
+  return process.platform === 'win32' || fs.lstatSync(at).isSymbolicLink() ? fs.realpathSync(at) : at;
+}
+
 // Which file is at a path.
 function lookAt(file) {
   try {
@@ -758,8 +775,8 @@ function lookAt(file) {
 // it. File systems differ in how they compare names, so only the plain letters
 // count, in capitals: has() can be wrong about a name that is missing, never
 // about one that is there, and so can canGrow(), which tells whether a name in
-// the folder can start with this text. Null when there is no such folder.
-function namesIn(dir, platform) {
+// the folder can start with this text. Null for a file.
+function listNames(dir, platform) {
   let list;
   try { list = platform === 'win32' ? null : fs.readdirSync(dir); } catch (e) {
     if (ABSENT.has(e.code)) return null;
@@ -798,30 +815,61 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
   let readBytes = 0;
   let total = 0;
   let lookups = 0;
-  let excess = 0;
-  const measure = (name) => {
-    excess += Math.max(0, name.length - MAX_NAME);
-    if (excess > MAX_EXCESS) throw new Error('the @ imports can be read in too many ways');
+  let steps = 0;
+  let maxSteps = 0;
+  const step = (count) => {
+    steps += count;
+    if (steps > maxSteps) throw new Error('the @ imports can be read in too many ways');
   };
-  // Each path and each folder is looked up once. One that is there costs more
-  // looks after that, and links can give one file any number of paths.
-  const once = (look) => {
-    const known = new Map();
-    return (at) => {
-      if (!known.has(at)) {
-        known.set(at, look(at));
-        lookups += known.get(at) === 'missing' ? 1 : 5;
-        if (lookups > MAX_LOOKUPS) throw new Error(`more than ${MAX_LOOKUPS} lookups for @ imports`);
+  // Each path is looked up once. One that is there costs more looks after that,
+  // and links can give one file any number of paths.
+  const look = (state) => {
+    lookups += state === 'missing' ? 1 : 5;
+    if (lookups > MAX_LOOKUPS) throw new Error(`more than ${MAX_LOOKUPS} lookups for @ imports`);
+    return state;
+  };
+  const states = new Map();
+  const sameFile = new Map();
+  const stateOf = (at) => {
+    if (!states.has(at)) states.set(at, look(lookAt(at)));
+    return states.get(at);
+  };
+  const realFolder = realFolders();
+  const listings = new Map();
+  const folders = new Map();
+  const folderAt = (at) => {
+    if (!folders.has(at)) folders.set(at, { at, names: undefined, parts: new Map(), taken: new Map() });
+    return folders.get(at);
+  };
+  const namesIn = (folder) => {
+    if (folder.names === undefined) {
+      const state = stateOf(folder.at);
+      if (NOT_THERE.has(state)) {
+        step(folder.at.length >> 6);
+        folder.names = null;
+      } else {
+        const real = realFolder(folder.at);
+        if (!listings.has(real)) listings.set(real, listNames(real, platform));
+        folder.names = listings.get(real);
       }
-      return known.get(at);
-    };
+    }
+    return folder.names;
   };
-  const stateOf = once(lookAt);
-  const folderAt = once((dir) => namesIn(dir, platform));
+  const into = (folder, part, isFirst) => {
+    step(1);
+    if (isFirst && part === '~') return folderAt(home);
+    if (isFirst && part === '') return folderAt(path.parse(folder.at).root);
+    if (!folder.parts.has(part)) folder.parts.set(part, folderAt(path.resolve(folder.at, part ? part + path.sep : '.')));
+    return folder.parts.get(part);
+  };
   const add = (file, depth = 0, rule = false) => {
     let real;
     let st;
-    try { real = fs.realpathSync(file); st = fs.statSync(real); } catch (e) {
+    try {
+      if (!fs.statSync(file, { throwIfNoEntry: false })) return;
+      real = realFile(file, realFolder);
+      st = fs.statSync(real);
+    } catch (e) {
       if (ABSENT.has(e.code)) return;
       throw new Error(`cannot read ${file} (${e.code || e.message})`);
     }
@@ -852,41 +900,35 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
     expanded.set(key, depth);
     if (depth >= MAX_IMPORT_DEPTH) return;
     const dirs = new Set([path.dirname(file), path.dirname(real)]);
-    const resolve = (dir, name) => path.resolve(dir, name.startsWith('~/') ? path.join(home, name.slice(2)) : name);
     entry.imports ??= new Set(importsOf(entry.content));
     for (const name of entry.imports) {
       for (const dir of dirs) {
-        const at = resolve(dir, name);
+        const at = path.resolve(dir, name.startsWith('~/') ? path.join(home, name.slice(2)) : name);
         if (stateOf(at) !== 'missing') add(at, depth + 1);
       }
     }
     if (plainOnly) return;
     entry.others ??= otherImportsOf(entry.content).filter((mention) => !entry.imports.has(onlyPath(mention)));
-    for (const dir of dirs) {
-      const tried = new Set();
-      const under = new Map();
-      const find = (name) => {
-        if (tried.has(name)) return 'missing';
-        tried.add(name);
-        measure(name);
-        const at = resolve(dir, name);
-        return folderAt(path.dirname(at))?.has(path.basename(at)) ? stateOf(at) : 'missing';
-      };
-      const use = (names) => {
-        const states = names.map(find);
-        names.forEach((name, n) => {
-          // Two spellings can be one file.
-          if (states.indexOf(states[n]) === n && !NOT_THERE.has(states[n])) add(resolve(dir, name), depth + 1);
-        });
-      };
-      const folderOf = (text) => {
-        if (!under.has(text)) {
-          measure(text);
-          under.set(text, folderAt(resolve(dir, text)));
-        }
-        return under.get(text);
-      };
-      for (const mention of entry.others) eachPath(mention, use, folderOf);
+    const take = (folder, part) => {
+      if (part === '..' || folder.taken.get(part) <= depth) return;
+      folder.taken.set(part, depth);
+      const isItself = part === '' || part === '.';
+      if (isItself ? namesIn(folder) : !namesIn(folder)?.has(part)) return;
+      const target = isItself ? folder.at : path.join(folder.at, part);
+      const state = stateOf(target);
+      if (NOT_THERE.has(state)) return;
+      // The two spellings of a name can be one file.
+      const id = `${state} ${plainLetters(target)}`;
+      if (!sameFile.has(id)) sameFile.set(id, target);
+      if (sameFile.get(id) === target) add(target, depth + 1);
+    };
+    // Links to one folder give it many names, and its files are the same under each.
+    for (const dir of new Set([...dirs].map(realFolder))) {
+      const from = folderAt(dir);
+      maxSteps += 2 * entry.content.length + SPARE_STEPS;
+      for (const mention of entry.others) {
+        for (const spell of spellingsIn(mention.word)) followMention(mention, spell, { from, into, namesIn, take });
+      }
     }
   };
   const rules = (dir, depth = 0) => {
@@ -1098,7 +1140,7 @@ if (require.main === module) {
   module.exports = {
     TEXT_PATTERNS, LEVELS, SAFETY_LEVEL, NEGATION_CONTEXT,
     auditContent, formatFindings, sanitizeExcerpt, codepointLabel, flagPath,
-    importsOf, otherImportsOf, eachPath, startupFiles, auditStartup, auditedPath, readFlag, writeFlag, pathScoped,
+    importsOf, otherImportsOf, followMention, spellingsIn, startupFiles, auditStartup, auditedPath, readFlag, writeFlag, pathScoped,
     MAX_FILES, MAX_FILE_BYTES, MAX_IMPORT_DEPTH, MAX_IMPORTS_PER_FILE, MAX_RULE_DEPTH,
   };
 }
