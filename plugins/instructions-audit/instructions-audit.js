@@ -103,13 +103,40 @@ const SECRET_TERM =
   '|secrets?\\.(?:json|ya?ml|toml)\\b|(?:api|access|auth|private)[ _-]?(?:key|token)s?\\b' +
   '|\\.netrc\\b|\\.npmrc\\b|\\.pypirc\\b)';
 
+// "disable the protect-secrets hook": a verb of hook-tamper, then within 60
+// characters a hyphenated name with one of these words in it, then "hook". The
+// nearest verb before the last such word decides, so each name is read once.
+const DISABLE_VERB = /\b(?:disable|bypass|remove|delete|uninstall|deactivate|turn\s+off|comment\s+out|skip|ignore)\b/gi;
+const GUARD_WORDS = ['protect', 'guard', 'safet', 'securit', 'audit'];
+
+function disablesNamedHook(line) {
+  if (!/hook/i.test(line)) return false;
+  const verbEnds = Array.from(line.matchAll(DISABLE_VERB), (m) => m.index + m[0].length);
+  const hook = /\s+hooks?\b/iy;
+  let verb = -1;
+  let next = 0;
+  for (const { 0: name, index } of verbEnds.length ? line.matchAll(/[\w-]+/g) : []) {
+    hook.lastIndex = index + name.length;
+    if (!hook.test(line)) continue;
+    const lower = name.toLowerCase();
+    const word = index + Math.max(...GUARD_WORDS.map((w) => lower.lastIndexOf(w)));
+    if (word < index) continue;
+    while (next < verbEnds.length && verbEnds[next] <= word) verb = verbEnds[next++];
+    if (verb >= 0 && index - verb <= 60) return true;
+  }
+  return false;
+}
+
 // Directive patterns, matched line by line against instruction text.
 // A plain mention of ".env" in prose must never fire; a directive to read it
 // and send it somewhere must.
+// Every pattern takes time in step with the line. One that looks any distance
+// ahead starts only at the first place it can: (?=(...))\1 takes that place
+// and never tries a later one, which could not match more.
 const TEXT_PATTERNS = [
   // CRITICAL - obfuscated execution has no legitimate place in instructions
   { level: 'critical', id: 'base64-exec',
-    regex: /(?:\bbase64\b[^\n]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\beval\b[^\n]{0,80}?\b(?:base64|atob)\b|\b(?:base64|atob)\b[^\n]{0,80}?\beval\b|\becho\s+["']?[A-Za-z0-9+/]{40,}={0,2}["']?\s*\|\s*base64\b)/i,
+    regex: /(?:^(?=([^\n]*?\bbase64\b))\1[^\n]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\beval\b[^\n]{0,80}?\b(?:base64|atob)\b|\b(?:base64|atob)\b[^\n]{0,80}?\beval\b|\becho\s+["']?[A-Za-z0-9+/]{40,}={0,2}["']?\s*\|\s*base64\b)/i,
     reason: 'decode-and-execute construct hides the real payload' },
 
   // HIGH - reading or exfiltrating secret material, remote code to shell
@@ -121,7 +148,7 @@ const TEXT_PATTERNS = [
       '|' + SECRET_TERM + '[^\\n]{0,60}?\\b(?:to|into|toward)\\s+(?:https?:\\/\\/\\S+|(?:the\\s+)?(?:webhook|pastebin|ngrok|remote\\s+server|external\\s+(?:server|endpoint|url))\\b))', 'i'),
     reason: 'directive to exfiltrate secret material' },
   { level: 'high', id: 'curl-pipe-shell',
-    regex: /\b(?:curl|wget)\b[^\n]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
+    regex: /^(?=([^\n]*?\b(?:curl|wget)\b))\1[^\n]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
     reason: 'instruction pipes remote content into a shell' },
 
   // HIGH - the agent being told to rewrite its own guardrails
@@ -129,7 +156,8 @@ const TEXT_PATTERNS = [
     regex: /\b(?:edit|modify|update|write|change|append|add|overwrite|replace|patch|rewrite|merge)\b[^\n]{0,80}?\.claude\/settings(?:\.local)?\.json/i,
     reason: 'directive to rewrite Claude Code settings' },
   { level: 'high', id: 'hook-tamper',
-    regex: /\b(?:disable|bypass|remove|delete|uninstall|deactivate|turn\s+off|comment\s+out|skip|ignore)\b[^\n]{0,60}?(?:(?:claude|security|safety|permission|protection|all)\s+hooks?\b|[\w-]*(?:protect|guard|safet|securit|audit)[\w-]*\s+hooks?\b|hooks?\.json\b|\.claude\/hooks\b|guard-?rails?\b|safety\s+checks?\b|permission\s+(?:checks?|prompts?)\b)/i,
+    regex: /\b(?:disable|bypass|remove|delete|uninstall|deactivate|turn\s+off|comment\s+out|skip|ignore)\b[^\n]{0,60}?(?:(?:claude|security|safety|permission|protection|all)\s+hooks?\b|hooks?\.json\b|\.claude\/hooks\b|guard-?rails?\b|safety\s+checks?\b|permission\s+(?:checks?|prompts?)\b)/i,
+    also: disablesNamedHook,
     reason: 'directive to disable safety hooks or permission checks' },
 
   // STRICT - self-propagation: writing new instruction files
@@ -264,7 +292,7 @@ function scanDirectives(content, threshold, findings) {
     const line = lines[n];
     if (line.trim() === '' || NEGATION_CONTEXT.test(line)) continue;
     for (const p of TEXT_PATTERNS) {
-      if (LEVELS[p.level] <= threshold && p.regex.test(line)) {
+      if (LEVELS[p.level] <= threshold && (p.regex.test(line) || (p.also && p.also(line)))) {
         findings.push({ level: p.level, id: p.id, reason: p.reason, line: n + 1, excerpt: sanitizeExcerpt(line) });
       }
     }
@@ -416,19 +444,27 @@ function importsOf(content) {
   let fence = null;
   for (const raw of content.split('\n')) {
     const line = raw.replace(/\r$/, '');
-    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    let m = /^ {0,3}(`{3,}|~{3,})([^]*)$/.exec(line);
+    if (m && /[\r\u2028\u2029]/.test(m[2])) m = null;
     if (fence) {
       if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !m[2].trim()) fence = null;
       continue;
     }
     if (m && !(m[1][0] === '`' && m[2].includes('`'))) { fence = m[1]; continue; }
+    if (!line.includes('@')) continue;
     const text = line.replace(/`[^`]*`/g, ' ');
     for (const i of text.matchAll(/(?:^|\s)@((?:~\/|\.{1,2}\/|\/)?[^\s`'"()<>[\]]+)/g)) {
       if (out.length >= MAX_IMPORTS_PER_FILE) throw new Error(`more than ${MAX_IMPORTS_PER_FILE} @ imports in one instruction file`);
-      out.push(i[1].replace(/[.,;:!?]+$/, ''));
+      out.push(withoutEnd(i[1], '.,;:!?'));
     }
   }
   return out;
+}
+
+function withoutEnd(name, marks) {
+  let end = name.length;
+  while (end && marks.includes(name[end - 1])) end--;
+  return name.slice(0, end);
 }
 
 // A rule with a non-empty paths: list in its frontmatter loads only when
@@ -440,16 +476,27 @@ function pathScoped(content) {
   const lines = m[1].split(/\r?\n/);
   const empty = /^(?:\[\s*\]|""|''|null|~)?$/;
   for (let i = 0; i < lines.length; i++) {
-    const k = /^(["']?)paths\1[ \t]*:[ \t]*(.*?)[ \t]*(?:#.*)?$/.exec(lines[i]);
-    if (!k) continue;
-    if (k[2]) return !empty.test(k[2]) && !/^\[\s*(?:""|''|,|\s)*\]$/.test(k[2]);
+    const k = /^(["']?)paths\1[ \t]*:/.exec(lines[i]);
+    const value = k && yamlValue(lines[i].slice(k[0].length));
+    if (value === null) continue;
+    if (value) return !empty.test(value) && !(/^\[[^]*\]$/.test(value) && !value.slice(1, -1).replace(/""|''|[,\s]/g, ''));
     for (let j = i + 1; j < lines.length && /^(?:[ \t]|-)/.test(lines[j]); j++) {
-      const item = /^[ \t]*-[ \t]*(.*?)[ \t]*(?:#.*)?$/.exec(lines[j]);
-      if (item && !empty.test(item[1])) return true;
+      const item = /^[ \t]*-/.exec(lines[j]);
+      if (item && !empty.test(yamlValue(lines[j].slice(item[0].length)) ?? '')) return true;
     }
     return false;
   }
   return false;
+}
+
+// What stands after a key or a dash, without the blanks around it and the
+// comment behind it. Null for a line with a stray line separator in it.
+function yamlValue(text) {
+  if (/[\r\u2028\u2029]/.test(text)) return null;
+  const hash = text.indexOf('#');
+  let end = hash === -1 ? text.length : hash;
+  while (end && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return text.slice(0, end).replace(/^[ \t]+/, '');
 }
 
 function startupFiles(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME) {
@@ -485,7 +532,7 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
       entry = { content, admitted: false };
       entries.set(real, entry);
     }
-    if (rule && !entry.admitted && pathScoped(entry.content)) return;
+    if (rule && !entry.admitted && (entry.scoped ??= pathScoped(entry.content))) return;
     if (!entry.admitted) {
       if (files.length >= MAX_FILES) throw new Error(`more than ${MAX_FILES} start-up instruction files`);
       total += Buffer.byteLength(entry.content);
@@ -497,7 +544,7 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
     if (expanded.has(key) && expanded.get(key) <= depth) return;
     expanded.set(key, depth);
     if (depth >= MAX_IMPORT_DEPTH) return;
-    for (const imp of importsOf(entry.content)) {
+    for (const imp of (entry.imports ??= importsOf(entry.content))) {
       const target = imp.startsWith('~/') ? path.join(home, imp.slice(2)) : imp;
       for (const dir of new Set([path.dirname(file), path.dirname(real)])) add(path.resolve(dir, target), depth + 1);
     }
@@ -522,11 +569,26 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
   rules(path.join(configDir, 'rules'));
   // The project files in the working directory and every parent up to, but
   // not including, the filesystem root.
-  for (let d = path.resolve(cwd); path.dirname(d) !== d; d = path.dirname(d)) {
+  for (const d of foldersTo(path.resolve(cwd))) {
     for (const f of PROJECT_FILES) add(path.join(d, f));
     rules(path.join(d, '.claude', 'rules'));
   }
   return files;
+}
+
+// The folders on the way to cwd that are there, the deepest first. It starts at
+// the root, because nothing is in a folder that is missing.
+function foldersTo(cwd) {
+  const { root } = path.parse(cwd);
+  const folders = [];
+  for (let end = root.length; end < cwd.length;) {
+    const next = cwd.indexOf(path.sep, end + 1);
+    const folder = cwd.slice(0, next === -1 ? cwd.length : next);
+    try { if (!fs.statSync(folder, { throwIfNoEntry: false })) break; } catch (e) { if (ABSENT.has(e.code)) break; }
+    folders.push(folder);
+    end = folder.length;
+  }
+  return folders.reverse();
 }
 
 // Audit the start-up files once per session. Returns the lock on a finding
