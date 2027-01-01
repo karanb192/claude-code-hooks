@@ -188,7 +188,7 @@ describe('what the plugins do on a version without the newer event', () => {
           shell: true,
           cwd,
           encoding: 'utf8',
-          env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: path.join(PLUGINS, name) },
+          env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: home, TMP: home, TEMP: home, CLAUDE_PLUGIN_ROOT: path.join(PLUGINS, name) },
           input: JSON.stringify({ hook_event_name: event, session_id: 'events-1', cwd, ...data }),
         });
         assert.strictEqual(r.status, 0, r.stderr);
