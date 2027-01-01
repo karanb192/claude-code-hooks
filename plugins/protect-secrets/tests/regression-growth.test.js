@@ -141,6 +141,18 @@ describe('a name in a long folder', () => {
       }
     }
   });
+  it('whatever character the name holds', () => {
+    const lines = [(d, n) => `unzip -d '${d}' x.zip '${n}'`, (d, n) => `tar -cf x -C '${d}' '${n}'`, (d, n) => `7z x -o'${d}' x.7z '${n}'`, (d, n) => `wget -P '${d}' 'http://x/${n}'`, (d, n) => `curl --output-dir '${d}' -o '${n}' http://x/`];
+    for (const code of [0x7f, 0x80, 0x81, 0x82, 0xff, 0x100, 0xffff]) {
+      for (const name of [`a${String.fromCharCode(code)}b`, `${String.fromCharCode(code)}.env`, `id_rsa${String.fromCharCode(code)}`]) {
+        for (const level of ['critical', 'high', 'strict']) {
+          for (const line of lines) {
+            assert.deepStrictEqual(answer(line(LONG + 'x', name), level), answer(line('/folder/x', name), level), `${level}: U+${code.toString(16)} in ${line('/.../x', name)}`);
+          }
+        }
+      }
+    }
+  });
   it('keeps the glob that can match a secret file', () => {
     for (const name of ['id_*', "'id_*'", 'a*', '.aws/*', "'.aws/*'"]) {
       assert.deepStrictEqual(answer(`tar -cf x -C ${LONG}.ssh ${name}`, 'strict'), answer(`tar -cf x -C /folder/.ssh ${name}`, 'strict'), name);

@@ -337,6 +337,7 @@ function ruleMatches({ start, opening }, text) {
 // Reads a text for several rules at once and can go on from any point of it, so that what many texts
 // begin with is read once. A point holds the states the rules can be in there, and points with the same
 // states are one. Only for rules without a \b or a look ahead or behind.
+const TEXT_ENDS = -1; // no character has this code
 class SharedStart {
   #starts;
   #points = new Map();
@@ -354,7 +355,7 @@ class SharedStart {
     if (!this.#points.has(key)) this.#points.set(key, { states, matched, first, next: new Map(), ends: null });
     return this.#points.get(key);
   }
-  // The point after the character c, or the rules that match when the text ends here (c is AT_END).
+  // The point after the character c, or the rules that match when the text ends here (c is TEXT_ENDS).
   #follow({ states, matched, first }, c) {
     const after = new Map();
     const done = new Set(matched);
@@ -364,12 +365,12 @@ class SharedStart {
       seen.add(state);
       if (state.op === MATCH) done.add(rule);
       else if (state.op === BRANCH) for (const out of state.outs) go(rule, out);
-      else if (state.op === CHAR) { if (c !== AT_END && state.takes(c)) after.set(state.next, { rule, state: state.next }); }
-      else if (state.op === ASSERT && state.kind !== 'b') { if (state.kind === '^' ? first : c === AT_END) go(rule, state.next); }
+      else if (state.op === CHAR) { if (c !== TEXT_ENDS && state.takes(c)) after.set(state.next, { rule, state: state.next }); }
+      else if (state.op === ASSERT && state.kind !== 'b') { if (state.kind === '^' ? first : c === TEXT_ENDS) go(rule, state.next); }
       else throw new Error('SharedStart does not read a rule with a \\b or a look ahead or behind');
     };
     for (const { rule, state } of [...states, ...this.#starts]) go(rule, state);
-    return c === AT_END ? done : this.#point([...after.values()].filter(({ rule }) => !done.has(rule)), done);
+    return c === TEXT_ENDS ? done : this.#point([...after.values()].filter(({ rule }) => !done.has(rule)), done);
   }
   read(text, point = this.begin) {
     for (let p = 0; p < text.length; p++) {
@@ -380,7 +381,7 @@ class SharedStart {
     return point;
   }
   // The positions in rules of those that match the text up to this point.
-  matchedAt(point) { return (point.ends ??= this.#follow(point, AT_END)); }
+  matchedAt(point) { return (point.ends ??= this.#follow(point, TEXT_ENDS)); }
 }
 
 // Files explicitly safe to access (templates, examples)
@@ -1133,7 +1134,7 @@ function shellViews(cmd) {
 }
 // <<< shell-reading
 
-// Several checks below ask about the same few texts. What they get is never changed.
+// Several checks of one command ask about the same few texts. What they get is never changed.
 const lastRead = new Map();
 function readOnce(text) {
   if (!lastRead.has(text)) {
@@ -1825,6 +1826,7 @@ function namesScriptText(cmd, safetyLevel, verdict) {
 
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
+  lastRead.clear();
   const verdict = judgeBashCommand(cmd, safetyLevel);
   if (!verdict.blocked) return verdict;
   const { id, unseen } = verdict.pattern;
