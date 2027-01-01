@@ -386,6 +386,7 @@ it('a name costs the same in a long folder as in a short one', () => {
     'names through ..': (n) => 'tee ' + list(n, (i) => `f0/../${missing(i)}`),
     'mv into a folder in it': (n) => 'mv ' + list(n, missing) + 'docs',
     'a write for each name after rm': (n) => 'rm README.md; ' + list(n / 4, (i) => `cp a ${missing(i)}; `),
+    'mkdir -p for each name after rm': (n) => 'rm README.md; ' + list(n / 4, (i) => `mkdir -p ${missing(i)}; `),
     'cd to each folder': (n) => list(n / 4, (i) => `cd f${i % 1024}; cd ..; `),
     'find paths': (n) => 'find ' + list(n, sub) + '-delete',
   };

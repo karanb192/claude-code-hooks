@@ -580,7 +580,7 @@ class Place {
     this.length = up ? up.length + (up.up ? 1 : 0) + name.length : name.length;
     this.text = up ? undefined : name;
     this.isShared = false;
-    this.below = this.clash = this.listing = this.isReal = this.isThere = this.isFolder = undefined;
+    this.below = this.clash = this.listing = this.isReal = this.isThere = this.isFolder = this.isOnWay = undefined;
   }
   sub(name) {
     this.below ??= new Map();
@@ -610,6 +610,13 @@ class Place {
   }
   get isDirectory() { return this.isFolder ??= this.tree.fsx.isDirectory(this.path); }
   get exists() { return this.isThere ??= this.tree.fsx.pathExists(this.path); }
+  // Is it there, with every folder on the way to it?
+  get isReached() {
+    const way = [];
+    for (let at = this; at.isOnWay === undefined; at = at.up) { if (!at.up) { at.isOnWay = true; break; } way.push(at); }
+    while (way.length) { const at = way.pop(); at.isOnWay = at.up.isOnWay && at.exists; }
+    return this.isOnWay;
+  }
   get isLink() { return !!this.tree.fsx.isLink?.(this.path); }
   // The place with every link followed and every name spelled as on disk; null when missing.
   get real() {
@@ -1062,6 +1069,12 @@ function walk(command, cwd, tree, plain) {
     for (let at = entry; at && (at.up || at === entry); at = at.up) if (back) at.gone = false; else if (at.gone) return true;
     return false;
   };
+  // Did the line free or delete the place, or a folder above it?
+  const isTouched = (place) => {
+    if (!anyGone && !names.touched.length) return false;
+    for (let at = entryOf(place); at; at = at.up) if (at.gone || at.now === null) return true;
+    return false;
+  };
   const isFolder = (place) => (madeDirs.has(place) || place.isDirectory) && !mayBeGone(place);
   // Does the last part of this path name an entry that is spelled in another case?
   // Folders on the way there are not judged here.
@@ -1431,7 +1444,10 @@ function walk(command, cwd, tree, plain) {
           if (!parents) return !taken(p) && isFolder(p.up ?? p);
           // Down from the root to the last folder that is there: mkdir starts from it.
           const way = [];
-          for (let at = p; at && !starting.has(at); at = at.up) way.push(at);
+          for (let at = p; at && !starting.has(at); at = at.up) {
+            if (at.isReached && !isTouched(at)) { starting.set(at, at); break; }
+            way.push(at);
+          }
           while (way.length) {
             const at = way.pop(), above = at.up && starting.get(at.up);
             starting.set(at, !at.up || (above === at.up && (taken(at) || isFolder(at))) ? at : above);
