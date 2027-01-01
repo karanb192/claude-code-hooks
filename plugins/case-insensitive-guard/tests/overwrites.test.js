@@ -14,6 +14,7 @@ require('../../../tests/isolate.js');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
+const { assertInStep } = require('../../../tests/growth.js');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -128,6 +129,21 @@ describe('only the shell itself changes its folder', () => {
     all('pass', ['cd src; echo x > readme.md', 'command cd src; echo x > readme.md', 'builtin cd src && echo x > readme.md', 'cd -- src && echo x > readme.md', 'cd -P src; echo x > readme.md', 'pushd src; echo x > readme.md']);
     all('high', ['cd -P docs && echo x > readme.md', 'pushd src; popd; echo x > readme.md', 'pushd src; pushd nope; popd; echo x > readme.md', '{ cd src; } | cat; echo x > readme.md', '{ cd src; } & echo x > readme.md', 'cd src && cd - && echo x > readme.md']);
   });
+  it('cd - goes where the shell was before, also after popd and after a subshell', () => {
+    all('pass', [
+      'pushd src && popd && cd - && echo x > readme.md', 'pushd src; popd; cd -; echo x > readme.md', 'cd src; cd ..; (cd docs); cd -; echo x > readme.md', 'cd src; cd ..; { cd docs; } | cat; cd -; echo x > readme.md',
+      'cd src; cd ..; cd docs | cat; cd -; echo x > readme.md',
+    ]);
+    all('high', ['pushd docs; popd; cd -; echo x > readme.md', 'cd docs; cd ..; (cd src); cd -; echo x > readme.md', 'cd docs; cd ..; { cd src; } & cd -; echo x > readme.md', 'cd docs; cd ..; cd nope; cd -; echo x > readme.md']);
+  });
+  it('a pushd or popd in a subshell leaves the folders outside as they were', () => {
+    all('pass', ['pushd src; (popd); echo x > readme.md', 'pushd src; (pushd ../docs; popd); echo x > readme.md']);
+    all('high', ['(pushd src; pushd ../docs); popd; echo x > readme.md', 'pushd src; (popd); popd; echo x > readme.md']);
+  });
+  it('a dry run or a command that only looks a program up takes no folder away', () => {
+    all('pass', ['git mv -n src tmp; cd src; echo x > readme.md', 'git mv --dry-run src tmp; cd src; echo x > readme.md', 'command -v rm -rf src; cd src; echo x > readme.md']);
+    all('high', ['git mv src tmp; cd src; echo x > readme.md', 'git mv -k src tmp; cd src; echo x > readme.md', 'mv -n src tmp; cd src; echo x > readme.md']);
+  });
   it('a folder that the line has taken away again is not entered', () => {
     all('high', ['mkdir sub; rmdir sub; cd sub; echo x > readme.md', 'rm -rf src; cd src; echo x > readme.md', 'mkdir -p other.md; cd other.md; echo x > readme.md']);
     all('pass', ['rm -rf docs; mkdir docs; cd docs; echo x > readme.md', 'mkdir sub; mv other.md sub; cd sub; echo x > readme.md', 'mv other.md src; cd src; echo x > readme.md']);
@@ -221,6 +237,21 @@ describe('the whole line is judged, not only its first collision', () => {
       }
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
+});
+
+it('a long line is judged in time that grows in step with it', () => {
+  const list = (n, item) => Array.from({ length: n }, (_, i) => item(i)).join('');
+  const cases = {
+    'pipes with arguments': [3000, (n) => `echo ${'a b c d '.repeat(8)}| `.repeat(n) + 'cat'],
+    'find with many -exec clauses': [12000, (n) => 'find . ' + '-exec echo {} \\; '.repeat(n)],
+    'find with clauses, read by xargs rm': [12000, (n) => 'find . ' + '-exec true \\; '.repeat(n) + '| xargs rm'],
+    'pushd to folders that are not there, then popd': [3000, (n) => list(n, (i) => `pushd n${i}; `) + 'popd; '.repeat(n)],
+    'a deep mkdir -p after rm -r': [20000, (n) => 'rm -r docs; mkdir -p ' + 'a/'.repeat(n)],
+    'a URL with many question marks': [60000, (n) => `curl -O "https://h/${'?'.repeat(n)}\n"`],
+    'sort with many outputs': [6000, (n) => 'sort ' + '-o a b '.repeat(n)],
+  };
+  assertInStep(SCRIPT, (guard, command, cwd) => { guard.checkCommand(command, cwd, 'strict'); },
+    Object.entries(cases).map(([id, [size, input]]) => ({ id, size, input, given: __dirname })));
 });
 
 it('splitSegments keeps >| in one command, and the operator before a line break', () => {

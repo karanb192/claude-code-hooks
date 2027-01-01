@@ -240,7 +240,7 @@ function splitSegments(command, plain = false) {
     if (c === '&' && command[i + 1] !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<') { push('&'); continue; }
     if (c === '|' && command[i + 1] === '|') { push('||'); i++; continue; }
     if (c === ';') { push(';'); continue; }
-    if (c === '|' && !plain && /(^|[^\\])>$/.test(cur.slice(-2))) { cur += c; continue; }
+    if (c === '|' && !plain && command[i - 1] === '>' && command[i - 2] !== '\\') { cur += c; continue; }
     if (c === '|') { push('|'); continue; }
     if (c === '\n') { push('\n'); continue; }
     cur += c;
@@ -507,10 +507,11 @@ function findExecs(expr) {
 function findPrintsPaths(expr) {
   const execs = findExecs(expr);
   if (execs.some(e => e.args.some(a => a.text.includes('{}')))) return true;
+  const clauseAt = new Map(execs.map(e => [e.at, e]));
   let action = execs.length > 0;
   for (let i = 0; i < expr.length; i++) {
     const t = expr[i].text;
-    const ex = execs.find(e => e.at === i);
+    const ex = clauseAt.get(i);
     if (ex) { i = ex.end; continue; }
     if (t === '-print' || t === '-print0') return true;
     if (t === '-printf' && /%[pP]/.test(expr[i + 1]?.text || '')) return true;
@@ -563,12 +564,15 @@ function resolveTarget(text, cwd, quoted = false) {
   return full && path.resolve(full);
 }
 
+// The system opens no path longer than this.
+const LONGEST_PATH = 4096;
+
 // The path the system opens when the text has `..` in it: it follows a link
 // before it goes up, so `link/../a` is beside the folder that `link` points to.
 // null without a `..`, or when a folder on the way is missing (the call fails).
 function throughLinks(text, cwd, quoted, fsx) {
   const full = fsx.realPath && /(^|\/)\.\.(\/|$)/.test(text) ? fullPath(text, cwd, quoted) : null;
-  if (!full) return null;
+  if (!full || full.length > LONGEST_PATH) return null;
   let at = path.parse(full).root;
   for (const part of full.slice(at.length).split('/')) {
     if (part === '..') {
@@ -602,6 +606,7 @@ const realFsx = {
 // home dir) are not checked: that cwd can itself be spelled in another case
 // than the disk (`cd ~/github` into `GitHub`), and that is not the agent's typo.
 function findCollision(resolved, fsx, roots = []) {
+  if (resolved.length > LONGEST_PATH) return null;
   const { root } = path.parse(resolved);
   const parts = resolved.slice(root.length).split(path.sep).filter(Boolean);
   let trusted = 0;
@@ -711,11 +716,11 @@ function fileWrites(cmd, args, appended) {
     const names = kept ? writer.out.filter(f => !writer.download.includes(f)) : writer.out;
     const out = valueOf(...names).filter(t => t.text !== '-');
     // `sort -o a a` sorts a file in place.
-    if (cmd === 'sort') return out.map(tok => ({ tok, sources: operands, direct: true }));
+    if (cmd === 'sort') return out.slice(-1).map(tok => ({ tok, sources: operands, direct: true }));
     const dir = cmd === 'curl' ? valueOf('--output-dir').pop() : null;
     const placed = (t) => dir ? { ...dir, text: `${dir.text}/${t.text}`, unresolvable: dir.unresolvable || t.unresolvable } : t;
     const remote = cmd === 'curl' && !kept && has('-O', '--remote-name', '--remote-name-all')
-      ? operands.map(t => ({ ...t, text: t.text.replace(/[?#].*$/, '') })).filter(t => /^(\w+:\/\/)?[^/]+\/./.test(t.text) || t.unresolvable).map(t => sourceName(t)).filter(Boolean)
+      ? operands.map(t => ({ ...t, text: t.text.split(/[?#]/, 1)[0] })).filter(t => /^(\w+:\/\/)?[^/]+\/./.test(t.text) || t.unresolvable).map(t => sourceName(t)).filter(Boolean)
       : [];
     return [...out, ...remote.map(text => ({ text, quoted: true }))].map(t => ({ tok: placed(t) }));
   }
@@ -798,15 +803,14 @@ function splitArgs(tokens) {
 const NAME = `([\\w./@%+,-]+|'[\\w./@%+, -]+'|"[\\w./@%+, -]+")`;
 const TWO_MOVES = new RegExp(`^[ \\t]*mv[ \\t]+${NAME}[ \\t]+${NAME}[ \\t]*&&[ \\t]*mv[ \\t]+${NAME}[ \\t]+${NAME}[ \\t\\n]*$`);
 
-// Is the line a case-only rename through a temporary name, with `hit` the entry
+// Is the line (`m`: its TWO_MOVES match) a case-only rename through a temporary name, with `hit` the entry
 // the first mv moves away? 'literal' when every name is in single quotes,
 // 'rewritable' when one is not: a zsh global alias can turn a bare word into
 // another name before mv sees it, and history expansion reaches into double
 // quotes. All names must be in one folder. The temporary name must be free:
 // `mv -n` and `mv -i` (often an alias) can leave A in place and still exit 0 when
 // it is taken, and the second mv would then overwrite A.
-function twoStepRename(command, cwd, hit, fsx) {
-  const m = TWO_MOVES.exec(command);
+function twoStepRename(m, cwd, hit, fsx) {
   if (!m) return null;
   const typed = m.slice(1);
   const words = typed.map(w => w.replace(/^['"]|['"]$/g, ''));
@@ -852,13 +856,15 @@ function walk(command, cwd, fsx, plain) {
   const add = (level, cmd, hit, more) => { hits.push({ level, cmd, ...hit, ...more }); };
   let shell = cwd && path.isAbsolute(cwd) ? [cwd] : null;
   let lastStatus = 'ok';
-  const dirStack = [], subStack = [], createdDirs = new Set();
+  let dirStack = null; // the last pushd: { shell, near, all, below }
+  let twoMoves = null; // the line as two moves, read once when it is needed
+  const subStack = [], createdDirs = new Set();
   let near = shell, nearOk = true, ifSkipped = [], inTest = false;
   const madeDirs = new Set(), names = new Map();
   const goneDirs = new Set(); // folders the line may have deleted or moved
   let stackUnsure = false; // a pushd that may have failed
   let lastNear = null; // where `cd -` goes
-  const groups = []; // the cwds at each open `{`
+  const groups = []; // what `{ … }` restores when it runs in a subshell
   let onlyInChain = [];
   const note = (sure, kept, ...entry) => { // entry: what Set.add or Map.set takes
     if (kept === names) names.set(...entry); else kept.add(...entry);
@@ -874,9 +880,13 @@ function walk(command, cwd, fsx, plain) {
     return [...new Set([...a, ...b])];
   };
 
+  // A folder that is not there holds no file to hit. Kept while they are few,
+  // since a later `cd ..` can lead back out of one.
+  const few = (dirs) => dirs?.length > 32 ? dirs.filter(d => fsx.isDirectory(d)) : dirs;
+
   const roots = [cwd, os.homedir()];
   // The path a token names for the system, from folder d.
-  const place = (tok, d) => tok.unresolvable || hasGlob(tok) ? null
+  const place = (tok, d) => tok.unresolvable || hasGlob(tok) || tok.text.length > LONGEST_PATH ? null
     : throughLinks(tok.text, d, tok.quoted, fsx) ?? resolveTarget(tok.text, d, tok.quoted);
   const placesIn = (tok, dirs) => (dirs || [null]).map(d => [place(tok, d), d]).filter(([p]) => p);
   const inFolder = (tok, from) => { // where `env -C DIR` / `sudo -D DIR` run the command
@@ -895,7 +905,7 @@ function walk(command, cwd, fsx, plain) {
     for (let at = goneDirs.size ? entryKey(p) : '/'; at !== path.dirname(at); at = path.dirname(at)) if (goneDirs.has(at)) return true;
     return false;
   };
-  const isFolder = (p) => !mayBeGone(p) && (madeDirs.has(p) || fsx.isDirectory(p));
+  const isFolder = (p) => (madeDirs.has(p) || fsx.isDirectory(p)) && !mayBeGone(p);
   // Does the last part of this path name an entry that is spelled in another case?
   // Folders on the way there are not judged here.
   const entryCollision = (p) => {
@@ -957,7 +967,7 @@ function walk(command, cwd, fsx, plain) {
 
   const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
-  let words = []; // of every command so far in this pipeline
+  let piped = new Set(); // the words of the pipeline so far
   for (let si = 0; si < segs.length; si++) {
     const { text, connector } = segs[si];
     const nextConn = si + 1 < segs.length ? segs[si + 1].connector : null;
@@ -966,10 +976,7 @@ function walk(command, cwd, fsx, plain) {
 
     const link = segs[si].joined || connector; // the operator before this command
     if (link && link !== '&&' && link !== '|') {
-      if (ifSkipped.length) near = union(near, ifSkipped);
-      // A folder that is not there holds no file to hit. Kept while they are few,
-      // since a later `cd ..` can lead back out of one.
-      if (near?.length > 32) near = near.filter(d => fsx.isDirectory(d));
+      if (ifSkipped.length) near = few(union(near, ifSkipped));
       ifSkipped = [];
       for (const [kept, key] of onlyInChain) kept.delete(key);
       onlyInChain = [];
@@ -985,12 +992,14 @@ function walk(command, cwd, fsx, plain) {
     const redirects = [];
     const raw = tokenize(text, { plain, redirects });
     let lo = 0, hi = raw.length;
-    while (lo < hi && raw[lo].text === '(') { subStack.push({ shell, near, ifSkipped }); lo++; }
+    while (lo < hi && raw[lo].text === '(') { subStack.push({ shell, near, ifSkipped, lastNear, dirStack }); lo++; }
     let closers = 0;
     while (hi > lo && raw[hi - 1].text === ')') { closers++; hi--; }
     const closeSubshells = () => {
       while (closers-- > 0) {
-        if (subStack.length) ({ shell, near, ifSkipped } = subStack.pop()); // `( … )` never moves the parent
+        const pushed = dirStack;
+        if (subStack.length) ({ shell, near, ifSkipped, lastNear, dirStack } = subStack.pop()); // `( … )` never moves the parent
+        if (plain) dirStack = pushed;
         lastStatus = 'unknown'; nearOk = false;
       }
     };
@@ -998,11 +1007,11 @@ function walk(command, cwd, fsx, plain) {
     for (let i = lo; i < hi && !raw[i].quoted && SHELL_KEYWORDS.has(raw[i].text); i++) {
       if (/^(if|for|while|until|case|function)$/.test(raw[i].text)) branches++;
       else if (/^(fi|done|esac)$/.test(raw[i].text) && branches) branches--;
-      else if (raw[i].text === '{') groups.push(near);
+      else if (raw[i].text === '{') groups.push({ near, lastNear, dirStack });
       else if (raw[i].text === '}' && groups.length) {
         // `{ … } | x` and `{ … } &` run in a subshell too.
         const outside = groups.pop();
-        if (nextConn === '|' || nextConn === '&') { near = union(near, outside); madeDirs.clear(); }
+        if (nextConn === '|' || nextConn === '&') { ({ near, lastNear } = outside); if (!plain) ({ dirStack } = outside); madeDirs.clear(); }
       }
     }
     if (raw[lo + 1]?.text === '(' && raw[lo + 2]?.text === ')') branches++; // name() { … }
@@ -1039,8 +1048,10 @@ function walk(command, cwd, fsx, plain) {
     const moves = /^(cd|pushd|popd)$/.test(plain ? path.basename(tokens[0].text) : peeled.inShell ? tokens[0].text : '');
     const cmd = plain ? path.basename(tokens[0].text) : moves ? tokens[0].text : programName(tokens[0].text);
     pipeSrc = { cmd, args: tokens.slice(1) };
-    const fedBy = connector === '|' ? words : [];
-    words = fedBy.concat(tokens.slice(1));
+    if (connector !== '|') piped = new Set();
+    // `sort a | sponge a` changes a file in place.
+    const inPlace = cmd === 'sponge' && tokens.some(t => piped.has(t.text));
+    for (let i = 1; i < tokens.length; i++) piped.add(tokens[i].text);
 
     // A `cd` followed by `&` (background) or `|` (pipeline) runs in a subshell
     // and never moves the parent: keep the old cwd, add the new fail-closed.
@@ -1067,9 +1078,9 @@ function walk(command, cwd, fsx, plain) {
         const afters = [...new Set((before || [null]).map(d => resolveTarget(target.text, d, target.quoted)).filter(Boolean))];
         return afters.length ? afters : null;
       };
-      if (cmd === 'pushd') dirStack.push({ shell, near });
+      if (cmd === 'pushd') dirStack = { shell, near, all: few(union(near, dirStack && dirStack.all)), below: dirStack };
       const afters = landsIn(shell), newNear = cmd === 'cd' && target?.text === '-' ? lastNear : landsIn(near);
-      lastNear = near;
+      const before = near;
       let newShell = afters, newStatus = 'unknown';
       if (afters) {
         const ex = afters.map(a => fsx.isDirectory(a) ? true : createdDirs.has(a) ? undefined : false);
@@ -1082,20 +1093,22 @@ function walk(command, cwd, fsx, plain) {
         if (runs === 'maybe') { shell = union(shell, newShell); lastStatus = 'unknown'; }
         else { shell = newShell; lastStatus = negated ? 'unknown' : newStatus; }
         nearOk = sure && !negated && !!newNear?.every(isFolder);
-        if (newNear && !nearOk) ifSkipped = union(ifSkipped, near) || [];
+        if (newNear && !nearOk) ifSkipped = few(union(ifSkipped, near)) || [];
         near = negated ? union(near, newNear) : newNear;
         if (cmd === 'pushd' && !nearOk) stackUnsure = true;
+        lastNear = nearOk ? before : few(union(lastNear, before));
       }
       closeSubshells();
       continue;
     }
     if (moves) { // popd
-      if (stackUnsure) for (const other of dirStack) near = union(near, other.near);
-      if (dirStack.length) {
-        const popped = dirStack.pop();
+      if (dirStack) {
+        const popped = dirStack, before = near;
+        dirStack = popped.below;
         const certain = runs === true && !detached;
         shell = certain ? popped.shell : union(popped.shell, shell);
-        near = certain && !stackUnsure && tokens.length === 1 ? popped.near : union(popped.near, near);
+        near = stackUnsure ? few(union(popped.all, near)) : certain && tokens.length === 1 ? popped.near : union(popped.near, near);
+        if (!detached) lastNear = certain && !stackUnsure ? before : few(union(lastNear, before));
       } // popd on an empty stack fails: cwd unchanged
       lastStatus = 'unknown';
       closeSubshells();
@@ -1109,7 +1122,7 @@ function walk(command, cwd, fsx, plain) {
         const { flags } = splitArgs(tokens.slice(2));
         const given = (re, long) => flags.some(f => re.test(f) || f === long);
         if (!plain && given(/^-\w*f/, '--force') && !given(/^-\w*n/, '--dry-run')) judgeWrites('mv', tokens.slice(2), near, false);
-        noteRename(tokens.slice(2), near, sure && peeled.inShell, happens);
+        if (!given(/^-\w*n/, '--dry-run') && !peeled.inert) noteRename(tokens.slice(2), near, sure && peeled.inShell, happens);
       } else if (!LEAVES_NAMES.has(cmd)) names.clear();
       lastStatus = 'unknown';
       closeSubshells();
@@ -1171,12 +1184,12 @@ function walk(command, cwd, fsx, plain) {
       const removes = happens && link !== '||' && nearDirs?.length === 1 && flags.every(f => /^(-[rRfvd]+|--recursive|--force|--dir|--verbose)$/.test(f));
       for (const tok of operands) {
         for (const [p] of placesIn(tok, nearDirs)) {
-          if (removesDirs) goneDirs.add(entryKey(p));
+          if (removesDirs && !peeled.inert) goneDirs.add(entryKey(p));
           if (removes && (recursive || !fsx.isDirectory(p))) note(sure && peeled.inShell, names, entryKey(p), null);
         }
       }
     } else if (cmd === 'rmdir') {
-      for (const tok of operands) for (const [p] of placesIn(tok, nearDirs)) goneDirs.add(entryKey(p));
+      for (const tok of peeled.inert ? [] : operands) for (const [p] of placesIn(tok, nearDirs)) goneDirs.add(entryKey(p));
       const hit = firstHit(operands);
       if (hit) add('high', 'rmdir', hit);
     } else if (cmd === 'mv' && operands.length >= 2) {
@@ -1198,7 +1211,8 @@ function walk(command, cwd, fsx, plain) {
         // Overwriting a case-variant FILE clobbers data; moving INTO a
         // case-variant directory preserves contents.
         if (hit && !hit.actualIsDir) {
-          const rename = twoStepRename(command, cwd, hit, fsx);
+          twoMoves ??= [TWO_MOVES.exec(command)];
+          const rename = twoStepRename(twoMoves[0], cwd, hit, fsx);
           if (rename !== 'literal') add('high', 'mv', hit, { quoteNames: rename === 'rewritable' });
         }
       }
@@ -1254,15 +1268,13 @@ function walk(command, cwd, fsx, plain) {
           }
           names.clear();
         }
-        expr.forEach((t, i) => {
-          const given = execs.some(e => i > e.at && i < e.end); // to the program, not to find
-          if (!given && /^-f(print0?|printf|ls)$/.test(t.text) && expr[i + 1]) judgeWrites('tee', [expr[i + 1]], nearDirs, false);
-        });
+        for (let i = 0, k = 0; i < expr.length; i++) {
+          if (i === execs[k]?.at) { i = execs[k++].end; continue; } // arguments of the program, not of find
+          if (/^-f(print0?|printf|ls)$/.test(expr[i].text) && expr[i + 1]) judgeWrites('tee', [expr[i + 1]], nearDirs, false);
+        }
       }
     }
     if (!plain && Object.hasOwn(WRITERS, cmd) && !peeled.inert) {
-      // `sort a | sponge a` changes a file in place.
-      const inPlace = cmd === 'sponge' && args.some(a => fedBy.some(t => t.text === a.text));
       if (!inPlace) judgeWrites(cmd, args, nearDirs, appended);
       if (cmd === 'mv') noteRename(args, nearDirs, sure && peeled.inShell, happens);
     }
