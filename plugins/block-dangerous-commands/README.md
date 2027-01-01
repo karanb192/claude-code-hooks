@@ -66,7 +66,7 @@ Before matching, the guard reads the command the way bash splits it, so the spel
 - A name assigned earlier in the line is replaced: `g=git; $g push --force origin main` is a force push.
 - A command substitution, the program given to `sh -c` or `eval`, and a heredoc fed to a shell are read as commands too.
 - A program is known by its other names: `RM` and `GIT` (macOS ignores case in a program name), `grm` and `gchmod` (the GNU tools as Homebrew installs them), `rm.exe`. `grm --cached` is left alone, because there `grm` is an alias of `git rm`.
-- Every operand of an `rm` is read, with options before, between or after them, and behind `sudo`, `env`, `xargs`, `find -exec`, `ssh host`, `docker exec web` and similar. `rm a.txt -rf /` and `rm a.txt /var/log/x` are refused like `rm -rf /` and `rm /var/log/x`. See [Places an rm may not delete](#places-an-rm-may-not-delete).
+- Every operand of an `rm` is read, with options before, between or after them, and behind `sudo`, `env`, `xargs`, `find -exec`, `ssh host`, `docker exec web` and similar, but not where these only look the program up, print or check (`command -v rm`, `sudo -l rm`, `bash -n`). `rm a.txt -rf /` and `rm a.txt /var/log/x` are refused like `rm -rf /` and `rm /var/log/x`. See [Places an rm may not delete](#places-an-rm-may-not-delete).
 - Flags count in any spelling git and sudo accept: inside a short-flag cluster (`git push -uf origin main`), as a long form or abbreviation (`git clean --force`, `git reset --har`), and with other options in between (`git clean -d -f`, `sudo -n rm`).
 
 ### Places an `rm` may not delete
@@ -78,7 +78,7 @@ Before matching, the guard reads the command the way bash splits it, so the spel
 | `/`, `/home`, `/Users`, every home folder (`~`, `$HOME`, `${HOME:?}`, `~root`, `/Users/alice`) | the folder, and everything in it by a glob | a path below a home folder |
 | the current folder (`.`, `*`, `"$PWD"`, `$(pwd)`) and its parents (`..`) | the folder, and everything in it by a glob | a name in it |
 
-A glob counts as everything in a folder only when it covers all names (`*`, `?*`). In a home folder and the current one, a glob of the hidden names (`.*`, `.[!.]*`, `.??*`) counts too. A name is compared without regard to case (`/VAR/log`), since a macOS disk ignores it. The full path macOS prints is the same place (`/private/etc`, `/System/Volumes/Data/Users/alice`). A quoted path may hold spaces (`"/etc/my dir"`). A brace list is read word by word (`/{etc,usr}`), and a glob in the name of a folder counts when it matches a protected one (`/e*`, `/[[:lower:]]*/x`). A path below an entry of a temp folder is an ordinary path when it is written in full: `/private/var/folders/ab/cd/T/tmp.X1/repo/dist`.
+A glob counts as everything in a folder only when it covers all names (`*`, `?*`). A row of such globs counts too (`/opt/*/*`, `../*/*`, `~/*/*`): it empties every folder one level down. In a home folder and the current one, a glob of the hidden names (`.*`, `.[!.]*`, `.??*`) counts too. A name is compared without regard to case (`/VAR/log`), since a macOS disk ignores it. The full path macOS prints is the same place (`/private/etc`, `/System/Volumes/Data/Users/alice`). A quoted path may hold spaces (`"/etc/my dir"`). A brace list is read word by word (`/{etc,usr}`), and a glob in the name of a folder counts when it matches a protected one (`/e*`, `/[[:lower:]]*/x`). A path below an entry of a temp folder is an ordinary path when it is written in full: `/private/var/folders/ab/cd/T/tmp.X1/repo/dist`.
 
 ### Harmless forms
 

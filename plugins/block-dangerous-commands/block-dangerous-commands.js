@@ -1864,6 +1864,10 @@ const RUNNERS = {
 const CONTAINERS = new Set(['docker', 'docker-compose', 'podman', 'nerdctl', 'kubectl', 'oc']);
 const IN_CONTAINER = ['acehlmnpuvw', ['add-host', 'container', 'context', 'cpus', 'device', 'entrypoint', 'env', 'env-file', 'gpus', 'hostname', 'label', 'memory', 'mount', 'name',
   'namespace', 'network', 'platform', 'publish', 'restart', 'ulimit', 'user', 'volume', 'workdir'], 1];
+// With one of these options a wrapper looks the command up, lists it or prints, and runs nothing:
+// command -v rm, sudo -l rm.
+const RUNS_NOTHING = { command: /^[vV]$/, sudo: /^[levKV]$/, doas: /^C$/, ssh: /^[GV]$/, strace: /^V$/ };
+const RUNS_NOTHING_LONG = /^--(?:help|version|list|validate|edit|remove-timestamp|dry-?run)$/;
 const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
 const FIND_EXEC = /^-(?:exec|execdir|ok|okdir)$/;
 
@@ -1903,9 +1907,13 @@ function programsRun(words) {
         const w = words[k].value;
         if (w === '--' || ASSIGNMENT.test(w)) continue;
         if (!w.startsWith('-') || w === '-') { if (own-- > 0) continue; break; }
+        if (RUNS_NOTHING_LONG.test(w)) return;
         if (w.startsWith('--')) { if (!w.includes('=') && longValue.includes(w.slice(2))) k++; continue; }
-        const letters = w.slice(1);
-        if ([...letters].findIndex((c) => shortValue.includes(c)) === letters.length - 1) k++;
+        const letters = [...w.slice(1)];
+        const valued = letters.findIndex((c) => shortValue.includes(c));
+        const nothing = Object.prototype.hasOwnProperty.call(RUNS_NOTHING, name) ? letters.findIndex((c) => RUNS_NOTHING[name].test(c)) : -1;
+        if (nothing >= 0 && (valued < 0 || nothing <= valued)) return;
+        if (valued === letters.length - 1) k++;
       }
     }
   };
@@ -1929,14 +1937,27 @@ function simpleCommands(read) {
   return lists.filter(({ words }) => words.length);
 }
 
+// A shell that runs what it reads. With -n it only checks the syntax.
+function runsShell(words, { name, at, end }) {
+  if (!PIPE_SHELL.test(name)) return false;
+  let checks = false;
+  for (let k = at + 1; k < end && /^[-+][A-Za-z]+$/.test(words[k].value); k++) {
+    if (/[+i]/.test(words[k].value)) return true;
+    checks ||= words[k].value.includes('n');
+  }
+  return !checks;
+}
+
 // The words of a command that are a program in themselves: the text of sh -c, eval, trap, alias, su -c,
 // env -S, a remote or repeated command in one quoted word, and text handed to a shell on stdin.
 const RUNS_QUOTED_TEXT = new Set(['alias', 'eval', 'trap', 'su', 'ssh', 'watch', 'parallel', 'script']);
 function programTexts({ cmd, words }, programs) {
   const texts = [];
   const spaced = (at, end) => words.slice(at + 1, end).filter((w) => /\s/.test(w.value));
-  for (const { name, at, end } of programs) {
+  for (const program of programs) {
+    const { name, at, end } = program;
     if (PIPE_SHELL.test(name)) {
+      if (!runsShell(words, program)) continue;
       const { code, readsStdin } = shellInvocation(words, at, true);
       if (code) texts.push(code);
       if (readsStdin) texts.push(...cmd.words.filter((w) => w.target === '<<<'));
@@ -1954,7 +1975,7 @@ function pipesIntoShell(cmd) {
   const { cmds } = cmd.frame;
   for (let k = cmd.index; k < cmd.index + MAX_STAGES && cmds[k + 1] && /^\|&?$/.test(cmds[k].op); k++) {
     const words = argv(cmds[k + 1]);
-    if (programsRun(words).some(({ name, at }) => PIPE_SHELL.test(name) && shellInvocation(words, at, true).readsStdin)) return true;
+    if (programsRun(words).some((program) => runsShell(words, program) && shellInvocation(words, program.at, true).readsStdin)) return true;
   }
   return false;
 }
@@ -1962,7 +1983,7 @@ function pipesIntoShell(cmd) {
 // The heredoc bodies a shell reads as its program.
 function shellBodies(read) {
   return read.heredocs
-    .filter((h) => pipesIntoShell(h.cmd) || programsRun(argv(h.cmd)).some(({ name }) => PIPE_SHELL.test(name)))
+    .filter((h) => pipesIntoShell(h.cmd) || programsRun(argv(h.cmd)).some((program) => runsShell(argv(h.cmd), program)))
     .map((h) => ({ from: h.bodyStart, to: h.bodyEnd }));
 }
 
@@ -2024,7 +2045,10 @@ function literalCharsBlanked(src, depth = 0) {
     const programs = programsRun(words);
     if (depth < 3) for (const w of programTexts(list, programs)) for (const s of w.spans) nestedText(s.start, s.end);
     for (const w of words) if (ASSIGNMENT.test(w.lead)) blank(w, LITERAL_IN_VALUE, false);
-    for (const { name, at, end } of programs) {
+    for (const program of programs) {
+      const { name, at, end } = program;
+      // renderShell would read the text given to a shell that only checks it.
+      if (PIPE_SHELL.test(name) && !runsShell(words, program)) chars.fill('_', words[at].start, words[at].end);
       if (name === 'rm') for (const w of words.slice(at + 1, end)) blank(w, LITERAL_IN_OPERAND, true);
     }
   }

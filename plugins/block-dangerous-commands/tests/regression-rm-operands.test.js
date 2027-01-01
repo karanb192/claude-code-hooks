@@ -97,8 +97,9 @@ describe('a glob in an operand', () => {
   });
   it('counts as the whole folder only when it covers all names', () => {
     allowed(['rm -f ../.??', 'rm -f ../.[ab]?', 'rm -rf /opt/.??', 'rm -rf /opt/??*', 'rm -rf /Library/.???', 'rm -rf /root/.??', 'rm -f ../[[:digit:]]*']);
-    each(['rm -rf /opt/*', 'rm -rf /opt/?*', 'rm -rf /opt/{.??,*}'], 'rm-system');
-    each(['rm a.txt -rf ../*', 'rm a.txt -rf ../?*'], 'rm-parent');
+    each(['rm -rf /opt/*', 'rm -rf /opt/?*', 'rm -rf /opt/{.??,*}', 'rm -f /opt/*/*'], 'rm-system');
+    each(['rm a.txt -rf ../*', 'rm a.txt -rf ../?*', 'rm -rf ../*/*'], 'rm-parent');
+    each(['rm a.txt -rf ~/*/*'], 'rm-home');
   });
 });
 
@@ -143,6 +144,26 @@ describe('ordinary work', () => {
       'echo rm a.txt /etc/x', "echo 'rm a.txt -rf /'", 'git commit -m "refuse rm a.txt -rf /"', "grep -rn 'RM -rf ~' docs", 'ls # rm a.txt -rf /', "cat > notes.md <<'EOF'\nrm a.txt -rf /\nEOF",
       'npm rm a /etc', 'git rm a.txt', 'docker rm web', 'which rm', 'rm -f a.txt && ls /opt', 'rm -f a.txt; cat /etc/hosts', 'find /opt -name x', 'docker run --rm alpine cat /etc/os-release',
     ]);
+  });
+});
+
+describe('a command that only names the program', () => {
+  it('allows looking it up', () => {
+    allowed([
+      'command -v rm git /usr/bin/env', 'command -V rm git /usr/bin/env', 'command -p -v rm git /usr/bin/env', 'builtin command -v rm git /etc', 'if command -v rm git /usr/bin/env >/dev/null; then ls; fi', 'ssh host command -v rm git /usr/bin/env',
+      'type rm git /usr/bin/env', 'which rm git /usr/bin/env', 'whereis rm git /usr/bin/env', 'hash rm git /usr/bin/env', 'man rm git /etc', 'whatis rm git /etc', 'alias rm git', 'unalias rm git',
+      'ssh -G host rm a /etc/x', 'doas -C a.conf rm a /etc/x', 'parallel --dry-run rm a /etc/x',
+    ]);
+    each(['sudo -l rm a /etc/x', 'sudo -nl rm a /etc/x', 'sudo --list rm a /etc/x'], 'allow', ['critical', 'high']);
+  });
+  it('allows a shell that only checks the syntax', () => {
+    allowed(["bash -n -c 'rm a /etc/x'", "sh -nc 'rm a /etc/x'", "bash -n <<'EOF'\nrm a /etc/x\nEOF", "echo 'rm a /etc/x' | bash -n"]);
+  });
+  it('still reads the command behind other options and after a lookup', () => {
+    each([
+      'command rm a /etc/x', 'command -p rm a /etc/x', 'ssh -v host rm a /etc/x', 'strace -v rm a /etc/x', 'env -v rm a /etc/x', 'command -v rm; rm a /etc/x', "bash -n run.sh; rm a /etc/x", "bash -eu -c 'rm a /etc/x'",
+      'sudo -k rm a /etc/x', 'sudo -ulevi rm a /etc/x', 'sudo -u vera rm a /etc/x',
+    ], 'rm-system', ['critical', 'high']);
   });
 });
 
