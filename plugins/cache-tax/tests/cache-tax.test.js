@@ -15,7 +15,8 @@ const os = require('node:os');
 const path = require('node:path');
 
 // Isolate imported functions too: their paths and settings are captured at load.
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-tax-'));
+// Resolved: Node takes a relative path after -r for a package name.
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cache-tax-')));
 for (const k of Object.keys(process.env)) if (k.startsWith('CACHE_TAX_')) delete process.env[k];
 delete process.env.CLAUDE_CONFIG_DIR;
 delete process.env.CLAUDE_CODE_SESSION_ID;
@@ -783,15 +784,14 @@ process.stdin.push = function (part, ...rest) {
 `);
 
 // Writes each part only after the script has read the one before it.
-function runInParts(parts, env = {}, { pauseBeforeLastMs = 0 } = {}) {
+function runInParts(parts, env = {}) {
   const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CACHE_TAX_')));
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-r', reportReads, SCRIPT], {
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'], env: Object.assign(base, { HOME: tmp, USERPROFILE: tmp }, env),
     });
     const left = [...parts];
-    const write = () => (left.length ? child.stdin.write(left.shift()) : child.stdin.end());
-    const next = () => (left.length === 1 && pauseBeforeLastMs ? setTimeout(write, pauseBeforeLastMs) : write());
+    const next = () => (left.length ? child.stdin.write(left.shift()) : child.stdin.end());
     let reads = 0;
     let out = '';
     let err = '';
@@ -819,14 +819,30 @@ describe('reading the input', () => {
     assert.strictEqual(r.code, 0);
     assert.match(JSON.parse(r.out).systemMessage, /the 1h prompt cache lapsed 2h00m ago/);
   });
-  it('judges by the clock at the end of the input, not at the start', async () => {
-    // The 5m cache lapses about a second after the script starts; the last part arrives after that.
-    const p = writeTranscript(tmp, [{ ts: Date.now() - 300000 + 1500, write: 1000, read: 299000, tier: '5m' }]);
-    const text = JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: p, session_id: 's-clock', prompt: 'hi' });
-    const r = await runInParts([text.slice(0, 30), text.slice(30)], { CACHE_TAX_BLOCK: '' }, { pauseBeforeLastMs: 2500 });
-    assert.strictEqual(r.reads, 2);
-    assert.strictEqual(r.code, 0);
-    assert.match(JSON.parse(r.out).systemMessage, /prompt cache lapsed/);
+  it('judges by the clock at the end of the input, not at the start', () => {
+    // Loaded with node -r: ten minutes pass at the moment the first input is read.
+    const timePasses = path.join(tmp, 'time-passes.js');
+    fs.writeFileSync(timePasses, `
+const { now } = Date;
+let passed = 0;
+Date.now = () => now() + passed;
+const { push } = process.stdin;
+process.stdin.push = function (part, ...rest) {
+  if (part) passed = 10 * 60 * 1000;
+  return push.call(this, part, ...rest);
+};
+`);
+    // A 5m cache written a minute ago: warm when the script starts, lapsed once the input is in.
+    const p = writeTranscript(tmp, [{ ts: Date.now() - 60000, write: 1000, read: 299000, tier: '5m' }]);
+    const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CACHE_TAX_')));
+    const r = spawnSync(process.execPath, ['-r', timePasses, SCRIPT], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: p, session_id: 's-clock', prompt: 'hi' }),
+      env: Object.assign(base, { HOME: tmp, USERPROFILE: tmp, CACHE_TAX_BLOCK: '' }), encoding: 'utf8',
+    });
+    assert.strictEqual(r.status, 0);
+    assert.match(JSON.parse(r.stdout).systemMessage, /the 5m prompt cache lapsed/);
+    // The same cache is warm for a script whose clock does not move.
+    assert.strictEqual(run({ hook_event_name: 'UserPromptSubmit', transcript_path: p, session_id: 's-clock', prompt: 'hi' }, { CACHE_TAX_BLOCK: '' }).out, '');
   });
   it('keeps a character whole when its bytes arrive in two parts', async () => {
     const home = fs.mkdtempSync(path.join(tmp, 'home-'));
