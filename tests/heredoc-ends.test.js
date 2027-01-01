@@ -195,6 +195,7 @@ describe('the readings', () => {
 });
 
 describe('the readings of hostile input', () => {
+  const LIST = `git commit -m "$(cat <<'E'\n1) a\nE\n)"`;
   const inputs = [
     [1000, (n) => '<<E "$('.repeat(n)],
     [300, (n) => "cat <<'E' \"$(cat <<'E'\nx\n)\" ; ".repeat(n)],
@@ -203,14 +204,38 @@ describe('the readings of hostile input', () => {
     [1000, (n) => '<<E ' + '`a`'.repeat(n)],
     [600, (n) => 'cat ' + "<<'E' ".repeat(n) + '$(\n)'.repeat(n) + '\nE\n'],
     [400, (n) => "cat <<'E'\r\nx\nE\r\n".repeat(n)],
-    [400, (n) => `END_OF_TEXT${'_'.repeat(n)}\n` + "cat <<'E'\r\nx\nE\r\n".repeat(n)],
+    [2000, (n) => `END_OF_TEXT${'_'.repeat(n * 4)} EOF_${'1'.repeat(n * 4)}\n` + "cat <<'E'\r\nx\nE\r\n".repeat(n)],
     [1000, (n) => "git commit -m \"$(cat <<'E'\n1) x" + ' $a `b` c'.repeat(n) + '\nE\n)"'],
     [1000, (n) => "\"$(cat <<'E'\n1) \"x\"" + ' # a\nb'.repeat(n) + '\nE\n)"'],
     [1000, (n) => "\"$(cat <<'E'\n" + "')\"".repeat(n) + '\nE\n)"'],
     [400, (n) => "\"$(cat <<'E'\n" + "E ) cat <<'E'\n".repeat(n) + 'E\n)"'],
+    [2000, (n) => Array.from({ length: n }, (_, k) => `EOF_${k}\n`).join('') + "cat <<'E'\r\nx\nE\r\n".repeat(n)],
+    [4096, (n) => `${LIST} ; echo ${'"$a"'.repeat(n)}`],
+    [4096, (n) => `git commit -m "$(cat <<'E'\n1) ${'"$a"'.repeat(n)}\nE\n)"`],
+    [2048, (n) => `${LIST} ; ${'echo "a $b" | '.repeat(n)}cat`],
+    [4096, (n) => `<<'E' "${'$(: # )'.repeat(n)}"`],
+    [30000, (n) => `"$(cat <<'E'\nx${'\n'.repeat(n)}y)"`],
+    [30000, (n) => `"$(cat <<'E'\n${'\\"'.repeat(n)}\n)"`],
+    [4096, (n) => `<<'E' $(a) ; x ${'a=( b '.repeat(n)}`],
+    [4096, (n) => `<<'E' $(a) ; ${'>a ( '.repeat(n)}`],
+    [4096, (n) => `<<'E' $(a) ; ${'a=1 ( '.repeat(n)}`],
+    [4096, (n) => `<<'E' ${'"$('.repeat(n)}x${')"'.repeat(n)}`],
   ];
   it('take time that grows in step with it', () => {
     assertInStep(file('git-safety'), (guard, command) => { guard.otherReadings(command); },
       inputs.map(([size, input], n) => ({ id: `input ${n + 1}, ${JSON.stringify(input(2))}`, size, input })));
+  });
+  it('are at most three times as long as it', () => {
+    for (const [size, input] of inputs) {
+      const command = input(size);
+      for (const reading of git.otherReadings(command)) {
+        assert.ok(reading.length <= 3 * command.length, `${command.length} characters became ${reading.length}: ${JSON.stringify(input(2))}`);
+      }
+    }
+  });
+  it('end a text at a word that is nowhere in it', () => {
+    for (const taken of ['EOF_0', 'EOF_\\\n0']) {
+      assert.deepStrictEqual(git.otherReadings(`cat <<E\r\n${taken}\nx\nE\r\necho done | wc\n`), ['cat <<EOF_1\nEOF_1\necho  | wc\n']);
+    }
   });
 });

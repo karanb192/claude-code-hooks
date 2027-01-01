@@ -1377,9 +1377,10 @@ function readShell(src, how = null, outer = 0) {
   let tooDeep = false;
   const hasCase = scans && /\bcase\b/.test(src); // then a ) may end a pattern
   let unended = []; // heredocs whose text runs to the end of what is read
-  let waiting = []; // heredocs outside the $( ) being read, whose text comes after it
+  let waiting = null; // { list, rest }: heredocs outside the $( ) being read, whose text comes after it
   let inSub = 0;
-  let endWord = ''; // a delimiter that is nowhere in src
+  let blind = false; // the second look for a ) has failed in this "..."
+  let endWord = ''; // a short delimiter that is nowhere in src, since every such heredoc gets it
   const gone = new Set(); // each \ that bash drops with the line break after it
   // Something that starts at begin has no end. With how, reading stops there.
   const lost = (begin) => {
@@ -1453,9 +1454,10 @@ function readShell(src, how = null, outer = 0) {
     while (src[i] === '\r') h.delim += src[i++] + readWord(depth, cmd, tick).value;
     if (h.delim === usual) return;
     if (!endWord) {
-      let longest = -1;
-      for (const [, tail] of src.matchAll(/END_OF_TEXT(_*)/g)) longest = Math.max(longest, tail.length);
-      endWord = 'END_OF_TEXT' + '_'.repeat(longest + 1);
+      const used = new Set(src.replace(/\\\n/g, '').match(/EOF_\d+/g));
+      let k = 0;
+      while (used.has(`EOF_${k}`)) k++;
+      endWord = `EOF_${k}`;
     }
     h.as = endWord;
     edits.push([target.start, target.end, h.quoted ? `'${h.as}'` : h.as], [target.end, i, '']);
@@ -1519,8 +1521,13 @@ function readShell(src, how = null, outer = 0) {
     }
     pending = [];
   };
-  // The heredocs that wait outside the next $( ). When the last one has its place, all have.
-  const outside = () => (pending.length && !pending[pending.length - 1].early ? waiting.concat(pending) : waiting);
+  // The heredocs that wait outside the next $( ). When the last of a list has its place, all have.
+  const placed = (list) => !list.length || !!list[list.length - 1].early;
+  const outside = () => (placed(pending) ? waiting : { list: pending, rest: waiting });
+  const place = (at) => {
+    for (let w = waiting; w; w = w.rest) if (!placed(w.list)) for (const h of w.list) h.early = h.early || at;
+    waiting = null;
+  };
   // A $( ), <( ) or ` ` in the word that starts at begin; its text starts at i.
   const readSub = (close, kind, depth, begin, quoted) => {
     const from = i;
@@ -1533,10 +1540,15 @@ function readShell(src, how = null, outer = 0) {
       // A comment or a heredoc needs a line break before the ), and readShell looks for the
       // text of a heredoc that waits outside at the first line break.
       const lines = /[\n#]|<</.test(text);
-      const held = lines ? outside() : [];
+      const held = lines && outside();
       if (src[from - 2] === '$' && src[from - 3] !== '\\') edits.push([from - 2, from - 2, '\\']); // not $$ and a (
-      edits.push([from - 1, from - 1, held.length ? '$(\n' : '$(']);
-      for (const h of held) h.early = h.early || from - 1;
+      edits.push([from - 1, from - 1, held ? '$(\n' : '$(']);
+      if (held) {
+        const before = waiting;
+        waiting = held;
+        place(from - 1);
+        waiting = before;
+      }
       const inner = respell(text.replace(quoted ? /\\([$`"\\\n])/g : /\\([$`\\\n])/g, (m, c) => (c === '\n' ? '' : c)), how, outer + depth + 1);
       edits.push([from - 1, i, inner.text + (lines ? '\n)' : ')')]);
       moved = moved || inner.moved || /\\[$`\\]/.test(text); // \$( ) is $( ) once it is out of the ` `
@@ -1554,7 +1566,11 @@ function readShell(src, how = null, outer = 0) {
       waiting = before;
       if (!shut) { lost(begin); return; }
       // A heredoc that starts inside and has no line there: only bash 5.2 looks for its text after the ).
-      if (how === 'bash 5') { pending = held.concat(pending); return; }
+      if (how === 'bash 5') {
+        for (const h of pending) held.push(h);
+        pending = held;
+        return;
+      }
       if (pending.length) { edits.push([i - 1, i - 1, endLines(src.slice(from, i - 1), pending)]); moved = true; }
       pending = held;
       return;
@@ -1562,8 +1578,12 @@ function readShell(src, how = null, outer = 0) {
     // In "...", bash 3 has found the end of the quotes by now and looks again, with an eye for comments.
     const again = quoted && how === 'bash 3';
     const deep = again || how === 'bash 4';
-    let stop = pairEnd(i, ')', { notes: deep || kind === 'subst', deep, joins: !again });
-    if (stop < 0) stop = pairEnd(i, ')');
+    let stop = again && blind ? -1 : pairEnd(i, ')', { notes: deep || kind === 'subst', deep, joins: !again });
+    if (stop < 0) {
+      // Here bash 3 gives up on the command, so how it would look for a later ) in this "..." is no matter.
+      blind = blind || again;
+      stop = pairEnd(i, ')');
+    }
     if (stop < 0) { lost(begin); return; }
     const around = [n, broken, unended, inSub, waiting];
     const first = edits.length;
@@ -1576,8 +1596,10 @@ function readShell(src, how = null, outer = 0) {
     if (quoted && broken < 0 && unended.length === 1 && (h.quoted || !/[$`\\]/.test(src.slice(h.bodyStart, stop))) && /^[ \t]*cat[ \t]*$/.test(src.slice(from, h.opAt)) && /^[ \t]*\n$/.test(src.slice(h.wordEnd, h.bodyStart))) {
       // This cat prints its text up to here, so the word holds that text. Typed out, it is judged
       // as any other message.
-      const text = spell(src.slice(0, stop), edits.splice(first), h.bodyStart).replace(/\n+$/, '');
-      edits.push([from - 2, stop + 1, text.replace(/[\\"$`]/g, '\\$&')]);
+      const text = spell(src.slice(0, stop), edits.splice(first), h.bodyStart);
+      let end = text.length;
+      while (text[end - 1] === '\n') end--;
+      edits.push([from - 2, stop + 1, text.slice(0, end).replace(/[\\"$`]/g, '\\$&')]);
       moved = true;
     } else if (broken >= 0 || unended.length) {
       edits.push([stop, stop, endLines(src.slice(from, stop), unended)]);
@@ -1712,6 +1734,8 @@ function readShell(src, how = null, outer = 0) {
           if (end < 0) { lost(w.start); break; }
           n = end;
         }
+        const wasBlind = blind;
+        blind = false;
         while (i < n && (src[i] !== '"' || n !== whole)) {
           const d = src[i];
           // The shell took this " for a part of a $( ) that ended before it.
@@ -1731,6 +1755,7 @@ function readShell(src, how = null, outer = 0) {
           n = whole;
           i = broken < 0 ? end : n;
         }
+        blind = wasBlind;
         if (i >= n && lost(w.start)) break;
         span.end = i++;
         continue;
@@ -1765,8 +1790,7 @@ function readShell(src, how = null, outer = 0) {
       if (c === '\n') {
         i++;
         end('\n');
-        for (const h of waiting) h.early = h.early || i;
-        waiting = [];
+        if (waiting) place(i);
         if (pending.length) readBodies();
         if (!depth && !group) unit = i;
         continue;
@@ -1824,6 +1848,7 @@ function readShell(src, how = null, outer = 0) {
         break;
       }
       cur.words.push(w);
+      if (scans) noteWord(cur, w);
       if (head && !w.spans.length && !w.dynamic) {
         if (OPENERS.has(w.value)) { if (!group) groupAt = w.start; cur.group = ++group; }
         else if (CLOSERS.has(w.value) && group > 0) group--;
@@ -1877,12 +1902,17 @@ function respell(src, how, outer = 0) {
   return { text: spell(src, edits), moved };
 }
 
+// A word that stands before the command word: a keyword, a bracket or an assignment.
+const leads = (w) => (!w.spans.length && KEYWORDS.has(w.value)) || /^[A-Za-z_]\w*\+?=/.test(w.lead || '');
 // To bash, a ( after the words of a command is an error: git commit -m "a" (b). A list (a=(b c)), a
-// pattern and the words that take a bracket are left out.
-function bracketIsError(cmd, before) {
-  const words = argv(cmd);
-  return words.length - commandIndex(words) > 1 && !/[=?*+@!]/.test(before) && !words.some((w) => /^(?:for|case|in|select|function|coproc|\[\[)$/.test(w.value));
+// pattern and the words that take a bracket are left out. Notes of cmd what is needed to say so.
+const TAKES_BRACKET = /^(?:for|case|in|select|function|coproc|\[\[)$/;
+function noteWord(cmd, w) {
+  if (cmd.named) cmd.more = true;
+  else cmd.named = !leads(w);
+  if (TAKES_BRACKET.test(w.value)) cmd.brackets = true;
 }
+const bracketIsError = (cmd, before) => !!cmd.more && !cmd.brackets && !/[=?*+@!]/.test(before);
 
 const base = (s) => s.slice(s.lastIndexOf('/') + 1);
 const argv = (cmd) => cmd.words.filter(w => !w.op && !w.target);
@@ -1890,7 +1920,7 @@ const argv = (cmd) => cmd.words.filter(w => !w.op && !w.target);
 // The command word: past keywords, grouping and assignments.
 function commandIndex(words) {
   let k = 0;
-  while (k < words.length && ((!words[k].spans.length && KEYWORDS.has(words[k].value)) || /^[A-Za-z_]\w*\+?=/.test(words[k].lead || ''))) k++;
+  while (k < words.length && leads(words[k])) k++;
   return k;
 }
 
