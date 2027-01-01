@@ -880,16 +880,6 @@ function readShell(src, how = null, outer = 0) {
   return { top, frames, heredocs, comments, sure, edits, moved, broken, unended, unit, tooDeep };
 }
 
-// Shells do not agree on where the text of a heredoc ends, and readShell without how
-// is none of them exactly: a guard has joined every \ and line break before it reads.
-//   bash 3 is /bin/bash on every Mac. It ends "$( at the first ) that is in no quotes
-//     or brackets, also when that ) is in the text of a heredoc.
-//   bash 4 stands for 4.0 to 5.0. Inside $( ), a line that only starts with the
-//     delimiter ends the text.
-//   bash 5 stands for 5.1 and later.
-//   dash is /bin/sh on Debian and Ubuntu. It differs from zsh only in the delimiter $'EOF'.
-const SHELLS = ['bash 3', 'bash 4', 'bash 5', 'zsh', 'dash'];
-
 // src from at on, with the edits made.
 function spell(src, edits, at = 0) {
   let text = '';
@@ -924,30 +914,6 @@ function respell(src, how, outer = 0) {
   if (unended.length) edits.push([src.length, src.length, endLines(src, unended)]);
   return { text: spell(src, edits), moved };
 }
-
-// The other command lines that a shell may find in typed, where it ends the text of
-// a heredoc earlier or later than in cmd, the line as the rules read it. Empty for
-// nearly every line. A guard judges each of them too: text that is a message to one
-// shell is a command to another, and the line does not say which shell will run it.
-// The programs that the line gives to a shell are read the same way, two deep.
-function otherReadings(typed, cmd = typed.replace(/\\\r?\n/g, ''), depth = 0) {
-  if (!typed.includes('<<') || !/\\\r?\n|\r|[$<>]\(|`|<<-?[ \t]*(?:\$['"]|['"]\t)/.test(typed)) return [];
-  const texts = (line) => readShell(line).heredocs.map((h) => line.slice(h.bodyStart, h.bodyEnd).replace(/[\\\s]+/g, '')).join('\n');
-  const usual = texts(cmd);
-  const lines = new Set();
-  for (const how of SHELLS) {
-    const { text, moved, tooDeep } = respell(typed, how);
-    if (text !== typed && (moved || texts(text) !== usual)) lines.add(tooDeep ? text : dropMentions(text, undefined, true));
-  }
-  if (depth < 2) {
-    const read = readShell(typed);
-    const programs = read.frames.flatMap((f) => f.cmds.flatMap((c) => programsIn(argv(c))));
-    for (const h of read.heredocs) if (feedsShell(h)) programs.push(typed.slice(h.bodyStart, h.bodyEnd));
-    for (const p of programs) for (const line of otherReadings(p, undefined, depth + 1)) lines.add(line);
-  }
-  return [...lines];
-}
-const OTHER_READING_NOTE = "Shells do not agree on where the text of this line's heredoc ends, and one of them runs the text after that point. Put the text in a file, or give a commit message with git commit -F - <<'EOF'";
 
 // To bash, a ( after the words of a command is an error: git commit -m "a" (b). A list (a=(b c)), a
 // pattern and the words that take a bracket are left out.
@@ -1174,6 +1140,40 @@ function feedsShell({ cmd }) {
   }
   return cmd.isShell;
 }
+
+// Shells do not agree on where the text of a heredoc ends, and readShell without how
+// is none of them exactly: a guard has joined every \ and line break before it reads.
+//   bash 3 is /bin/bash on every Mac. It ends "$( at the first ) that is in no quotes
+//     or brackets, also when that ) is in the text of a heredoc.
+//   bash 4 stands for 4.0 to 5.0. Inside $( ), a line that only starts with the
+//     delimiter ends the text.
+//   bash 5 stands for 5.1 and later.
+//   dash is /bin/sh on Debian and Ubuntu. It differs from zsh only in the delimiter $'EOF'.
+const SHELLS = ['bash 3', 'bash 4', 'bash 5', 'zsh', 'dash'];
+
+// The other command lines that a shell may find in typed, where it ends the text of
+// a heredoc earlier or later than in cmd, the line as the rules read it. Empty for
+// nearly every line. A guard judges each of them too: text that is a message to one
+// shell is a command to another, and the line does not say which shell will run it.
+// The programs that the line gives to a shell are read the same way, two deep.
+function otherReadings(typed, cmd = typed.replace(/\\\r?\n/g, ''), depth = 0) {
+  if (!typed.includes('<<') || !/\\\r?\n|\r|[$<>]\(|`|<<-?[ \t]*(?:\$['"]|['"]\t)/.test(typed)) return [];
+  const texts = (line) => readShell(line).heredocs.map((h) => line.slice(h.bodyStart, h.bodyEnd).replace(/[\\\s]+/g, '')).join('\n');
+  const usual = texts(cmd);
+  const lines = new Set();
+  for (const how of SHELLS) {
+    const { text, moved, tooDeep } = respell(typed, how);
+    if (text !== typed && (moved || texts(text) !== usual)) lines.add(tooDeep ? text : dropMentions(text, undefined, true));
+  }
+  if (depth < 2) {
+    const read = readShell(typed);
+    const programs = read.frames.flatMap((f) => f.cmds.flatMap((c) => programsIn(argv(c))));
+    for (const h of read.heredocs) if (feedsShell(h)) programs.push(typed.slice(h.bodyStart, h.bodyEnd));
+    for (const p of programs) for (const line of otherReadings(p, undefined, depth + 1)) lines.add(line);
+  }
+  return [...lines];
+}
+const OTHER_READING_NOTE = "Shells do not agree on where the text of this line's heredoc ends, and one of them runs the text after that point. Put the text in a file, or give a commit message with git commit -F - <<'EOF'";
 
 // The words as bash will see them: quotes removed ("push", r''m, .e"nv",
 // $'\x72m'), $name replaced by a value assigned earlier in the line, each
