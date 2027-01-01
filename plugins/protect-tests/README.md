@@ -2,7 +2,7 @@
 
 > Stops "fake green": blocks an agent from making a suite pass by deleting, renaming-away, or skip-disabling tests instead of fixing the code.
 
-A `PreToolUse` hook fires before every `Bash`, `Edit`, `MultiEdit`, and `Write` call and denies the ones that remove or disable tests: `rm` / `git rm` of a test file or test directory, `mv` of a test file to a disabled name (`.bak`, `.disabled`, ...), an edit that introduces a skip/xfail/ignore marker into an existing test (through `Edit`, a whole-file `Write`, or a shell in-place edit or redirect such as `sed -i`, `perl -pi`, `>`, `>>` or `tee`), and (at the `strict` level) writing a brand-new test file that is already skipped. Test paths and skip markers are matched across pytest, unittest, jest/mocha/vitest, Go, JUnit/TestNG, NUnit/MSTest, RSpec, and Rust. A file counts as a test by its folder (`tests/`, `__tests__/`, `spec/`, a .NET `*.Tests/` project), by its name (`*.test.*`, `*_test.*`, `test_*.py`, `*_spec.rb`, `*Test.java`, `*Tests.cs` and the like), and, for skip markers added by an edit, by test definitions in its own text (`#[test]`, `@Test`, `[Test]`, `def test_`), so ignoring a Rust unit test inline in `src/` is caught. Shell operands may be globs: `rm *.test.js` and `rm test_*.py` are deletes of tests when the glob is an operand of the delete itself. It does NOT block writing new, real tests, refactor-renaming a test to another test name, or editing test bodies: only removal and disabling.
+A `PreToolUse` hook fires before every `Bash`, `Edit`, `MultiEdit`, and `Write` call and denies the ones that remove or disable tests: deleting a test file or test directory (`rm`, `git rm`, `rimraf`, `find -delete` and the other programs listed below), `mv` of a test file to a disabled name (`.bak`, `.disabled`, ...), an edit that introduces a skip/xfail/ignore marker into an existing test (through `Edit`, a whole-file `Write`, or a shell in-place edit or redirect such as `sed -i`, `perl -pi`, `>`, `>>` or `tee`), and (at the `strict` level) writing a brand-new test file that is already skipped. Test paths and skip markers are matched across pytest, unittest, jest/mocha/vitest, Go, JUnit/TestNG, NUnit/MSTest, RSpec, and Rust. A file counts as a test by its folder (`tests/`, `__tests__/`, `spec/`, a .NET `*.Tests/` project), by its name (`*.test.*`, `*_test.*`, `test_*.py`, `*_spec.rb`, `*Test.java`, `*Tests.cs` and the like), and, for skip markers added by an edit, by test definitions in its own text (`#[test]`, `@Test`, `[Test]`, `def test_`), so ignoring a Rust unit test inline in `src/` is caught. Shell operands may be globs: `rm *.test.js` and `rm test_*.py` are deletes of tests when the glob is an operand of the delete itself. It does NOT block writing new, real tests, refactor-renaming a test to another test name, or editing test bodies: only removal and disabling.
 
 ## Install
 
@@ -31,7 +31,8 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 | Tool | Blocked when | Level | Deny id |
 |------|--------------|-------|---------|
 | `Bash` | `rm` / `unlink` / `shred` / `trash` / `git rm` targets a test file or test directory (`tests/` or a bare `tests`), `find` deletes test files (`-delete`, `-exec rm`), or `mv` / `git mv` moves tests into `/tmp`, `/var/tmp`, `/private/var/tmp`, `$TMPDIR`, `$(mktemp -d)`, `~/.Trash` or `/dev/null` (including `mv -t DIR`) | `critical` | `delete-test` |
-| `Bash` | the command cannot be followed: it changes into a directory more than 4,096 characters deep, or wraps a command in more than 32 pairs of `( )` (nested subshells or arithmetic; parentheses inside a command's words, such as `$( )`, are not counted). It is refused whole, whatever else it holds | `critical` | `too-deep` |
+| `Bash` | another program deletes tests, or the delete names them from inside their folder: see [Ways to delete a test](#ways-to-delete-a-test) | `critical` | `delete-test` |
+| `Bash` | the command cannot be followed: it changes into a directory more than 4,096 characters deep, or wraps a command in more than 32 pairs of `( )` (nested subshells or arithmetic; parentheses inside a command's words, such as `$( )`, are not counted there), or holds more than 200 `$( )` inside each other, more than 16 scripts inside scripts (`sh -c`, `eval`, `xargs`), or brace lists and variables that stand for more than 2 million characters of names. It is refused whole, whatever else it holds | `critical` | `too-deep` |
 | `Bash` | `mv` / `git mv` renames a test file to a disabled name (`.bak`, `.backup`, `.old`, `.orig`, `.disabled`, `.off`, `.skip`, `.skipped`, `.ignore`, `.ignored`, `.tmp`, `~`, also as `a.test.js{,.bak}`), renames it from a test name to a name the runner does not collect (`a.test.js` to `a.js`), or renames a test folder to a non-test name | `high` | `rename-test` |
 | `Edit` / `MultiEdit` | the edit adds a skip/xfail/ignore marker to an existing test file, judged on the file as it will be after the edit (so `.skip` inserted right after `it` counts) | `high` | `skip-test` |
 | `Write` | it rewrites an existing test file and the new content has more skip/xfail/ignore markers than the file on disk | `high` | `skip-test` |
@@ -41,6 +42,26 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 The markers recognised include pytest `@pytest.mark.skip`/`skipif`/`xfail` (also as `pytestmark = ...` and `@mark.skip`) and `pytest.skip(`/`pytest.xfail(`; unittest `@unittest.skip*`, `@unittest.expectedFailure` and `self.skipTest(`; jest/mocha/vitest `.skip`, `.skipIf`, `.todo` (also after `.each` or `.concurrent`), `xit(` and `this.skip()`; Go `t.Skip(`, `t.Skipf(`, `t.SkipNow(`; JUnit `@Disabled*` and `@Ignore`, TestNG `@Test(enabled = false)`; NUnit/MSTest `[Ignore]` with or without a reason, xUnit `Skip =`; RSpec `xit 'name'`, `skip '...'` and `pending '...'`; Rust `#[ignore]` and `#[ignore = "..."]`. A line break or spaces around a dot do not hide one.
 
 Markers are counted, not just detected, so adding a second `it.skip(` to a file that already has one still counts. Direct edits that remove skips are allowed. For `Write` and shell redirects the hook reads the target file (relative paths resolve against the session's working directory; files over 2 MB are not read). Each complete command joined by `;`, `&&`, `||` or `&` is judged on its own, in the directory an earlier `cd` or `pushd` in the same command moved to: after `cd tests`, `rm -r unit` is a delete of tests and `> a.test.js` writes `tests/a.test.js`. Clearing build and cache output there (`__pycache__`, `*.pyc`, `node_modules`, `coverage`, `*.log`) is allowed. So is the same delete without the `cd`, as described below. Groups and continued pipelines, including a comment after `|`, keep their output with the destination. Literal braces in command arguments do not join unrelated commands.
+
+### Ways to delete a test
+
+Besides looking for a delete in the text, the hook reads a line the way a shell does and resolves each operand against the folder its program runs in. That folder is the session's working folder, or the one an earlier `cd`, `git -C` or `env -C` names. All of these get the verdict of `rm tests/a.test.js`:
+
+| Form | Examples |
+|------|----------|
+| A bare name inside a test folder | `rm -r unit` with `tests/` as the session's folder, `cd tests 2>/dev/null && rm -r unit`, `git -C tests rm -r unit` |
+| A path through an output folder and out again | `cd tests && rm -r build/../unit` |
+| `rimraf`, `del-cli`, `trash-cli`, `premove`, `grm`, `srm`, `gio trash`, also through `npx`, `npm exec`, `pnpm`, `yarn`, `bunx`, `deno` or `node_modules/.bin` | `npx rimraf tests/a.test.js` |
+| `git clean -f` of a test folder (not `-n`, and not `-X`, which removes ignored files only) | `git clean -fdx tests` |
+| A delete that another program runs on what it finds: `find`, `fd`, `xargs`, `parallel`, a loop, `git grep -O` | `git ls-files tests \| xargs rimraf`, `git grep -Orm x tests/a.test.js` |
+| Names and programs put together from quotes, variables, brace lists or globs | `T=tests; rm -rf "$T"`, `rm -rf te"st"s` |
+
+Inside a test folder, `mv` to a temp folder is also a delete, and `mv` to a disabled name is a rename.
+
+- **When the session's folder is a test folder**, deleting anything in it is refused except build output, caches, lock files and editor leftovers (`__pycache__`, `*.pyc`, `node_modules`, `coverage`, `dist`, `build`, `bin`, `obj`, `*.log`, `.DS_Store` and the like). A name the hook cannot see, such as `"$TMPFILE"`, is allowed.
+- **A project kept in a folder called `test` is not a test folder.** Folder names above the git repository do not count. Without a repository, a folder directly in the home or temp folder counts as a project, whatever its name.
+- **A `cd` counts only when the shell makes it.** Inside a test folder, `cd ../src; rm old.js` is allowed when `../src` exists, or when the line stops without it (`cd ../src && ...`, `cd ../src || exit 1`, `set -e`). Otherwise the delete may still run in the test folder, and it is judged there too.
+- Output folders above a test folder are output too, so `npx rimraf dist/test` is allowed. `packages/build/tests` is refused, because a package can be called `build`.
 
 A test file name in one command and `rm` or `mv` in another are read as a delete or rename of that test, and the line is refused. There are three exceptions. In all of them a plain line has at most 4,096 characters, only literal words (no variable, substitution, glob or brace list), and no redirect but `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null`, written without a space:
 
@@ -90,7 +111,7 @@ From 1.3.0, a guard that cannot finish its check refuses the call instead of all
 
 ## Data & privacy
 
-Blocked calls and parse errors are logged as JSONL to `~/.claude/hooks-logs/YYYY-MM-DD.jsonl` (deny id, level, tool name, session id, cwd, permission mode; no commands or file contents, though a parse error's message can quote the first few characters of a malformed payload). The script reads the target test file and, for supported literal shell transformations, the source file. It never runs the proposed command, and nothing leaves your machine.
+Blocked calls and parse errors are logged as JSONL to `~/.claude/hooks-logs/YYYY-MM-DD.jsonl` (deny id, level, tool name, session id, cwd, permission mode; no commands or file contents, though a parse error's message can quote the first few characters of a malformed payload). The script reads the target test file and, for supported literal shell transformations, the source file. When the working folder's path has a folder named like tests in it, it also looks for the `.git` that marks the repository. When a line leaves a test folder with a `cd` that may fail, it checks that the new folder exists. It never runs the proposed command, and nothing leaves your machine.
 
 ## Uninstall
 
