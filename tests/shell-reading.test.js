@@ -39,6 +39,19 @@ describe('the copies agree', () => {
     const first = block(GUARDS[0]);
     for (const g of GUARDS.slice(1)) assert.strictEqual(block(g), first, `${g} drifted from ${GUARDS[0]}; copy the block over`);
   });
+  it('config-guard carries the same reader, to the end of its marked copy', () => {
+    const s = fs.readFileSync(file('config-guard'), 'utf8');
+    const start = s.indexOf('// >>> shell-words');
+    const from = s.indexOf('// Reads a command line', start);
+    const end = s.indexOf('// <<< shell-words', from);
+    assert.ok(start >= 0 && from > start && end > from, 'config-guard: shell-words markers missing');
+    const copy = s.slice(from, end);
+    for (const name of ['readShell', 'argv', 'commandIndex']) assert.match(copy, new RegExp(`^(?:function|const) ${name}\\b`, 'm'));
+    const original = block(GUARDS[0]);
+    const tables = s.slice(start, from).split('\n').filter((line) => line.startsWith('const '));
+    assert.ok(tables.length > 0, 'config-guard: the tables of the reader are missing');
+    for (const text of [...tables.map((line) => `\n${line}\n`), copy]) assert.ok(original.includes(text), `config-guard drifted from ${GUARDS[0]}; copy this over:\n${text.slice(0, 120)}`);
+  });
   it('each guard answers the same views', () => {
     for (const cmd of ["r''m -rf ~", "cat > a.md <<'EOF'\nx\nEOF", 'git commit -m "a; b"']) {
       const want = JSON.stringify(shellViews(cmd));
