@@ -461,7 +461,7 @@ function readShell(src, how = null, outer = 0) {
       for (const h of held) h.early = h.early || from - 1;
       const inner = respell(text.replace(quoted ? /\\([$`"\\\n])/g : /\\([$`\\\n])/g, (m, c) => (c === '\n' ? '' : c)), how, outer + depth + 1);
       edits.push([from - 1, i, inner.text + (lines ? '\n)' : ')')]);
-      moved = moved || inner.moved;
+      moved = moved || inner.moved || /\\[$`\\]/.test(text); // \$( ) is $( ) once it is out of the ` `
       tooDeep = tooDeep || inner.tooDeep;
       return;
     }

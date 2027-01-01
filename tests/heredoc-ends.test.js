@@ -48,6 +48,7 @@ const RUNS = {
   'a # hides a quote from the second look': (x) => message(`# '\n) $(${x}) '`),
   'a ( in the text moves the end to a later )': (x) => `${message(':(')} && echo "' " ; echo ' )" ; ${x} ; echo "' "`,
   'a ` in the text ends ` `': (x) => `git commit -m "\`cat <<'EOF'\nx\n\`" ; ${x} ; echo "\`\nEOF\n\`"`,
+  'a \\$( ) in a heredoc in ` `': (x) => `git commit -m "\`cat <<EOF\n\\$(${x})\nEOF\n\`"`,
   'the delimiter and a ) on one line': (x) => message(`x\nEOF)" ; ${x} ; echo "`),
   'a \\ before the line break that ends the text': (x) => `cat > notes.md <<'EOF'\nfoo\\\nEOF\n${x}\nEOF`,
   'the same inside $( )': (x) => message(`foo\\\nEOF\n${x}\ntrue <<'EOF'`),
@@ -61,6 +62,7 @@ const RUNS = {
 // The shells in which each was seen to run. bash is any version of it, every is that and zsh.
 const RAN_BY = {
   'a ` in the text ends ` `': ['every'],
+  'a \\$( ) in a heredoc in ` `': ['every'],
   'a \\ before the line break that ends the text': ['every'],
   'a Windows line end after the delimiter': ['every'],
   'a $( ) between a heredoc and its text': ['bash'],
