@@ -365,7 +365,7 @@
       <div class="hero-stats">
         <div class="s"><b>22</b><span>Plugins</span></div>
         <div class="s"><a href="https://github.com/karanb192/claude-code-hooks/actions/workflows/test.yml"><b class="accent">CI</b><span>On every PR</span></a></div>
-        <div class="s"><b>~35<small style="font-size:.7rem">ms</small></b><span>Guard call</span></div>
+        <div class="s"><b>&lt;12<small style="font-size:.7rem">ms</small></b><span>Added per guard</span></div>
         <div class="s"><b>deny</b><span>+ a reason</span></div>
       </div>
     </div>
@@ -495,7 +495,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 01 -->
     <article class="entry obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · +11.4ms</span></div>
         <h3><span class="no">01</span>block-dangerous-commands</h3>
         <p>Refuses <em>rm -rf ~</em>, fork bombs, <em>curl | sh</em>, <em>dd</em> to a raw disk, and the other destructive commands on its pattern list. Three tunable safety levels decide where the line sits.</p>
       </div>
@@ -513,7 +513,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 02 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Read·Edit·Write·Bash·Grep</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Read·Edit·Write·Bash·Grep</span><span class="tag rt">Node · +5.5ms</span></div>
         <h3><span class="no">02</span>protect-secrets</h3>
         <p>Refuses a read, edit or upload that names a <em>.env</em> file, an SSH key, AWS credentials, a kubeconfig or another secret file on its list. A <em>cat</em> of one piped to <em>curl</em> counts too.</p>
       </div>
@@ -531,7 +531,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 03 -->
     <article class="entry obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · +8.5ms</span></div>
         <h3><span class="no">03</span>git-safety</h3>
         <p>Branch-aware guardrails: blocks commit, merge, rebase, reset and push while you're on <em>main</em> or <em>master</em>, plus destructive <em>gh</em> CLI calls like <em>gh repo delete</em>. Pairs with block-dangerous-commands, which refuses <em>git reset --hard</em> on any branch.</p>
       </div>
@@ -549,7 +549,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 04 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PostToolUse</span><span class="tag">Edit·Write</span><span class="tag rt">Node · ~65ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PostToolUse</span><span class="tag">Edit·Write</span><span class="tag rt">Node · +58.7ms</span></div>
         <h3><span class="no">04</span>auto-stage</h3>
         <p>Stages files after Claude edits them or Codex applies a native patch. Codex includes deletions and renames. Stages the whole file, including earlier edits; review <em>git diff --cached</em> before committing. <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/auto-stage#codex-cli">Codex setup and limits</a>.</p>
       </div>
@@ -603,7 +603,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 07 -->
     <article class="entry obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash · Edit · MultiEdit · Write</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash · Edit · MultiEdit · Write</span><span class="tag rt">Node · +4.2ms</span></div>
         <h3><span class="no">07</span>protect-tests</h3>
         <p>Stops the "fake green" ending: an agent that can't make a test pass will sometimes delete it, rename it out of discovery, or slip in a <em>.skip</em>. This hook checks for all three and refuses them. Taking a skip out is allowed.</p>
       </div>
@@ -639,7 +639,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 09 -->
     <article class="entry obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash</span><span class="tag rt">Node · +4.4ms</span></div>
         <h3><span class="no">09</span>case-insensitive-guard</h3>
         <p>On a case-insensitive disk (the APFS default, exFAT, NTFS), <em>Content</em> and <em>content</em> are the same path: an agent typing the wrong case deletes the real thing. Resolves literal <em>rm</em>/<em>mv</em> targets through <em>cd</em> chains and quotes, and blocks only proven case collisions.</p>
       </div>
@@ -657,7 +657,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 10 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash·Edit·MultiEdit·Write</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">PreToolUse</span><span class="tag">Bash·Edit·MultiEdit·Write</span><span class="tag rt">Node · +5.3ms</span></div>
         <h3><span class="no">10</span>config-guard</h3>
         <p>Who guards the guards? Refuses the agent's writes to its own guardrail config: <em>settings.json</em>, <em>.claude/hooks/</em>, the installed plugins in <em>~/.claude/plugins/</em>, <em>.mcp.json</em>, plugin manifests. Creating a protected file that doesn't exist yet counts as mutation (that exact gap was CVE-2026-25725). Plain reads pass.</p>
       </div>
@@ -693,7 +693,7 @@ codex plugin add guard-pack@claude-code-hooks</pre>
     <!-- 12 -->
     <article class="entry rev obs">
       <div>
-        <div class="entry-meta"><span class="tag evt">InstructionsLoaded</span><span class="tag">UserPromptSubmit · PreToolUse</span><span class="tag rt">Node · ~35ms</span></div>
+        <div class="entry-meta"><span class="tag evt">InstructionsLoaded</span><span class="tag">UserPromptSubmit · PreToolUse</span><span class="tag rt">Node · +3.9ms</span></div>
         <h3><span class="no">12</span>instructions-audit</h3>
         <p>Scans CLAUDE.md, AGENTS.md and rules files for hidden or hostile directives (the start-up files on the first prompt or tool call, later files as they load): invisible-Unicode smuggling, bidi overrides, secret exfiltration, decode-and-execute, hook tampering. Some ordinary setup lines match too. The event can't block by itself, so the hook locks the session instead: every prompt and tool call is refused. Fix or quarantine the file, then start a fresh session.</p>
       </div>
@@ -905,8 +905,8 @@ codex plugin add guard-pack@claude-code-hooks</pre>
       <div class="spec obs">
         <div class="lbl">Runtime</div>
         <h4>Where the time goes</h4>
-        <div class="row"><b>guards</b><span class="d">mostly Node startup</span><span class="n">~35ms</span></div>
-        <div class="row"><b>auto-stage</b><span class="d">plus git checks and staging</span><span class="n">~65ms</span></div>
+        <div class="row"><b>guards</b><span class="d">on top of Node's own start (<a href="https://github.com/karanb192/claude-code-hooks/blob/main/bench/RESULTS.md">measured</a>)</span><span class="n">+4 to 11ms</span></div>
+        <div class="row"><b>auto-stage</b><span class="d">with its git checks and staging</span><span class="n">+58.7ms</span></div>
         <div class="row"><b>recorders</b><span class="d">tool events in the background</span><span class="n">async</span></div>
       </div>
       <div class="spec obs">
