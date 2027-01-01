@@ -856,6 +856,8 @@ function walk(command, cwd, fsx, plain) {
   const madeDirs = new Set(), names = new Map();
   const goneDirs = new Set(); // folders the line may have deleted or moved
   let stackUnsure = false; // a pushd that may have failed
+  let lastNear = null; // where `cd -` goes
+  const groups = []; // the cwds at each open `{`
   let onlyInChain = [];
   const note = (sure, kept, ...entry) => { // entry: what Set.add or Map.set takes
     if (kept === names) names.set(...entry); else kept.add(...entry);
@@ -954,7 +956,7 @@ function walk(command, cwd, fsx, plain) {
 
   const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
-  let piped = []; // the words of every command in this pipeline
+  let words = []; // of every command so far in this pipeline
   for (let si = 0; si < segs.length; si++) {
     const { text, connector } = segs[si];
     const nextConn = si + 1 < segs.length ? segs[si + 1].connector : null;
@@ -995,6 +997,12 @@ function walk(command, cwd, fsx, plain) {
     for (let i = lo; i < hi && !raw[i].quoted && SHELL_KEYWORDS.has(raw[i].text); i++) {
       if (/^(if|for|while|until|case|function)$/.test(raw[i].text)) branches++;
       else if (/^(fi|done|esac)$/.test(raw[i].text) && branches) branches--;
+      else if (raw[i].text === '{') groups.push(near);
+      else if (raw[i].text === '}' && groups.length) {
+        // `{ … } | x` and `{ … } &` run in a subshell too.
+        const outside = groups.pop();
+        if (nextConn === '|' || nextConn === '&') { near = union(near, outside); madeDirs.clear(); }
+      }
     }
     if (raw[lo + 1]?.text === '(' && raw[lo + 2]?.text === ')') branches++; // name() { … }
     const inBody = lo < hi && !raw[lo].quoted && /^(then|else|elif|do)$/.test(raw[lo].text);
@@ -1030,7 +1038,8 @@ function walk(command, cwd, fsx, plain) {
     const moves = /^(cd|pushd|popd)$/.test(plain ? path.basename(tokens[0].text) : peeled.inShell ? tokens[0].text : '');
     const cmd = plain ? path.basename(tokens[0].text) : moves ? tokens[0].text : programName(tokens[0].text);
     pipeSrc = { cmd, args: tokens.slice(1) };
-    piped = connector === '|' ? piped.concat(tokens.slice(1)) : tokens.slice(1);
+    const fedBy = connector === '|' ? words : [];
+    words = fedBy.concat(tokens.slice(1));
 
     // A `cd` followed by `&` (background) or `|` (pipeline) runs in a subshell
     // and never moves the parent: keep the old cwd, add the new fail-closed.
@@ -1058,7 +1067,8 @@ function walk(command, cwd, fsx, plain) {
         return afters.length ? afters : null;
       };
       if (cmd === 'pushd') dirStack.push({ shell, near });
-      const afters = landsIn(shell), newNear = landsIn(near);
+      const afters = landsIn(shell), newNear = cmd === 'cd' && target?.text === '-' ? lastNear : landsIn(near);
+      lastNear = near;
       let newShell = afters, newStatus = 'unknown';
       if (afters) {
         const ex = afters.map(a => fsx.isDirectory(a) ? true : createdDirs.has(a) ? undefined : false);
@@ -1251,7 +1261,7 @@ function walk(command, cwd, fsx, plain) {
     }
     if (!plain && Object.hasOwn(WRITERS, cmd) && !peeled.inert) {
       // `sort a | sponge a` changes a file in place.
-      const inPlace = cmd === 'sponge' && args.some(a => piped.some(t => t.text === a.text));
+      const inPlace = cmd === 'sponge' && args.some(a => fedBy.some(t => t.text === a.text));
       if (!inPlace) judgeWrites(cmd, args, nearDirs, appended);
       if (cmd === 'mv') noteRename(args, nearDirs, sure && peeled.inShell, happens);
     }

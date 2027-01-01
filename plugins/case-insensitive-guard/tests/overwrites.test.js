@@ -67,7 +67,7 @@ describe('an overwrite through a miscased name has the level of mv', () => {
     'for f in a b; do echo $f; done > readme.md', 'if true; then echo x > readme.md; fi', '[[ a ]] && echo x > readme.md', '[[ -f a ]] > readme.md', '((echo x) > readme.md)', 'exec 3> readme.md',
   ]));
   it('programs that write to a file named on their command line', () => all('high', [
-    'echo x | tee readme.md', 'echo x | sudo tee out.txt readme.md', 'truncate -s 0 readme.md', 'shred readme.md', 'unlink readme.md', 'dd if=other.md of=readme.md', 'install -m 644 other.md readme.md',
+    'echo x | tee readme.md', 'sort other.md | sponge readme.md', 'echo x | sudo tee out.txt readme.md', 'truncate -s 0 readme.md', 'shred readme.md', 'unlink readme.md', 'dd if=other.md of=readme.md', 'install -m 644 other.md readme.md',
     'ditto other.md readme.md', 'rsync other.md readme.md', 'sort -o readme.md other.md', 'curl -fsSLo readme.md https://h/x', 'curl -O https://h/readme.md', 'curl --output-dir docs -O https://h/readme.md',
     'wget -O readme.md https://h/x', 'find . -fprint readme.md', 'git mv -f other.md readme.md',
   ]));
@@ -126,7 +126,7 @@ describe('only the shell itself changes its folder', () => {
   });
   it('cd, command cd and builtin cd do, with options too', () => {
     all('pass', ['cd src; echo x > readme.md', 'command cd src; echo x > readme.md', 'builtin cd src && echo x > readme.md', 'cd -- src && echo x > readme.md', 'cd -P src; echo x > readme.md', 'pushd src; echo x > readme.md']);
-    all('high', ['cd -P docs && echo x > readme.md', 'pushd src; popd; echo x > readme.md', 'pushd src; pushd nope; popd; echo x > readme.md']);
+    all('high', ['cd -P docs && echo x > readme.md', 'pushd src; popd; echo x > readme.md', 'pushd src; pushd nope; popd; echo x > readme.md', '{ cd src; } | cat; echo x > readme.md', '{ cd src; } & echo x > readme.md', 'cd src && cd - && echo x > readme.md']);
   });
   it('a folder that the line has taken away again is not entered', () => {
     all('high', ['mkdir sub; rmdir sub; cd sub; echo x > readme.md', 'rm -rf src; cd src; echo x > readme.md', 'mkdir -p other.md; cd other.md; echo x > readme.md']);
