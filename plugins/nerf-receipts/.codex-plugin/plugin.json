@@ -1,0 +1,27 @@
+{
+  "name": "nerf-receipts",
+  "description": "Supported on Claude Code only. This manifest is here so that Codex keeps loading the hooks files it loaded before. See the README.",
+  "version": "1.0.8",
+  "author": {
+    "name": "Karan Bansal",
+    "url": "https://github.com/karanb192"
+  },
+  "hooks": [
+    "./hooks/hooks.json",
+    "./hooks/tool-results.json"
+  ],
+  "homepage": "https://github.com/karanb192/claude-code-hooks",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "hooks",
+    "quality",
+    "observability",
+    "model-drift",
+    "posttooluse",
+    "stop",
+    "subagentstop",
+    "sessionstart",
+    "sessionend"
+  ]
+}

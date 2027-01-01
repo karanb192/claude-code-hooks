@@ -23,6 +23,8 @@ Claude Code only. It relies on `InstructionsLoaded`, an event Codex doesn't have
 
 Restart Claude Code, done. (Or from a shell: `claude plugin install instructions-audit@claude-code-hooks`.)
 
+**Versions.** From 1.1.4 on, the plugin works on every Claude Code version with plugins (2.0.12 and later): the first prompt or tool call of each session audits the start-up files and locks the session on a finding. Claude Code 2.1.69 and later also have `InstructionsLoaded`. Its hook is in a file of its own, `hooks/instructions-loaded.json`, because an older version ignores a whole hooks file that names an event it does not know. Such a version reports a load error for that file, and the other hooks run.
+
 ## What it does
 
 | Event | Runs | What happens |
