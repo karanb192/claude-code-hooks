@@ -153,8 +153,13 @@ describe('bytes that are not UTF-8', { concurrency: 4 }, () => {
 
 // The other plugins. Each one starts from the same home folder for every
 // delivery, because some name their files after a folder, and with the same time.
+// How long a program takes must not show either: no-time-limits.js takes the limit
+// off execFileSync, and this file, loaded after it, off spawnSync.
 const clock = path.join(temp, 'fixed-time.js');
 fs.writeFileSync(clock, `
+const childProcess = require('node:child_process');
+const { spawnSync } = childProcess;
+childProcess.spawnSync = (file, args, options) => spawnSync(file, args, { ...options, timeout: undefined });
 const now = ${Date.now()};
 globalThis.Date = class extends Date {
   constructor(...args) { super(...(args.length ? args : [now])); }
@@ -172,45 +177,65 @@ const RUFF = '#!/bin/sh\nfor file; do :; done\necho "x = 1" > "$file"\n';
 const code = 'const pool = new Worker("./image.js");\npool.postMessage(imageBuffer);\npool.on("message", saveResizedImage);\n';
 
 // What is in the session's folder, the events before the one that is cut, that
-// event, and what shows that the hook did its work. `cwd` is that folder.
+// event, and a check that the hook did its work. `cwd` is that folder. The check
+// gets what the hook printed, its log, what is staged, and `file`, which reads the
+// one file whose path matches.
 const PLUGINS = {
   'auto-stage': {
     files: { [`${WIDE}.txt`]: 'new\n' },
     call: (cwd) => ({ hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: `${cwd}/${WIDE}.txt` }, tool_response: { type: 'create' } }),
-    shows: [/"STAGED"/, new RegExp(`100644 [^"]*${WIDE}\\.txt`)],
+    check: ({ logs, staged }) => {
+      assert.equal(logs.at(-1).level, 'STAGED');
+      assert.ok(staged.endsWith(`\t${WIDE}.txt\0`), staged);
+    },
   },
   'auto-stage on Codex': {
     files: { [`${WIDE}.txt`]: 'new\n' },
     call: () => patch(`*** Add File: ${WIDE}.txt`, '+new'),
-    shows: [/"STAGED"/, new RegExp(`100644 [^"]*${WIDE}\\.txt`)],
+    check: ({ logs, staged }) => {
+      assert.equal(logs.at(-1).level, 'STAGED');
+      assert.ok(staged.endsWith(`\t${WIDE}.txt\0`), staged);
+    },
   },
   'format-code': {
     files: { [`${WIDE}.py`]: 'x=1\n' },
     call: (cwd) => ({ hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: `${cwd}/${WIDE}.py` } }),
-    shows: [/"FORMATTED"/, /"x = 1\\n"/],
+    check: ({ logs, file }) => {
+      assert.equal(logs[0].level, 'FORMATTED');
+      assert.equal(file(/\.py$/), 'x = 1\n');
+    },
   },
   'format-code on Codex': {
     files: { [`${WIDE}.py`]: 'x=1\n' },
     call: () => patch(`*** Add File: ${WIDE}.py`, '+x=1'),
-    shows: [/"FORMATTED"/, /"x = 1\\n"/],
+    check: ({ logs, file }) => {
+      assert.equal(logs[0].level, 'FORMATTED');
+      assert.equal(file(/\.py$/), 'x = 1\n');
+    },
   },
   'session-logger': {
     before: () => [{ hook_event_name: 'SessionStart', source: 'startup' }],
     call: () => ({ hook_event_name: 'PostToolUse', ...bash(`echo ${WIDE}`) }),
-    shows: [/"APPEND"/, new RegExp(`\`echo ${WIDE}\``)],
+    check: ({ file }) => assert.ok(file(/sessions\/.*\.md$/).includes(`\`echo ${WIDE}\``)),
   },
   'session-logger on Codex': {
     call: () => ({ hook_event_name: 'PostToolUse', ...bash(`echo ${WIDE}`) }),
-    shows: [/"APPEND"/, new RegExp(`command [^ ]*"echo ${WIDE}`)],
+    check: ({ file }) => assert.ok(file(/session-notes\/.*\.md$/).includes(`command "echo ${WIDE}"`)),
   },
   'bounty-board': {
     files: { 'a.js': '// TODO: sort the list\n' },
     call: () => ({ hook_event_name: 'SessionStart', source: 'startup' }),
-    shows: [/"systemMessage.*sort the list/],
+    check: ({ out, file }) => {
+      assert.ok(out.systemMessage.includes(`BOUNTY BOARD: project-${WIDE}`), out.systemMessage);
+      assert.match(out.systemMessage, /WANTED: TODO +a\.js:1 /);
+      assert.match(out.hookSpecificOutput.additionalContext, /TODO at a\.js:1 .*sort the list/);
+      const [bounty, ...others] = JSON.parse(file(/bounty-board\/session-.*\.json$/)).open;
+      assert.deepEqual([bounty.text, typeof bounty.ageDays, others], ['// TODO: sort the list', 'number', []]);
+    },
   },
   'config-watch': {
     call: (cwd) => ({ hook_event_name: 'ConfigChange', source: 'project_settings', file_path: `${cwd}/.claude/settings.json` }),
-    shows: [/"WARN"/],
+    check: ({ out }) => assert.ok(out.systemMessage.includes(`/project-${WIDE}/.claude/settings.json`), out.systemMessage),
   },
   'dead-end-registry': {
     files: {
@@ -222,7 +247,7 @@ const PLUGINS = {
     },
     before: (cwd) => [{ hook_event_name: 'Stop', transcript_path: `${cwd}/transcript.jsonl` }],
     call: () => ({ hook_event_name: 'UserPromptSubmit', prompt: 'move image processing to worker threads' }),
-    shows: [/"additionalContext/],
+    check: ({ out }) => assert.match(out.hookSpecificOutput.additionalContext, /DEAD END .*introduced a race condition/),
   },
   'dead-rules-audit': {
     files: { 'CLAUDE.md': '# Rules\n\n- Never use `console.log` in source files\n' },
@@ -231,25 +256,37 @@ const PLUGINS = {
       { hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: `${cwd}/a.js`, content: 'console.log(1);\n' } },
     ],
     call: () => ({ hook_event_name: 'SessionEnd', reason: 'other' }),
-    shows: [/"SCORECARD"/, /"systemMessage.*console\.log/],
+    check: ({ out, logs, file }) => {
+      for (const card of [out.systemMessage, logs.at(-1).card]) {
+        assert.ok(card.includes(`project: project-${WIDE}\n`), card);
+        assert.match(card, /1 +Never use console\.log/);
+      }
+      const { rules, sessions } = JSON.parse(file(/dead-rules-audit\/projects\/.*\.json$/));
+      assert.deepEqual([Object.values(rules).map((rule) => [rule.text, rule.relevant]), sessions], [[['Never use console.log in source files', 1]], 1]);
+    },
   },
   'nerf-receipts': {
     before: (cwd) => [{ hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_use_id: 'one', tool_input: { file_path: `${cwd}/a.js` }, tool_response: {} }],
     call: () => ({ hook_event_name: 'SessionEnd', reason: 'other' }),
-    shows: [/"RECORDED"/, /tool_calls\W+1\b/],
+    check: ({ file }) => {
+      const session = JSON.parse(file(/nerf-receipts\/sessions\.jsonl$/));
+      assert.deepEqual([session.session_id, session.tool_calls], [`session-${WIDE}`, 1]);
+    },
   },
   'pr-provenance-stamp': {
     call: () => ({ hook_event_name: 'PreToolUse', ...bash(`gh pr create --title "${WIDE}" --body "Adds ${WIDE}"`) }),
-    shows: [/"STAMPED"/],
-    check: ({ stdout }) => {
-      const { command } = JSON.parse(stdout).hookSpecificOutput.updatedInput;
+    check: ({ out }) => {
+      const { command } = out.hookSpecificOutput.updatedInput;
       assert.ok(command.startsWith(`gh pr create --title "${WIDE}" --body 'Adds ${WIDE}\n`), command);
     },
   },
   'standup-autopilot': {
     files: { 'transcript.jsonl': jsonl([says('user', text('sort the list')), says('assistant', text('The list is sorted.'))]) },
     call: (cwd) => ({ hook_event_name: 'SessionEnd', reason: 'other', transcript_path: `${cwd}/transcript.jsonl` }),
-    shows: [/"persisted":true/, /The list is sorted/],
+    check: ({ file }) => {
+      const { session_id, repo, branch, task } = JSON.parse(file(/standup\/.*\.jsonl$/));
+      assert.deepEqual([session_id, repo, branch, task], [`session-${WIDE}`, `project-${WIDE}`, 'main', 'The list is sorted.']);
+    },
   },
 };
 
@@ -263,7 +300,7 @@ function filesIn(dir, home) {
 }
 
 describe('input cut anywhere leaves the same answer, log line and files as the same input delivered whole', { concurrency: 4 }, () => {
-  for (const [name, { files = {}, before = () => [], call, shows, check }] of Object.entries(PLUGINS)) {
+  for (const [name, { files = {}, before = () => [], call, check }] of Object.entries(PLUGINS)) {
     it(name, async () => {
       const [plugin, codex] = name.split(' on ');
       const args = [`plugins/${plugin}/${codex ? 'codex' : plugin}.js`];
@@ -273,12 +310,12 @@ describe('input cut anywhere leaves the same answer, log line and files as the s
       for (const dir of [cwd, bin]) fs.mkdirSync(dir);
       fs.writeFileSync(path.join(bin, 'ruff'), RUFF, { mode: 0o755 });
       for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), content);
-      git(cwd, 'init', '-q');
+      git(cwd, 'init', '-q', '-b', 'main');
       if (plugin !== 'auto-stage') git(cwd, 'add', '.');
       git(cwd, 'commit', '-q', '--allow-empty', '-m', 'start');
 
       const event = (data) => Buffer.from(JSON.stringify({ session_id: `session-${WIDE}`, cwd, ...data }));
-      const options = { home, cwd, env: { PATH: `${bin}${path.delimiter}${process.env.PATH}` }, nodeArgs: ['-r', clock] };
+      const options = { home, cwd, env: { PATH: `${bin}${path.delimiter}${process.env.PATH}` }, nodeArgs: ['-r', require.resolve('./no-time-limits.js'), '-r', clock] };
       for (const data of before(cwd)) await deliver(args, [event(data)], options);
       const start = path.join(temp, `start-${path.basename(home)}`);
       fs.cpSync(home, start, { recursive: true });
@@ -293,8 +330,17 @@ describe('input cut anywhere leaves the same answer, log line and files as the s
       const input = event(call(cwd));
       const whole = await run([input]);
       assert.equal(whole.status, 0);
-      for (const sign of shows) assert.match(JSON.stringify(whole).replaceAll('\\"', '"'), sign);
-      if (check) check(whole);
+      const file = (name) => {
+        const found = whole.files.filter(([at]) => name.test(at));
+        assert.equal(found.length, 1, `one file matches ${name}`);
+        return found[0][1];
+      };
+      check({
+        out: whole.stdout && JSON.parse(whole.stdout),
+        logs: file(/hooks-logs\//).trim().split('\n').map((line) => JSON.parse(line)),
+        staged: file(/^index$/),
+        file,
+      });
       for (const at of cutsAroundCharacters(input)) {
         assert.deepEqual(await run([input.subarray(0, at), input.subarray(at)]), whole, `cut after ${at} bytes`);
       }
