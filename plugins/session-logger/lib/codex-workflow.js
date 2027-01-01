@@ -26,6 +26,7 @@ function record(hook, data) {
 async function run(name, handle) {
   try {
     let input = '';
+    process.stdin.setEncoding('utf8'); // a character split across two reads stays whole
     for await (const chunk of process.stdin) input += chunk;
     const data = JSON.parse(input);
     if (!data || typeof data.cwd !== 'string' || !path.isAbsolute(data.cwd)) return;

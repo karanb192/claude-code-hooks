@@ -1,7 +1,7 @@
 {
   "name": "auto-stage",
   "description": "Stage files changed by successful native Codex patches, including deletions and renames. A file that had unstaged changes before an update is left as it is.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": {
     "name": "Karan Bansal",
     "url": "https://github.com/karanb192"

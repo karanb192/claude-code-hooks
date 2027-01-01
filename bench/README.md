@@ -10,14 +10,14 @@ node bench/run.mjs --n=50     # more samples
 node bench/run.mjs --write    # also update bench/RESULTS.md
 ```
 
-No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook logs never touch your real `~/.claude`. `auto-stage` gets a temp git repo with a tracked file, so it exercises its real path up to `git add`.
+No dependencies. HOME is pointed at a throwaway temp dir during the run, so hook logs never touch your real `~/.claude`. Variables of yours that start with `GIT_`, `HOOK_`, `CONFIG_GUARD_`, `SPAWN_CAP_`, `FORMAT_CODE_`, `CLAUDE_` or `CODEX_` are left out of the environment the hooks get, because they can change the work that is timed: with `FORMAT_CODE_STAGE=off` the formatter skips two git calls. `auto-stage` gets a temp git repo with a tracked file, so it exercises its real path up to `git add`.
 
 ## Reading the results
 
 - Median is the headline number; min/max show spread.
 - Numbers are dominated by Node interpreter startup, not hook logic. The first row, Node alone, is that startup on the machine of the run: about 30 ms on an M3 Pro in August 2026, 58 ms on an M5 Pro in December 2026. No hook is in that row, so the difference says nothing about the hooks. "Above Node alone" is the hook's own share, and the column to compare between machines and versions.
 - The medians are what a call typically cost on that machine, not a limit and not a cross-machine latency ladder.
-- `auto-stage` is slower because it starts up to six git subprocesses per call. That is its real cost, not harness overhead.
+- `auto-stage` is slower because it starts several git subprocesses per call. That is its real cost, not harness overhead.
 - `format-code` runs `ruff format` on the touched file, one more subprocess on top of Node startup. The harness verifies ruff really reformatted the sample file and aborts if it did not, so a machine without the formatters can never report a meaningless fast number.
 
 ## Scope

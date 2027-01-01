@@ -46,7 +46,9 @@ SessionStart:startup says:
 ```
 
 - It comes once an edit or a finished session is recorded for the project. If nothing was recorded since you last saw it, you see the same card again.
-- Nothing is recorded, and no card comes by itself, in a folder that has no CLAUDE.md, or one without rules of its own, only imports. The slash command says so and lists the imported rules.
+- In a project with no record yet, nothing is recorded and no card comes by itself while there are no rules for it: its CLAUDE.md has only imports, or it has none and the one [used in its place](#one-scorecard-per-project), if any, has no rules either. The slash command says so and lists the imported rules.
+- A project that has a record keeps its card when its CLAUDE.md still has text but no rules, for example only imports, and is no larger than 256 KB. Its sessions still count, its edits do not.
+- When its CLAUDE.md is gone, empty or larger than 256 KB, the folder can get its rules from another CLAUDE.md, and then its edits count by those. It can also count for another scorecard, and then you see that one's card, if it has a record. [One scorecard per project](#one-scorecard-per-project) says when. Where neither is so, as at the top of a git repository with no CLAUDE.md above it and no personal one, the card stays and only sessions count.
 - The card is on your screen and is not sent to the model, so it costs no tokens. Claude cannot see it: run the slash command when you want to discuss it.
 - `claude -p` does not display the card. It is not shown after a compaction or in a forked session.
 - Showing it writes nothing.

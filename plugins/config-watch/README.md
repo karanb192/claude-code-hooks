@@ -19,6 +19,8 @@ Claude Code only. Its only hook is `ConfigChange`, an event Codex doesn't have. 
 
 Restart Claude Code, done. (Or from a shell: `claude plugin install config-watch@claude-code-hooks`.)
 
+Needs Claude Code 2.1.49 or later, the release that added `ConfigChange`.
+
 ## What it does
 
 | Event | Matcher | What happens |

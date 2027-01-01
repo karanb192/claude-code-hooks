@@ -22,6 +22,8 @@ Claude Code only. It reads the transcript Claude Code writes and counts Claude C
 
 Restart Claude Code, done. (Or from a shell: `claude plugin install nerf-receipts@claude-code-hooks`.)
 
+**Versions.** All signals need Claude Code 2.0.56 or later, the first version with `PostToolUseFailure`. From 1.0.8 on, versions 2.0.30 to 2.0.55 record tokens per task and turn ends. They send no event for a failed call, so a failure rate from them would always be 0%. The plugin counts no tool calls there, and the card treats failure rate and edit churn as not measured. The two tool hooks are in a file of their own, `hooks/tool-results.json`, because a version without `PostToolUseFailure` ignores a whole hooks file that names it. Such a version reports a load error for that file, and the other hooks run.
+
 ## What it does
 
 | Event | Runs | What happens |
