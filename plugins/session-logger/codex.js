@@ -15,8 +15,8 @@ run('session-logger', (data) => {
     if (data.tool_name === 'Bash' && typeof data.tool_input?.command === 'string') {
       const value = Number(process.env.CC_SESSION_BASH_TRUNCATE);
       const limit = Number.isInteger(value) && value > 0 ? value : 200;
-      const command = redactSecrets(data.tool_input.command.split('\n')[0]);
-      entries.push(`command ${JSON.stringify(command.slice(0, limit))}${command.length > limit ? '…' : ''}`);
+      const chars = [...redactSecrets(data.tool_input.command.split('\n')[0])]; // whole characters, never half an emoji
+      entries.push(`command ${JSON.stringify(chars.slice(0, limit).join(''))}${chars.length > limit ? '…' : ''}`);
     } else {
       for (const c of changes(data)) entries.push(`${c.kind} ${JSON.stringify(c.path)}`);
     }
