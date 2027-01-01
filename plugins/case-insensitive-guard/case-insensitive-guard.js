@@ -683,7 +683,8 @@ function sourceName(tok) {
 // typed, and one of:
 //   sources   they are copied, moved or linked to `tok`, or into it when it is a
 //             folder (`into`: always; `direct`: never; `nofollow`: not when it is
-//             a link); with `links`, also when source and target are one file
+//             a link); with `links`, also when source and target are one file;
+//             with `swaps`, a link to a folder is replaced and not written through
 //   removes   the entry is deleted, so a link counts even when it leads to a folder
 //   empties   the folder loses what the source does not have
 //   (none)    the file is emptied and written again
@@ -728,7 +729,7 @@ function fileWrites(cmd, args, appended) {
     if (last && isOption(last, '-n', '--no-clobber')) return [];
     if (valueOf('--update').some(v => v.text.startsWith('none')) || has('--attributes-only')) return [];
   }
-  const shared = { links: cmd === 'ln', direct: has('-T', '--no-target-directory'), nofollow: cmd === 'ln' ? has('-h', '-n', '--no-dereference') : cmd === 'mv' && has('-h') };
+  const shared = { links: cmd === 'ln', swaps: cmd === 'ln' || cmd === 'mv', direct: has('-T', '--no-target-directory'), nofollow: cmd === 'ln' ? has('-h', '-n', '--no-dereference') : cmd === 'mv' && has('-h') };
   const folder = cmd === 'rsync' || cmd === 'scp' || cmd === 'ditto' ? null : valueOf('-t', '--target-directory').pop();
   if (folder) return [{ tok: folder, sources: operands, into: true, ...shared }];
   if (appended) return []; // the target is among the names xargs adds
@@ -919,8 +920,8 @@ function walk(command, cwd, fsx, plain) {
       const places = placesIn(w.tok, dirs);
       known &&= places.length > 0;
       for (const [at, d] of places) {
-        const replacesLink = w.removes || w.direct || (w.nofollow && !!fsx.isLink?.(at));
-        const inside = w.sources && lineName(entryKey(at)) !== null && (w.into || (!replacesLink && fsx.isDirectory(at)));
+        const replacesLink = w.removes || (w.swaps && (w.direct || (w.nofollow && !!fsx.isLink?.(at))));
+        const inside = w.sources && lineName(entryKey(at)) !== null && (w.into || (!w.direct && !replacesLink && fsx.isDirectory(at)));
         const files = !inside ? [[at, w.sources || []]]
           : w.sources.map(s => [sourceName(s), [s]]).filter(([n]) => n).map(([n, s]) => [path.join(at, n), s]);
         for (const [file, sources] of files) {

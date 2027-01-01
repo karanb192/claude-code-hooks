@@ -254,7 +254,7 @@ describe('a link on the way to the file', { skip: !folds() && 'the temp folder t
     try { assert.strictEqual(verdict('mv link/../README.md readme.md'), 'high'); } finally { fs.rmSync(path.join(repo, 'README.md')); }
   });
   it('a link to a folder is deleted or replaced like a file', () => {
-    for (const line of ['rm current', 'unlink current', 'ln -sfn ../v1 current']) assert.strictEqual(verdict(line), 'high', line);
-    for (const line of ['rm Current', 'ln -sfn ../v1 Current', 'rm alias', 'mv other.md current']) assert.strictEqual(verdict(line), 'pass', line);
+    for (const line of ['rm current', 'unlink current', 'ln -sfn ../v1 current', 'mv -T other.md current']) assert.strictEqual(verdict(line), 'high', line);
+    for (const line of ['rm Current', 'ln -sfn ../v1 Current', 'rm alias', 'mv other.md current', 'sort -o current other.md', 'cp -T other.md current']) assert.strictEqual(verdict(line), 'pass', line);
   });
 });
