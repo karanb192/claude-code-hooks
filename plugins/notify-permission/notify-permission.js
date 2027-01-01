@@ -12,13 +12,21 @@
  *     "Notification": [{
  *       "matcher": "permission_prompt|idle_prompt|elicitation_dialog",
  *       "hooks": [{ "type": "command", "command": "node /path/to/notify-permission.js", "timeout": 10 }]
+ *     }],
+ *     "PermissionRequest": [{
+ *       "hooks": [{ "type": "command", "command": "node /path/to/notify-permission.js", "timeout": 10, "async": true }]
  *     }]
  *   }
  * }
  *
+ * Only Notification sends an alert. Without PermissionRequest the alert for a permission
+ * prompt cannot name the tool. Leave PermissionRequest out before Claude Code 2.0.45: a
+ * version that does not know it ignores the whole settings file.
+ *
  * Environment: CCH_SLA_WEBHOOK (Slack webhook URL)
  */
 
+const crypto = require('crypto');
 const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
@@ -32,7 +40,19 @@ const SLACK_WEBHOOK = process.env.CCH_SLA_WEBHOOK || '';
 const WEBHOOK_DEADLINE_MS = 5000;
 const TIMED_OUT = `no answer within ${WEBHOOK_DEADLINE_MS / 1000} s`;
 
-const LOG_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require('os').homedir(), '.claude', 'hooks-logs');
+const CLAUDE_DIR = path.join(process.env.HOME || process.env.USERPROFILE || require('os').homedir(), '.claude');
+const LOG_DIR = path.join(CLAUDE_DIR, 'hooks-logs');
+
+// PermissionRequest knows the tool, but it also runs for calls that never leave a prompt
+// waiting. So it only writes a note, and the Notification that follows about 6 seconds later
+// takes the note and sends the one alert.
+const NOTE_DIR = path.join(CLAUDE_DIR, 'notify-permission');
+// The alert for a younger note is still to come.
+const NOTE_MIN_AGE_MS = 4000;
+// Typing in the terminal delays the alert. After this long, a note more likely belongs to a
+// prompt that was answered.
+const NOTE_MAX_AGE_MS = 2 * 60 * 1000;
+const UNNAMED = '-';
 
 function log(data) {
   try {
@@ -104,6 +124,110 @@ function redact(value) {
   return result + value.slice(done);
 }
 
+// The name of a note is all it says, so it is written in one step. Only the tool's name goes
+// in: its input can hold a secret. A tool's name has no dot, so a copy with an ending of its
+// own, as sync programs make them, does not fit.
+const TOOL_NAME = /^[A-Za-z0-9_-]{1,128}$/;
+const NOTE_NAME = /^(taken\.)?([0-9a-f]{16})\.([1-9]\d{12})\.[1-9]\d{0,9}\.([A-Za-z0-9_-]{1,128})$/;
+
+// A note outlives the setting of the webhook. Without that, the hook cannot recognise a piece
+// of the address in a note any more, so none may get in, not even as a hash.
+const quotesWebhook = (text) => redact(text) !== text;
+
+// A note is for one session and one webhook: what was noted for one destination is not sent to
+// another. The address is the key of the digest, so there is no key to store, and the name of
+// a note does not give the address away.
+// Without a session id, a note of one project could name the tool in the alert of another.
+function noteOwner(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId || quotesWebhook(sessionId)) return undefined;
+  // As UTF-8, ids that differ only in half a character would be the same.
+  return crypto.createHmac('sha256', SLACK_WEBHOOK).update(sessionId, 'utf16le').digest('hex').slice(0, 16);
+}
+
+function createEmpty(file) {
+  fs.writeFileSync(path.join(NOTE_DIR, file), '', { flag: 'wx' });
+}
+
+// The name alone does not make a file a note: the hook writes nothing but empty files, each
+// with one name. A file with a second name (hard link) belongs to something else.
+function isOwnFile(file) {
+  const stats = fs.lstatSync(path.join(NOTE_DIR, file));
+  return stats.isFile() && stats.size === 0 && stats.nlink === 1;
+}
+
+function listNotes() {
+  const notes = [];
+  for (const file of fs.readdirSync(NOTE_DIR)) {
+    const [, mark, owner, askedAt, tool] = NOTE_NAME.exec(file) || [];
+    if (owner) notes.push({ file, isMark: Boolean(mark), owner, age: Date.now() - askedAt, tool });
+  }
+  return notes;
+}
+
+function writeNote(data) {
+  const owner = noteOwner(data.session_id);
+  if (!owner) return;
+  // An unusable name still needs a note, or the alert would take an older one.
+  const name = data.tool_name;
+  const tool = typeof name === 'string' && TOOL_NAME.test(name) && !quotesWebhook(name) ? name : UNNAMED;
+  const askedAt = Math.round(Date.now() - process.uptime() * 1000);
+  fs.mkdirSync(NOTE_DIR, { recursive: true });
+  createEmpty(`${owner}.${askedAt}.${process.pid}.${tool}`);
+
+  for (const { file, age } of listNotes()) {
+    if (Math.abs(age) <= NOTE_MAX_AGE_MS) continue;
+    try {
+      if (isOwnFile(file)) fs.unlinkSync(path.join(NOTE_DIR, file));
+    } catch {
+      // Another prompt removed it, or the next one tries again.
+    }
+  }
+}
+
+// Two alerts can want the same note at the same moment. Only one of them can create the mark.
+// Removing the note would not decide it: on macOS both removals can succeed.
+// Returns false only when another alert has the note, and throws on every other failure.
+function claim({ file }) {
+  const mark = `taken.${file}`;
+  if (!isOwnFile(file)) throw new Error('not a note');
+  try {
+    createEmpty(mark);
+    return true;
+  } catch (e) {
+    if (e.code === 'EEXIST' && isOwnFile(mark)) return false;
+    throw e;
+  }
+}
+
+// Prompts are shown in the order they were asked, so while any of them waits, the newest one
+// does. Each note serves one alert: two prompts at once give two alerts with one tool each.
+// An older note counts only when another alert has the newer ones. After any other failure
+// it is not certain which prompt waits, and then the alert names no tool.
+function takeNote(sessionId) {
+  const owner = noteOwner(sessionId);
+  if (!owner) return undefined;
+  try {
+    const taken = listNotes()
+      .filter((note) => !note.isMark && note.owner === owner && note.age >= NOTE_MIN_AGE_MS && note.age <= NOTE_MAX_AGE_MS)
+      .sort((a, b) => a.age - b.age)
+      .find(claim);
+    return taken && taken.tool !== UNNAMED ? taken.tool : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function getTool(data, type) {
+  if (type !== 'permission_prompt' || typeof data.message !== 'string') return undefined;
+  // Older versions of Claude Code name the tool here.
+  const [, named] = /^Claude needs your permission to use (.+)$/.exec(data.message) || [];
+  if (named) return named;
+  // Any other text is about something that has no note, such as a sandboxed command that
+  // wants network access.
+  // An alert that cannot be sent leaves the note to the next one.
+  return data.message === 'Claude needs your permission' && isWebhookAddress(SLACK_WEBHOOK) ? takeNote(data.session_id) : undefined;
+}
+
 function getNotificationType(data) {
   if (data.notification_type) return data.notification_type;
   const msg = (data.message || '').toLowerCase();
@@ -125,13 +249,18 @@ function getEmoji(type) {
   return { permission_prompt: '🔐', idle_prompt: '💤', elicitation_dialog: '🔧' }[type] || '🔔';
 }
 
-function getTitle(type, message) {
+function getTitle(type, message, tool) {
   const msg = (message || '').toLowerCase();
+
+  if (tool === 'AskUserQuestion') return 'Claude needs your choice';
+  // Slack refuses a header of more than 150 characters, and with it the alert.
+  if (tool) return `Claude needs permission (${[...tool].slice(0, 100).join('')})`;
 
   if (type === 'elicitation_dialog' || msg.includes('select') || msg.includes('choose') || msg.includes('which')) {
     return 'Claude needs your choice';
   }
   if (type === 'permission_prompt') {
+    if (msg.includes('network access')) return 'Claude needs permission (network access)';
     if (msg.includes('bash') || msg.includes('command')) return 'Claude needs permission (Bash)';
     if (msg.includes('write') || msg.includes('create file')) return 'Claude needs permission (Write)';
     if (msg.includes('edit') || msg.includes('modify')) return 'Claude needs permission (Edit)';
@@ -170,6 +299,7 @@ function describeFailure(error) {
 
 async function readStdin() {
   let input = '';
+  process.stdin.setEncoding('utf8'); // don't split multibyte chars across chunks
   for await (const chunk of process.stdin) input += chunk;
   return input;
 }
@@ -256,7 +386,7 @@ async function post(payload) {
   }
 }
 
-async function sendSlack(data, type) {
+async function sendSlack(data, type, tool) {
   if (!SLACK_WEBHOOK) return { channel: 'slack', sent: false, reason: 'no webhook' };
   if (!isWebhookAddress(SLACK_WEBHOOK)) return { channel: 'slack', sent: false, error: 'bad webhook address' };
 
@@ -269,7 +399,7 @@ async function sendSlack(data, type) {
     blocks: [
       {
         type: 'header',
-        text: { type: 'plain_text', text: `${getEmoji(type)} ${getTitle(type, data.message)}`, emoji: true },
+        text: { type: 'plain_text', text: `${getEmoji(type)} ${getTitle(type, data.message, redact(tool))}`, emoji: true },
       },
       {
         type: 'section',
@@ -295,8 +425,8 @@ async function sendSlack(data, type) {
   return { channel: 'slack', ...(await post(payload)) };
 }
 
-async function sendAll(data, type) {
-  return Promise.all([sendSlack(data, type)]);
+async function sendAll(data, type, tool) {
+  return Promise.all([sendSlack(data, type, tool)]);
 }
 
 async function main() {
@@ -308,18 +438,20 @@ async function main() {
 
   try {
     const data = JSON.parse(input);
+    if (data.hook_event_name === 'PermissionRequest' && isWebhookAddress(SLACK_WEBHOOK)) writeNote(data);
     if (data.hook_event_name !== 'Notification') return console.log('{}');
 
     const session_id = redact(data.session_id);
     log({ level: 'INPUT', notification_type: redact(data.notification_type), message: redact(data.message), session_id });
 
     const type = getNotificationType(data);
-    const results = await sendAll(data, type);
+    const tool = getTool(data, type);
+    const results = await sendAll(data, type, tool);
 
     const sent = results.filter(r => r.sent).map(r => r.channel);
     const failed = results.filter(r => !r.sent && r.error);
 
-    log({ level: sent.length ? 'SENT' : 'NONE', type: redact(type), sent, failed, session_id });
+    log({ level: sent.length ? 'SENT' : 'NONE', type: redact(type), tool: redact(tool), sent, failed, session_id });
     console.log('{}');
   } catch (e) {
     // The message of an error can quote the input, so only its kind is logged.

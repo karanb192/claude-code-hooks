@@ -130,7 +130,7 @@ Fires when Claude needs user attention.
 
 | Hook                                                                | Matcher                          | Description                                |
 | ------------------------------------------------------------------- | -------------------------------- | ------------------------------------------ |
-| [notify-permission](plugins/notify-permission) | `permission_prompt\|idle_prompt\|elicitation_dialog` | Sends Slack alerts when Claude needs input |
+| [notify-permission](plugins/notify-permission) | `permission_prompt\|idle_prompt\|elicitation_dialog` + `PermissionRequest` (async) | Sends Slack alerts when Claude needs input |
 
 ### Config-Change
 
@@ -206,7 +206,7 @@ The agent needs Node 18 or later on its `PATH`: every plugin's hook is a Node sc
 | [format-code](plugins/format-code) | Auto-formats Python (ruff) and JS/TS/HTML/JSON/MD/YAML (prettier) after every Write/Edit. With `auto-stage` [installed too](plugins/format-code#the-git-index-and-auto-stage), the formatted version is staged (Claude Code only) | `/plugin install format-code@claude-code-hooks`; needs `ruff` on PATH for Python and `npx` for the rest; `FORMAT_CODE_STAGE=off` keeps it away from the index |
 | [session-logger](plugins/session-logger) | Writes a durable markdown log of every session (cwd, git repo/branch, files touched, bash commands with best-effort secret redaction); `PostToolUse` runs async so logging never blocks Claude, and concurrent writes are serialized with a file lock. | `CC_SESSION_LOG_DIR` (point at an Obsidian vault for sync), `CC_SESSION_BASH_TRUNCATE`; `/plugin install session-logger@claude-code-hooks` |
 | [instructions-audit](plugins/instructions-audit) | Audits CLAUDE.md / AGENTS.md / `.claude/rules/*.md` (start-up files on the first prompt or tool call, including ones your configuration may not load; later files as they load) and locks the session on hidden or hostile directives (invisible-Unicode smuggling, secret read/exfil, curl\|sh, decode-and-execute, hook/settings tampering); one install wires the detection arm plus both enforcement arms | `HOOK_AUDIT_LEVEL` tunes critical/high/strict; `HOOK_AUDIT_WARN_ONLY=true` warns without locking |
-| [notify-permission](plugins/notify-permission) | Sends Slack alerts when Claude needs input (permission, idle, or choice prompts): a card with the project, the session and the notification's message | Requires `CCH_SLA_WEBHOOK` (Slack webhook URL); or `/plugin install notify-permission@claude-code-hooks` |
+| [notify-permission](plugins/notify-permission) | Sends Slack alerts when Claude needs input (permission, idle, or choice prompts): a card with the project, the session, the notification's message and, for a permission prompt, the tool's name | Requires `CCH_SLA_WEBHOOK` (Slack webhook URL); or `/plugin install notify-permission@claude-code-hooks` |
 
 > ⚡ The pure recorder events in these plugins run **async**: they record in the background and add **~zero latency** to a tool call. Guard hooks stay synchronous on purpose: a deny has to land before the tool runs. Plugins with a card render it on demand via their own command (e.g. `/context-hogs:leaderboard`). `context-hogs`, `nerf-receipts`, `dead-rules-audit` and `bounty-board` also show theirs each time a session starts, and `bounty-board` shows its payout card each time a bounty is paid. Some plugins build a card at SessionEnd, but Claude Code discards what a hook returns there, so that one is not displayed.
 
