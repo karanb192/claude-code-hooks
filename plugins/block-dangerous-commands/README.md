@@ -94,7 +94,7 @@ What that costs: a notes file and a commit in one line (`cat > notes.md <<'EOF' 
 
 The `rm` rules read the line as text, so a path that belongs to another command can look like the target of the `rm`. When one of them refuses a line, four harmless forms are looked for:
 
-- **A literal line is judged command by command.** `rm -f a.txt && git add .` and `rm -rf dist && cd ..` are allowed, because each command is allowed when it is sent alone. Every word must be typed out, the commands may be joined only by `;`, `&&` and `||`, or piped into `head`, `tail`, `wc`, `cat` or `grep` when that names no file (`rm -f a.txt; ls / | head -1`), and the only redirects are `2>&1`, `>/dev/null` and `2>/dev/null`. The line is at most 4,096 characters. Only a short list of programs may stand beside the `rm`, each typed as it is here, with nothing in front of it:
+- **A literal line is judged command by command.** `rm -f a.txt && git add .` and `rm -rf dist && cd ..` are allowed, because each command is allowed when it is sent alone. Every word must be typed out, the commands may be joined only by `;`, `&&` and `||`, or piped into `head`, `tail`, `wc`, `cat` or `grep` when that names no file (`rm -f a.txt; ls / | head -1`), and the only redirects are `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null`. The line is at most 4,096 characters. Only a short list of programs may stand beside the `rm`, each typed as it is here, with nothing in front of it but such a redirect:
   - `ls`, `du`, `pwd`, `echo`, `cat`, `grep`, `true`, `mkdir`, `touch`, `cp`, `git add`, `git commit` and `git status`, with any literal words after them.
   - `git diff`, `git log`, `git fetch`, `git pull`, `git push`, `npm ci`, `npm install`, `npm run`, `npm test`, `pnpm install` and `yarn install`, with only plain names after them: no option and no path that starts with `.`, `/` or `~`.
   - `cd` with at most one word, as the last command.
@@ -105,7 +105,7 @@ The `rm` rules read the line as text, so a path that belongs to another command 
   - the temp folders themselves (`/var/tmp`, `/var/folders/ab/cd/T`) and everything else under `/var` and `/dev`;
   - a path below an entry (`/var/tmp/x/y`), because `x` can be a link and `rm` then deletes in the folder it points to. A slash at the end (`/var/tmp/x/`) does the same;
   - a target of the `rm` with `..`, a `.` part, a doubled slash or a slash at the end, `dist/` and `./dist` included;
-  - a variable, a glob, a brace list or a backslash, and an `rm` with anything in front of it, such as `sudo`, `env` or `/bin/`.
+  - a variable, a glob, a brace list or a backslash, and an `rm` with anything in front of it but the redirects listed above. So `sudo`, `env` or `/bin/` there keeps the refusal, and `2>/dev/null rm -f /var/tmp/x.log` is allowed.
 - **`git rm --cached` leaves the files**, so `git rm -r --cached .` is allowed. It must be the only command on a literal line, with no other option than `-r`, `-q` and `--`, and the options before the paths.
 
 A line that any other rule refuses, and any other line, is judged as a whole. So `rm -rf out && ls "$HOME"`, `rm -f a.txt; ls / | sort` and `git rm -r --cached . && git add .` are refused. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.

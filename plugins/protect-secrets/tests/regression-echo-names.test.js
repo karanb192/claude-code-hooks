@@ -146,6 +146,10 @@ describe('what the allowed lines print', { skip: process.platform === 'win32' &&
     it(`${shell[0]}: the same run shows the value for a refused line`, () => {
       for (const line of ['echo "$key"', 'echo "${API_KEY:-none}"', 'echo "${API_KEY:+$API_KEY}"']) assert.match(run(shell, line).stdout, new RegExp(MARK), line);
     });
+    it(`${shell[0]}: an empty variable counts as set for + and not for :+`, () => {
+      const both = 'echo "[${API_KEY:+yes}] [${API_KEY+yes}]"';
+      for (const [before, prints] of [[':', '[yes] [yes]\n'], ['API_KEY=', '[] [yes]\n'], ['unset API_KEY', '[] []\n']]) assert.strictEqual(run(shell, `${before}\n${both}`).stdout, prints, before);
+    });
     it(`${shell[0]}: \${NAME:+word} shows no value whatever the variable was declared as`, () => {
       for (const kind of ['-i', '-x', '-r']) assert.strictEqual(run(shell, `typeset ${kind} API_KEY\necho "key: \${API_KEY:+set}"`).stdout, 'key: set\n', kind);
     });

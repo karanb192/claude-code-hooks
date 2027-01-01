@@ -394,8 +394,8 @@ describe('what the guard starts for such a line', () => {
     const [cwd, lines] = JSON.parse(process.argv[2]);
     process.stdout.write(JSON.stringify(lines.map(([command, branch]) => { started.length = 0; return [checkCommand(command, branch, 'high', cwd).blocked, [...started]]; })));
   `;
-  const started = (lines) => {
-    const r = spawnSync(process.execPath, [...UNLIMITED, '-e', count, GUARD, JSON.stringify([session, lines])], { cwd: session, env, encoding: 'utf8' });
+  const started = (lines, at = session) => {
+    const r = spawnSync(process.execPath, [...UNLIMITED, '-e', count, GUARD, JSON.stringify([at, lines])], { cwd: session, env, encoding: 'utf8' });
     assert.strictEqual(r.status, 0, r.stderr);
     return JSON.parse(r.stdout);
   };
@@ -416,6 +416,15 @@ describe('what the guard starts for such a line', () => {
     const lines = ['git commit -m x', 'cd ../worktree && git commit -m x', 'git -C "../worktree" push origin feat/x', 'git -C "../worktree" reset --hard', 'git -C "../worktree" commit -m x; ls', 'git -C "../worktree" -C . commit -m x', 'git -C "../worktree" status'].map((c) => [c, 'main']);
     assert.deepStrictEqual(started(lines).map(([, calls]) => calls), lines.map(() => []));
     assert.deepStrictEqual(started([['git -C "../worktree" commit -m x', 'feature']]), [[false, []]]);
+  });
+  it('is nothing for a folder that is refused by its name', () => {
+    const lines = ['../café', dir('café'), '../w\u00a0t', '../w\tt'].map((f) => [`git -C '${f}' commit -m x`, 'main']);
+    assert.deepStrictEqual(started(lines), lines.map(() => [true, []]));
+    // A relative folder is read from the session's folder, whose name then counts too.
+    const at = dir('séance');
+    assert.deepStrictEqual(started([["git -C 'child' commit -m x", 'main']], at), [[true, []]]);
+    // Where the branch of the session has to be read, that is the only call.
+    assert.deepStrictEqual(started([["git -C '../café' commit -m x", null]]), [[true, [`execFileSync git branch --show-current ${session}`]]]);
   });
 });
 
