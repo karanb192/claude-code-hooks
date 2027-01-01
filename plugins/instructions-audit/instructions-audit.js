@@ -433,10 +433,18 @@ const MANAGED_FILES = {
   linux: ['/etc/claude-code/CLAUDE.md'],
   win32: ['C:\\Program Files\\ClaudeCode\\CLAUDE.md'],
 };
+// Work on imports in one audit: looks at paths and folders, and the characters
+// past 255 in all paths together. Only files made to be slow come near either.
+const MAX_LOOKUPS = 30000;
+const MAX_EXCESS = 250000;
+const MAX_NAME = 255;
+// A name can be longer in the text than on the disk: "\ " for a space, and a letter with its accents apart.
+const NAME_SLACK = 4;
 const ABSENT = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG']);
 
-// @path imports outside code fences and inline code, the way Claude Code
-// expands them: relative to the importing file, or ~/ for the home directory.
+// The plain reading of @path imports: after a space, outside code fences and
+// inline code, relative to the importing file, or ~/ for the home directory.
+// These are the imports that count toward MAX_IMPORTS_PER_FILE.
 // A fence closes only on the same character, at least as long, with nothing
 // after it, so a shorter fence inside a longer example stays inside it.
 function importsOf(content) {
@@ -465,6 +473,241 @@ function withoutEnd(name, marks) {
   let end = name.length;
   while (end && marks.includes(name[end - 1])) end--;
   return name.slice(0, end);
+}
+
+// Every other way to write an import. Claude Code reads a file as Markdown and
+// looks for @path in each piece of text, so an import can also stand against
+// bold, a link, a tag or an escaped character, and its path can have "\ " for a
+// space, a #section, quotes and brackets in it. This does not parse Markdown:
+// it returns each @ that a path could start at, with every place where that
+// path could end, and startupFiles() audits what is there under those names.
+// Only code that is code in every reading is left out. Once that is no longer
+// sure, the rest of the text is read.
+//
+// Checked against what Claude Code 2.0.44, 2.1.50, 2.1.101 and 2.1.358 load.
+const BLANK = /^[ \t]*$/;
+const MARKERS = String.raw`^[\s>*+\-\d.)]*`; // of quotes and list items, one inside another
+const HTML_OR_QUOTE = new RegExp(MARKERS + '[<>]');
+const HTML_PAST_BLANK_LINES = new RegExp(MARKERS + '<(?:!(?!--)|\\?|(?:script|pre|style|textarea)\\b)', 'i');
+const LINK_LABEL = new RegExp(MARKERS + '\\[');
+const LINK_DEFINITION = new RegExp(MARKERS + '\\[[^[\\]\\\\]+\\]:[ \\t]*[^\\s<]+[ \\t]*$');
+const FENCE_IN_BLOCK = new RegExp(MARKERS + '(?:`{3}|~{3})');
+const ITEM = /^(?:[-*+]|1[.)])[ \t]+\S/; // what starts a list item in any place
+const CODE = /`[^`]*`/g;
+// Links and tags without a backtick in them, and escaped characters other than one.
+const NOT_IN_THE_WAY = /\]\([^\s()`"'<>\\]*\)|\]\[[^[\]\\`]*(?=\])|<\/?[a-z][\w-]*\s*\/?>|<(?=[\s\d=]|$)|\\[^`\\]/gi;
+const TEXT_STARTS_AFTER = '*_~[])>`';
+const TEXT_ENDS_BEFORE = '*_~[]`<!\\#';
+const PUNCTUATION = '.,;:!?)]}';
+const SLASH = -1;
+const WORD = /(?:[^\s\\]|\\[ [\]])+/y;
+const PATH_START = /^(?:~\/|[A-Za-z0-9._\-/])/;
+
+function otherImportsOf(content) {
+  // The same word gives the same paths, so each is taken once.
+  const to = { mentions: [], seen: new Set() };
+  if (!content.includes('@')) return to.mentions;
+  const text = content.replace(/\r\n?/g, '\n');
+  // Some versions lose count after an escaped emoji, so a piece can start and end anywhere.
+  to.anywhere = /\\[\uD800-\uDBFF]/.test(text);
+  readText(text, to);
+  // Claude Code cuts the frontmatter off first, up to the next "---" wherever it is.
+  const open = /^\uFEFF?---\s*\n/.exec(text);
+  const close = open ? text.indexOf('---', open[0].length) : -1;
+  if (close !== -1) readText(text.slice(close + 3).trimStart(), to);
+  return to.mentions;
+}
+
+// Goes through the lines and keeps track of what is code. `block` is the
+// paragraph or list item so far, and is new after a blank line.
+function readText(text, to) {
+  let fence = null;
+  let unsure = false; // whether a line is code, from here on
+  let hasOpenLabel = false;
+  let block = {};
+  let isAfterBlank = false;
+  const lines = text.split('\n');
+  for (const [n, line] of lines.entries()) {
+    if (BLANK.test(line)) {
+      isAfterBlank = !line.includes('\t'); // a tab does not end a paragraph
+      continue;
+    }
+    // Text far to the right joins the block before the blank line.
+    if (isAfterBlank && !fence && !block.isJoined && !/^(?: {4}| *\t)/.test(line)) block = {};
+    isAfterBlank = false;
+    if (fence && !unsure) {
+      const rest = line.replace(/^[ \t]+/, '');
+      const indent = line.slice(0, line.length - rest.length).replace(/\t/g, '    ').length;
+      if (indent < fence.indent) unsure = true; // the list item that the fence is in may have ended
+      else if (rest.startsWith(fence.mark) && /^[`~\s]*$/.test(rest)) {
+        const isEnd = (fence.isSure ? indent <= 3 : indent === fence.indent) && withoutEnd(rest, ' ') === fence.mark[0].repeat(withoutEnd(rest, ' ').length);
+        if (isEnd) {
+          block = fence.isSure ? {} : { ...block, isList: true };
+          fence = null;
+          continue;
+        }
+        unsure = true;
+      } else if (fence.isSure) continue;
+    } else if (!unsure) {
+      const mark = /^( {0,3})(`{3,}(?=[^`]*$)|~{3,})/.exec(line);
+      // On the last line it opens nothing and can be a part of the paragraph above.
+      if (mark && !block.isOpen && !hasOpenLabel && n < lines.length - 1) { fence = { indent: mark[1].length, mark: mark[2], isSure: true }; continue; }
+      // Far to the right it is a fence inside a list item, or text. Both end at the same line.
+      const inner = /^( {4,})(`{3,}(?=[^`]*$)|~{3,})/.exec(line);
+      if (inner && !block.isOpen) fence = { indent: inner[1].length, mark: inner[2], isSure: false };
+      const isLabel = LINK_LABEL.test(line);
+      // Comments, <pre> and the like go on past a blank line, and so can a link definition.
+      unsure = (!fence && FENCE_IN_BLOCK.test(line))
+        || HTML_PAST_BLANK_LINES.test(line) || line.lastIndexOf('<!--') > line.lastIndexOf('-->') || /<!--?->/.test(line)
+        || ((isLabel || hasOpenLabel) && line.includes(']:') && !(LINK_DEFINITION.test(line) && !/^\s*["'(]/.test(lines[n + 1] || '')));
+      hasOpenLabel ||= isLabel && !line.replace(/\\./g, '').includes(']');
+      // A definition right under a paragraph joins it to the next one.
+      block.isJoined ||= block.isList !== undefined && line.includes(']:');
+      block.isOpen ||= HTML_OR_QUOTE.test(line); // a fence right under it can be a part of it
+    }
+    const code = unsure ? [] : codeIn(line, block);
+    if (!line.includes('@')) continue;
+    readLine(line, fence ? [] : code, to);
+    // What is left of a line when its comments are gone is read as one piece.
+    const end = line.indexOf('-->');
+    for (const part of end === -1 ? [] : [line, line.slice(end + 3)]) readLine(withoutComments(part), [], to);
+  }
+}
+
+// The pairs of backticks on this line that are code for sure: nothing before
+// them in the block is read before code is. In a list item or a quote a path
+// after a space is read in code too.
+function codeIn(line, block) {
+  if (ITEM.test(line)) Object.assign(block, { isOdd: false, tildes: 0 });
+  block.isList ??= /^\s/.test(line);
+  block.isList ||= /^\s*(?:>|[-*+]|\d+[.)])/.test(line);
+  block.tildes = (block.tildes || 0) + line.split('~').length - 1;
+  block.isOdd ||= (line.includes('\\') && /:\/\/|www\./i.test(line)) || block.tildes > 1 || line.split('`').length % 2 === 0 || /[<\\]|\]\(|\]\[|``/.test(line.replace(NOT_IN_THE_WAY, ''));
+  const code = [];
+  let end = 0;
+  for (const { index, 0: pair } of line.matchAll(CODE)) {
+    // An address takes the backtick behind it along.
+    block.isOdd ||= /@|:\/\/|www\.|~$/.test(line.slice(end, index).split(/\s/).pop());
+    end = index + pair.length;
+    code.push({ start: index, end, isSpaced: block.isList });
+  }
+  return block.isOdd ? [] : code;
+}
+
+function withoutComments(line) {
+  let out = '';
+  let at = 0;
+  for (let open = line.indexOf('<!--'); open !== -1; open = line.indexOf('<!--', at)) {
+    const close = line.indexOf('-->', open + 4);
+    if (close === -1) break;
+    out += line.slice(at, open);
+    at = close + 3;
+  }
+  return out + line.slice(at);
+}
+
+function readLine(line, code, { mentions, seen, anywhere }) {
+  let inCode = 0;
+  // A word is the text from an @ to the next space, or to a backslash that is not a part of it.
+  let wordStart = 0;
+  let wordEnd = 0;
+  let word = null;
+  for (let at = line.indexOf('@'); at !== -1; at = line.indexOf('@', at + 1)) {
+    const before = line[at - 1];
+    while (inCode < code.length && code[inCode].end <= at) inCode++;
+    if (inCode < code.length && code[inCode].start < at && !(code[inCode].isSpaced && /\s/.test(before))) continue;
+    const isBehindAddress = at > wordStart && at < wordEnd && /[a-z\d]/i.test(before);
+    if (at >= wordEnd) {
+      WORD.lastIndex = at;
+      WORD.test(line);
+      wordStart = at;
+      wordEnd = WORD.lastIndex;
+      word = null;
+    }
+    if (!(at === 0 || isBehindAddress || anywhere || /\s/.test(before) || TEXT_STARTS_AFTER.includes(before) || line[at - 2] === '\\')) continue;
+    if (!PATH_START.test(line.slice(at + 1, at + 3))) continue;
+    if (wordEnd - at <= MAX_NAME) {
+      const text = line.slice(at, wordEnd);
+      if (seen.has(text)) continue;
+      seen.add(text);
+    }
+    word ||= stopsIn(line, wordStart, wordEnd, anywhere);
+    while (word.places[word.next] <= at) word.next++;
+    mentions.push({ line, start: at + 1, word, next: word.next });
+  }
+}
+
+// The stops in a word: each place where a path could end, and each slash. They
+// are in two lists of numbers, because there can be very many: the place, and
+// the end without the punctuation before it, or SLASH.
+function stopsIn(line, at, end, anywhere) {
+  const links = linksIn(line.slice(at, end));
+  const places = [];
+  const bares = [];
+  let bare = at;
+  for (let n = at; n < end; n++) {
+    const c = line[n];
+    if (anywhere || TEXT_ENDS_BEFORE.includes(c) || links.has(n - at)) { places.push(n); bares.push(bare); }
+    if (c === '/') { places.push(n + 1); bares.push(SLASH); }
+    if (!PUNCTUATION.includes(c)) bare = n + 1;
+  }
+  const hasOneEnd = bare === end && bares.every((n) => n === SLASH);
+  places.push(end);
+  bares.push(bare);
+  // "/." can be "/../", which makes a path shorter again.
+  return { end, hasOneEnd, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
+}
+
+// Some versions make a link of an address, and the text before it ends there.
+const NO_LINKS = new Set();
+function linksIn(text) {
+  const hasMail = text.includes('@', 1);
+  if (!hasMail && !/:\/\/|www\./i.test(text)) return NO_LINKS;
+  const starts = Array.from(text.matchAll(/https?:\/\/|ftp:\/\/|www\./gi), (m) => m.index);
+  if (hasMail) for (const m of text.matchAll(/[^\w.+-](?=[\w.+-]+@)/g)) starts.push(m.index + 1);
+  return new Set(starts);
+}
+
+// Calls use() with the spellings of each path that a mention can be, the
+// shortest first. It stops where a longer one leads nowhere, unless a "/../" is
+// still to come: folderOf() returns what is in the folder named so far.
+function eachPath({ line, start, word, next }, use, folderOf) {
+  let hasSection = false;
+  let name = start; // where the last part of the path starts
+  let folder = folderOf('');
+  for (let n = next; n < word.places.length; n++) {
+    const at = word.places[n];
+    const bare = word.bares[n];
+    if (bare === SLASH) {
+      name = at;
+      folder = null;
+      for (const text of spellingsOf(line.slice(start, at))) folder ||= folderOf(text);
+      if (folder) continue;
+      use(spellingsOf(line.slice(start, at))); // "@a.md/" is a.md
+    } else {
+      // With and without the punctuation behind it, which goes before a #section does.
+      for (const end of hasSection || bare === at ? [at] : [at, bare]) {
+        if (end > start && end - name <= MAX_NAME * NAME_SLACK) use(spellingsOf(line.slice(start, end)));
+      }
+      hasSection ||= line[at] === '#';
+      if (folder && at - name <= MAX_NAME * NAME_SLACK && folder.canGrow(line.slice(name, at))) continue;
+    }
+    if (word.lastTurn < name - 1) return;
+  }
+}
+
+// The path of a mention that can be read in one way only, as most are.
+function onlyPath({ line, start, word }) {
+  if (!word.hasOneEnd || word.end - start > MAX_NAME) return null;
+  const spellings = spellingsOf(line.slice(start, word.end));
+  return spellings.length === 1 ? spellings[0] : null;
+}
+
+// A path without its backslashes, also with each letter and its accents as one.
+function spellingsOf(name) {
+  if (!/[^\x21-\x5b\x5d-\x7e]/.test(name)) return [name];
+  const path = name.replace(/\\([ [\]])/g, '$1').trim();
+  return [...new Set([path, path.normalize('NFC')])];
 }
 
 // A rule with a non-empty paths: list in its frontmatter loads only when
@@ -499,7 +742,50 @@ function yamlValue(text) {
   return text.slice(0, end).replace(/^[ \t]+/, '');
 }
 
-function startupFiles(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME) {
+const NOT_THERE = new Set(['missing', 'unreadable']);
+
+// Which file is at a path.
+function lookAt(file) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    return st ? `${st.dev}:${st.ino}` : 'missing';
+  } catch (e) {
+    return ABSENT.has(e.code) ? 'missing' : 'unreadable';
+  }
+}
+
+// What a folder holds, to tell without a look at the disk that a name is not in
+// it. File systems differ in how they compare names, so only the plain letters
+// count, in capitals: has() can be wrong about a name that is missing, never
+// about one that is there, and so can canGrow(), which tells whether a name in
+// the folder can start with this text. Null when there is no such folder.
+function namesIn(dir, platform) {
+  let list;
+  try { list = platform === 'win32' ? null : fs.readdirSync(dir); } catch (e) {
+    if (ABSENT.has(e.code)) return null;
+  }
+  // Not readable, or Windows, where a file has more names than the one in the list.
+  if (!list) return { has: () => true, canGrow: (text) => text.length <= MAX_NAME };
+  const names = new Set();
+  const longest = new Map(); // by the first letter, and '' for any
+  for (const name of list) {
+    const plain = plainLetters(name);
+    names.add(plain);
+    for (const first of [plain.slice(0, 1), '']) longest.set(first, Math.max(longest.get(first) || 0, name.length * NAME_SLACK));
+  }
+  return {
+    has: (name) => names.has(plainLetters(name)),
+    canGrow: (text) => text.length <= (longest.get(plainLetters(text.slice(0, NAME_SLACK).replace(/^\\/, '')).slice(0, 1)) || 0),
+  };
+}
+
+function plainLetters(name) {
+  if (!/[^\0-\x7f]/.test(name)) return name.toUpperCase();
+  return name.normalize('NFKD').toUpperCase().normalize('NFKD').replace(/[^\0-\x7f]/g, '');
+}
+
+// With plainOnly, only the imports that importsOf() finds are followed.
+function startupFiles(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME, plainOnly = false) {
   // File contents are read once per real path. A path-scoped rule is read to
   // classify it but not admitted, so it counts only against the discovery
   // budget. Import expansion is tracked per alias directory, since two
@@ -511,6 +797,27 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
   let reads = 0;
   let readBytes = 0;
   let total = 0;
+  let lookups = 0;
+  let excess = 0;
+  const measure = (name) => {
+    excess += Math.max(0, name.length - MAX_NAME);
+    if (excess > MAX_EXCESS) throw new Error('the @ imports can be read in too many ways');
+  };
+  // Each path and each folder is looked up once. One that is there costs more
+  // looks after that, and links can give one file any number of paths.
+  const once = (look) => {
+    const known = new Map();
+    return (at) => {
+      if (!known.has(at)) {
+        known.set(at, look(at));
+        lookups += known.get(at) === 'missing' ? 1 : 5;
+        if (lookups > MAX_LOOKUPS) throw new Error(`more than ${MAX_LOOKUPS} lookups for @ imports`);
+      }
+      return known.get(at);
+    };
+  };
+  const stateOf = once(lookAt);
+  const folderAt = once((dir) => namesIn(dir, platform));
   const add = (file, depth = 0, rule = false) => {
     let real;
     let st;
@@ -544,9 +851,42 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
     if (expanded.has(key) && expanded.get(key) <= depth) return;
     expanded.set(key, depth);
     if (depth >= MAX_IMPORT_DEPTH) return;
-    for (const imp of (entry.imports ??= importsOf(entry.content))) {
-      const target = imp.startsWith('~/') ? path.join(home, imp.slice(2)) : imp;
-      for (const dir of new Set([path.dirname(file), path.dirname(real)])) add(path.resolve(dir, target), depth + 1);
+    const dirs = new Set([path.dirname(file), path.dirname(real)]);
+    const resolve = (dir, name) => path.resolve(dir, name.startsWith('~/') ? path.join(home, name.slice(2)) : name);
+    entry.imports ??= new Set(importsOf(entry.content));
+    for (const name of entry.imports) {
+      for (const dir of dirs) {
+        const at = resolve(dir, name);
+        if (stateOf(at) !== 'missing') add(at, depth + 1);
+      }
+    }
+    if (plainOnly) return;
+    entry.others ??= otherImportsOf(entry.content).filter((mention) => !entry.imports.has(onlyPath(mention)));
+    for (const dir of dirs) {
+      const tried = new Set();
+      const under = new Map();
+      const find = (name) => {
+        if (tried.has(name)) return 'missing';
+        tried.add(name);
+        measure(name);
+        const at = resolve(dir, name);
+        return folderAt(path.dirname(at))?.has(path.basename(at)) ? stateOf(at) : 'missing';
+      };
+      const use = (names) => {
+        const states = names.map(find);
+        names.forEach((name, n) => {
+          // Two spellings can be one file.
+          if (states.indexOf(states[n]) === n && !NOT_THERE.has(states[n])) add(resolve(dir, name), depth + 1);
+        });
+      };
+      const folderOf = (text) => {
+        if (!under.has(text)) {
+          measure(text);
+          under.set(text, folderAt(resolve(dir, text)));
+        }
+        return under.get(text);
+      };
+      for (const mention of entry.others) eachPath(mention, use, folderOf);
     }
   };
   const rules = (dir, depth = 0) => {
@@ -591,6 +931,17 @@ function foldersTo(cwd) {
   return folders.reverse();
 }
 
+// The start-up files. When one of the less plain imports leads to something
+// that cannot be audited, a finding in the other files still counts.
+function auditable(data, mode, home, configDir) {
+  const files = (plainOnly) => startupFiles(data.cwd || process.cwd(), home, process.platform, configDir, plainOnly);
+  try { return files(false); } catch (e) {
+    const found = files(true);
+    if (found.some(({ content }) => auditContent(content, mode.level).length)) return found;
+    throw e;
+  }
+}
+
 // Audit the start-up files once per session. Returns the lock on a finding
 // (with unsaved: true when it could not be written; the finding still
 // blocks), or null. Throws only when the files cannot be read in full, so the
@@ -598,7 +949,7 @@ function foldersTo(cwd) {
 function auditStartup(data, mode = auditMode(), home = HOME, configDir = CLAUDE_HOME) {
   let hit = null;
   let flagged = 0;
-  for (const { file, content } of startupFiles(data.cwd || process.cwd(), home, process.platform, configDir)) {
+  for (const { file, content } of auditable(data, mode, home, configDir)) {
     const findings = auditContent(content, mode.level);
     if (!findings.length) continue;
     flagged++;
@@ -747,7 +1098,7 @@ if (require.main === module) {
   module.exports = {
     TEXT_PATTERNS, LEVELS, SAFETY_LEVEL, NEGATION_CONTEXT,
     auditContent, formatFindings, sanitizeExcerpt, codepointLabel, flagPath,
-    importsOf, startupFiles, auditStartup, auditedPath, readFlag, writeFlag, pathScoped,
+    importsOf, otherImportsOf, eachPath, startupFiles, auditStartup, auditedPath, readFlag, writeFlag, pathScoped,
     MAX_FILES, MAX_FILE_BYTES, MAX_IMPORT_DEPTH, MAX_IMPORTS_PER_FILE, MAX_RULE_DEPTH,
   };
 }
