@@ -186,6 +186,7 @@ it('reads a long line in time that grows in step with it', () => {
     { id: 'shells in find -exec', size: 8000, input: (size) => 'find . ' + '-exec sh ; '.repeat(size) + "<<< 'rm a b'", verdict: false },
     { id: 'parentheses', size: 8000, input: (size) => '(sh) '.repeat(size), verdict: false },
     { id: 'remote commands', size: 8000, input: (size) => 'ssh a '.repeat(size) + "'rm a b'", verdict: false },
+    { id: 'a long option cluster after command', size: 16000, input: (size) => 'command -' + 'pv'.repeat(size) + 'x rm a', verdict: false },
   ]);
 });
 

@@ -1867,7 +1867,7 @@ const IN_CONTAINER = ['acehlmnpuvw', ['add-host', 'container', 'context', 'cpus'
 // command -v rm and command -V rm only look the program up. This is the one mode of a wrapper that is
 // told apart. A wrong guess here would let a delete through, so the other check-only modes
 // (sudo -l, bash -n) are read like a run.
-const LOOKUP = /^-[pvV]*[vV][pvV]*$/;
+const LOOKUP = /^-p*[vV][pvV]*$/;
 const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
 const FIND_EXEC = /^-(?:exec|execdir|ok|okdir)$/;
 
