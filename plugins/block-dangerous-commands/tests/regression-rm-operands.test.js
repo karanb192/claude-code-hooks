@@ -152,18 +152,21 @@ describe('a command that only names the program', () => {
     allowed([
       'command -v rm git /usr/bin/env', 'command -V rm git /usr/bin/env', 'command -p -v rm git /usr/bin/env', 'builtin command -v rm git /etc', 'if command -v rm git /usr/bin/env >/dev/null; then ls; fi', 'ssh host command -v rm git /usr/bin/env',
       'type rm git /usr/bin/env', 'which rm git /usr/bin/env', 'whereis rm git /usr/bin/env', 'hash rm git /usr/bin/env', 'man rm git /etc', 'whatis rm git /etc', 'alias rm git', 'unalias rm git',
-      'ssh -G host rm a /etc/x', 'doas -C a.conf rm a /etc/x', 'parallel --dry-run rm a /etc/x',
     ]);
-    each(['sudo -l rm a /etc/x', 'sudo -nl rm a /etc/x', 'sudo --list rm a /etc/x'], 'allow', ['critical', 'high']);
   });
-  it('allows a shell that only checks the syntax', () => {
-    allowed(["bash -n -c 'rm a /etc/x'", "sh -nc 'rm a /etc/x'", "bash -n <<'EOF'\nrm a /etc/x\nEOF", "echo 'rm a /etc/x' | bash -n"]);
-  });
-  it('still reads the command behind other options and after a lookup', () => {
+  it('applies to -v and -V of command itself, before its first operand', () => {
     each([
-      'command rm a /etc/x', 'command -p rm a /etc/x', 'ssh -v host rm a /etc/x', 'strace -v rm a /etc/x', 'env -v rm a /etc/x', 'command -v rm; rm a /etc/x', "bash -n run.sh; rm a /etc/x", "bash -eu -c 'rm a /etc/x'",
-      'sudo -k rm a /etc/x', 'sudo -ulevi rm a /etc/x', 'sudo -u vera rm a /etc/x',
-    ], 'rm-system', ['critical', 'high']);
+      'command rm a /etc/x', 'command -p rm a /etc/x', 'command -- rm a /etc/x', 'command rm -v a /etc/x', 'command -p rm -v a /etc/x', 'command -- rm -v a /etc/x', 'command env -v rm a /etc/x', 'env command -p rm a /etc/x',
+      'ssh -v host rm a /etc/x', 'strace -v rm a /etc/x', 'command -v rm; rm a /etc/x',
+    ], 'rm-system');
+  });
+  it('reads the check-only modes of other programs like a run', () => {
+    each([
+      'doas -C a.conf rm a /etc/x', 'ssh -G host rm a /etc/x', "ssh -G host 'rm a /etc/x'", 'parallel --dry-run rm a /etc/x', "parallel --dry-run 'rm {} /etc/x' ::: a",
+      "bash -n -c 'rm a /etc/x'", "sh -nc 'rm a /etc/x'", "bash --noprofile --norc -n -c 'rm a /etc/x'", "bash -o pipefail -n -c 'rm a /etc/x'", "bash -c 'rm a /etc/x' -n", "bash -n <<'EOF'\nrm a /etc/x\nEOF", "echo 'rm a /etc/x' | bash -n",
+    ], 'rm-system');
+    each(['sudo -l rm a /etc/x', 'sudo -ulevi rm a /etc/x', 'sudo -u vera rm a /etc/x'], 'rm-system', ['critical', 'high']);
+    allowed(['sudo -l', 'sudo -l -U bob', 'sudo -v', 'bash -n deploy.sh', 'bash --noprofile -n deploy.sh', 'bash -n -c "ls /etc"', 'ssh -G host', 'doas -C a.conf', 'parallel --dry-run rm {} ::: a b']);
   });
 });
 
@@ -178,6 +181,10 @@ it('reads a long line in time that grows in step with it', () => {
     { id: 'quoted operands', size: 8000, input: (size) => 'rm ' + '"a b" '.repeat(size), verdict: false },
     { id: 'brace lists', size: 8000, input: (size) => 'rm ' + '{a,b}/{c,d} '.repeat(size), verdict: false },
     { id: 'wrappers', size: 8000, input: (size) => 'env '.repeat(size) + 'rm a', verdict: false },
+    { id: 'wrappers before a shell with a heredoc', size: 8000, input: (size) => 'env '.repeat(size) + "sh <<'E'\nrm a b\nE", verdict: false },
+    { id: 'heredocs behind a wrapper', size: 4000, input: (size) => "env sh <<'E'\nrm a b\nE\n".repeat(size), verdict: false },
+    { id: 'shells in find -exec', size: 8000, input: (size) => 'find . ' + '-exec sh ; '.repeat(size) + "<<< 'rm a b'", verdict: false },
+    { id: 'parentheses', size: 8000, input: (size) => '(sh) '.repeat(size), verdict: false },
     { id: 'remote commands', size: 8000, input: (size) => 'ssh a '.repeat(size) + "'rm a b'", verdict: false },
   ]);
 });

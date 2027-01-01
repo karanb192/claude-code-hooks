@@ -1864,10 +1864,10 @@ const RUNNERS = {
 const CONTAINERS = new Set(['docker', 'docker-compose', 'podman', 'nerdctl', 'kubectl', 'oc']);
 const IN_CONTAINER = ['acehlmnpuvw', ['add-host', 'container', 'context', 'cpus', 'device', 'entrypoint', 'env', 'env-file', 'gpus', 'hostname', 'label', 'memory', 'mount', 'name',
   'namespace', 'network', 'platform', 'publish', 'restart', 'ulimit', 'user', 'volume', 'workdir'], 1];
-// With one of these options a wrapper looks the command up, lists it or prints, and runs nothing:
-// command -v rm, sudo -l rm.
-const RUNS_NOTHING = { command: /^[vV]$/, sudo: /^[levKV]$/, doas: /^C$/, ssh: /^[GV]$/, strace: /^V$/ };
-const RUNS_NOTHING_LONG = /^--(?:help|version|list|validate|edit|remove-timestamp|dry-?run)$/;
+// command -v rm and command -V rm only look the program up. This is the one mode of a wrapper that is
+// told apart. A wrong guess here would let a delete through, so the other check-only modes
+// (sudo -l, bash -n) are read like a run.
+const LOOKUP = /^-[pvV]*[vV][pvV]*$/;
 const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
 const FIND_EXEC = /^-(?:exec|execdir|ok|okdir)$/;
 
@@ -1905,15 +1905,15 @@ function programsRun(words) {
       let own = operands;
       for (k++; k < end; k++) {
         const w = words[k].value;
+        if (name === 'command') {
+          if (LOOKUP.test(w)) return;
+          if (w === '--') { k++; break; }
+        }
         if (w === '--' || ASSIGNMENT.test(w)) continue;
         if (!w.startsWith('-') || w === '-') { if (own-- > 0) continue; break; }
-        if (RUNS_NOTHING_LONG.test(w)) return;
         if (w.startsWith('--')) { if (!w.includes('=') && longValue.includes(w.slice(2))) k++; continue; }
-        const letters = [...w.slice(1)];
-        const valued = letters.findIndex((c) => shortValue.includes(c));
-        const nothing = Object.prototype.hasOwnProperty.call(RUNS_NOTHING, name) ? letters.findIndex((c) => RUNS_NOTHING[name].test(c)) : -1;
-        if (nothing >= 0 && (valued < 0 || nothing <= valued)) return;
-        if (valued === letters.length - 1) k++;
+        const letters = w.slice(1);
+        if ([...letters].findIndex((c) => shortValue.includes(c)) === letters.length - 1) k++;
       }
     }
   };
@@ -1921,69 +1921,63 @@ function programsRun(words) {
   return found;
 }
 
-// The simple commands of a line as lists of words: a parenthesis starts a new one, and redirects are
-// left out.
-function simpleCommands(read) {
-  const lists = [];
-  for (const f of read.frames) {
-    for (const cmd of f.cmds) {
-      let words = [];
-      for (const w of cmd.words) {
-        if (w.op === '(' || w.op === ')') { lists.push({ cmd, words }); words = []; } else if (!w.op && !w.target) words.push(w);
-      }
-      lists.push({ cmd, words });
-    }
-  }
-  return lists.filter(({ words }) => words.length);
-}
+// What is asked of a command more than once is worked out once: one command can hold many heredocs,
+// -exec parts and wrappers.
+const once = (work) => {
+  const known = new WeakMap();
+  return (cmd) => { if (!known.has(cmd)) known.set(cmd, work(cmd)); return known.get(cmd); };
+};
 
-// A shell that runs what it reads. With -n it only checks the syntax.
-function runsShell(words, { name, at, end }) {
-  if (!PIPE_SHELL.test(name)) return false;
-  let checks = false;
-  for (let k = at + 1; k < end && /^[-+][A-Za-z]+$/.test(words[k].value); k++) {
-    if (/[+i]/.test(words[k].value)) return true;
-    checks ||= words[k].value.includes('n');
+// The simple commands in one command of the reader, as { cmd, words, programs }: a parenthesis starts a
+// new one, and redirects are left out.
+const partsOf = once((cmd) => {
+  const lists = [[]];
+  for (const w of cmd.words) {
+    if (w.op === '(' || w.op === ')') lists.push([]);
+    else if (!w.op && !w.target) lists[lists.length - 1].push(w);
   }
-  return !checks;
-}
+  return lists.filter((words) => words.length).map((words) => ({ cmd, words, programs: programsRun(words) }));
+});
+const simpleCommands = (read) => read.frames.flatMap((f) => f.cmds.flatMap(partsOf));
 
-// The words of a command that are a program in themselves: the text of sh -c, eval, trap, alias, su -c,
+const shellsOf = once((cmd) => partsOf(cmd).flatMap(({ words, programs }) => programs.filter(({ name }) => PIPE_SHELL.test(name)).map(({ at }) => shellInvocation(words, at, true))));
+const readsProgram = (cmd) => shellsOf(cmd).some(({ readsStdin }) => readsStdin);
+const MAX_STAGES = 32;
+const pipesIntoShell = once((cmd) => {
+  const { cmds } = cmd.frame;
+  for (let k = cmd.index; k < cmd.index + MAX_STAGES && cmds[k + 1] && /^\|&?$/.test(cmds[k].op); k++) if (readsProgram(cmds[k + 1])) return true;
+  return false;
+});
+
+// The words of a line that are a program in themselves: the text of sh -c, eval, trap, alias, su -c,
 // env -S, a remote or repeated command in one quoted word, and text handed to a shell on stdin.
 const RUNS_QUOTED_TEXT = new Set(['alias', 'eval', 'trap', 'su', 'ssh', 'watch', 'parallel', 'script']);
-function programTexts({ cmd, words }, programs) {
+function programTexts(read) {
   const texts = [];
-  const spaced = (at, end) => words.slice(at + 1, end).filter((w) => /\s/.test(w.value));
-  for (const program of programs) {
-    const { name, at, end } = program;
-    if (PIPE_SHELL.test(name)) {
-      if (!runsShell(words, program)) continue;
-      const { code, readsStdin } = shellInvocation(words, at, true);
-      if (code) texts.push(code);
-      if (readsStdin) texts.push(...cmd.words.filter((w) => w.target === '<<<'));
-    } else if (RUNS_QUOTED_TEXT.has(name) || ((name === 'echo' || name === 'printf') && pipesIntoShell(cmd))) return texts.concat(spaced(at, end));
-    else if (name === 'env') {
-      for (let i = at + 1; i < end && words[i].value.startsWith('-'); i++) {
+  for (const { cmd, words, programs } of simpleCommands(read)) {
+    for (const { name, at, end } of programs) {
+      if (RUNS_QUOTED_TEXT.has(name) || ((name === 'echo' || name === 'printf') && pipesIntoShell(cmd))) {
+        for (const w of words.slice(at + 1, end)) if (/\s/.test(w.value)) texts.push(w);
+        break;
+      }
+      for (let i = at + 1; name === 'env' && i < end && words[i].value.startsWith('-'); i++) {
         if (/^(?:-S|--split-string)$/.test(words[i].value) && i + 1 < end) texts.push(words[i + 1]);
       }
     }
   }
-  return texts;
-}
-const MAX_STAGES = 32;
-function pipesIntoShell(cmd) {
-  const { cmds } = cmd.frame;
-  for (let k = cmd.index; k < cmd.index + MAX_STAGES && cmds[k + 1] && /^\|&?$/.test(cmds[k].op); k++) {
-    const words = argv(cmds[k + 1]);
-    if (programsRun(words).some((program) => runsShell(words, program) && shellInvocation(words, program.at, true).readsStdin)) return true;
+  for (const f of read.frames) {
+    for (const cmd of f.cmds) {
+      for (const { code } of shellsOf(cmd)) if (code) texts.push(code);
+      if (readsProgram(cmd)) for (const w of cmd.words) if (w.target === '<<<') texts.push(w);
+    }
   }
-  return false;
+  return texts;
 }
 
 // The heredoc bodies a shell reads as its program.
 function shellBodies(read) {
   return read.heredocs
-    .filter((h) => pipesIntoShell(h.cmd) || programsRun(argv(h.cmd)).some((program) => runsShell(argv(h.cmd), program)))
+    .filter((h) => shellsOf(h.cmd).length > 0 || pipesIntoShell(h.cmd))
     .map((h) => ({ from: h.bodyStart, to: h.bodyEnd }));
 }
 
@@ -1993,14 +1987,14 @@ function plainNames(src, depth = 0) {
   const edits = [];
   const read = readShell(src);
   if (depth < 3) for (const { from, to } of shellBodies(read)) edits.push([from, to, plainNames(src.slice(from, to), depth + 1)]);
-  for (const list of simpleCommands(read)) {
-    const programs = programsRun(list.words);
+  for (const { words, programs } of simpleCommands(read)) {
     for (const { name, at } of programs) {
-      const w = list.words[at];
+      const w = words[at];
       if (name !== base(w.value)) edits.push([w.start, w.end, /^[\w.\/:-]*$/.test(w.value) ? w.value.slice(0, w.value.lastIndexOf('/') + 1) + name : name]);
     }
-    if (depth >= 3) continue;
-    for (const w of programTexts(list, programs)) {
+  }
+  if (depth < 3) {
+    for (const w of programTexts(read)) {
       for (const s of w.spans) {
         const text = src.slice(s.start, s.end);
         const plain = plainNames(text, depth + 1);
@@ -2040,31 +2034,30 @@ function literalCharsBlanked(src, depth = 0) {
   };
   const read = readShell(src);
   if (depth < 3) for (const { from, to } of shellBodies(read)) nestedText(from, to);
-  for (const list of simpleCommands(read)) {
-    const { words } = list;
-    const programs = programsRun(words);
-    if (depth < 3) for (const w of programTexts(list, programs)) for (const s of w.spans) nestedText(s.start, s.end);
+  if (depth < 3) for (const w of programTexts(read)) for (const s of w.spans) nestedText(s.start, s.end);
+  for (const { words, programs } of simpleCommands(read)) {
     for (const w of words) if (ASSIGNMENT.test(w.lead)) blank(w, LITERAL_IN_VALUE, false);
-    for (const program of programs) {
-      const { name, at, end } = program;
-      // renderShell would read the text given to a shell that only checks it.
-      if (PIPE_SHELL.test(name) && !runsShell(words, program)) chars.fill('_', words[at].start, words[at].end);
+    for (const { name, at, end } of programs) {
       if (name === 'rm') for (const w of words.slice(at + 1, end)) blank(w, LITERAL_IN_OPERAND, true);
     }
   }
   return chars.join('');
 }
 
-// {a,b} as the words it stands for. Past this many words the rest stays as typed.
-const MAX_BRACE_WORDS = 1024;
-function braceWords(word) {
+// {a,b} as the words it stands for. The budget is for the whole line: once it is spent, the rest stays
+// as typed.
+const braceBudget = () => ({ words: 4096, chars: 1 << 20 });
+function braceWords(word, budget) {
   const done = [];
   const todo = [word];
   while (todo.length) {
     const w = todo.pop();
-    const list = done.length + todo.length < MAX_BRACE_WORDS ? firstBraceList(w) : null;
-    if (!list || done.length + todo.length + list.items.length > MAX_BRACE_WORDS) done.push(w);
-    else for (const item of list.items) todo.push(w.slice(0, list.from) + item + w.slice(list.to));
+    const list = budget.words > 0 && budget.chars > 0 ? firstBraceList(w) : null;
+    const chars = list ? w.length + list.items.length * (list.from + w.length - list.to) : 0;
+    if (!list || list.items.length > budget.words || chars > budget.chars) { done.push(w); continue; }
+    budget.words -= list.items.length;
+    budget.chars -= chars;
+    for (const item of list.items) todo.push(w.slice(0, list.from) + item + w.slice(list.to));
   }
   return done;
 }
@@ -2171,9 +2164,13 @@ function protectedFromRoot(names, slash, homeRule, tempEntry = TEMP_ENTRY_ANY_CA
   const within = (k, folders) => names.length > k && folders.some((f) => canName(names[k], f));
   const everyNameFrom = (k, covers = isEveryName) => names.slice(k).every(covers);
   if (everyNameFrom(0)) return 'rm-root';
-  for (const link of ROOT_LINKS) {
-    if (link.every((folder, k) => names[k]?.toLowerCase() === folder.toLowerCase())) return protectedFromRoot(names.slice(link.length), slash, homeRule);
+  let links = 0;
+  for (let found = true; found; ) {
+    const link = ROOT_LINKS.find((folders) => folders.every((folder, k) => names[links + k]?.toLowerCase() === folder.toLowerCase()));
+    found = link !== undefined;
+    if (found) links += link.length;
   }
+  if (links) return protectedFromRoot(names.slice(links), slash, homeRule);
   if (within(0, SYSTEM_TREES) && !tempEntry.test('/' + names.join('/') + (slash ? '/' : ''))) return 'rm-system';
   if (within(0, SYSTEM_FOLDERS) && everyNameFrom(1)) return 'rm-system';
   if (within(0, ['root']) && everyNameFrom(1, isEveryOrHidden)) return 'rm-home-abs';
@@ -2183,22 +2180,21 @@ function protectedFromRoot(names, slash, homeRule, tempEntry = TEMP_ENTRY_ANY_CA
 
 // The ids of the rules that protect an operand of any rm the line runs.
 const PWD_CALL = /\$\([ \t]*(?:\/bin\/)?pwd(?:[ \t]+-[LP])?[ \t]*\)|`[ \t]*(?:\/bin\/)?pwd(?:[ \t]+-[LP])?[ \t]*`/g;
-function rmTargets(cmd, depth = 0) {
+function rmTargets(cmd, depth = 0, budget = braceBudget()) {
   const ids = new Set();
   cmd = cmd.replace(/\\\r?\n/g, '');
   if (!/rm/i.test(cmd) && !/["'\\$`]/.test(cmd)) return ids;
   const src = literalCharsBlanked(cmd.replace(PWD_CALL, '$PWD'));
   // renderShell writes the body of a heredoc as lines of its own, so its << reads nothing any more.
   const read = readShell(/["'\\$`]|<</.test(src) ? renderShell(src).replace(/(^|[^<])<<-? /g, '$1< ') : src);
-  for (const list of simpleCommands(read)) {
-    const programs = programsRun(list.words);
+  for (const { words, programs } of simpleCommands(read)) {
     for (const { name, at, end } of programs) {
       if (name !== 'rm') continue;
-      for (const w of list.words.slice(at + 1, end)) for (const operand of braceWords(w.value)) ids.add(protectedPlace(operand));
+      for (const w of words.slice(at + 1, end)) for (const operand of braceWords(w.value, budget)) ids.add(protectedPlace(operand));
     }
-    if (depth < 3) for (const w of programTexts(list, programs)) for (const id of rmTargets(w.value.replace(ASSIGNMENT, ''), depth + 1)) ids.add(id);
   }
-  if (depth < 3 && src.includes('<<')) for (const { from, to } of shellBodies(readShell(src))) for (const id of rmTargets(src.slice(from, to), depth + 1)) ids.add(id);
+  if (depth < 3) for (const w of programTexts(read)) for (const id of rmTargets(w.value.replace(ASSIGNMENT, ''), depth + 1, budget)) ids.add(id);
+  if (depth < 3 && src.includes('<<')) for (const { from, to } of shellBodies(readShell(src))) for (const id of rmTargets(src.slice(from, to), depth + 1, budget)) ids.add(id);
   ids.delete(null);
   return ids;
 }
