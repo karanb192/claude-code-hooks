@@ -177,7 +177,7 @@ function moveOperands(words) {
   let target = null;
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (w === '--') { operands.push(...words.slice(i + 1)); break; }
+    if (w === '--') { for (i++; i < words.length; i++) operands.push(words[i]); break; } // a spread of a long list overflows the stack
     if (w.startsWith('--target-directory=')) target = w.slice(19);
     else if (w === '--target-directory' || /^-[a-zA-Z]*t$/.test(w)) target = words[++i];
     else if (!w.startsWith('-') || w === '-') operands.push(w);
@@ -583,11 +583,18 @@ const NODE = { values: 'erpC', long: { eval: 'e', print: 'p', require: 'r', impo
 // word or the next one. optional: letters that take the rest of their word.
 // long: name -> its letter, '=' for a name that takes a value, or another name.
 // A long name may be shortened. stop: the first operand ends the options.
-function readOptions(args, { values = '', optional = '', long = {} } = {}, stop = false) {
+function readOptions(args, spec, stop = false) {
+  const { given, operands, next } = optionsFrom(args, 0, spec, stop);
+  const rest = args.slice(next);
+  return { given, rest, operands: stop ? rest : operands.concat(rest) };
+}
+
+// The same from a place in the list, and the place after the options.
+function optionsFrom(args, from, { values = '', optional = '', long = {} } = {}, stop = false) {
   const given = new Map();
   const add = (key, value) => { if (given.has(key)) given.get(key).push(value); else given.set(key, [value]); };
   const operands = [];
-  let i = 0;
+  let i = from;
   for (; i < args.length; i++) {
     const word = args[i];
     if (word === '--') { i++; break; }
@@ -607,8 +614,7 @@ function readOptions(args, { values = '', optional = '', long = {} } = {}, stop 
       add(word[k], '');
     }
   }
-  const rest = args.slice(i);
-  return { given, rest, operands: stop ? rest : operands.concat(rest) };
+  return { given, operands, next: i };
 }
 
 // Output that is not in GENERATED because the checks above refuse it after a cd.
@@ -632,7 +638,7 @@ const MAX_SCRIPTS = 16;
 const MAX_NESTED = 200;
 const MAX_SPELLED = 2 * 1024 * 1024;
 const notFollowed = () => new TooDeep('a command that holds more scripts, substitutions or names than can be followed');
-const lengthOf = (names) => names.reduce((sum, n) => sum + n.length + 1, 0);
+const lengthOf = (names) => names.reduce((sum, n) => sum + n.length, 0);
 function spend(budget, amount) {
   budget.left -= amount;
   if (budget.left < 0) throw notFollowed();
@@ -1007,19 +1013,18 @@ function readVerdict(line, cwd, root) {
       if (RUNNERS.has(program) && !(/^(?:bun|deno)$/.test(program) && /^(?:-[ep]|--eval|--print|eval)$/.test(args[0]))) {
         const spec = { values: /^np[mx]$/.test(program) ? 'pcw' : 'pCFc', long: RUNNER_LONG };
         let starts = /x$/.test(program);
-        let words = args;
-        for (;;) {
-          const { given, rest } = readOptions(words, spec, true);
+        let i = 0;
+        for (;; i++) {
+          const { given, next } = optionsFrom(args, i, spec, true);
           if (given.has('C')) state = { ...inner(state), folder: folderAt(resolveIn(state.folder, given.get('C')[0])) };
           if (given.get('c')?.[0]) { runScript(given.get('c')[0], [], state, depth); return {}; }
-          words = rest;
-          if (starts || !rest.length) break;
-          if (/^(?:exec|x|dlx)$/.test(rest[0])) starts = true;
-          else if (rest[0] !== 'run' && !RUNNERS.has(rest[0])) break;
-          words = rest.slice(1);
+          i = next;
+          if (starts || i >= args.length) break;
+          if (/^(?:exec|x|dlx)$/.test(args[i])) starts = true;
+          else if (args[i] !== 'run' && !RUNNERS.has(args[i])) break;
         }
-        if (!words.length || (!starts && !PACKAGE_DELETERS.has(nameOf(words[0])))) return {};
-        argv = words;
+        if (i >= args.length || (!starts && !PACKAGE_DELETERS.has(nameOf(args[i])))) return {};
+        argv = args.slice(i);
         continue;
       }
       if (/^(?:node|bun|deno)$/.test(program)) {
@@ -1182,7 +1187,10 @@ function readVerdict(line, cwd, root) {
     };
 
     // What a variable stands for is paid for each time it is used.
-    const put = (names, values) => { spend(budget, lengthOf(values)); return combine(names, values, budget); };
+    const put = (names, values) => {
+      if (names.length === 1 && values.length === 1) spend(budget, values[0].length);
+      return combine(names, values, budget);
+    };
 
     // Text up to an unquoted close, in which only $ ` and \ are special.
     const quoted = (close, from) => {
@@ -1319,7 +1327,7 @@ function readVerdict(line, cwd, root) {
             const values = [];
             while (i < text.length && text[i] !== ')') {
               if (/[\s;&|<>(]/.test(text[i])) i++;
-              else values.push(...word(state).names);
+              else for (const name of word(state).names) values.push(name);
             }
             i++;
             words.pop();
@@ -1496,7 +1504,7 @@ function shellAddsMarker(cmd, cwd) {
       if (judged.has(append + file)) continue;
       judged.add(append + file);
       written ??= output ?? unesc(part);
-      if (!isTestFile(file, dir, written) && !TEST_PATH.test(path.resolve(dir, file).replace(/\\/g, '/'))) continue;
+      if (!isTestFile(file, dir, [written]) && !TEST_PATH.test(path.resolve(dir, file).replace(/\\/g, '/'))) continue;
       const existing = append ? '' : readExisting(file, dir);
       if (existing !== null && addedMarker(existing, written)) return true;
     }
@@ -1530,7 +1538,7 @@ const definesTest = forLastText((definition, text) => definition.test(text));
 
 // The file is read only when its path does not already say test and the
 // change itself has no test definition in it.
-function isTestFile(filePath, cwd, ...texts) {
+function isTestFile(filePath, cwd, texts) {
   if (TEST_PATH.test(filePath)) return true;
   const ext = path.extname(filePath).slice(1).toLowerCase();
   const definition = Object.hasOwn(TEST_DEFINITION, ext) ? TEST_DEFINITION[ext] : null;
@@ -1733,7 +1741,7 @@ function checkAsText(toolName, toolInput, safetyLevel, cwd, root) {
 
   if (toolName === 'Edit') {
     const file = toolInput.file_path || '';
-    if (isTestFile(file, cwd, toolInput.old_string, toolInput.new_string) && editAddsMarker([toolInput], file, cwd))
+    if (isTestFile(file, cwd, [toolInput.old_string, toolInput.new_string]) && editAddsMarker([toolInput], file, cwd))
       return deny('high', 'skip-test', 'adding a skip/xfail/ignore marker to an existing test');
     return allow();
   }
@@ -1741,14 +1749,14 @@ function checkAsText(toolName, toolInput, safetyLevel, cwd, root) {
   if (toolName === 'MultiEdit') {
     const file = toolInput.file_path || '';
     const edits = Array.isArray(toolInput.edits) ? toolInput.edits : [];
-    if (isTestFile(file, cwd, ...edits.flatMap(e => [e && e.old_string, e && e.new_string])) && editAddsMarker(edits, file, cwd))
+    if (isTestFile(file, cwd, edits.flatMap(e => [e && e.old_string, e && e.new_string])) && editAddsMarker(edits, file, cwd))
       return deny('high', 'skip-test', 'adding a skip/xfail/ignore marker to an existing test');
     return allow();
   }
 
   if (toolName === 'Write') {
     const file = toolInput.file_path || '';
-    if (!addedMarker('', toolInput.content) || !isTestFile(file, cwd, toolInput.content)) return allow();
+    if (!addedMarker('', toolInput.content) || !isTestFile(file, cwd, [toolInput.content])) return allow();
     const existing = readExisting(file, cwd);
     if (existing !== null && addedMarker(existing, toolInput.content))
       return deny('high', 'skip-test', 'rewriting an existing test file with a new skip/xfail/ignore marker');

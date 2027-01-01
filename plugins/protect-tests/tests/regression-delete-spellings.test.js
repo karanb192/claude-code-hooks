@@ -204,6 +204,12 @@ describe('Regression: a line that holds more than can be followed', () => {
     }
   });
 
+  it('allows 131,072 names of five characters in an array, and as the operands of mv', () => {
+    const many = '{0,1,2,3,4,5,6,7}'.repeat(3) + '{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f}'.repeat(2);
+    each([`T=(${many})`, `mv -- ${many} x`, `T=(${many}); echo "\${T[@]}"`, `mv -- ${names(150000).join(' ')} x`], 'allow', REPO, ['high']);
+    each([`T=(${many} tests); rimraf "\${T[@]}"`, `rimraf -- ${names(150000).join(' ')} tests`], 'delete-test', REPO, ['high']);
+  });
+
   it('refuses the line whole beyond 16 scripts in scripts, 200 $( ) in $( ), or 2 million characters of names', () => {
     const scripts = (count, rest) => `ls dist | ${'xargs '.repeat(count)}${rest}`;
     const substitutions = (count) => `echo ${'$(echo '.repeat(count)}x${')'.repeat(count)}`;
@@ -246,7 +252,8 @@ describe('Regression: reading a line as words', () => {
       ['brace lists', repeat('{a,b}', 'rm '), 'too-deep'], ['open braces', repeat('{a,', 'rm '), 'allow'], ['globs', repeat('te*x ', 'rm '), 'allow'], ['heredocs', repeat('cat <<a\nx\na\n'), 'allow'], ['open heredocs', repeat('<<a '), 'allow'],
       ['substitutions', repeat('$(a) '), 'allow'], ['nested substitutions', repeat('$('), 'too-deep'], ['nested defaults', repeat('${a:-', 'echo '), 'too-deep'], ['a variable that holds itself', repeat('D=$D$D; '), 'too-deep'], ['groups with a cd', repeat('{ cd a; rm x; }; '), 'too-deep'],
       ['nested xargs', repeat('xargs '), 'too-deep'], ['nested find', repeat('find . -exec '), 'too-deep'], ['pipes into xargs', repeat('ls | xargs rm | '), 'allow'],
-['folders left and entered', repeat('cd ../x; ', 'cd tests; '), 'allow'],
+['package runners', repeat('npm ', 'corepack '), 'allow'], ['package runners, then a delete of tests', repeat('yarn run ', '', 'rimraf tests'), 'delete-test'],
+      ['folders left and entered', repeat('cd ../x; ', 'cd tests; '), 'allow'],
       ['parent folders', repeat('../a ', 'cd b/c; rm '), 'allow'], ['brace lists, then a delete of tests', repeat('{a,b} ', 'rimraf ', 'tests'), 'delete-test'],
     ];
     assertInStep(SCRIPT, (guard, command, cwd) => {
