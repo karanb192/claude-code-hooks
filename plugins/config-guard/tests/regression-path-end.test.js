@@ -85,6 +85,27 @@ describe('Regression: lines that leave the hooks folder alone pass', () => {
     it(`another name: .claude/hooks${name}`, () => { for (const end of ['', ';ls', '&&ls', '|cat']) allowed(`rm -rf .claude/hooks${name}${end}`); });
 });
 
+describe('Regression: each argument and name holds its own word', () => {
+  for (const c of [
+    'set -- scratch.txt .claude/hooks; touch "$1"', 'set -- a.txt .claude/hooks; ls "$2"; rm "$1"', 'set -- a b .claude/hooks; shift; rm -rf "$1"', 'set -- a .claude/hooks; rm "${@:1:1}"', 'set -- a b c d e f g h i j .claude/hooks; rm "${10}"',
+    'set -euo pipefail; ls .claude/hooks; rm x', 'set -- {a,b} .claude/hooks; rm "$2"', 'set -- *.log .claude/hooks; rm "$1"', 'B=dist A=.claude/hooks; ls "$A"; rm -rf "$B"',
+  ]) it(`allows a change to another one: ${JSON.stringify(c)}`, () => allowed(c));
+
+  for (const c of [
+    'set -- x .claude/hooks; rm -rf "$2"', 'set -- x .claude/hooks; shift; rm -rf "$1"', 'set -- x .claude/hooks; while [ $# -gt 0 ];do rm -rf "$1";shift;done', 'set -- x .claude/hooks; for d;do rm -rf "$d";done', 'set -- x .claude/hooks; rm -rf "${@:2}"',
+    'set -- $X .claude/hooks; rm -rf $1', 'set -- .claude/hooks; [ x ]&&set -- y; rm -rf $1', 'set -- {a,.claude/hooks}; rm -rf $2', "read A B<<<'x .claude/hooks';rm -rf $B", "read A<<<'x .claude/hooks';rm -rf $A",
+  ]) it(`refuses a change to the one that holds the path: ${JSON.stringify(c)}`, () => blocked(c, 'hook-script'));
+});
+
+describe('Regression: an expansion after the path', () => {
+  for (const e of ['$$', '$?', '$#', '$0', '${#X}', '${X:?}', '${X:-.bak}', '$RANDOM', '$PPID', '$(date +%s)', '`date +%F`', '$((1+2))', '@(.bak|.old)', '{$$,.old}'])
+    it(`is another name when it always prints something: ${e}`, () => { for (const c of [`touch .claude/hooks${e}`, `rm -rf .claude/hooks${e};ls`]) allowed(c); });
+  it('is another name through a variable', () => { for (const c of ['N=$$; touch .claude/hooks$N', 'TS=$(date +%s); mv /tmp/a .claude/hooks$TS; ls', 'touch ".claude/hooks$$"; ls']) allowed(c); });
+  for (const e of ['$X', '$!', '$@', '${X:-}', '${X:+.bak}', '${X%%.*}', '$(cat x)', '@(|x)', '?(x)', '{$X,.bak}'])
+    it(`leaves the path in place when it can be empty: ${e}`, () => blocked(`rm -rf .claude/hooks${e};ls`, 'hook-script'));
+  it('follows a value set on the line', () => { for (const c of ['unset RANDOM;rm -rf .claude/hooks$RANDOM;ls', 'PWD=;rm -rf .claude/hooks$PWD;ls', "sh -c 'rm -rf .claude/hooks$RANDOM;ls'"]) blocked(c, 'hook-script'); });
+});
+
 describe('Regression: ask mode, whatever follows the path', () => {
   const decision = (command, asks) => {
     const env = { ...process.env, HOOK_SAFETY_LEVEL: 'strict' };
@@ -105,6 +126,13 @@ describe('Regression: ask mode, whatever follows the path', () => {
     for (const line of ['rm -rf .claude-plugin;rm -rf .claude/hooks;ls', 'rm -rf .claude/hooks;rm -rf .claude-plugin;ls', 'rm -rf .claude-plugin ; rm -rf .claude/hooks;ls', 'rm -rf .claude/rules;(rm -rf .claude/hooks)'])
       assert.strictEqual(decision(line, ['high', 'strict']), 'deny', line);
   });
+
+  it('decides the same for commands on lines of their own, in either order', () => {
+    for (const [a, b] of [['.mcp.json', 'AGENTS.md'], ['AGENTS.md', '.mcp.json']])
+      for (const between of ['\n', ' \n', '\r\n', ' && ', '; ']) for (const asks of [['high'], ['strict']])
+        assert.strictEqual(decision(`touch ${a}${between}touch ${b}`, asks), 'deny', JSON.stringify([a, between, b, asks]));
+    assert.strictEqual(decision('touch .mcp.json\ntouch AGENTS.md', ['high', 'strict']), 'ask');
+  });
 });
 
 it('judges long lines in time that grows in step with them', () => {
@@ -117,6 +145,8 @@ it('judges long lines in time that grows in step with them', () => {
     { id: 'open brace', size: 64000, input: (size) => 'rm a{' + ','.repeat(size) },
     { id: 'expansions', size: 32000, input: (size) => 'rm a' + '$a'.repeat(size) + '.b' },
     { id: 'quoted dollars', size: 32000, input: (size) => 'rm "' + 'a$'.repeat(size) + '"' },
+    { id: 'arguments', size: 8000, input: (size) => 'set -- ' + 'a '.repeat(size) + ';' + 'echo $@ $1;shift;'.repeat(size) },
+    { id: 'open date', size: 32000, input: (size) => 'rm a$(date +' + '%s'.repeat(size) },
     { id: 'substitutions', size: 8000, input: (size) => 'rm ' + '$(ls a) '.repeat(size) },
   ]);
 });
