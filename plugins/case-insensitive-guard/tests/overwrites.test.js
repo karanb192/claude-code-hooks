@@ -252,13 +252,13 @@ describe('no limit turns a refusal into a pass', () => {
     return { at, disk: fakeDisk({ disk }) };
   };
   it('a path that is on the disk is compared, whatever its length', () => {
-    for (const length of [4095, 4096, 4097, 4098, 9000, 40000]) {
+    for (const length of [900, 4095, 4096, 4097, 4098, 9000, 40000]) {
       const { at, disk } = deepDisk(length);
       assert.strictEqual(`${at}/README.md`.length, length);
       for (const [level, line] of [
         ['strict', `touch ${at}/readme.md`], ['strict', `mkdir ${at}/content`], ['high', `rm ${at}/readme.md`], ['critical', `rm -r ${at}/content`], ['high', `mv /repo/a ${at}/readme.md`], ['critical', `find ${at}/content -delete`],
         ['high', `cp /repo/a ${at}/readme.md`], ['high', `echo x > ${at}/readme.md`], ['high', `cp /repo/readme.md ${at}`], ['high', `cd ${at} && echo x > readme.md`], ['high', `echo x > ${at}/Content/../readme.md`],
-        ['pass', `touch ${at}/README.md`], ['pass', `rm ${at}/README.md && echo x > ${at}/readme.md`], ['pass', `mkdir -p ${at}/new && cd ${at}/new && echo x > readme.md`],
+        ['pass', `touch ${at}/README.md`], ['pass', `rm ${at}/README.md && echo x > ${at}/readme.md`], [length < 1000 ? 'pass' : 'high', `mkdir -p ${at}/new && cd ${at}/new && echo x > readme.md`], // a long folder that is not there yet is not followed
       ]) assert.deepStrictEqual(levelsOf(line, disk), AT[level], `${length}: ${line.replace(at, 'DEEP').slice(0, 80)}`);
     }
   });
@@ -267,8 +267,13 @@ describe('no limit turns a refusal into a pass', () => {
     for (const n of [1, 5, 6, 7, 8, 40]) all('high', [`${gone(n)}echo x > readme.md`, `${gone(n)}cp other.md readme.md`, `${gone(n)}cd docs; echo x > readme.md`, `make; cd made; ${gone(n)}cd ..; echo x > readme.md`]);
     all('pass', [`${gone(40)}echo x > /repo/new.md`, `${gone(40)}cd /repo/src; echo x > readme.md`, `${gone(40)}cd /repo/src && echo x > new.md`, `${gone(40)}ls > /dev/null`, `${gone(40)}cat readme.md`, `${gone(40)}mv README.md readme.md`]);
     all('critical', [`${gone(40)}rsync -a --delete src/ content/`, `${gone(40)}rm -rf content`]);
+    // The folders that the delete rules follow have a limit of their own.
+    const visits = (n) => Array.from({ length: n }, (_, i) => `npm i && cd v${i} && cd .. && `).join('');
+    for (const n of [1, 3, 7, 8, 9, 30, 300]) all('critical', [`${visits(n)}rm -rf content`, `${visits(n)}rm -rf /repo/content`]);
+    for (const n of [1, 30, 300]) all('pass', [`${visits(n)}rm -rf /repo/Content`, `${visits(n)}ls`]);
+    for (const n of [254, 255, 256, 257, 1023, 1024, 1025]) all('critical', [`${Array.from({ length: n }, (_, i) => `make || cd /v${i}; `).join('')}rm -rf content`]);
     const { hit } = checkCommand(`${gone(40)}echo x > new.md`, '/repo', 'high', fsx);
-    assert.match(formatReason(hit), /^\[case-collision\] a '>' redirect writes to 'new\.md' after more changes of folder than this guard follows/);
+    assert.match(formatReason(hit), /^\[case-collision\] a '>' redirect acts on 'new\.md' after more changes of folder than this guard follows/);
   });
 });
 
@@ -299,6 +304,7 @@ it('each folder of a line is looked up a few times, not once per folder before i
 
 it('a long line is judged in time that grows in step with it', () => {
   const list = (n, item) => Array.from({ length: n }, (_, i) => item(i)).join('');
+  const LONG = { 'a long path': (n) => 'nope/../'.repeat(n) + 'b', 'a deep folder that is not there': (n) => 'a/'.repeat(n) + 'b' };
   const cases = {
     'pipes with arguments': [3000, (n) => `echo ${'a b c d '.repeat(8)}| `.repeat(n) + 'cat'],
     'find with many -exec clauses': [12000, (n) => 'find . ' + '-exec echo {} \\; '.repeat(n)],
@@ -307,9 +313,19 @@ it('a long line is judged in time that grows in step with it', () => {
     'a deep mkdir -p after rm -r': [20000, (n) => 'rm -r docs; mkdir -p ' + 'a/'.repeat(n)],
     'a URL with many question marks': [60000, (n) => `curl -O "https://h/${'?'.repeat(n)}\n"`],
     'sort with many outputs': [6000, (n) => 'sort ' + '-o a b '.repeat(n)],
+    // One long thing that many short ones share: a folder, a stack, a list of folders.
+    ...Object.fromEntries(['cp', 'mv', 'ln -sf', 'install'].map((cmd) => [`${cmd} -t into a deep folder that is not there`, [2000, (n) => `${cmd} -t ${'a/'.repeat(n)}b ` + list(n, (i) => `n${i} `)]])),
+    ...Object.fromEntries(Object.entries(LONG).map(([id, folder]) => [`curl into ${id}`, [2000, (n) => `curl --output-dir ${folder(n)} ` + list(n, (i) => `-o n${i} `) + 'https://h/x']])),
+    'mv of many files into a long path': [2000, (n) => 'mv ' + 'a '.repeat(n) + 'nope/../'.repeat(n) + 'b'],
+    'many names in a folder that is not there': [2000, (n) => 'env -C ' + 'a/'.repeat(n) + 'b tee ' + list(n, (i) => `n${i} `)],
+    'a stack that a subshell gives back': [8000, (n) => 'pushd .; '.repeat(n) + 'pushd nope; ' + '(popd); '.repeat(n)],
+    'a cd in the background': [1000, (n) => 'cd tests & '.repeat(n) + 'rm a'],
+    'a cd in a pipeline': [1000, (n) => 'cd tests | cat; '.repeat(n) + 'echo x > a'],
+    'made and entered in one chain': [1000, (n) => 'true && ' + list(n, (i) => `mkdir -p /m${i} && cd /m${i} && `) + 'echo x > a'],
+    'made and entered in one chain, then deletes': [1000, (n) => 'true && ' + list(n, (i) => `mkdir -p /m${i} && cd /m${i} && `) + 'true; ' + 'rm a; '.repeat(n)],
   };
   assertInStep(SCRIPT, (guard, command, cwd) => { guard.checkCommand(command, cwd, 'strict'); },
-    Object.entries(cases).map(([id, [size, input]]) => ({ id, size, input, given: __dirname })));
+    Object.entries(cases).map(([id, [size, input]]) => ({ id, size, input, given: path.dirname(__dirname) })));
 });
 
 it('splitSegments keeps >| in one command, and the operator before a line break', () => {
