@@ -1602,43 +1602,35 @@ const STARTS_SHELL = /system|exec|spawn|popen|subprocess|qx|`/;
 const MAX_VALUE = 512;
 
 // What can follow a name and still leave it unchanged: a glob that matches
-// nothing more, an extended glob with an empty choice, or an expansion that is
-// empty. Literal text after it makes another name (hooks*.bak), so the word
-// must end there. Expansions that always print something make another name too:
-// $$, $?, $#, $0, ${#x}, ${x:?}, the date, and variables every shell sets. The
-// ones only bash and zsh set count as such when the line itself uses them, not
-// in a program for another shell.
-const PRINTS = '\\s*(?:date|uuidgen|whoami|pwd|date (?:-u )?["\']?\\+["\']?[^%()`"\']*%[YmdHMSsFTj][^()`"\']*["\']?)\\s*';
-const emptyTail = (set) => new RegExp('(?<=\\w["\']?)(?:\\*|\\$(?:\'\'|"")|[?*!]\\([^()]*\\)|[+@]\\((?=(?:[^()]*\\|)?\\*?[|)])[^()]*\\)'
-  + `|\\$(?:(?!0|(?:${set})\\b)\\w+|[@*!-]|\\{(?!(?:[$?#0]|#[\\w@*]+(?:\\[[^\\]{}]*\\])?|\\w+:\\?[^{}]*|${set})\\})[^{}]*\\}|\\((?!${PRINTS}\\))[^()]*\\))`
-  + `|\`(?!${PRINTS}\`)[^\`]*\`){1,16}(?=[/\\s"';&|<>()]|$)`, 'g');
-const EMPTY_TAIL = emptyTail('PPID|PWD|RANDOM|SECONDS|UID|EUID|LINENO|SHLVL');
-const EMPTY_TAIL_ANY_SHELL = emptyTail('PPID|PWD');
+// nothing more, an extended glob, or an expansion, which is always taken as one
+// that can be empty. Literal text after it makes another name (hooks*.bak), so
+// the word must end there.
+const EMPTY_ABLE = '(?:\\*|\\$(?:\'\'|"")|[?*+@!]\\([^()]*\\)|\\$(?:\\w+|[@*#?$!-]|\\{[^{}]*\\}|\\([^()]*\\))|`[^`]*`){1,16}';
+const EMPTY_TAIL = new RegExp(`(?<=\\w["']?)${EMPTY_ABLE}(?=[/\\s"';&|<>()]|$)`, 'g');
 const EXPANSION = /\$(?:\{[^{}"]*\}|\w+|[@*#?$!-]|(?=\())|`/y;
 const BRACE_LIST = /\{([^{},]*,[^{}]*)\}/;
-const PROTECT = /[*{}$`?+@![]/g;
+const PROTECT = /[*{}$`?+@!]/g;
 const protect = (s) => s.replace(PROTECT, (c) => String.fromCharCode(0xe000 + c.charCodeAt(0)));
 const unprotect = (s) => s.replace(/[\ue000-\ue07f]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xe000));
 
 // {a,b} lists written out, as the shell does before anything else.
-function braceWords(word) {
+function expandBraces(word) {
   let list = [word];
   for (let round = 0; round < 6; round++) {
     const found = list.map((w) => BRACE_LIST.exec(w));
     if (!found.some(Boolean)) break;
     const alts = found.map((m) => (m ? m[1].split(',') : null));
-    if (alts.reduce((n, x) => n + (x ? x.length : 1), 0) > 64) return null;
+    // Too many to write out: each part is read as a word of its own.
+    if (alts.reduce((n, x) => n + (x ? x.length : 1), 0) > 64) return word.replace(/[{},]/g, ' ');
     list = list.flatMap((w, i) => (alts[i] ? alts[i].map((alt) => w.slice(0, found[i].index) + alt + w.slice(found[i].index + found[i][0].length)) : [w]));
   }
-  return list;
+  return list.join(' ');
 }
-// Too many to write out: each part is read as a word of its own.
-const expandBraces = (word) => (braceWords(word) || [word.replace(/[{},]/g, ' ')]).join(' ');
 
 // For text that is not read word by word: every place a word can end is
 // followed by a space.
-function spaceEnds(text, tail = EMPTY_TAIL_ANY_SHELL) {
-  return text.replace(/\\\r?\n/g, '').replace(tail, '').replace(/(?<=[\w*])(?=[;&|<>()`}])/g, ' ');
+function spaceEnds(text) {
+  return text.replace(/\\\r?\n/g, '').replace(EMPTY_TAIL, '').replace(/(?<=[\w*])(?=[;&|<>()`}])/g, ' ');
 }
 
 // The line as withCdTargets can read it, without the quoted heredoc bodies: it
@@ -1657,34 +1649,15 @@ function plainForCd(src) {
 function pathEndViews(src, depth = 0) {
   const views = new Set();
   const read = readShell(src);
-  const tail = depth ? EMPTY_TAIL_ANY_SHELL : EMPTY_TAIL;
-  if (!read.sure || depth > 3) return [spaceEnds(src, tail)];
+  if (!read.sure || depth > 3) return [spaceEnds(src)];
 
   // $name and ${name} as assigned earlier on the line, ${name:-word} as word,
-  // and ${name:+word} as both of its readings.
+  // and ${name:+word} as both of its readings. A positional parameter stands
+  // for every argument of the `set --` before it: which one it holds is not
+  // worked out, because a wrong answer would let a change through.
   const vars = new Map();
-  // $1, $2 and so on as `set --` gives them: list, from at on, where at counts
-  // the arguments shifted away. A position past list can hold any
-  // word of loose, which is what follows an argument of unknown length.
-  let params = null;
-  const short = (v) => (v !== undefined && v.length <= MAX_VALUE ? v : undefined);
-  const joined = (from, to) => {
-    let all = '';
-    for (let i = from; i < Math.min(to, params.list.length) && all.length <= MAX_VALUE; i++) all += `${i > from ? ' ' : ''}${params.list[i]}`;
-    return all;
-  };
-  const everyParam = () => short(`${joined(params.at, Infinity)}${params.loose === undefined ? '' : ` ${params.loose}`}`);
-  const lookup = (name, rest) => {
-    if (!/^[\d@*]/.test(name)) return vars.get(name);
-    if (!params) return undefined;
-    if (/^\d/.test(name)) return short(Number(name) > 0 ? params.list[params.at + Number(name) - 1] ?? params.loose : undefined);
-    const slice = params.loose === undefined && /^:([1-9]\d{0,3})(?::(\d{1,4}))?$/.exec(rest);
-    if (!slice) return everyParam();
-    const from = params.at + Number(slice[1]) - 1;
-    return short(joined(from, slice[2] ? from + Number(slice[2]) : Infinity));
-  };
   const fill = (s) => s
-    .replace(/\$(?:\{([A-Za-z_]\w*|\d+|[@*])([^{}]*)\}|([A-Za-z_]\w*|\d|[@*]))/g, (m, a, rest, b) => lookup(a || b, rest || '') ?? m)
+    .replace(/\$(?:\{([A-Za-z_]\w*|\d|[@*])[^{}]*\}|([A-Za-z_]\w*|\d|[@*]))/g, (m, a, b) => (vars.has(a || b) ? vars.get(a || b) : m))
     .replace(/\$\{\w+:?[-=]([^{}]*)\}/g, '$1')
     .replace(/\$\{\w+:?\+([^{}]*)\}/g, '{,$1}');
   const assign = (name, value) => { if (value.length <= MAX_VALUE) vars.set(name, value); else vars.delete(name); };
@@ -1710,33 +1683,7 @@ function pathEndViews(src, depth = 0) {
       at = p.to - w.start;
     }
     out = fill((out + chars.slice(at).join('')).replace(/\\\r?\n/g, ''));
-    return unprotect(expandBraces(out).replace(tail, ''));
-  };
-  // A command that may not run, or may run again.
-  const maybe = (cmd) => cmd.group > 0 || cmd.frame !== read.top || /^(?:&&|\|\|?|\|&)$/.test(cmd.frame.cmds[cmd.index - 1]?.op || '');
-  const shiftsInLoop = read.frames.some((f) => f.cmds.some((c) => c.group > 0 && c.words.some((w) => w.value === 'shift')));
-  function setParams(cmd, args, value) {
-    let i = 0;
-    while (args[i] && /^[-+]./.test(args[i].value) && args[i].value !== '--') i += /^[-+][A-Za-z]*o$/.test(args[i].value) ? 2 : 1;
-    if (args[i]?.value === '--') i++; else if (!args[i]) return; // options only
-    const before = params && maybe(cmd) ? everyParam() ?? '' : undefined;
-    const list = [], loose = before === undefined ? [] : [before];
-    for (; i < args.length; i++) {
-      const open = bare(args[i]);
-      const words = braceWords(open)?.map(unprotect);
-      // An unquoted expansion or "$@" can be any number of words.
-      if (loose.length || shiftsInLoop || !words || /[$`]/.test(open) || /\$\{?@|\[@\]/.test(args[i].value)) { loose.push(...args.slice(i).map(value)); break; }
-      list.push(...(words.length > 1 ? words : [value(args[i])]));
-      // A glob is one word or more.
-      if (/[*?[]/.test(open)) { loose.push(...args.slice(i).map(value)); break; }
-    }
-    params = { list, at: 0, loose: loose.length ? loose.join(' ') : undefined };
-  }
-  // The word with everything inside quotes made literal.
-  const bare = (w) => {
-    const chars = src.slice(w.start, w.end).split('');
-    for (const s of w.spans) for (let k = s.start; k < s.end; k++) chars[k - w.start] = protect(src[k]);
-    return chars.join('');
+    return unprotect(expandBraces(out).replace(EMPTY_TAIL, ''));
   };
   function text(cmd) {
     if (cmd.text !== undefined) return cmd.text;
@@ -1757,14 +1704,9 @@ function pathEndViews(src, depth = 0) {
       if (m) assign(m[1], (m[2] && vars.get(m[1]) || '') + value(x).slice(m[0].length));
     }
     const loop = words.findIndex((x) => !x.spans.length && /^(?:for|select)$/.test(x.value));
-    // Without `in`, a loop goes over $1, $2 and so on.
-    if (loop >= 0 && loop < k && words[loop + 1]) assign(words[loop + 1].value, words[loop + 2]?.value === 'in' ? rest(loop + 2) : (params && everyParam()) || '');
-    if (cmd.name === 'set') setParams(cmd, words.slice(k + 1), value);
-    if (cmd.name === 'shift' && params) {
-      const by = words[k + 1] ? words[k + 1].value : '1';
-      params = maybe(cmd) || !/^\d{1,4}$/.test(by) ? { list: [], at: 0, loose: everyParam() } : { ...params, at: params.at + Number(by) };
-    }
-    if (cmd.name === 'unset') for (const x of words.slice(k + 1)) assign(x.value, '');
+    // Without `in`, a loop goes over the positional parameters.
+    if (loop >= 0 && loop < k && words[loop + 1]) assign(words[loop + 1].value, words[loop + 2]?.value === 'in' ? rest(loop + 2) : vars.get('@') || '');
+    if (cmd.name === 'set') for (const name of '@*123456789') assign(name, rest(k + 1));
     if (cmd.name === 'printf' && words[k + 1]?.value === '-v' && words[k + 2]) assign(words[k + 2].value, rest(k + 3));
     if (/^(?:read|mapfile|readarray)$/.test(cmd.name)) {
       const given = cmd.words.find((x) => x.target === '<<<' || x.frames.some((f) => f.kind === 'proc'));
@@ -1777,7 +1719,7 @@ function pathEndViews(src, depth = 0) {
   }
   for (const f of read.frames) f.cmds.forEach(text);
   // A function can be called with any path, so its line is judged whole.
-  if (read.frames.some((f) => f.cmds.some((c) => c.name === 'function'))) return [spaceEnds(src, tail)];
+  if (read.frames.some((f) => f.cmds.some((c) => c.name === 'function'))) return [spaceEnds(src)];
 
   const program = (s) => { for (const v of pathEndViews(fill(s), depth + 1)) views.add(v); };
   const bodies = new Map();
