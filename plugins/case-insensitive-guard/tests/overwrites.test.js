@@ -117,6 +117,68 @@ describe('what the line itself did before the write counts', () => {
   ]));
 });
 
+describe('only the shell itself changes its folder', () => {
+  it('a program that is called cd, or a cd behind another program, moves nothing', () => {
+    for (const step of ['CD src', 'Cd src', 'PUSHD src', 'ENV cd src', 'env cd src', 'sudo cd src', 'nohup cd src', '/usr/bin/cd src', 'command -v cd src', '! cd nope']) {
+      all('high', [`${step}; cp other.md readme.md`, `${step}; echo x > readme.md`]);
+    }
+    for (const step of ['CD docs', 'PUSHD docs', 'ENV cd docs']) all('critical', [`${step}; rm -r CONTENT`, `${step}; rm -rf CONTENT/sub`]);
+  });
+  it('cd, command cd and builtin cd do, with options too', () => {
+    all('pass', ['cd src; echo x > readme.md', 'command cd src; echo x > readme.md', 'builtin cd src && echo x > readme.md', 'cd -- src && echo x > readme.md', 'cd -P src; echo x > readme.md', 'pushd src; echo x > readme.md']);
+    all('high', ['cd -P docs && echo x > readme.md', 'pushd src; popd; echo x > readme.md', 'pushd src; pushd nope; popd; echo x > readme.md']);
+  });
+  it('a folder that the line has taken away again is not entered', () => {
+    all('high', ['mkdir sub; rmdir sub; cd sub; echo x > readme.md', 'rm -rf src; cd src; echo x > readme.md', 'mkdir -p other.md; cd other.md; echo x > readme.md']);
+    all('pass', ['rm -rf docs; mkdir docs; cd docs; echo x > readme.md', 'mkdir sub; mv other.md sub; cd sub; echo x > readme.md', 'mv other.md src; cd src; echo x > readme.md']);
+  });
+});
+
+describe('a step that may not have happened frees no name', () => {
+  it('a dry run, a removal that asks, or a command that does not run', () => all('high', [
+    'git mv -n README.md old.md && cp other.md readme.md', 'git mv --dry-run README.md old.md && cp other.md readme.md', 'git mv -k README.md old.md && cp other.md readme.md', 'mv -n README.md old.md && cp other.md readme.md',
+    'rm -i README.md; cp other.md readme.md', 'rm -I README.md && cp other.md readme.md', 'rm --interactive README.md; cp other.md readme.md', 'echo README.md | xargs -p rm; cp other.md readme.md',
+    'command -v rm README.md; cp other.md readme.md', '! rm README.md && cp other.md readme.md', 'rm README.md & cp other.md readme.md', 'rm -d docs; echo x > docs/readme.md',
+  ]));
+  it('nor does a name that a later step fills', () => all('high', [
+    'rm README.md; cp -n src/readme.md README.md; echo x > readme.md', 'rm README.md && git mv other.md README.md && echo x > readme.md', 'rm README.md; cat other.md >> README.md; echo x > readme.md', 'rm README.md; ln -s other.md README.md; echo x > readme.md',
+  ]));
+  it('options that change nothing about it still free the name', () => all('pass', ['rm -fv README.md; cp other.md readme.md', 'mv -f README.md old.md && cp other.md readme.md', 'git mv -v README.md old.md && cp other.md readme.md']));
+  it('on a disk that tells case apart a rename makes two names', () => {
+    const exact = fakeDisk({ foldsCase: false });
+    for (const line of ['mv README.md readme.md && echo x > README.md', 'git mv README.md readme.md && echo x > README.md', 'mv README.md readme.md; cp other.md README.md']) {
+      assert.deepStrictEqual(levelsOf(line, exact), AT.pass, line);
+      assert.deepStrictEqual(levelsOf(line), AT.high, line);
+    }
+  });
+});
+
+describe('an option speaks only for the file it is about', () => {
+  it('rsync --ignore-existing still lets --delete empty the folder', () => {
+    all('critical', ['rsync -a --delete --ignore-existing src/ content/', 'rsync -a --ignore-existing --delete-after src/ content/']);
+    all('pass', ['rsync -a --ignore-existing src/readme.md docs/', 'rsync -an --delete --ignore-existing src/ content/']);
+  });
+  it('curl and wget keep the download, not the log or the cookies', () => {
+    all('high', ['curl --no-clobber -o new.md -D readme.md https://h/x', 'curl -C - -O https://h/x.tgz -c readme.md', 'wget -c -O new.md -o readme.md https://h/x']);
+    all('pass', ['curl --no-clobber -o readme.md https://h/x', 'curl --no-clobber -O https://h/readme.md', 'curl -C - -o readme.md https://h/x', 'wget -nc -O readme.md https://h/x', 'wget -c -O readme.md https://h/x']);
+  });
+});
+
+describe('forms that only look like a write', () => {
+  it('a ! after a redirect that adds or reads', () => {
+    all('pass', ['echo x >>!readme.md', 'echo x >>! readme.md', 'cat <!readme.md', 'cat <! readme.md']);
+    all('high', ['echo x >!readme.md', 'echo x >! readme.md']);
+  });
+  it('an argument of find -exec that is spelled like an option of find', () => {
+    all('pass', ['find . -exec echo -fprint readme.md {} +', 'find . -exec echo -fls readme.md {} \\;', 'find . -ok echo -fprintf readme.md %p {} \\;']);
+    all('high', ['find . -exec echo {} \\; -fprint readme.md', 'find . -fls readme.md -exec echo {} +']);
+  });
+  it('calls that only add, ask or read', () => all('pass', [
+    'dd if=other.md of=readme.md oflag=append conv=notrunc', 'truncate -s +10 readme.md', 'sort -u ./readme.md -o readme.md', 'sort readme.md | sponge readme.md', 'cp --attributes-only other.md readme.md',
+    'command -v tee readme.md', 'sudo -l cp other.md readme.md', 'echo $[3 > readme.md]',
+  ]));
+});
+
 describe('a word with a $ that stands for plain text', () => {
   it("$'…' and $\"…\" are read as the text they stand for", () => {
     const text = (line) => tokenize(line).map(t => [t.text, !!t.unresolvable]);

@@ -306,8 +306,8 @@ function ansiCText(body) {
 // quotes or after a backslash; with `plain` they count as unresolvable too.
 // Unquoted `(` / `)` are shell operators and become standalone tokens even
 // unspaced. Redirections (`>out`, `2>&1`, `<<<word`) and their targets are not
-// arguments: dropped. The targets that a redirect empties are added to
-// `redirects`, with `at` the number of tokens before them.
+// arguments: dropped. The files that a redirect writes are added to `redirects`,
+// with `at` the number of tokens before them and `appends` for `>>`.
 function tokenize(segment, { plain = false, redirects = [] } = {}) {
   const tokens = [];
   let text = '', quoted = false, started = false, expands = false, redirect = null, bang = false;
@@ -318,13 +318,14 @@ function tokenize(segment, { plain = false, redirects = [] } = {}) {
         const unresolvable = t === null || (plain ? /[$`]|^[<>]\(/.test(t) : expands);
         return { text: t ?? text, quoted, ...(unresolvable && { unresolvable }) };
       });
-      if (redirect !== null || bang) {
-        const empties = bang || (/^>(?!>)/.test(redirect) && !(redirect.includes('&') && /^(\d*-?)$/.test(text)));
-        if (empties) for (const w of words) redirects.push({ ...w, at: tokens.length });
+      const appends = /^>>/.test(redirect);
+      const empties = /^>(?!>)/.test(redirect);
+      if (bang || ((empties || appends) && !(redirect.includes('&') && /^(\d*-?)$/.test(text)))) {
+        for (const w of words) redirects.push({ ...w, at: tokens.length, ...(appends && { appends }) });
       }
       // zsh reads `>! file` as `> file`; to bash the file is `!`.
-      bang = redirect !== null && !quoted && text === '!';
-      if (redirect !== null && !quoted && /^!./.test(text)) redirects.push({ text: text.slice(1), quoted, at: tokens.length });
+      bang = empties && !quoted && text === '!';
+      if (empties && !quoted && /^!./.test(text)) redirects.push({ text: text.slice(1), quoted, at: tokens.length });
       if (redirect === null) tokens.push(...words);
       redirect = null;
     }
@@ -402,8 +403,12 @@ function programName(word) {
 // Peel env assignments, shell keywords, `!` and wrapper prefixes (with their
 // options) off a token list. Reports a wrapper's working-directory option and,
 // for xargs, its replacement string, since both change what the command hits.
-function peelWrappers(tokens) {
-  let chdir = null, xargs = null, negated = false;
+// Also reports `inShell`, whether a builtin behind the wrappers is the shell's own
+// (`command cd` is, `env cd` is not); `plainRun`, whether no option can keep the
+// command from running; and `inert`, when one does (`command -v rm`). With `plain`
+// a wrapper counts only in lower case.
+function peelWrappers(tokens, plain = false) {
+  let chdir = null, xargs = null, negated = false, inShell = true, plainRun = true, inert = false;
   for (let guard = 0; guard < 1000 && tokens.length; guard++) {
     let lead = 0;
     while (lead < tokens.length && ENV_ASSIGN.test(tokens[lead].text)) lead++;
@@ -415,8 +420,8 @@ function peelWrappers(tokens) {
       tokens = tokens.slice(1);
       continue;
     }
-    const name = Object.hasOwn(WRAPPERS, path.basename(t)) ? path.basename(t) : programName(t);
-    const w = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : null;
+    const name = plain || WRAPPERS[path.basename(t)] ? path.basename(t) : programName(t);
+    const w = WRAPPERS[name];
     if (!w) break;
     const opts = [];
     let i = 1;
@@ -441,6 +446,10 @@ function peelWrappers(tokens) {
         break;
       }
     }
+    if (opts.some(([f]) => f !== '-p') || (opts.length && !/^(command|time)$/.test(name))) plainRun = false;
+    if (!/^(command|builtin|time)$/.test(t) || !plainRun || (t === 'time' && tokens[0].quoted)) inShell = false;
+    const asks = { command: ['-v', '-V'], sudo: ['-l', '-v', '-K', '-V', '--list', '--validate', '--version'] }[name];
+    if (asks && opts.some(([f]) => asks.includes(f))) inert = true;
     for (let s = 0; s < (w.skip || 0) && i < tokens.length; s++) i++;
     for (const [f, v, from] of opts) if ((w.chdir || []).includes(f) && v) chdir = { text: v, quoted: false, unresolvable: from.unresolvable };
     if (name === 'xargs') {
@@ -456,7 +465,7 @@ function peelWrappers(tokens) {
     }
     tokens = tokens.slice(i);
   }
-  return { tokens, chdir, xargs, negated };
+  return { tokens, chdir, xargs, negated, inShell, plainRun, inert };
 }
 
 // `find [-H|-L|-P|-E|-X|-s|-x|-d|-D opts|-O<n>|-f path]… <paths…> <expression>`:
@@ -617,7 +626,8 @@ function findCollision(resolved, fsx, roots = []) {
 
 // Programs that empty, replace or delete a file named on their command line.
 // `arg` and `long`: options that take a value, as in WRAPPERS. `out`: options whose
-// value is a file the program writes. `exact`: long names are not shortened.
+// value is a file the program writes; `download`: the ones that hold what was
+// fetched. `exact`: long names are not shortened.
 const COPY = { arg: 'St', long: ['suffix', 'target-directory'] };
 const WRITERS = {
   mv: COPY, cp: COPY, ln: COPY,
@@ -630,8 +640,8 @@ const WRITERS = {
   shred: { arg: 'ns', long: ['iterations', 'size', 'random-source'] },
   dd: {},
   sort: { arg: 'koStT', long: ['key', 'output', 'buffer-size', 'field-separator', 'temporary-directory', 'parallel', 'batch-size', 'compress-program', 'files0-from'], out: ['-o', '--output'] },
-  curl: { exact: true, arg: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', long: ['output', 'output-dir', 'cookie-jar', 'dump-header', 'header', 'data', 'data-raw', 'data-binary', 'data-urlencode', 'json', 'form', 'request', 'user', 'user-agent', 'url', 'cookie', 'referer', 'proxy', 'cacert', 'cert', 'key', 'write-out', 'upload-file', 'connect-timeout', 'max-time', 'retry', 'retry-delay', 'retry-max-time', 'resolve', 'range', 'continue-at', 'config', 'max-redirs', 'limit-rate'], out: ['-o', '--output', '-c', '--cookie-jar', '-D', '--dump-header'] },
-  wget: { exact: true, arg: 'aoeiBtOTwQPUlARDIX', long: ['output-document', 'output-file', 'append-output', 'input-file', 'tries', 'timeout', 'wait', 'user-agent', 'header', 'directory-prefix', 'level', 'post-data', 'user', 'password'], out: ['-O', '--output-document', '-o', '--output-file'] },
+  curl: { exact: true, arg: 'AbcCdDeEFHKmoPQrtTuUwxXyYz', long: ['output', 'output-dir', 'cookie-jar', 'dump-header', 'header', 'data', 'data-raw', 'data-binary', 'data-urlencode', 'json', 'form', 'request', 'user', 'user-agent', 'url', 'cookie', 'referer', 'proxy', 'cacert', 'cert', 'key', 'write-out', 'upload-file', 'connect-timeout', 'max-time', 'retry', 'retry-delay', 'retry-max-time', 'resolve', 'range', 'continue-at', 'config', 'max-redirs', 'limit-rate'], out: ['-o', '--output', '-c', '--cookie-jar', '-D', '--dump-header'], download: ['-o', '--output'] },
+  wget: { exact: true, arg: 'aoeiBtOTwQPUlARDIX', long: ['output-document', 'output-file', 'append-output', 'input-file', 'tries', 'timeout', 'wait', 'user-agent', 'header', 'directory-prefix', 'level', 'post-data', 'user', 'password'], out: ['-O', '--output-document', '-o', '--output-file'], download: ['-O', '--output-document'] },
 };
 
 // Split arguments into options, as [name, value token or null], and operands.
@@ -685,19 +695,25 @@ function fileWrites(cmd, args, appended) {
   const is = (f, names) => writer.exact ? names.includes(f) : isOption(f, ...names);
   const has = (...names) => opts.some(([f]) => is(f, names));
   const valueOf = (...names) => opts.filter(([f, v]) => v && is(f, names)).map(([, v]) => v);
+  if (has('--help', '--version')) return [];
   if (cmd === 'tee' || cmd === 'sponge') return has('-a', '--append') ? [] : operands.map(tok => ({ tok }));
   if (cmd === 'unlink') return operands.map(tok => ({ tok, removes: true }));
+  // A size after `+` or `>` only makes the file longer.
+  if (cmd === 'truncate' && valueOf('-s', '--size').some(v => /^[+>]/.test(v.text))) return [];
   if (cmd === 'truncate' || cmd === 'shred') return operands.map(tok => ({ tok }));
+  if (cmd === 'dd' && ['oflag=\\S*append', 'conv=\\S*notrunc'].every(f => operands.some(t => new RegExp(`^${f}`).test(t.text)))) return [];
   if (cmd === 'dd') return operands.filter(t => t.text.startsWith('of=')).map(t => ({ tok: { ...t, text: t.text.slice(3) } }));
   if (writer.out) {
-    if (cmd === 'curl' && (has('--no-clobber') || has('-C', '--continue-at'))) return [];
-    if (cmd === 'wget' && has('-c', '--continue')) return [];
-    const out = valueOf(...writer.out).filter(t => t.text !== '-');
+    // These keep a downloaded file that is there, or add to it. The other files the
+    // options name, such as a log or the cookies, are written all the same.
+    const kept = cmd === 'curl' ? has('--no-clobber', '-C', '--continue-at') : cmd === 'wget' && has('-c', '--continue', '--no-clobber');
+    const names = kept ? writer.out.filter(f => !writer.download.includes(f)) : writer.out;
+    const out = valueOf(...names).filter(t => t.text !== '-');
     // `sort -o a a` sorts a file in place.
-    if (cmd === 'sort') return out.filter(t => !operands.some(o => o.text === t.text)).map(tok => ({ tok }));
+    if (cmd === 'sort') return out.map(tok => ({ tok, sources: operands, direct: true }));
     const dir = cmd === 'curl' ? valueOf('--output-dir').pop() : null;
     const placed = (t) => dir ? { ...dir, text: `${dir.text}/${t.text}`, unresolvable: dir.unresolvable || t.unresolvable } : t;
-    const remote = cmd === 'curl' && has('-O', '--remote-name', '--remote-name-all')
+    const remote = cmd === 'curl' && !kept && has('-O', '--remote-name', '--remote-name-all')
       ? operands.map(t => ({ ...t, text: t.text.replace(/[?#].*$/, '') })).filter(t => /^(\w+:\/\/)?[^/]+\/./.test(t.text) || t.unresolvable).map(t => sourceName(t)).filter(Boolean)
       : [];
     return [...out, ...remote.map(text => ({ text, quoted: true }))].map(t => ({ tok: placed(t) }));
@@ -705,12 +721,12 @@ function fileWrites(cmd, args, appended) {
 
   if (cmd === 'ln' && !has('-f', '-F', '-b', '-i', '--force', '--backup', '--interactive')) return []; // fails when the name is taken
   if (cmd === 'install' && has('-d', '--directory')) return [];
-  if (cmd === 'rsync' && has('-n', '--dry-run', '--list-only', '--ignore-existing')) return [];
+  if (cmd === 'rsync' && has('-n', '--dry-run', '--list-only')) return [];
   if (cmd === 'cp' || cmd === 'mv') {
     // The last of -f, -i and -n decides.
     const last = opts.map(([f]) => f).filter(f => isOption(f, '-f', '-i', '-n', '--force', '--interactive', '--no-clobber')).pop();
     if (last && isOption(last, '-n', '--no-clobber')) return [];
-    if (valueOf('--update').some(v => v.text.startsWith('none'))) return [];
+    if (valueOf('--update').some(v => v.text.startsWith('none')) || has('--attributes-only')) return [];
   }
   const shared = { links: cmd === 'ln', direct: has('-T', '--no-target-directory'), nofollow: cmd === 'ln' ? has('-h', '-n', '--no-dereference') : cmd === 'mv' && has('-h') };
   const folder = cmd === 'rsync' || cmd === 'scp' || cmd === 'ditto' ? null : valueOf('-t', '--target-directory').pop();
@@ -724,21 +740,26 @@ function fileWrites(cmd, args, appended) {
     if (/^[^/]*:/.test(tok.text)) return []; // on another machine
     sources = sources.map(t => ({ ...t, text: t.text.replace(/^[^/]*:/, '') }));
   }
-  const writes = [{ tok, sources, ...shared }];
+  const writes = cmd === 'rsync' && has('--ignore-existing') ? [] : [{ tok, sources, ...shared }];
   // With a slash after the source, its contents become the contents of the target.
   if (cmd === 'rsync' && opts.some(([f]) => /^--del(ete.*)?$/.test(f)) && sources.some(t => /(^|\/)\.?$/.test(t.text))) writes.push({ tok, empties: true });
   return writes;
 }
 
-// Blank the `>` inside `(( … ))`, where it compares two numbers.
+// Blank the `>` inside `(( … ))` and the old `$[ … ]`, where it compares two numbers.
 function blankArithmetic(command) {
-  if (!command.includes('((')) return command;
-  const open = [], marks = new Map();
+  if (!/\(\(|\$\[/.test(command)) return command;
+  const open = [], marks = new Map(), squares = [];
   for (let i = 0; i < command.length; i++) {
     if (command[i] === '\\') { i++; continue; }
     const e = spanEnd(command, i);
     if (e !== -1) { i = e - 1; continue; }
-    if (command[i] === '(') open.push(i);
+    if (command[i] === '[' && (squares.length || command[i - 1] === '$')) squares.push(i);
+    else if (command[i] === ']' && squares.length) {
+      const from = squares.pop();
+      marks.set(from, (marks.get(from) || 0) + 1);
+      marks.set(i, (marks.get(i) || 0) - 1);
+    } else if (command[i] === '(') open.push(i);
     else if (command[i] === ')' && open.length) {
       const from = open.pop();
       if (command[i + 1] === ')' && open.length && open[open.length - 1] === from - 1) {
@@ -820,6 +841,11 @@ const LEAVES_NAMES = new Set(['echo', 'printf', 'cat', 'true', ':', 'test', '[',
 // again once the `&&` chain is over. `names` holds what the line itself did to a
 // name before the write: null when it is free, or its new spelling.
 // `onlyInChain` lists what holds only while every command before `&&` worked.
+// A step counts only when its text shows that it happens: not a dry run, a removal
+// that may ask, or a command in the background.
+//
+// With `plain` the line is read as it was before writes were judged: a word with
+// `$` is unknown and names of programs count only in lower case.
 function walk(command, cwd, fsx, plain) {
   const hits = [];
   const add = (level, cmd, hit, more) => { hits.push({ level, cmd, ...hit, ...more }); };
@@ -828,6 +854,8 @@ function walk(command, cwd, fsx, plain) {
   const dirStack = [], subStack = [], createdDirs = new Set();
   let near = shell, nearOk = true, ifSkipped = [], inTest = false;
   const madeDirs = new Set(), names = new Map();
+  const goneDirs = new Set(); // folders the line may have deleted or moved
+  let stackUnsure = false; // a pushd that may have failed
   let onlyInChain = [];
   const note = (sure, kept, ...entry) => { // entry: what Set.add or Map.set takes
     if (kept === names) names.set(...entry); else kept.add(...entry);
@@ -860,6 +888,11 @@ function walk(command, cwd, fsx, plain) {
     for (let up = path.dirname(key); up !== path.dirname(up); up = path.dirname(up)) if (names.get(up) === null) return null;
     return undefined;
   };
+  const mayBeGone = (p) => {
+    for (let at = goneDirs.size ? entryKey(p) : '/'; at !== path.dirname(at); at = path.dirname(at)) if (goneDirs.has(at)) return true;
+    return false;
+  };
+  const isFolder = (p) => !mayBeGone(p) && (madeDirs.has(p) || fsx.isDirectory(p));
   // Does the last part of this path name an entry that is spelled in another case?
   // Folders on the way there are not judged here.
   const entryCollision = (p) => {
@@ -869,13 +902,18 @@ function walk(command, cwd, fsx, plain) {
     const now = lineName(entryKey(p));
     const actual = now !== undefined ? now : entries.includes(typed) ? typed : entries.find(e => e.toLowerCase() === typed.toLowerCase());
     if (!actual || actual === typed) return null;
+    // One of the two spellings is not in the folder, and yet it opens a file: this
+    // disk ignores case. Otherwise they are two files.
+    if (![typed, actual].some(n => !entries.includes(n) && fsx.pathExists(path.join(dir, n)))) return null;
     const full = path.join(dir, typed);
-    if (!fsx.pathExists(full)) return null; // case-sensitive volume: another file
     return { typed, actual, parent: dir, actualIsDir: fsx.isDirectory(full), isParent: false };
   };
   const judgeWrites = (cmd, args, dirs, appended) => {
-    let known = !appended && !/^(rsync|scp|ditto|curl|wget)$/.test(cmd); // is every written name on the line?
-    for (const w of fileWrites(cmd, args, appended)) {
+    const writes = fileWrites(cmd, args, appended);
+    // Is every written name on the line? `cp -n` and `tee -a` overwrite nothing, but
+    // they do fill a name that is free.
+    let known = writes.length > 0 && !appended && !/^(rsync|scp|ditto|curl|wget)$/.test(cmd);
+    for (const w of writes) {
       const places = placesIn(w.tok, dirs);
       known &&= places.length > 0;
       for (const [at, d] of places) {
@@ -897,20 +935,26 @@ function walk(command, cwd, fsx, plain) {
     }
     if (!known) names.clear();
   };
-  // A rename frees the old name, when the new one was not taken.
-  const noteRename = (args, dirs, sure) => {
-    const { operands } = readOptions(args, COPY);
+  // A rename frees the old name, when the new one was not taken. Options other than
+  // -f and -v can make it a dry run, or leave the file where it is.
+  const noteRename = (args, dirs, sure, happens) => {
+    const { opts, operands } = readOptions(args, COPY);
+    const into = opts.some(([f]) => isOption(f, '-t', '--target-directory'));
+    for (const t of into ? operands : operands.slice(0, -1)) for (const [p] of placesIn(t, dirs)) goneDirs.add(entryKey(p));
+    if (!happens || opts.some(([f]) => !/^(-f|-v|--force|--verbose)$/.test(f))) return;
     if (operands.length !== 2 || dirs?.length !== 1) return;
     const [from, to] = operands.map(t => place(t, dirs[0]));
     if (!from || !to) return;
     const old = entryKey(from);
     const dest = entryKey(to) !== old && fsx.isDirectory(to) ? path.join(to, path.basename(from)) : to;
+    if (names.get(entryKey(dest)) === null) names.set(entryKey(dest), path.basename(dest));
     if (entryKey(dest) === old) note(sure, names, old, path.basename(dest));
     else if (fsx.nameIsFree?.(dest)) note(false, names, old, null);
   };
 
   const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
+  let piped = []; // the words of every command in this pipeline
   for (let si = 0; si < segs.length; si++) {
     const { text, connector } = segs[si];
     const nextConn = si + 1 < segs.length ? segs[si + 1].connector : null;
@@ -953,7 +997,8 @@ function walk(command, cwd, fsx, plain) {
       else if (/^(fi|done|esac)$/.test(raw[i].text) && branches) branches--;
     }
     if (raw[lo + 1]?.text === '(' && raw[lo + 2]?.text === ')') branches++; // name() { … }
-    const sure = !branches && (link === '&&' || link === '|' ? before : link !== '||');
+    const inBody = lo < hi && !raw[lo].quoted && /^(then|else|elif|do)$/.test(raw[lo].text);
+    const sure = !branches && !inBody && (link === '&&' || link === '|' ? before : link !== '||');
     if (raw.some(t => t.unresolvable && /[(`]/.test(t.text))) names.clear();
 
     if (!plain) {
@@ -969,27 +1014,37 @@ function walk(command, cwd, fsx, plain) {
         // A redirect after `)` is opened by the shell outside those brackets.
         const closed = Math.min(r.at - hi, subStack.length);
         for (const [p] of placesIn(r, closed > 0 ? subStack[subStack.length - closed].near : near)) {
-          const hit = entryCollision(p);
+          const hit = r.appends ? null : entryCollision(p);
           if (hit && !hit.actualIsDir) add('high', "a '>' redirect", hit);
           if (names.get(entryKey(p)) === null) names.set(entryKey(p), path.basename(p));
         }
       }
     }
 
-    const peeled = peelWrappers(raw.slice(lo, hi).filter(t => t.quoted || (t.text !== '(' && t.text !== ')')));
+    const peeled = peelWrappers(raw.slice(lo, hi).filter(t => t.quoted || (t.text !== '(' && t.text !== ')')), plain);
     let tokens = peeled.tokens;
     const negated = peeled.negated;
     if (!tokens.length) { closeSubshells(); continue; }
-    const word = path.basename(tokens[0].text);
-    const cmd = plain || /^(cd|pushd|popd)$/.test(word) ? word : programName(word);
+    // Only the shell itself can change its folder, and it knows its builtins in lower
+    // case alone: `CD`, `/usr/bin/cd` and `env cd` start a program that changes nothing.
+    const moves = /^(cd|pushd|popd)$/.test(plain ? path.basename(tokens[0].text) : peeled.inShell ? tokens[0].text : '');
+    const cmd = plain ? path.basename(tokens[0].text) : moves ? tokens[0].text : programName(tokens[0].text);
     pipeSrc = { cmd, args: tokens.slice(1) };
+    piped = connector === '|' ? piped.concat(tokens.slice(1)) : tokens.slice(1);
 
     // A `cd` followed by `&` (background) or `|` (pipeline) runs in a subshell
     // and never moves the parent: keep the old cwd, add the new fail-closed.
     const detached = nextConn === '&' || nextConn === '|';
+    const happens = !detached && !negated && peeled.plainRun && !peeled.xargs;
 
-    if (cmd === 'cd' || cmd === 'pushd') {
-      const target = tokens[1];
+    if (moves && cmd !== 'popd') {
+      let operand = 1;
+      if (!plain && cmd === 'cd') {
+        while (/^-[LPe@]+$/.test(tokens[operand]?.text)) operand++;
+        if (tokens[operand]?.text === '--') operand++;
+      }
+      const target = tokens[operand];
+      if (cmd === 'pushd' && /^[-+]/.test(target?.text)) stackUnsure = true;
       // `cd "$(git rev-parse --show-toplevel)"` usually lands where we already
       // are, so keep checking the current cwd rather than forgetting it.
       if (target?.unresolvable && /\$\(|`/.test(target.text)) {
@@ -1015,19 +1070,21 @@ function walk(command, cwd, fsx, plain) {
       else {
         if (runs === 'maybe') { shell = union(shell, newShell); lastStatus = 'unknown'; }
         else { shell = newShell; lastStatus = negated ? 'unknown' : newStatus; }
-        nearOk = sure && !negated && !!newNear?.every(a => fsx.isDirectory(a) || madeDirs.has(a));
+        nearOk = sure && !negated && !!newNear?.every(isFolder);
         if (newNear && !nearOk) ifSkipped = union(ifSkipped, near) || [];
-        near = newNear;
+        near = negated ? union(near, newNear) : newNear;
+        if (cmd === 'pushd' && !nearOk) stackUnsure = true;
       }
       closeSubshells();
       continue;
     }
-    if (cmd === 'popd') {
+    if (moves) { // popd
+      if (stackUnsure) for (const other of dirStack) near = union(near, other.near);
       if (dirStack.length) {
         const popped = dirStack.pop();
         const certain = runs === true && !detached;
         shell = certain ? popped.shell : union(popped.shell, shell);
-        near = certain ? popped.near : union(popped.near, near);
+        near = certain && !stackUnsure && tokens.length === 1 ? popped.near : union(popped.near, near);
       } // popd on an empty stack fails: cwd unchanged
       lastStatus = 'unknown';
       closeSubshells();
@@ -1041,7 +1098,7 @@ function walk(command, cwd, fsx, plain) {
         const { flags } = splitArgs(tokens.slice(2));
         const given = (re, long) => flags.some(f => re.test(f) || f === long);
         if (!plain && given(/^-\w*f/, '--force') && !given(/^-\w*n/, '--dry-run')) judgeWrites('mv', tokens.slice(2), near, false);
-        noteRename(tokens.slice(2), near, sure);
+        noteRename(tokens.slice(2), near, sure && peeled.inShell, happens);
       } else if (!LEAVES_NAMES.has(cmd)) names.clear();
       lastStatus = 'unknown';
       closeSubshells();
@@ -1099,13 +1156,16 @@ function walk(command, cwd, fsx, plain) {
         add(recursive ? 'critical' : 'high', recursive ? 'rm -r' : 'rm', hit);
         break;
       }
+      // -i and -I can leave the file where it is, and -d a folder that is not empty.
+      const removes = happens && link !== '||' && nearDirs?.length === 1 && flags.every(f => /^(-[rRfvd]+|--recursive|--force|--dir|--verbose)$/.test(f));
       for (const tok of operands) {
         for (const [p] of placesIn(tok, nearDirs)) {
-          if (!removesDirs && fsx.isDirectory(p)) continue;
-          if (nearDirs?.length === 1 && link !== '||') note(sure, names, entryKey(p), null);
+          if (removesDirs) goneDirs.add(entryKey(p));
+          if (removes && (recursive || !fsx.isDirectory(p))) note(sure && peeled.inShell, names, entryKey(p), null);
         }
       }
     } else if (cmd === 'rmdir') {
+      for (const tok of operands) for (const [p] of placesIn(tok, nearDirs)) goneDirs.add(entryKey(p));
       const hit = firstHit(operands);
       if (hit) add('high', 'rmdir', hit);
     } else if (cmd === 'mv' && operands.length >= 2) {
@@ -1142,9 +1202,19 @@ function walk(command, cwd, fsx, plain) {
         }
         const parents = flags.some(f => /^-[A-Za-z]*p/.test(f) || f === '--parents');
         const targets = operands.flatMap(tok => placesIn(tok, nearDirs).map(([p]) => p));
-        const works = (p) => parents || (!fsx.pathExists(p) && (fsx.isDirectory(path.dirname(p)) || madeDirs.has(path.dirname(p))));
-        for (const p of targets.filter(works)) note(sure, madeDirs, p);
-        nearOk = sure && operands.length > 0 && targets.length >= operands.length && targets.every(p => madeDirs.has(p));
+        const taken = (p) => fsx.pathExists(p) && lineName(entryKey(p)) !== null;
+        const works = (p) => {
+          if (!parents) return !taken(p) && isFolder(path.dirname(p));
+          let up = p;
+          while (!taken(up) && !isFolder(up) && up !== path.dirname(up)) up = path.dirname(up);
+          return fsx.isDirectory(up) || isFolder(up);
+        };
+        const usual = happens && flags.every(f => /^(-[pvm]+|--parents|--verbose|--mode(=.*)?)$/.test(f));
+        for (const p of usual ? targets.filter(works) : []) {
+          note(sure && peeled.inShell, madeDirs, p);
+          for (let up = entryKey(p); sure && peeled.inShell && goneDirs.size && up !== path.dirname(up); up = path.dirname(up)) goneDirs.delete(up);
+        }
+        nearOk = sure && peeled.inShell && operands.length > 0 && targets.length >= operands.length && targets.every(p => madeDirs.has(p));
       }
     } else if (cmd === 'find') {
       // Only destructive if the expression deletes: -delete, or -exec /
@@ -1158,7 +1228,8 @@ function walk(command, cwd, fsx, plain) {
         if (hit) add('critical', 'find -delete', hit);
       }
       if (!plain) {
-        for (const e of findExecs(expr)) {
+        const execs = findExecs(expr);
+        for (const e of execs) {
           const inner = peelWrappers(expr.slice(e.at + 1, e.end)).tokens;
           // -execdir and -okdir run in the folder of each match.
           const from = /dir$/.test(expr[e.at].text) ? null : nearDirs;
@@ -1173,13 +1244,16 @@ function walk(command, cwd, fsx, plain) {
           names.clear();
         }
         expr.forEach((t, i) => {
-          if (/^-f(print0?|printf|ls)$/.test(t.text) && expr[i + 1]) judgeWrites('tee', [expr[i + 1]], nearDirs, false);
+          const given = execs.some(e => i > e.at && i < e.end); // to the program, not to find
+          if (!given && /^-f(print0?|printf|ls)$/.test(t.text) && expr[i + 1]) judgeWrites('tee', [expr[i + 1]], nearDirs, false);
         });
       }
     }
-    if (!plain && Object.hasOwn(WRITERS, cmd)) {
-      judgeWrites(cmd, args, nearDirs, appended);
-      if (cmd === 'mv' && !peeled.xargs) noteRename(args, nearDirs, sure);
+    if (!plain && Object.hasOwn(WRITERS, cmd) && !peeled.inert) {
+      // `sort a | sponge a` changes a file in place.
+      const inPlace = cmd === 'sponge' && args.some(a => piped.some(t => t.text === a.text));
+      if (!inPlace) judgeWrites(cmd, args, nearDirs, appended);
+      if (cmd === 'mv') noteRename(args, nearDirs, sure && peeled.inShell, happens);
     }
     lastStatus = 'unknown';
     closeSubshells();
@@ -1196,10 +1270,9 @@ function remembered(fsx) {
 function collisions(command, cwd, fsx = realFsx) {
   if (typeof command !== 'string' || !command.trim()) return [];
   const disk = remembered(fsx);
-  const hits = walk(command, cwd, disk, false);
-  // A word with `$` in it is read twice, as the text it stands for and as unknown,
-  // and so is a line with `>|` or `((`: shells do not all read those alike.
-  return /[$`]|>\||\(\(/.test(preprocess(command)) ? [...hits, ...walk(command, cwd, disk, true)] : hits;
+  // Each line is read twice. The plain reading keeps every refusal that the closer
+  // one would lose, where a shell or a program reads the line in another way.
+  return [...walk(command, cwd, disk, false), ...walk(command, cwd, disk, true)];
 }
 
 // The first of the hits that `rank` puts lowest.
