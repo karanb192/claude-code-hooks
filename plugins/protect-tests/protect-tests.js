@@ -6,7 +6,8 @@
  * of fixing the code. Logs to: ~/.claude/hooks-logs/
  *
  * SAFETY_LEVEL: 'critical' | 'high' | 'strict' (default: 'high')
- *   critical - deleting test files or whole test directories (rm / git rm)
+ *   critical - deleting test files or whole test directories (rm, git rm,
+ *              rimraf, find -delete and the like)
  *   high     - + renaming a test file to a disabled name, + introducing a
  *              skip/xfail/ignore marker into an existing test (Edit/MultiEdit,
  *              a Write over an existing test file, or a shell in-place edit or
@@ -171,6 +172,21 @@ const disk = {
 
 const isDirectory = (p) => { try { return disk.stat(p).isDirectory(); } catch { return false; } };
 
+function moveOperands(words) {
+  const operands = [];
+  let target = null;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--') { operands.push(...words.slice(i + 1)); break; }
+    if (w.startsWith('--target-directory=')) target = w.slice(19);
+    else if (w === '--target-directory' || /^-[a-zA-Z]*t$/.test(w)) target = words[++i];
+    else if (!w.startsWith('-') || w === '-') operands.push(w);
+  }
+  const flagged = target !== null;
+  if (!flagged) target = operands.pop();
+  return { operands, target, flagged };
+}
+
 // A test moved to a temp or trash folder is a delete; one renamed to a
 // disabled suffix, or from a test name to a name no runner collects, or a
 // test folder renamed to a non-test name, is a rename-away.
@@ -185,17 +201,7 @@ function moveVerdict(cmd, cwd) {
     const end = words.indexOf('--');
     const options = end < 0 ? words : words.slice(0, end);
     if (verb !== 'mv' && options.some(w => w === '--dry-run' || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(w))) continue;
-    const operands = [];
-    let target = null;
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      if (w === '--') { operands.push(...words.slice(i + 1)); break; }
-      if (w.startsWith('--target-directory=')) target = w.slice(19);
-      else if (w === '--target-directory' || /^-[a-zA-Z]*t$/.test(w)) target = words[++i];
-      else if (!w.startsWith('-') || w === '-') operands.push(w);
-    }
-    const flagged = target !== null;
-    if (!flagged) target = operands.pop();
+    const { operands, target, flagged } = moveOperands(words);
     if (!target || !operands.length) continue;
     const intoDir = flagged || operands.length > 1 || /\/$/.test(target) || isDirectory(path.resolve(cwd || process.cwd(), target));
     for (const raw of operands) {
@@ -511,11 +517,738 @@ function operandPaths(part, dir, editor = false) {
 // Build and cache output that lives next to tests and is safe to clear.
 const GENERATED = /(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|coverage|\.cache|tmp|temp|dist|build|out)(?:\/|$)|\.(?:pyc|pyo|log|tmp)$/;
 
+// Judged on the path the word leads to: build/../unit is unit, and every name of
+// a brace list has to be output.
+const isGenerated = (word) => GENERATED.test(word) &&
+  expandBraces(word).every(w => GENERATED.test(path.posix.normalize(w)));
+
 function deletesInTestDir(cmd, cwd) {
   return commandsWithDir(cmd, cwd).some(({ part, dir, moved }) => {
     if (!moved || !DELETE_VERB.test(part)) return false;
-    return operandPaths(part, dir).some(({ word, abs }) => TEST_PATH.test(abs) && !GENERATED.test(word));
+    return operandPaths(part, dir).some(({ word, abs }) => TEST_PATH.test(abs) && !isGenerated(word));
   });
+}
+
+// The checks above look for a delete verb in the text. This one reads the line
+// the way a shell does and asks, for each program that deletes, whether an
+// operand is a test once it is resolved against the folder the program runs in.
+// It only ever adds a refusal, and it runs nothing.
+
+const FILE_DELETERS = new Set(['rm', 'grm', 'srm', 'safe-rm', 'unlink', 'gunlink', 'shred', 'gshred', 'trash', 'trash-put',
+  'rimraf', 'del', 'del-cli', 'trash-cli', 'premove']);
+// What a package runner can start by its own name. npm rm and yarn unlink
+// remove a dependency, so rm and unlink are not here.
+const PACKAGE_DELETERS = new Set(['rimraf', 'del-cli', 'trash-cli', 'premove']);
+// Programs that start the program named after their options. values: options
+// that take the next word. skip: operands of their own.
+const STARTERS = {
+  sudo: { values: /^-[CDghpRrTtUu]$/ }, doas: { values: /^-[uC]$/ }, env: { values: /^(?:-[uCS]|--(?:unset|chdir|split-string))$/ },
+  nice: { values: /^(?:-n|--adjustment)$/ }, ionice: { values: /^-[cnp]$/ }, timeout: { values: /^(?:-[sk]|--signal|--kill-after)$/, skip: 1 },
+  gtimeout: { values: /^(?:-[sk]|--signal|--kill-after)$/, skip: 1 }, stdbuf: { values: /^-[ioe]$/ }, exec: { values: /^-a$/ }, time: { values: /^-[fo]$/ },
+  caffeinate: { values: /^-[tw]$/ }, flock: { values: /^-[wE]$/, skip: 1 }, watch: { values: /^(?:-n|--interval)$/ }, dotenv: { values: /^-[evc]$/ },
+  nohup: {}, command: {}, builtin: {}, noglob: {}, nocorrect: {}, setsid: {}, arch: {}, chronic: {}, unbuffer: {}, busybox: {}, toybox: {}, shx: {}, 'cross-env': {},
+};
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'cross-env-shell']);
+const RUNNERS = new Set(['npx', 'bunx', 'pnpx', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'corepack']);
+const RUNNER_VALUES = /^(?:-[pCFw]|--(?:package|dir|cwd|filter|workspace|prefix))$/;
+const SEARCHERS = new Set(['grep', 'egrep', 'fgrep', 'ggrep', 'rg', 'ag', 'ack']);
+const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}', 'coproc']);
+// git grep -O: the program it runs on the files that match. -eO is a pattern.
+const OPENS_MATCHES = /^-[^-efABCmO]*O([\s\S]*)$|^--op[a-z-]*(?:=([\s\S]*))?$/;
+const XARGS_VALUES = /^(?:-[adEIJLnPRSs]|--(?:arg-file|delimiter|max-args|max-procs|max-chars|max-lines|process-slot-var))$/;
+const INLINE_CODE = /^(?:python|pypy|node|bun|deno|ruby|perl|php)[\d.]*$/;
+const CODE_DELETE = /\b(?:os\.(?:remove|removedirs|rmdir)|shutil\.rmtree|(?:rm|rmdir|unlink)(?:Sync)?(?=\s*\()|unlink(?=\s+\S)|File\.(?:delete|unlink)|FileUtils\.(?:rm|remove)\w*|rmtree|remove_tree|rimraf(?:\.sync)?)\s*\(?\s*(?:[rbf]?(["'`])([^"'`]*)\1\s*[,);}\]]?)?/g;
+const STARTS_PROGRAM = /\b(?:exec|spawn|system|popen|subprocess)/i;
+const CODE_TEXT = /(["'`])([^"'`]*)\1/g;
+
+// Output that is not in GENERATED because the checks above refuse it after a cd.
+const MORE_OUTPUT = /(?:^|\/)(?:bin|obj|target|htmlcov|test-results|playwright-report|\.(?:nyc_output|next|mypy_cache|ruff_cache|hypothesis|turbo|vitest|tox|DS_Store)|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)(?:\/|$)|\.(?:sw[op]|tsbuildinfo|orig|rej)$/;
+const isOutput = (p) => GENERATED.test(p) || MORE_OUTPUT.test(p);
+
+// Stand-ins inside a word: text the line does not show, an item that is a test
+// (from a search, or the {} of find), and a brace list the shell expands.
+const HIDDEN = '\0';
+const TEST_ITEM = '\x01';
+const [OPEN, COMMA, CLOSE] = ['\x02', '\x03', '\x04'];
+// A name that a loop reads from a list given after its done.
+const LATER = '\x05';
+const MAX_NAMES = 64;
+const MAX_NAMES_LENGTH = 16384;
+const MAX_SCRIPTS = 16;
+const MAX_NESTED = 200;
+
+// Every name a brace list stands for. A list that is too long to write out
+// stays one name.
+function expandBraces(word, [open, comma, close] = ['{', ',', '}']) {
+  const names = [];
+  const queue = [word];
+  while (queue.length) {
+    if (names.length + queue.length > MAX_NAMES || queue.length * word.length > MAX_NAMES_LENGTH) return [word];
+    const name = queue.pop();
+    const end = name.indexOf(close);
+    const start = end < 0 ? -1 : name.lastIndexOf(open, end);
+    const list = start < 0 ? '' : name.slice(start + 1, end);
+    if (!list.includes(comma)) { names.push(name); continue; }
+    for (const item of list.split(comma)) queue.push(name.slice(0, start) + item + name.slice(end + 1));
+  }
+  return names;
+}
+
+const TEST_FOLDERS = ['test', 'tests', '__tests__', 'spec', 'specs'];
+// A folder name of tests, or a glob that matches one and has three characters
+// of its own, so that * and t* are not read as tests.
+function namesTestFolder(name) {
+  if (TEST_DIR_NAME.test(name)) return true;
+  if (name.length > MAX_NAMES || !/[*?[]/.test(name) || name.replace(/\[[^\]]*\]|[*?]/g, '').length + (name.match(/\[/g) || []).length < 3) return false;
+  const pattern = name.toLowerCase().replace(/\*+|\?|\[[!^]?[\w-]+\]|[^\w]/g, (m) =>
+    m[0] === '*' ? '.*' : m === '?' ? '.' : m.length > 1 ? m.replace('[!', '[^') : '\\' + m);
+  try { const re = new RegExp(`^${pattern}$`); return TEST_FOLDERS.some(f => re.test(f)); } catch { return false; }
+}
+
+// 'test', 'output' or 'other' for a path inside a project. Output below a test
+// folder is output, and so are tests inside a folder of output, such as
+// dist/test. A package can be called build, so build counts there only when it
+// comes first. A path that ends in / is a folder.
+function kindOf(p, insideOutput = true) {
+  const names = p.split('/').filter(n => n && n !== '.');
+  const last = names.length - 1;
+  const folder = p.endsWith('/');
+  const at = names.findIndex((n, i) => namesTestFolder(n) || (i < last || folder ? /.\.tests?$/i.test(n) : testToken(n)));
+  if (at < 0) return isOutput(names.join('/')) ? 'output' : 'other';
+  if (isOutput(names.slice(at + 1).join('/')) || (at === last && /\.(?:log|tmp|py[co])$/.test(names[at]))) return 'output';
+  return insideOutput && names.slice(0, at).some((n, i) => n === 'build' ? i === 0 : GENERATED.test(n)) ? 'output' : 'test';
+}
+
+const slashes = (p) => p.replace(/\\/g, '/');
+const homeFolder = () => slashes(process.env.HOME || process.env.USERPROFILE || '').replace(/\/+$/, '');
+const isInside = (p, folder) => p === folder || p.startsWith(folder === '/' ? '/' : folder + '/');
+const TEMP_FOLDER = /^(?:(?:\/private)?\/(?:var\/)?tmp|(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/T)(?=\/|$)/;
+function tempFolder(p) {
+  const named = p.match(TEMP_FOLDER);
+  if (named) return named[0];
+  const own = slashes(require('os').tmpdir());
+  return isInside(p, own) ? own : null;
+}
+
+// The part of an absolute path that says what it is. A folder directly in the
+// home or temp folder is a project or scratch space whatever it is called.
+function withoutContainer(abs) {
+  const home = homeFolder();
+  const container = tempFolder(abs) ?? (home && isInside(abs, home) ? home : null);
+  return container === null ? abs : abs.slice(container.length).split('/').slice(2).join('/');
+}
+
+// The git repository the working folder is in, asked for only when a folder on
+// the way there is named like tests: ~/test/app is a project, app/tests is not.
+function projectRoot(cwd) {
+  const base = path.resolve(cwd || process.cwd());
+  if (!slashes(base).split('/').some(namesTestFolder)) return null;
+  for (let dir = base; ; dir = path.dirname(dir)) {
+    if (slashes(dir) === homeFolder() || dir === path.dirname(dir)) return null;
+    try { disk.stat(path.join(dir, '.git')); return slashes(dir); } catch { /* not here */ }
+  }
+}
+
+// 'delete-test', 'rename-test' or null for a whole line.
+function readVerdict(line, cwd, root) {
+  const base = slashes(path.resolve(cwd || process.cwd()));
+  const baseIsTest = !root && kindOf(withoutContainer(base) + '/', false) === 'test';
+  let verdict = null;
+  let deletesLater = false;
+  const report = (found) => { if (found && verdict !== 'delete-test') verdict = found; };
+
+  const kindOfAbsolute = (abs) => {
+    if (root && isInside(abs, root)) return kindOf(abs.slice(root.length));
+    if (!root && !baseIsTest && isInside(abs, base)) return kindOf(abs.slice(base.length));
+    const temp = tempFolder(abs);
+    return temp !== null && !isInside(base, temp) ? 'other' : kindOf(withoutContainer(abs), false);
+  };
+  const isAbsolute = (p) => /^(?:\/|[A-Za-z]:\/)/.test(p);
+  const resolveIn = (folder, p) => {
+    if (isAbsolute(p)) return path.posix.normalize(p).replace(/(.)\/$/, '$1');
+    return folder.abs === null || p[0] === HIDDEN || p[0] === TEST_ITEM ? null : path.posix.join(folder.abs, p).replace(/(.)\/$/, '$1');
+  };
+  const folderAt = (abs) => {
+    if (abs !== null && abs.length > MAX_DIR_LENGTH) abs = null;
+    const temp = abs === null ? null : tempFolder(abs);
+    return { abs, kind: abs === null ? 'other' : kindOfAbsolute(abs + '/'), holdsProjects: abs !== null && (temp !== null && !isInside(base, temp) || withoutContainer(abs) === '') };
+  };
+  const kindIn = (folder, operand) => {
+    if (!operand) return 'other';
+    if (operand.endsWith(LATER)) return 'later';
+    if (operand.endsWith(TEST_ITEM) || operand.includes(TEST_ITEM + '/')) return 'test';
+    const p = path.posix.normalize(operand);
+    if (p[0] === HIDDEN || p[0] === TEST_ITEM) return kindOf(p);
+    if (isAbsolute(p)) return kindOfAbsolute(p);
+    if (/^\.\.(?:\/|$)/.test(p)) {
+      if (folder.abs === null) return kindOf(p);
+      let at = 0;
+      for (; p.startsWith('..', at) && /^\/?$/.test(p[at + 2] ?? ''); at += 3) folder = folder.above ??= folderAt(path.posix.dirname(folder.abs));
+      return kindIn(folder, p.slice(at) || '.');
+    }
+    if (folder.holdsProjects) return kindOfAbsolute(resolveIn(folder, p));
+    if (folder.kind === 'other') return kindOf(p);
+    return folder.kind === 'test' && isOutput(p) ? 'output' : folder.kind;
+  };
+  const isTest = (folder, operand) => kindIn(folder, operand) === 'test';
+
+  const deletes = (operands, folder) => {
+    deletesLater ||= operands.some(w => kindIn(folder, w) === 'later');
+    return operands.some(w => isTest(folder, w));
+  };
+
+  // state: folder, vars (name -> the values it can have), stack (pushd).
+  const inner = (state) => ({ ...state, vars: Object.create(state.vars) });
+
+  const operandsOf = (args, values) => {
+    const operands = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--') { operands.push(...args.slice(i + 1)); break; }
+      if (values && values.test(args[i])) i++;
+      else if (args[i][0] !== '-' || args[i] === '-') operands.push(args[i]);
+    }
+    return operands;
+  };
+
+  // A command started once per item of a list: {} or the -I word is the item,
+  // and without one the items follow the other words.
+  const runWithItems = (argv, item, hasTests, state, depth) => {
+    if (!argv.length || depth > MAX_SCRIPTS) return;
+    const mark = hasTests ? TEST_ITEM : HIDDEN;
+    const filled = item ? argv.map(w => w.includes(item) ? w.split(item).join(mark) : w) : argv;
+    run(filled.some((w, i) => w !== argv[i]) ? filled : [...argv, mark], inner(state), {}, depth + 1);
+  };
+
+  const runScript = (text, args, state, depth) => {
+    if (depth > MAX_SCRIPTS) return;
+    const nested = inner(state);
+    args.slice(0, MAX_NAMES).forEach((w, i) => { nested.vars[i] = [w]; });
+    nested.vars['@'] = nested.vars['*'] = args.length > 1 ? args.slice(1) : [HIDDEN];
+    read(text, nested, depth + 1);
+  };
+
+  const readCode = (code, state, depth) => {
+    const { folder } = state;
+    let unnamed = false;
+    for (const [, quote, name] of code.matchAll(CODE_DELETE)) {
+      if (!quote) unnamed = true;
+      else if (isTest(folder, name)) return report('delete-test');
+    }
+    // A program the code starts: each text it holds, and each list of texts.
+    if (STARTS_PROGRAM.test(code)) {
+      const texts = [...code.matchAll(CODE_TEXT)].map(m => m[2]).filter(t => /\s/.test(t));
+      const lists = [...code.matchAll(/\[([^[\]]*)\]/g)].map(m => [...m[1].matchAll(CODE_TEXT)].map(t => t[2]).join(' '));
+      for (const text of [...texts, ...lists].slice(0, MAX_NAMES)) runScript(text, [], state, depth);
+    }
+    if (unnamed && [...code.matchAll(CODE_TEXT)].some(([, , text]) => kindOf(text) === 'test')) report('delete-test');
+  };
+
+  // The name a search pattern looks for: \.test\.js$ is x.test.js.
+  const nameIn = (pattern) => pattern.replace(/\\(.)/g, '$1').replace(/^\^|\$$/g, '').replace(/^(?=[._])/, 'x');
+
+  // find: where it starts, what its name tests let through, and what it runs.
+  const readFind = (args, state, depth) => {
+    let i = 0;
+    while (/^-(?:[HLPEXdsx]+|O\d|D)$/.test(args[i])) i += args[i] === '-D' ? 2 : 1;
+    const starts = [];
+    while (i < args.length && !/^[-(!]/.test(args[i])) starts.push(args[i++]);
+    const actions = [];
+    let names = [];
+    let group = 0;
+    let pruned = false;
+    let unnamed = false; // a side of -o that lets every name through
+    let either = false;
+    let empty = false;
+    let deletes = false;
+    const endGroup = () => {
+      // What -prune leaves out is not what the rest of the search finds.
+      if (pruned) names = names.slice(0, group);
+      else if (names.length === group) unnamed = true;
+      pruned = false;
+      group = names.length;
+    };
+    for (; i < args.length; i++) {
+      const arg = args[i];
+      if (/^-(?:i?(?:name|path|regex)|i?wholename)$/.test(arg)) {
+        const name = args[++i] || '';
+        if (!/^(?:!|-not)$/.test(args[i - 2])) names.push(/regex$/.test(arg) ? name.replace(/\\(.)/g, '$1').replace(/\.\*/g, '*').replace(/\$$/, '') : name);
+      } else if (arg === '-prune') pruned = true;
+      else if (arg === '-o' || arg === '-or') { endGroup(); either = true; }
+      else if (arg === '-empty') empty = !/^(?:!|-not)$/.test(args[i - 1]);
+      else if (arg === '-delete') deletes = true;
+      else if (/^-(?:exec|ok)(?:dir)?$/.test(arg)) {
+        const from = ++i;
+        while (i < args.length && args[i] !== ';' && !(args[i] === '+' && args[i - 1] === '{}')) i++;
+        actions.push(args.slice(from, i));
+      }
+    }
+    if (either && !pruned) endGroup();
+    const kinds = names.map(n => kindOf(n));
+    const output = names.length > 0 && !unnamed && names.every((n, k) => kinds[k] !== 'test' && isOutput(path.posix.normalize(n)));
+    const finds = !(empty && !either) && !output && (kinds.includes('test') || (starts.length ? starts : ['.']).some(s => isTest(state.folder, s)));
+    if (deletes && finds) report('delete-test');
+    for (const action of actions) runWithItems(action, '{}', finds, state, depth);
+    return { feed: finds };
+  };
+
+  const readFd = (args, state, depth) => {
+    const at = args.findIndex(a => /^(?:-[xX]|--exec(?:-batch)?)$/.test(a));
+    const search = at < 0 ? args : args.slice(0, at);
+    const [pattern = '', ...paths] = operandsOf(search, /^(?:-[edtEcjS]|--(?:extension|max-depth|type|exclude|color|threads|size|base-directory|search-path))$/);
+    const extension = search[search.findIndex(a => a === '-e' || a === '--extension') + 1];
+    const output = /(?:^|[.*])(?:log|tmp|py[co])$/.test(search.includes('-e') || search.includes('--extension') ? extension : pattern.replace(/\$$/, '')) || isOutput(pattern);
+    const finds = !output && (kindOf(nameIn(pattern)) === 'test' || (paths.length ? paths : ['.']).some(p => isTest(state.folder, p)));
+    if (at >= 0) runWithItems(args.slice(at + 1), '{}', finds, state, depth);
+    return { feed: finds };
+  };
+
+  // Whether a search program lists tests. At the start of a pipeline it reads
+  // files; further on it lets lines through.
+  const readSearch = (args, state, io) => {
+    const given = args.some(a => /^(?:-e|-f|--regexp|--file|--files)$/.test(a));
+    const operands = operandsOf(args, /^(?:-[efABCmgtTd]|--(?:regexp|file|glob|type|max-count))$/);
+    const pattern = given ? '' : operands.shift() || '';
+    if (io.piped) {
+      if (args.some(a => /^-[a-zA-Z]*v|^--invert-match$/.test(a))) return { feed: io.feed };
+      const name = nameIn(pattern);
+      return { feed: kindOf(name) === 'test' || (io.feed && !isOutput(name)) };
+    }
+    const included = args.map(a => a.replace(/^--(?:include|glob)=/, '')).filter((a, i) => a !== args[i] || /^(?:-g|--glob|--include)$/.test(args[i - 1]));
+    if (included.length && included.every(isOutput)) return { feed: false };
+    return { feed: included.some(g => g[0] !== '!' && kindOf(g) === 'test') || (operands.length ? operands : ['.']).some(p => isTest(state.folder, p)) };
+  };
+
+  const readGit = (args, state, io, depth) => {
+    let { folder } = state;
+    let pager = [io.env?.GIT_PAGER, state.vars.GIT_PAGER?.[0], io.env?.PAGER, state.vars.PAGER?.[0]].find(Boolean) || '';
+    let i = 0;
+    for (; i < args.length && args[i][0] === '-'; i++) {
+      if (args[i] === '-C') folder = folderAt(resolveIn(folder, args[++i] || ''));
+      else if (args[i] === '-c') pager = ((args[++i] || '').match(/^core\.pager=([\s\S]*)$/i) || [, pager])[1];
+      else if (/^--(?:git-dir|work-tree|namespace|exec-path)$/.test(args[i])) i++;
+    }
+    const sub = args[i];
+    const rest = args.slice(i + 1);
+    const top = root || (baseIsTest ? null : base);
+    // :/x and :(top)x start at the top of the repository; :!x leaves x out.
+    const paths = (words) => words.filter(w => !/^:(?:[!^]|\([^)]*exclude)/.test(w))
+      .map(w => w.replace(/^:(?:\/|\([^)]*\btop\b[^)]*\))/, () => (top === null ? HIDDEN : top) + '/').replace(/^:\([^)]*\)/, ''));
+    const at = { ...state, folder };
+    const options = (rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest).filter((w, k, all) => sub !== 'clean' || !/^(?:-[a-zA-Z]*e|--exclude)$/.test(all[k - 1]));
+    const flag = (letter, long) => options.some(w => w === long || new RegExp(`^-[a-zA-Z]*${letter}`).test(w));
+    if (sub === 'rm' && !flag('n', '--dry-run')) {
+      if (deletes(paths(operandsOf(rest)), folder)) report('delete-test');
+    } else if (sub === 'clean' && flag('f', '--force') && !flag('n', '--dry-run') && !flag('X')) {
+      const named = operandsOf(rest, /^(?:-[a-zA-Z]*e|--exclude)$/);
+      if ((named.length ? paths(named) : ['.']).some(p => isTest(folder, p))) report('delete-test');
+    } else if (sub === 'mv' && !flag('n', '--dry-run')) readMove(rest, at);
+    else if (sub === 'grep') {
+      const result = readSearch(rest.filter(w => !OPENS_MATCHES.test(w)), at, {});
+      for (const word of options) {
+        const opened = word.match(OPENS_MATCHES);
+        if (!opened) continue;
+        const program = opened[1] || opened[2] || pager;
+        if (program) runScript(`${program} "$@"`, ['', result.feed ? TEST_ITEM : HIDDEN], at, depth);
+      }
+      return result;
+    } else if (/^(?:ls-files|ls-tree|diff|status)$/.test(sub)) {
+      const named = paths(operandsOf(rest)).filter(w => w !== 'HEAD');
+      return { feed: !flag('i', '--ignored') && (named.length ? named : ['.']).some(p => isTest(folder, p)) };
+    } else if (sub === 'rev-parse' && rest[0] === '--show-toplevel') return { output: top ?? HIDDEN };
+    return {};
+  };
+
+  // A name that says test is judged by moveVerdict. Here the folder says it.
+  const readMove = (args, { folder }) => {
+    const { operands, target, flagged } = moveOperands(args);
+    if (!target) return;
+    for (const source of operands.filter(w => isTest(folder, w))) {
+      if (TEMP_DEST.test(target)) return report('delete-test');
+      const final = flagged || operands.length > 1 || /\/$/.test(target) ? path.posix.basename(source) : target;
+      if (DISABLED_NAME.test(final)) report('rename-test');
+    }
+  };
+
+  const nameOf = (word) => word.slice(word.lastIndexOf('/') + 1).toLowerCase().replace(/^npm:/, '').replace(/(.)@.*$/, '$1').replace(/\.(?:exe|[cm]?js)$/, '');
+
+  // One command. io: env (assignments in front of it), piped and feed (what
+  // comes before it in the pipeline, and whether that lists tests), text (its
+  // input, when the line shows it). Returns feed and, when known, output.
+  const run = (argv, state, io, depth) => {
+    for (let guard = 0; guard < MAX_NESTED; guard++) {
+      const program = nameOf(argv[0] || '');
+      const args = argv.slice(1);
+      if (FILE_DELETERS.has(program)) {
+        const del = /^del(?:-cli)?$/.test(program); // it has a dry run, and !name keeps a file
+        const operands = operandsOf(args, /shred$/.test(program) ? /^-[ns]$/ : null);
+        if (deletes(del ? operands.filter(w => w[0] !== '!') : operands, state.folder) && !(del && args.includes('--dry-run'))) report('delete-test');
+        return {};
+      }
+      if (Object.hasOwn(STARTERS, program)) {
+        if (program === 'command' && /^-[vV]$/.test(args[0])) return { output: args[1] };
+        const { values, skip = 0 } = STARTERS[program];
+        let i = 0;
+        for (; i < args.length && (args[i][0] === '-' || /^\w+=/.test(args[i])); i++) {
+          if (args[i] === '--') { i++; break; }
+          const split = program === 'env' && args[i].match(/^(?:-S|--split-string=?)([\s\S]*)$/);
+          if (split) { runScript([split[1] || args[i + 1], ...args.slice(split[1] ? i + 1 : i + 2)].join(' '), [], state, depth); return {}; }
+          const chdir = args[i].match(program === 'env' ? /^(?:-C|--chdir=?)(.*)$/ : program === 'sudo' ? /^(?:-D|--chdir=?)(.*)$/ : /^(?!)/);
+          if (chdir) state = { ...state, folder: folderAt(resolveIn(state.folder, chdir[1] || args[++i] || '')) };
+          else if (values && values.test(args[i])) i++;
+        }
+        argv = args.slice(i + skip);
+        if (!argv.length) return {};
+        continue;
+      }
+      if (SHELLS.has(program)) {
+        const at = args.findIndex(a => /^-[a-zA-Z]*c$/.test(a));
+        if (program === 'cross-env-shell') runScript(args.join(' '), [], state, depth);
+        else if (at >= 0) runScript(args[at + 1] || '', args.slice(at + 2), state, depth);
+        else if (io.text && !operandsOf(args).some(a => a !== '-')) runScript(io.text, [], state, depth);
+        return {};
+      }
+      if (RUNNERS.has(program)) {
+        let i = 0;
+        let starts = /x$/.test(program);
+        for (; i < args.length; i++) {
+          if (args[i] === '-c' || args[i] === '--call') { runScript(args[i + 1] || '', [], state, depth); return {}; }
+          if (/^(?:-C|--dir|--cwd)$/.test(args[i])) state = { ...state, folder: folderAt(resolveIn(state.folder, args[i + 1] || '')) };
+          if (RUNNER_VALUES.test(args[i])) i++;
+          else if (args[i][0] === '-') continue;
+          else if (!starts && /^(?:exec|x|dlx)$/.test(args[i])) starts = true;
+          else if (!starts && (args[i] === 'run' || RUNNERS.has(args[i]))) continue;
+          else break;
+        }
+        if (i >= args.length || (!starts && !PACKAGE_DELETERS.has(nameOf(args[i])))) return {};
+        argv = args.slice(i);
+        continue;
+      }
+      if (INLINE_CODE.test(program)) {
+        const at = args.findIndex(a => /^(?:-[a-zA-Z]*[ceEpr]|--eval|--print|eval)$/.test(a));
+        if (at >= 0) readCode(args[at + 1] || '', state, depth);
+        else if (/\/(?:rimraf|del-cli|trash-cli|premove)(?:\/|$)/.test(args[0] || '')) { argv = ['rimraf', ...args.slice(1)]; continue; }
+        else if (io.text && !operandsOf(args).some(a => a !== '-')) readCode(io.text, state, depth);
+        return {};
+      }
+      switch (program) {
+        case 'cd': case 'pushd': {
+          const to = args.find(a => !/^-[LPe@]*$/.test(a) || a === '-');
+          if (program === 'pushd') state.stack = { folder: state.folder, next: state.stack };
+          state.folder = folderAt(to === undefined ? homeFolder() || null : to === '-' ? null : resolveIn(state.folder, to));
+          return {};
+        }
+        case 'popd':
+          if (state.stack) { state.folder = state.stack.folder; state.stack = state.stack.next; }
+          return {};
+        case 'eval': case 'concurrently':
+          if (depth < MAX_SCRIPTS) for (const text of program === 'eval' ? [args.join(' ')] : args) read(text, state, depth + 1);
+          return {};
+        case 'trap': runScript(operandsOf(args)[0] || '', [], state, depth); return {};
+        case 'export': case 'declare': case 'local': case 'typeset': case 'readonly':
+          for (const a of args) { const [, name, value] = a.match(/^(\w+)=([\s\S]*)$/) || []; if (name) state.vars[name] = [value]; }
+          return {};
+        case 'read':
+          for (const name of operandsOf(args, /^-[dnNptu]$/)) state.vars[name] = [io.feed ? TEST_ITEM : io.piped ? HIDDEN : LATER];
+          return {};
+        case 'mapfile': case 'readarray':
+          state.vars[operandsOf(args, /^-[dnOsuCc]$/)[0] || 'MAPFILE'] = [io.feed ? TEST_ITEM : HIDDEN];
+          return {};
+        case 'mv': case 'gmv': readMove(args, state); return {};
+        case 'git': return readGit(args, state, io, depth);
+        case 'gio': case 'gvfs-trash':
+          if (program === 'gvfs-trash' || /^(?:trash|remove)$/.test(args[0])) { argv = ['trash', ...(program === 'gio' ? args.slice(1) : args)]; continue; }
+          return {};
+        case 'find': case 'gfind': return readFind(args, state, depth);
+        case 'fd': case 'fdfind': return readFd(args, state, depth);
+        case 'xargs': case 'gxargs': {
+          let i = 0;
+          let item = null;
+          for (; i < args.length && args[i][0] === '-'; i++) {
+            const replaces = args[i].match(/^-[IJ]([\s\S]*)$|^(?:-i|--replace=?)([\s\S]*)$/);
+            if (replaces) item = replaces[1] || (replaces[2] ?? args[i + 1]) || '{}';
+            if (XARGS_VALUES.test(args[i])) i++;
+          }
+          runWithItems(args.slice(i), item, io.feed || (io.text || '').split(/\s+/).some(w => isTest(state.folder, w)), state, depth);
+          return {};
+        }
+        case 'parallel': {
+          const at = args.indexOf(':::');
+          const own = at < 0 ? args : args.slice(0, at);
+          let i = 0;
+          for (; i < own.length && own[i][0] === '-'; i++) if (/^(?:-[jPnNIS]|--(?:jobs|max-args|max-procs))$/.test(own[i])) i++;
+          runWithItems(own.slice(i), '{}', at < 0 ? io.feed : args.slice(at + 1).some(w => isTest(state.folder, w)), state, depth);
+          return {};
+        }
+        case 'pwd': return { output: state.folder.abs ?? HIDDEN };
+        case 'mktemp': return { output: '/tmp/mktemp' };
+        case 'which': return { output: args[args.length - 1] };
+        case 'echo': case 'printf': {
+          const words = args.filter(a => !/^-[neE]+$/.test(a));
+          const shown = program === 'printf' && words.length > 1 ? words.slice(1) : words;
+          return { feed: shown.some(w => isTest(state.folder, w)), output: shown.join(' ') };
+        }
+        case 'ls': {
+          const named = operandsOf(args);
+          return { feed: (named.length ? named : ['.']).some(w => isTest(state.folder, w)) };
+        }
+        default:
+          if (SEARCHERS.has(program)) return readSearch(args, state, io);
+          return { feed: io.feed || (!io.piped && args.some(w => kindOf(w) === 'test')) };
+      }
+    }
+    return {};
+  };
+
+  const read = (text, state, depth) => {
+    let i = 0;
+    let bodies = -1; // where the text of the last heredoc ends
+    let nested = 0;
+
+    const nest = (close, from) => {
+      if (++nested > MAX_NESTED) { i = text.length; nested--; return {}; }
+      const result = list(close, inner(from));
+      nested--;
+      return result;
+    };
+    // (( 1 << 2 )) is no heredoc. Every other (( is read as two groups.
+    const shifts = () => {
+      if (text[i + 1] !== '(') return false;
+      const end = text.indexOf('))', i);
+      if (end < 0 || !text.slice(i, end).includes('<<')) return false;
+      i = end + 2;
+      return true;
+    };
+    const substitution = (from) => {
+      const { feed, output } = nest(')', from);
+      return output !== undefined ? output.replace(/\n+$/, '') : feed ? TEST_ITEM : HIDDEN;
+    };
+
+    // At a $: the values it stands for.
+    const dollar = (from) => {
+      if (nested >= MAX_NESTED) { i = text.length; return [HIDDEN]; }
+      nested++;
+      const values = dollarValues(from);
+      nested--;
+      return values.length ? values : [''];
+    };
+    const dollarValues = (from) => {
+      if (text[i + 1] === '(') {
+        i++;
+        if (shifts()) return [HIDDEN];
+        i++;
+        return [substitution(from)];
+      }
+      const name = /\$(?:\{[#!]?(\w+|[@*])(?:\[[@*\w]*\])?|(\w+|[@*#?$!-]))/y;
+      name.lastIndex = i;
+      const found = name.exec(text);
+      if (!found) { i++; return ['$']; }
+      i = name.lastIndex;
+      const key = found[1] ?? (/^\d/.test(found[2]) ? found[2][0] : found[2]);
+      if (found[2] !== undefined && key !== found[2]) i -= found[2].length - 1;
+      let values = key === 'PWD' ? [from.folder.abs ?? HIDDEN] : from.vars[key] ?? (key === 'HOME' ? [homeFolder() || HIDDEN] : key === 'TMPDIR' ? ['/tmp'] : null);
+      if (found[1] !== undefined) {
+        const plain = text[i] === '}';
+        const preset = /:?[-=]/y;
+        preset.lastIndex = i;
+        const otherwise = preset.exec(text);
+        if (otherwise) {
+          i = preset.lastIndex;
+          const word = quoted('}', from);
+          values ??= word;
+        } else if (!plain) { quoted('}', from); values = [HIDDEN]; } else i++;
+      }
+      return values ?? [HIDDEN];
+    };
+
+    const combine = (names, more) => {
+      if (more.length === 1) return names.map(n => n + more[0]);
+      if (names.length * more.length > MAX_NAMES || names.length * more.length * (names[0].length + (more[0] || '').length) > MAX_NAMES_LENGTH) return [names[0] + HIDDEN];
+      return names.flatMap(n => more.map(m => n + m));
+    };
+
+    // A variable that holds itself twice over grows without end.
+    const put = (names, values) => combine(names, names[0].length + values[0].length > MAX_NAMES_LENGTH ? [HIDDEN] : values);
+
+    // Text up to an unquoted close, in which only $ ` and \ are special.
+    const quoted = (close, from) => {
+      let names = [''];
+      const plain = close === '}' ? /[^}\\$`"']+/y : /[^"\\$`]+/y;
+      while (i < text.length) {
+        plain.lastIndex = i;
+        const run = plain.exec(text);
+        if (run) { i = plain.lastIndex; names = combine(names, [run[0]]); continue; }
+        const ch = text[i];
+        if (ch === close) { i++; return names; }
+        if (ch === '$') names = put(names, dollar(from));
+        else if (ch === '`') names = combine(names, [backticks(from)]);
+        else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [/[$`"\\}]/.test(text[i + 1]) ? text[i + 1] : text.slice(i, i + 2)]); i += 2; } else i++;
+      }
+      return names;
+    };
+    const backticks = (from) => {
+      const start = ++i;
+      while (i < text.length && text[i] !== '`') i += text[i] === '\\' ? 2 : 1;
+      const script = text.slice(start, i++).replace(/\\([`$\\])/g, '$1');
+      if (depth >= MAX_SCRIPTS) return HIDDEN;
+      const { feed, output } = read(script, inner(from), depth + 1);
+      return output !== undefined ? output : feed ? TEST_ITEM : HIDDEN;
+    };
+
+    // One word: every name it stands for.
+    const word = (from) => {
+      const start = i;
+      let names = [''];
+      let braces = false;
+      const plain = /[^\s;&|<>()"'`\\${},~]+/y;
+      while (i < text.length && !/[\s;&|<>()]/.test(text[i])) {
+        plain.lastIndex = i;
+        const run = plain.exec(text);
+        if (run) { i = plain.lastIndex; names = combine(names, [run[0]]); continue; }
+        const ch = text[i];
+        if (ch === "'") {
+          const end = text.indexOf("'", i + 1);
+          names = combine(names, [text.slice(i + 1, end < 0 ? text.length : end)]);
+          i = end < 0 ? text.length : end + 1;
+        } else if (ch === '"') { i++; names = combine(names, quoted('"', from)); }
+        else if (ch === '`') names = combine(names, backticks(from).split(/\s+/));
+        else if (ch === '\\') { if (text[i + 1] !== '\n') names = combine(names, [text[i + 1] ?? '']); i += 2; }
+        else if (ch === '$') {
+          if (text[i + 1] === "'" || text[i + 1] === '"') { i++; continue; }
+          names = put(names, dollar(from).flatMap(v => v.split(/\s+/)));
+        } else if (ch === '~') {
+          const home = i === start && /[\s;&|)/]|$/.test(text[i + 1] ?? '') && !/[\w.-]/.test(text[i + 1] ?? '');
+          names = combine(names, [home ? homeFolder() || HIDDEN : ch]);
+          i++;
+        } else {
+          braces ||= ch === '{';
+          names = combine(names, [ch === '{' ? OPEN : ch === ',' ? COMMA : CLOSE]);
+          i++;
+        }
+      }
+      const literal = (n) => n.replace(/[\x02-\x04]/g, c => '{,}'[c.charCodeAt(0) - 2]);
+      if (braces) names = names.flatMap(n => expandBraces(n, [OPEN, COMMA, CLOSE]));
+      return { names: names.slice(0, MAX_NAMES).map(literal), bare: text.slice(start, i) };
+    };
+
+    // At <<: takes the text below the line, and returns it.
+    const heredoc = (from) => {
+      i += 2;
+      const dash = text[i] === '-';
+      if (dash) i++;
+      while (text[i] === ' ' || text[i] === '\t') i++;
+      const mark = word(from);
+      const begin = bodies >= i ? bodies : text.indexOf('\n', i) + 1;
+      if (!begin) return '';
+      let at = begin;
+      while (at < text.length) {
+        const eol = text.indexOf('\n', at);
+        const end = eol < 0 ? text.length : eol;
+        const row = text.slice(at, end);
+        if ((dash ? row.replace(/^\t+/, '') : row) === mark.names[0]) { bodies = end; break; }
+        at = end + 1;
+      }
+      if (at >= text.length) bodies = text.length;
+      const body = text.slice(begin, at);
+      if (!/["'\\]/.test(mark.bare) && depth < MAX_SCRIPTS) read(`: "${body.replace(/"/g, '\\"')}"`, inner(from), depth + 1);
+      return body;
+    };
+
+    // Commands up to close. Returns what the last pipeline feeds or prints.
+    const list = (close, state) => {
+      let words = [];
+      let input; // text given by a heredoc or <<<
+      let piped = false;
+      let before = {};
+      let given; // whether < <( ) lists tests
+      const finish = (op) => {
+        const first = words.findIndex(w => !KEYWORDS.has(w.bare));
+        if (given && deletesLater && words[0]?.bare === 'done') report('delete-test');
+        if (first >= 0) before = command(words.slice(first), state, { piped, feed: (piped && before.feed) || given, text: input ?? (piped ? before.output : undefined), inPipe: piped || op === '|' }, depth);
+        words = [];
+        input = given = undefined;
+        piped = op === '|';
+      };
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === '\n') {
+          // A pipeline goes on after a newline that follows its |.
+          if (words.length || !piped) finish('\n');
+          i = bodies > i ? bodies : i + 1;
+          if (bodies <= i) bodies = -1;
+        } else if (/\s/.test(ch)) i++;
+        else if (ch === '\\' && text[i + 1] === '\n') i += 2;
+        else if (ch === '#') { const end = text.indexOf('\n', i); i = end < 0 ? text.length : end; }
+        else if (ch === ';' || ch === '&' || ch === '|') {
+          if (ch === '&' && text[i + 1] === '>') { i += 1; continue; }
+          const pipe = ch === '|' && text[i + 1] !== '|';
+          finish(pipe ? '|' : ch);
+          i += text[i + 1] === ch || (pipe && text[i + 1] === '&') ? 2 : 1;
+        } else if (ch === ')') {
+          i++;
+          finish(')');
+          if (close) return before;
+        } else if (ch === '(') {
+          const last = words[words.length - 1];
+          const empty = /\(\s*\)/y;
+          empty.lastIndex = i;
+          if (last && empty.test(text)) { i = empty.lastIndex; words = []; } // the head of a function
+          else if (last && last.bare.endsWith('=') && text[i - 1] === '=') {
+            i++;
+            const values = [];
+            while (i < text.length && text[i] !== ')') {
+              if (/[\s;&|<>(]/.test(text[i])) i++;
+              else values.push(...word(state).names);
+            }
+            i++;
+            words.pop();
+            state.vars[last.bare.slice(0, -1)] = values.slice(0, MAX_NAMES);
+          } else if (!shifts()) { i++; before = nest(')', state); }
+        } else if (ch === '<' || ch === '>') {
+          if (text[i + 1] === '(') { i += 2; given = nest(')', state).feed || given; continue; }
+          if (text.startsWith('<<<', i)) {
+            i += 3;
+            while (text[i] === ' ') i++;
+            input = word(state).names.join(' ');
+          } else if (text.startsWith('<<', i)) input = heredoc(state);
+          else {
+            while (/[<>&|]/.test(text[i])) i++;
+            while (text[i] === ' ' || text[i] === '\t') i++;
+            if (i < text.length && !/[\s;()]/.test(text[i])) word(state);
+          }
+        } else {
+          const next = word(state);
+          // The number of a descriptor belongs to its redirect.
+          if (!(/^\d+$/.test(next.bare) && /[<>]/.test(text[i]))) words.push(next);
+        }
+      }
+      finish('');
+      return before;
+    };
+    return list('', state);
+  };
+
+  const command = (words, state, io, depth) => {
+    const env = {};
+    let i = 0;
+    for (; i < words.length && /^\w+\+?=/.test(words[i].bare); i++) {
+      const values = words[i].names.map(n => n.slice(n.indexOf('=') + 1));
+      env[words[i].names[0].split(/\+?=/)[0]] = values;
+    }
+    if (i === words.length) { Object.assign(state.vars, env); return {}; }
+    if (/^(?:for|select)$/.test(words[i].bare) && words[i + 2]?.bare === 'in') {
+      state.vars[words[i + 1].names[0]] = words.slice(i + 3).flatMap(w => w.names).slice(0, MAX_NAMES);
+      return {};
+    }
+    const argv = words.slice(i).flatMap(w => w.names).filter(n => n !== '');
+    if (!argv.length) return {};
+    for (const name of Object.keys(env)) env[name] = env[name][0];
+    // A cd inside a pipeline moves only its own part of it.
+    return run(argv, io.inPipe && /^(?:cd|pushd|popd)$/.test(argv[0]) ? inner(state) : state, { ...io, env }, depth);
+  };
+
+  const vars = Object.create(null);
+  read(line.replace(/[\0-\x05]/g, ''), { folder: folderAt(base), vars, stack: null }, 0);
+  return verdict;
 }
 
 // Infer only small literal sed/perl substitutions or grep filters. Unsupported
@@ -821,10 +1554,10 @@ function asDeleteInDir({ words }, cwd) {
 // True when a plain line passes in parts: every command, sent alone, passes the
 // text rules. A look at the disk for any command but the first ends it, since
 // the commands before it can change what is there.
-function judgedApart(line, safetyLevel, cwd) {
+function judgedApart(line, safetyLevel, cwd, root) {
   const commands = plainCommands(line);
   if (!commands) return false;
-  const passes = (command) => !checkAsText('Bash', { command }, safetyLevel, cwd).blocked;
+  const passes = (command) => !checkAsText('Bash', { command }, safetyLevel, cwd, root).blocked;
   if (commands.length === 1) {
     const rest = withoutMention(commands[0]) ?? asDeleteInDir(commands[0], cwd);
     return rest !== null && passes(rest);
@@ -839,13 +1572,14 @@ function judgedApart(line, safetyLevel, cwd) {
 // test file for Write and shell redirects, so it is unit-testable. cwd
 // resolves relative paths; it defaults to the process's working directory.
 function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
-  const verdict = checkAsText(toolName, toolInput, safetyLevel, cwd);
+  const root = toolName === 'Bash' ? projectRoot(cwd) : null;
+  const verdict = checkAsText(toolName, toolInput, safetyLevel, cwd, root);
   if (toolName !== 'Bash' || (verdict.id !== 'delete-test' && verdict.id !== 'rename-test')) return verdict;
   const line = toolInput.command;
-  return judgedApart(line, safetyLevel, cwd) && !shellAddsMarker(line, cwd) ? { blocked: false } : verdict;
+  return judgedApart(line, safetyLevel, cwd, root) && !shellAddsMarker(line, cwd) ? { blocked: false } : verdict;
 }
 
-function checkAsText(toolName, toolInput, safetyLevel, cwd) {
+function checkAsText(toolName, toolInput, safetyLevel, cwd, root) {
   const threshold = LEVELS[safetyLevel] || 2;
   const allow = () => ({ blocked: false });
   const deny = (level, id, reason) =>
@@ -855,15 +1589,16 @@ function checkAsText(toolName, toolInput, safetyLevel, cwd) {
     const cmd = toolInput.command || '';
     // Refused whole and first: a verdict on the part that could be followed
     // would say nothing true about the part that could not.
-    try { commandsWithDir(cmd, cwd); } catch (e) {
+    let read;
+    try { commandsWithDir(cmd, cwd); read = readVerdict(cmd, cwd, root); } catch (e) {
       if (!(e instanceof TooDeep)) throw e;
       return deny('critical', 'too-deep', e.message);
     }
-    if (dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
+    if (read === 'delete-test' || dropsTestSuite(cmd) || deletesInTestDir(cmd, cwd)) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     const moved = moveVerdict(cmd, cwd);
     if (moved === 'delete-test') return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     // At the critical level a rename is allowed, but the delete checks below must still run.
-    if (moved === 'rename-test' && LEVELS.high <= threshold) return deny('high', 'rename-test', 'renaming a test file to a disabled name');
+    if ((moved === 'rename-test' || read === 'rename-test') && LEVELS.high <= threshold) return deny('high', 'rename-test', 'renaming a test file to a disabled name');
     if (pairedWith(cmd, c => DELETE_VERB.test(c))) return deny('critical', 'delete-test', 'deleting test file(s) or test directory');
     if (pairedWith(cmd, c => RENAME_VERB.test(c) && DISABLED_DEST.test(c)))
       return deny('high', 'rename-test', 'renaming a test file to a disabled name');
