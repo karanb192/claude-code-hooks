@@ -99,7 +99,7 @@ S=$(git rev-parse main) && git push origin ${S}:refs/heads/rel
 ```
 
 - The two commands are the whole line, joined by `&&`. With `;` or a line break it is refused: a failed lookup can leave the source empty, and a push with an empty source deletes the branch. An option on the push, a redirect, a pipe or a third command keeps the refusal too.
-- The first is `git rev-parse` with `main` or `master` and nothing else. `git log main --format=%h -1` stays refused, because it can succeed and print nothing. Other commands that name `main` stay refused as well.
+- The first is `git rev-parse` with `main` or `master` and nothing else. When it succeeds it prints something, so the source is not empty. That need not be a commit id: where no branch or tag is called `main` but a file is, it prints `main`, and the push then fails because git finds no such ref. `git log main --format=%h -1` stays refused, because it can succeed and print nothing. Other commands that name `main` stay refused as well.
 - The variable is a single letter or has a name that ends in `sha`, `commit`, `hash`, `rev`, `oid`, `tip`, `head`, `base` or `ref`, such as `MAIN_SHA`. Names that start with `GIT` stay refused.
 - The branch is typed out after `refs/heads/`, and no part of it is `main` or `master`.
 

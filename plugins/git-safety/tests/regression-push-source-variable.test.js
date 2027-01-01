@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Regression tests for git-safety: a commit id read from main and pushed to another branch is not a push
- * to main (issue 178). Only that whole line is allowed, with && between its two commands, so the push has
- * a source; every other push that names main stays refused.
+ * to main (issue 178). Only that whole line is allowed, with && between its two commands, so the
+ * source of the push is not empty; every other push that names main stays refused.
  *
  * Run: node --test plugins/git-safety/tests/regression-push-source-variable.test.js
  */
