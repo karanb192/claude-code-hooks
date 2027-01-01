@@ -89,6 +89,26 @@ for (const [guard, [danger, check]] of Object.entries(GUARDS)) {
   });
 }
 
+// HOOK_ASK_<LEVEL>=true turns the denials of a level into questions.
+describe('a denial in one reading outranks a question in another', () => {
+  const decision = (g, command, asks) => {
+    const env = { ...process.env, HOOK_SAFETY_LEVEL: 'high' };
+    for (const level of ['CRITICAL', 'HIGH', 'STRICT']) env[`HOOK_ASK_${level}`] = String(asks.includes(level));
+    const r = spawnSync(process.execPath, [file(g)], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', env });
+    return JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision || 'allow';
+  };
+  for (const [g, hidden, seen] of [['block-dangerous-commands', 'rm -rf ~', 'git push --force origin main'], ['protect-secrets', 'base64 .env', 'cat .netrc']]) {
+    it(g, () => {
+      const line = `${message(`x\n)" ; ${hidden} ; echo "`)} && ${seen}`;
+      assert.strictEqual(decision(g, seen, ['HIGH']), 'ask');
+      assert.strictEqual(decision(g, line, ['HIGH']), 'deny');
+      assert.strictEqual(decision(g, line, ['HIGH', 'CRITICAL']), 'ask');
+      assert.strictEqual(decision(g, line, ['CRITICAL']), 'deny');
+      assert.strictEqual(decision(g, `${message('x')} && ${seen}`, ['HIGH']), 'ask');
+    });
+  }
+});
+
 describe('the readings', () => {
   it('are none for a line that every shell reads alike', () => {
     for (const cmd of ['git status', "echo '<<'", message('Add a thing'), message("fix(a): b (c)\n\nDon't"), "cat > a.md <<'EOF'\n) ` $( x\nEOF"]) {
@@ -100,7 +120,7 @@ describe('the readings', () => {
   const shells = [['/bin/bash', '--noprofile', '--norc'], ['/bin/zsh', '-f'], ['/usr/bin/zsh', '-f'], ['/opt/homebrew/bin/bash', '--noprofile', '--norc']].filter(([p]) => fs.existsSync(p));
   let dir;
   before(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heredoc-ends-'));
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'heredoc-ends-')));
     fs.mkdirSync(path.join(dir, 'bin'));
     for (const name of ['git', 'gh']) fs.writeFileSync(path.join(dir, 'bin', name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   });

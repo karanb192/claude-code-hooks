@@ -1790,13 +1790,19 @@ function namesScriptText(cmd, safetyLevel, verdict) {
   return { blocked: true, pattern: { ...verdict.pattern, reason: `The text of the ${kind} this command writes ${matched}: ${verdict.pattern.reason}. Text written to a script, hook, shell profile or system file is checked, because it can run later.` } };
 }
 
+// A reading that is denied outranks one that is only asked about, so an ask set for one level never
+// softens the denial of another.
+const isDenied = ({ blocked, pattern }) => blocked && ASK[pattern.level] !== true;
+
 // cwd: the folder the command runs in, when the caller knows it.
 function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
-  const verdict = checkReading(cmd, safetyLevel, cwd);
-  if (verdict.blocked || !cmd) return verdict;
+  let verdict = checkReading(cmd, safetyLevel, cwd);
+  if (isDenied(verdict) || !cmd) return verdict;
   for (const line of otherReadings(cmd, cmd.replace(/\\\r?\n\s*/g, ' '))) {
-    const { blocked, pattern } = checkReading(line, safetyLevel, cwd);
-    if (blocked) return { blocked, pattern: { ...pattern, reason: `${pattern.reason}. ${OTHER_READING_NOTE}` } };
+    const other = checkReading(line, safetyLevel, cwd);
+    if (!other.blocked || (verdict.blocked && !isDenied(other))) continue;
+    verdict = { blocked: true, pattern: { ...other.pattern, reason: `${other.pattern.reason}. ${OTHER_READING_NOTE}` } };
+    if (isDenied(verdict)) break;
   }
   return verdict;
 }

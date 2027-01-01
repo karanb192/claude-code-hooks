@@ -2132,12 +2132,17 @@ function passesInParts(line, safetyLevel) {
   return commands.some(deletesTempEntry) && commands.filter(isRm).every(plainTargets) && eachPasses((c) => (isRm(c) ? spelledUnderTmp(c) : c.text));
 }
 
+// A reading that is denied outranks one that is only asked about, so an ask set for one level never
+// softens the denial of another.
+const isDenied = ({ blocked, pattern }) => blocked && ASK[pattern.level] !== true;
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
-  const verdict = checkReading(cmd, safetyLevel);
-  if (verdict.blocked) return verdict;
+  let verdict = checkReading(cmd, safetyLevel);
+  if (isDenied(verdict)) return verdict;
   for (const line of otherReadings(cmd)) {
-    const { blocked, pattern } = checkReading(line, safetyLevel);
-    if (blocked) return { blocked, pattern: { ...pattern, reason: `${pattern.reason}. ${OTHER_READING_NOTE}` } };
+    const other = checkReading(line, safetyLevel);
+    if (!other.blocked || (verdict.blocked && !isDenied(other))) continue;
+    verdict = { blocked: true, pattern: { ...other.pattern, reason: `${other.pattern.reason}. ${OTHER_READING_NOTE}` } };
+    if (isDenied(verdict)) break;
   }
   return verdict;
 }
