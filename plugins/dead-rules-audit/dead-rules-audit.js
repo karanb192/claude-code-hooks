@@ -846,6 +846,7 @@ function handleSessionEnd(data) {
 
 async function readStdin() {
   let input = '';
+  process.stdin.setEncoding('utf8'); // a character split across two reads stays whole
   for await (const chunk of process.stdin) input += chunk;
   return input;
 }

@@ -975,6 +975,7 @@ function renderCli() {
 async function main() {
   let input = '';
   try {
+    process.stdin.setEncoding('utf8'); // a character split across two reads stays whole
     for await (const chunk of process.stdin) input += chunk;
   } catch {
     return console.log('{}');
