@@ -23,8 +23,8 @@ plugins/<name>/
 ├── <name>.js                       # the hook script: lives at the plugin root
 ├── README.md                       # what it does, config, env vars
 ├── .claude-plugin/
-│   └── plugin.json                 # metadata ONLY (see below)
-├── .codex-plugin/                  # OPTIONAL: only if the plugin also runs in Codex CLI
+│   └── plugin.json                 # metadata, and in one case a `hooks` key (see below)
+├── .codex-plugin/                  # OPTIONAL: if the plugin also runs in Codex CLI, or names a hooks file above
 │   └── plugin.json                 # same version; its `hooks` key names codex-hooks.json
 ├── codex.js                        # OPTIONAL: the Codex entry point
 ├── hooks/
