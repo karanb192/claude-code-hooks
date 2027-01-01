@@ -61,6 +61,8 @@ Inside a test folder, `mv` to a temp folder is also a delete, and `mv` to a disa
 
 - **When the session's folder is a test folder**, deleting anything in it is refused except build output, caches, lock files and editor leftovers (`__pycache__`, `*.pyc`, `node_modules`, `coverage`, `dist`, `build`, `bin`, `obj`, `*.log`, `.DS_Store` and the like). A name the hook cannot see, such as `"$TMPFILE"`, is allowed.
 - **A project kept in a folder called `test` is not a test folder.** Folder names above the git repository do not count. Without a repository, a folder directly in the home or temp folder counts as a project, whatever its name.
+- **A `cd` counts only when the shell makes it.** Inside a test folder, `cd ../src; rm old.js` is allowed when `../src` exists, or when the line stops without it (`cd ../src && ...`, `cd ../src || exit 1`, `set -e`). Otherwise the delete may still run in the test folder, and it is judged there too.
+- In inline code only calls count. A delete in a comment or in quoted text is not one.
 - Output folders above a test folder are output too, so `npx rimraf dist/test` is allowed. `packages/build/tests` is refused, because a package can be called `build`.
 
 A test file name in one command and `rm` or `mv` in another are read as a delete or rename of that test, and the line is refused. There are three exceptions. In all of them a plain line has at most 4,096 characters, only literal words (no variable, substitution, glob or brace list), and no redirect but `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null`, written without a space:
@@ -111,7 +113,7 @@ From 1.3.0, a guard that cannot finish its check refuses the call instead of all
 
 ## Data & privacy
 
-Blocked calls and parse errors are logged as JSONL to `~/.claude/hooks-logs/YYYY-MM-DD.jsonl` (deny id, level, tool name, session id, cwd, permission mode; no commands or file contents, though a parse error's message can quote the first few characters of a malformed payload). The script reads the target test file and, for supported literal shell transformations, the source file. When the working folder's path has a folder named like tests in it, it also looks for the `.git` that marks the repository. It never runs the proposed command, and nothing leaves your machine.
+Blocked calls and parse errors are logged as JSONL to `~/.claude/hooks-logs/YYYY-MM-DD.jsonl` (deny id, level, tool name, session id, cwd, permission mode; no commands or file contents, though a parse error's message can quote the first few characters of a malformed payload). The script reads the target test file and, for supported literal shell transformations, the source file. When the working folder's path has a folder named like tests in it, it also looks for the `.git` that marks the repository. When a line leaves a test folder with a `cd` that may fail, it checks that the new folder exists. It never runs the proposed command, and nothing leaves your machine.
 
 ## Uninstall
 

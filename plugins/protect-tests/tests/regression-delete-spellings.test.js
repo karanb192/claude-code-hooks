@@ -147,6 +147,72 @@ describe('Regression: a program that another program runs on the files it finds'
   });
 });
 
+describe('Regression: options are read before operands', () => {
+  it('does not take the value of an option for a flag, or -- for a folder', () => {
+    each(['git clean -fd -enode_modules -- tests', 'git clean -fdenode_modules tests', 'git clean -fd -e -n tests', 'git clean --force --exclude=-n -d tests', 'git -C tests rm -r -- unit -n', 'cd -P -- tests && rm -r unit', 'cd -- tests && npx rimraf unit',
+      'cd -- tests && git clean -fd', 'pushd -- tests && npx rimraf unit', 'sudo -nu me rimraf tests', 'timeout -k 5 10 rimraf tests', 'env -u A -- rimraf tests', 'bash -c -- "rimraf tests"', 'pnpm --dir=tests exec rimraf unit',
+      `node -r dotenv/config -e "fs.rmSync('tests')"`, 'git ls-files tests | xargs --max-args 1 rimraf', 'git grep -m 1 -Orm -e x -- tests'], 'delete-test');
+  });
+
+  it('does not take the value of an option for a program or a path', () => {
+    each(['git grep -e -Orm -- tests', 'git grep -e -Ounlink -- tests', 'git grep -e -Orm tests', 'git clean -fd -e tests src', 'git clean -fdx --exclude tests dist', 'git clean -fdn -e x tests', 'env -u tests rimraf dist', 'npx --package tests rimraf dist',
+      'grep -e rimraf tests/a.test.js', 'ls dist | xargs -I tests rimraf dist/tests'], 'allow');
+  });
+});
+
+describe('Regression: text is judged by what it resolves to', () => {
+  it('denies a test that is moved to another name from inside its folder', () => {
+    const moves = ['git -C tests mv widget.test.js ../src/widget.js', 'git -C tests mv widget.test.js widget.js', 'git -C tests mv -- widget.test.js widget.js', 'env -C tests mv a.test.js a.js', 'git -C tests mv helpers.js helpers.js.bak', 'git -C packages mv app/tests app/old'];
+    each(moves, 'rename-test', REPO, ['high', 'strict']);
+    each(moves, 'allow', REPO, ['critical']);
+    each(['git -C tests mv unit /tmp/x', 'cd -- tests && mv unit ~/.Trash/'], 'delete-test');
+    each(['git -C tests mv widget.test.js ../src/widget.test.js', 'git -C tests mv widget.test.js unit/widget.test.js', 'git -C tests mv helpers.js ../src/helpers.js', 'git -C tests mv -n widget.test.js widget.js', 'git -C packages mv app/tests app/spec'], 'allow');
+  });
+
+  it('allows a delete call that is a comment or a text in code', () => {
+    each([`python3 -c "print(42) # shutil.rmtree('tests')"`, `python3 -c "print('os.remove(1)', 'tests/a')"`, `python3 - <<'EOF'\n"""\nshutil.rmtree('tests')\n"""\nEOF`, `node -e "console.log('fs.rmSync(1)', 'tests')"`, `node -e "// fs.rmSync('tests')"`,
+      `node -e "/* fs.rmSync('tests') */ fs.rmSync('dist')"`, `node -e "console.log('npx rimraf tests'); require('child_process').execSync('ls')"`, `awk '{ print "rimraf tests" }' a.txt`,
+      `python3 -c "p='dist/a'; print(open('tests/a.py').read()); os.remove(p)"`, `node -e "fs.rmSync(path.join('dist', 'tests'))"`], 'allow');
+  });
+
+  it('denies a delete call next to a comment or a text', () => {
+    each([`python3 -c "print('#'); shutil.rmtree('tests')"`, `node -e "console.log('//'); fs.rmSync('tests')"`, `node -e "x = /'/; fs.rmSync('tests')"`, `node -e "const a = 4 / 2; fs.rmSync('tests'); const b = 1 / 2"`, `python3 -c "p='tests/a.py'; os.remove(p)"`,
+      `python3 -c "os.remove(os.path.join('tests', 'a.py'))"`, `node -e "cp.spawnSync('npx', ['rimraf', 'tests'])"`, `python3 -c "os.system('rimraf tests')"`], 'delete-test');
+  });
+
+  it('judges an item of a list by the whole path it is put in', () => {
+    each(['git ls-files tests | xargs -I{} rimraf dist/{}', 'find tests -type f -exec rimraf dist/{} +', 'for f in $(git ls-files tests); do rimraf "dist/$f"; done', 'while read -r f; do rimraf "dist/$f"; done < <(git ls-files tests)', 'git ls-files tests | xargs -I{} rimraf /tmp/out/{}',
+      'ls tests | xargs -I{} rimraf lib/{}'], 'allow');
+    each(['git ls-files tests | xargs -I{} rimraf ./{}', 'ls tests | xargs -I{} rimraf tests/{}', 'find tests -type f -exec rimraf ./{} +'], 'delete-test');
+  });
+});
+
+describe('Regression: a delete and a rename on one line', () => {
+  it('answers with the delete, at the critical level, in either order', () => {
+    for (const rename of ['git -C tests mv helpers.js helpers.js.bak', '(cd tests && mv helpers.js helpers.js.bak)', 'mv tests/a.test.js tests/a.test.js.bak', 'git -C tests mv widget.test.js ../src/widget.js']) {
+      for (const remove of ['rm dist/widget.test.js', 'rm -rf tests', 'npx rimraf tests']) for (const command of [`${rename} && ${remove}`, `${remove}; ${rename}`]) for (const level of LEVELS) {
+        const { id, level: answered } = checkTool('Bash', { command }, level, REPO);
+        assert.deepStrictEqual([id, answered], ['delete-test', 'critical'], `${level}: ${command}`);
+      }
+    }
+  });
+});
+
+describe('Regression: a cd that may not move the shell', () => {
+  const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'protect-tests-folders-')));
+  after(() => fs.rmSync(project, { recursive: true, force: true }));
+  for (const folder of ['.git', 'src', 'tests/unit']) fs.mkdirSync(path.join(project, folder), { recursive: true });
+  const inside = path.join(project, 'tests');
+
+  it('keeps the test folder in mind when the cd can fail, or runs beside the shell', () => {
+    each(['cd ../nowhere; rm -r unit', 'cd ../nowhere || true; rm -r unit', 'cd ../nowhere && ls; rm -r unit', 'CD ../src && rm -r unit', 'env cd ../src; rm -r unit', '(cd ../src); rm -r unit', 'cd ../src | cat; rm -r unit', 'cd ../src & rm -r unit'], 'delete-test', inside);
+  });
+
+  it('follows a cd that works, or without which the line stops', () => {
+    each(['cd ../src; rm old.js', 'cd ../nowhere && rm old.js', 'cd ../nowhere || exit 1; rm old.js', 'cd ../nowhere || { echo no; exit 1; }; rm old.js', 'set -e; cd ../nowhere; rm old.js', 'cd ..; rm notes.txt', 'command cd ../src; rm old.js', 'cd "$DIR"; rm -rf foo'], 'allow', inside);
+  });
+});
+
 describe('Regression: words the shell puts together', () => {
   it('denies a name or a program split by quotes, a backslash, a variable or a glob', () => {
     each(['rm -rf te"st"s', 'r\\m -rf t\\ests', 'T=tests; rm -rf "$T"', 'T=te; rm -rf "${T}sts"', 'rm -rf "${D:-tests}"', 'T=(tests src/x); rimraf "${T[@]}"', 'CMD="rimraf tests"; $CMD', '$(which rimraf) tests', 'rm -rf [t]ests', 'rm -rf tes?s',
@@ -181,6 +247,7 @@ describe('Regression: reading a line as words', () => {
       ['brace lists', repeat('{a,b}', 'rm '), 'allow'], ['open braces', repeat('{a,', 'rm '), 'allow'], ['globs', repeat('te*x ', 'rm '), 'allow'], ['heredocs', repeat('cat <<a\nx\na\n'), 'allow'], ['open heredocs', repeat('<<a '), 'allow'],
       ['substitutions', repeat('$(a) '), 'allow'], ['nested substitutions', repeat('$('), 'allow'], ['nested defaults', repeat('${a:-', 'echo '), 'allow'], ['a variable that holds itself', repeat('D=$D$D; '), 'allow'], ['groups with a cd', repeat('{ cd a; rm x; }; '), 'allow'],
       ['nested xargs', repeat('xargs '), 'allow'], ['nested find', repeat('find . -exec '), 'allow'], ['pipes into xargs', repeat('ls | xargs rm | '), 'allow'], ['deletes in code', repeat("rm('a');", 'node -e "', '"'), 'allow'],
+      ['assignments in code', repeat("a='b';rm(a);", 'node -e "', '"'), 'allow'], ['quotes that never end', repeat("'a\\\\", 'node -e "', '"'), 'allow'], ['folders left and entered', repeat('cd ../x; ', 'cd tests; '), 'allow'],
       ['parent folders', repeat('../a ', 'cd b/c; rm '), 'allow'], ['brace lists, then a delete of tests', repeat('{a,b} ', 'rimraf ', 'tests'), 'delete-test'],
     ];
     assertInStep(SCRIPT, (guard, command, cwd) => {
