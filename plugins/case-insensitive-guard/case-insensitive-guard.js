@@ -920,6 +920,9 @@ function walk(command, cwd, fsx, plain) {
     const link = segs[si].joined || connector; // the operator before this command
     if (link && link !== '&&' && link !== '|') {
       if (ifSkipped.length) near = union(near, ifSkipped);
+      // A folder that is not there holds no file to hit. Kept while they are few,
+      // since a later `cd ..` can lead back out of one.
+      if (near?.length > 32) near = near.filter(d => fsx.isDirectory(d));
       ifSkipped = [];
       for (const [kept, key] of onlyInChain) kept.delete(key);
       onlyInChain = [];
