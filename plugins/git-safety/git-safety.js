@@ -748,7 +748,9 @@ function respell(src, how, outer = 0) {
     const from = [broken, top.open].filter((x) => x >= 0);
     if (from.length) { edits.push([Math.min(...from), src.length, '']); moved = true; }
   }
-  if (!outer && broken >= 0 && /^bash [34]$/.test(how)) {
+  // The same for a $( ) that never closes, because the text in it never meets the delimiter as this
+  // shell reads it.
+  if (!outer && broken >= 0 && (/^bash [34]$/.test(how) || unended.some((h) => h.as !== h.delim))) {
     const before = edits.filter(([, to]) => to <= read.unit);
     return { text: before.length ? spell(src, before.concat([[read.unit, src.length, '']])) : src, moved };
   }

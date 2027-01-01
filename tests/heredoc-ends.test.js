@@ -85,6 +85,7 @@ const TEXT = {
   'a list and an operator in quotes': (x) => message(`1) write ${x} as "a; b"`),
   'two messages with lists': (x) => `${message(`1) ${x} $A`)} && ${message(`1) ${x} "b"`)}`,
   'text piped into a reader': (x) => `echo "$(cat <<'EOF'\n1) ${x}\nEOF\n)" | cat`,
+  'a message with a $-quoted delimiter': (x) => message(`1) never ${x}\n2) ok`, "$'EOF'"),
   'a $-quoted delimiter': (x) => `cat > notes.md <<$'EOF'\nnever ${x}\nEOF`,
   'a smiley': (x) => message(`${x} is refused now :)`),
   'a lone apostrophe': (x) => message(`Don't allow ${x}`),
