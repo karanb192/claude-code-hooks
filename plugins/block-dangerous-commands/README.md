@@ -2,7 +2,7 @@
 
 > PreToolUse guard for Bash: blocks dangerous shell commands (rm -rf ~, fork bombs, curl|sh, force push to main) before they run.
 
-A `PreToolUse` hook fires before every `Bash` call and tests the command against a curated pattern list: rm targeting home (`~`, `$HOME`, `${HOME}`, `/home/<user>`, `/Users/<user>`) or everything in it (`~/*`), root or system directories, the cwd (`.`, or a glob of every name such as `*` or `?*`) or its parent (`..`), dd or mkfs to disk devices (including macOS `/dev/disk*`, SD cards and `/dev/disk/by-id` links, with any mkfs options before the device), fork bombs, curl/wget piped to any shell (`sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`, `csh`, `tcsh`, `fish`, `busybox sh`, also behind `sudo`, `env`, `setsid` and similar wrappers) or run through `bash <(curl ...)`, `bash < <(curl ...)`, `bash <<< "$(curl ...)"` or `sh -c "$(curl ...)"` (with shell options such as `-lc` first, and backticks in place of `$(...)`), force push to main/master (flag before or after the branch, or a `+main` refspec), `git reset --hard`, `git clean -f`, chmod 777 (also `0777`, `1777` and `a+rwx`), docker volume deletion (`docker volume rm|remove|prune`, also after global options such as `--context`, `docker compose down -v` and `docker system prune --volumes`), and more. A protected path is judged the same in any spelling that names it (`/./etc`, `//etc`, `/tmp/../etc`, `of=//dev/sda`). On a match it denies the call and shows the pattern id and reason, so Claude knows exactly why. Three safety levels control how much is blocked, and per-level ask mode turns a hard deny into a prompt you approve or reject. Every block/ask is logged to `~/.claude/hooks-logs/<date>.jsonl`.
+A `PreToolUse` hook fires before every `Bash` call and tests the command against a curated pattern list: rm targeting home (`~`, `$HOME`, `${HOME}`, `/home/<user>`, `/Users/<user>`) or everything in it (`~/*`), root or system directories, the cwd (`.`, or a glob of every name such as `*` or `?*`) or its parent (`..`), dd or mkfs to disk devices (including macOS `/dev/disk*`, SD cards and `/dev/disk/by-id` links, with any mkfs options before the device), fork bombs, curl/wget piped to any shell (`sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`, `csh`, `tcsh`, `fish`, `busybox sh`, also behind `sudo`, `env`, `setsid` and similar wrappers) or run through `bash <(curl ...)`, `bash < <(curl ...)`, `bash <<< "$(curl ...)"` or `sh -c "$(curl ...)"` (with shell options such as `-lc` first, and backticks in place of `$(...)`), force push to main/master (flag before or after the branch, or a `+main` refspec), `git reset --hard`, `git clean -f`, chmod 777 (also `0777`, `1777` and `a+rwx`), docker volume deletion (`docker volume rm|remove|prune`, also after global options such as `--context`, `docker compose down -v` and `docker system prune --volumes`), and more. A protected path is judged the same in any spelling that names it (`/./etc`, `//etc`, `/tmp/../etc`, `of=//dev/sda`), and an `rm` the same wherever that path stands among its operands. On a match it denies the call and shows the pattern id and reason, so Claude knows exactly why. Three safety levels control how much is blocked, and per-level ask mode turns a hard deny into a prompt you approve or reject. Every block/ask is logged to `~/.claude/hooks-logs/<date>.jsonl`.
 
 ## Install
 
@@ -65,7 +65,22 @@ Before matching, the guard reads the command the way bash splits it, so the spel
 - Quotes and escapes inside a word are removed. `r''m -rf ~`, `"rm" -rf ~`, `r\m -rf ~` and `$'\x72m' -rf ~` are all `rm -rf ~`, and `rm -rf "/"` is `rm -rf /`.
 - A name assigned earlier in the line is replaced: `g=git; $g push --force origin main` is a force push.
 - A command substitution, the program given to `sh -c` or `eval`, and a heredoc fed to a shell are read as commands too.
+- A program is known by its other names: `RM` and `GIT` (macOS ignores case in a program name), `grm` and `gchmod` (the GNU tools as Homebrew installs them), `rm.exe`. `grm --cached` is left alone, because there `grm` is an alias of `git rm`.
+- Every operand of an `rm` is read, with options before, between or after them, and behind `sudo`, `env`, `xargs`, `find -exec`, `ssh host`, `docker exec web` and similar. `rm a.txt -rf /` and `rm a.txt /var/log/x` are refused like `rm -rf /` and `rm /var/log/x`. See [Places an rm may not delete](#places-an-rm-may-not-delete).
 - Flags count in any spelling git and sudo accept: inside a short-flag cluster (`git push -uf origin main`), as a long form or abbreviation (`git clean --force`, `git reset --har`), and with other options in between (`git clean -d -f`, `sudo -n rm`).
+
+### Places an `rm` may not delete
+
+| Place | Refused | Allowed |
+|-------|---------|---------|
+| `/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/System` | the folder and everything below it | a named entry in a temp folder, see below |
+| `/opt`, `/Library`, `/Applications`, `/Volumes`, `/private`, `/root` | the folder, and everything in it by a glob (`/opt/*`) | a path below it: `/opt/app/dist`, `/Library/Caches/x`, `/Applications/Example.app`, `/root/app/dist` |
+| `/`, `/home`, `/Users`, every home folder (`~`, `$HOME`, `${HOME:?}`, `~root`, `/Users/alice`) | the folder, and everything in it by a glob | a path below a home folder |
+| the current folder (`.`, `*`, `"$PWD"`, `$(pwd)`) and its parents (`..`) | the folder, and everything in it by a glob | a name in it |
+
+A name is compared without regard to case (`/VAR/log`), since a macOS disk ignores it. The full path macOS prints is the same place (`/private/etc`, `/System/Volumes/Data/Users/alice`). A quoted path may hold spaces (`"/etc/my dir"`). A brace list is read word by word (`/{etc,usr}`), and a glob counts when it matches a protected folder (`/e*`). A path below an entry of a temp folder is an ordinary path when it is written in full: `/private/var/folders/ab/cd/T/tmp.X1/repo/dist`.
+
+### Harmless forms
 
 Two harmless forms are allowed only on a line the guard understands to its end. Every word is typed out with letters, digits and `. / : @ = ~ , + -`, and the commands are joined by `;`, `&`, `&&`, `||` or a line break. `ls`, `pwd` and `echo` may stand beside them, and a command may end in `2>&1`, `>&2` or a redirect to `/dev/null`:
 
