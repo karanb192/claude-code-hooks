@@ -770,24 +770,38 @@ describe('compaction', () => {
   });
 });
 
-// Writes the input in parts with a pause between them, as a slow or busy writer does.
-function runInParts(parts, env = {}, pauseMs = 150) {
+// Loaded with node -r: reports each part the script reads. setImmediate runs
+// after the script has taken that part, so the next one cannot be joined to it.
+const reportReads = path.join(tmp, 'report-reads.js');
+fs.writeFileSync(reportReads, `
+const { push } = process.stdin;
+process.stdin.push = function (part, ...rest) {
+  const more = push.call(this, part, ...rest);
+  if (part) setImmediate(() => process.send('read'));
+  return more;
+};
+`);
+
+// Writes each part only after the script has read the one before it.
+function runInParts(parts, env = {}, { pauseBeforeLastMs = 0 } = {}) {
   const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CACHE_TAX_')));
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [SCRIPT], { env: Object.assign(base, { HOME: tmp, USERPROFILE: tmp }, env) });
+    const child = spawn(process.execPath, ['-r', reportReads, SCRIPT], {
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'], env: Object.assign(base, { HOME: tmp, USERPROFILE: tmp }, env),
+    });
+    const left = [...parts];
+    const write = () => (left.length ? child.stdin.write(left.shift()) : child.stdin.end());
+    const next = () => (left.length === 1 && pauseBeforeLastMs ? setTimeout(write, pauseBeforeLastMs) : write());
+    let reads = 0;
     let out = '';
     let err = '';
     child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
     child.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
+    child.stdin.on('error', () => {}); // a script that stops reading early closes the pipe
+    child.on('message', () => { reads++; next(); });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, out: out.trim(), err: err.trim() }));
-    child.stdin.on('error', () => {}); // the script may exit before the last part is written
-    const next = (i) => {
-      if (i === parts.length) return child.stdin.end();
-      child.stdin.write(parts[i]);
-      setTimeout(next, pauseMs, i + 1);
-    };
-    setTimeout(next, pauseMs, 0);
+    child.on('close', (code) => resolve({ code, reads, out: out.trim(), err: err.trim() }));
+    next();
   });
 }
 
@@ -798,11 +812,21 @@ describe('reading the input', () => {
     assert.strictEqual(r.code, 0);
     assert.match(JSON.parse(r.out).systemMessage, /the 1h prompt cache lapsed 2h00m ago/);
   });
-  it('warns when the input arrives late and in parts', async () => {
-    const text = JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: 's-late', prompt: 'hi' });
+  it('warns when the input arrives in parts, each after the one before was read', async () => {
+    const text = JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: 's-parts', prompt: 'hi' });
     const r = await runInParts([text.slice(0, 20), text.slice(20, 60), text.slice(60)], { CACHE_TAX_BLOCK: '' });
+    assert.strictEqual(r.reads, 3);
     assert.strictEqual(r.code, 0);
     assert.match(JSON.parse(r.out).systemMessage, /the 1h prompt cache lapsed 2h00m ago/);
+  });
+  it('judges by the clock at the end of the input, not at the start', async () => {
+    // The 5m cache lapses about a second after the script starts; the last part arrives after that.
+    const p = writeTranscript(tmp, [{ ts: Date.now() - 300000 + 1500, write: 1000, read: 299000, tier: '5m' }]);
+    const text = JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: p, session_id: 's-clock', prompt: 'hi' });
+    const r = await runInParts([text.slice(0, 30), text.slice(30)], { CACHE_TAX_BLOCK: '' }, { pauseBeforeLastMs: 2500 });
+    assert.strictEqual(r.reads, 2);
+    assert.strictEqual(r.code, 0);
+    assert.match(JSON.parse(r.out).systemMessage, /prompt cache lapsed/);
   });
   it('keeps a character whole when its bytes arrive in two parts', async () => {
     const home = fs.mkdtempSync(path.join(tmp, 'home-'));
@@ -810,6 +834,7 @@ describe('reading the input', () => {
     const bytes = Buffer.from(JSON.stringify({ hook_event_name: 'UserPromptSubmit', transcript_path: lapsed(), session_id: id, prompt: 'hi' }), 'utf8');
     const cut = bytes.indexOf(0xf0) + 2; // inside the four bytes of the emoji
     const r = await runInParts([bytes.subarray(0, cut), bytes.subarray(cut)], { CACHE_TAX_BLOCK: '', HOME: home, USERPROFILE: home });
+    assert.strictEqual(r.reads, 2);
     assert.strictEqual(r.code, 0);
     const logDir = path.join(home, '.claude', 'hooks-logs');
     const lines = fs.readdirSync(logDir).flatMap((f) => fs.readFileSync(path.join(logDir, f), 'utf8').trim().split('\n')).map((l) => JSON.parse(l));

@@ -483,15 +483,15 @@ async function readStdin() {
 
 async function main() {
   const argv = process.argv.slice(2);
-  const nowMs = Date.now();
   if (argv.includes('--render')) {
     // Never reads stdin: the skill runs it with no payload and an inherited stdin could block.
     const i = argv.indexOf('--transcript');
     const tp = (i >= 0 && argv[i + 1]) || process.env.CLAUDE_TRANSCRIPT_PATH || guessTranscript(process.cwd());
-    process.stdout.write(renderCard(tp, nowMs) + '\n');
+    process.stdout.write(renderCard(tp, Date.now()) + '\n');
     return 0;
   }
   const payload = await readStdin();
+  const nowMs = Date.now(); // read after the input: the cache can lapse while a slow prompt arrives
   if (argv.includes('--statusline') || (!payload.hook_event_name && (payload.prompt_cache || payload.context_window))) {
     process.stdout.write(statusLine(payload, nowMs) + '\n');
     return 0;
