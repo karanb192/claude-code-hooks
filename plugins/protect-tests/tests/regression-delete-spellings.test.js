@@ -101,7 +101,7 @@ describe('Regression: programs that delete', () => {
   it('denies rimraf, del-cli and trash-cli on tests, however they are started', () => {
     each(['rimraf tests', 'npx rimraf tests/a.test.js', 'npx -y rimraf@5 ./tests', 'npx -p rimraf rimraf tests', 'npx rimraf --glob "tests/**"', 'npx rimraf "**/*.test.js"', 'npx -c "rimraf tests"', 'npm exec -- rimraf tests',
       'pnpm exec rimraf tests', 'pnpm --dir tests exec rimraf unit', 'pnpm dlx rimraf tests', 'yarn rimraf tests', 'bunx rimraf tests', './node_modules/.bin/rimraf tests', 'node node_modules/rimraf/bin.js tests', 'npx del-cli tests',
-      'npx trash-cli tests', 'npx cross-env A=1 rimraf tests', 'npx rimraf dist tests', 'npx rimraf dist && npx rimraf tests', 'grm -rf tests', 'gio trash "tests"'], 'delete-test');
+      'npx trash-cli tests', 'npx cross-env A=1 rimraf tests', 'npx rimraf dist tests', 'npx rimraf dist && npx rimraf tests', 'su -c "rimraf tests"', 'script -q /dev/null rimraf tests', 'function clean { rimraf tests; }; clean', 'grm -rf tests', 'gio trash "tests"'], 'delete-test');
   });
 
   it('allows the same programs on other paths, and their names as text', () => {
@@ -117,8 +117,10 @@ describe('Regression: programs that delete', () => {
 
   it('denies a delete by inline code', () => {
     each([`python3 -c "import shutil; shutil.rmtree('tests')"`, `python3 -c "import os; os.remove('tests/a.py')"`, `python3 - <<'EOF'\nimport shutil\nshutil.rmtree("tests")\nEOF`, `node -e "require('fs').rmSync('tests', { recursive: true })"`,
-      `node -e "require('child_process').execSync('npx rimraf tests')"`, `ruby -e "File.delete('tests/a_test.rb')"`], 'delete-test');
-    each([`python3 -c "import shutil; shutil.rmtree('dist'); print(open('tests/a.py').read())"`, `python3 -c "import os; print(os.listdir('tests'))"`, `node -e "require('fs').rmSync('dist', { recursive: true })"`], 'allow');
+      `node -e "require('child_process').execSync('npx rimraf tests')"`, `ruby -e "File.delete('tests/a_test.rb')"`,
+      `node --eval="require('fs').rmSync('tests')"`, `awk 'BEGIN { system("rimraf tests") }'`], 'delete-test');
+    each([`python3 -c "import shutil; shutil.rmtree('dist'); print(open('tests/a.py').read())"`, `python3 -c "import os; print(os.listdir('tests'))"`, `node -e "require('fs').rmSync('dist', { recursive: true })"`,
+      `awk '/rimraf/ { print }' tests/a.test.js`, `awk '{ system("echo " $1) }' tests/a.txt`], 'allow');
   });
 });
 

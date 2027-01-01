@@ -546,9 +546,9 @@ const STARTERS = {
   nice: { values: /^(?:-n|--adjustment)$/ }, ionice: { values: /^-[cnp]$/ }, timeout: { values: /^(?:-[sk]|--signal|--kill-after)$/, skip: 1 },
   gtimeout: { values: /^(?:-[sk]|--signal|--kill-after)$/, skip: 1 }, stdbuf: { values: /^-[ioe]$/ }, exec: { values: /^-a$/ }, time: { values: /^-[fo]$/ },
   caffeinate: { values: /^-[tw]$/ }, flock: { values: /^-[wE]$/, skip: 1 }, watch: { values: /^(?:-n|--interval)$/ }, dotenv: { values: /^-[evc]$/ },
-  nohup: {}, command: {}, builtin: {}, noglob: {}, nocorrect: {}, setsid: {}, arch: {}, chronic: {}, unbuffer: {}, busybox: {}, toybox: {}, shx: {}, 'cross-env': {},
+  script: { values: /^-[tT]$/, skip: 1 }, nohup: {}, command: {}, builtin: {}, noglob: {}, nocorrect: {}, setsid: {}, arch: {}, chronic: {}, unbuffer: {}, busybox: {}, toybox: {}, shx: {}, 'cross-env': {},
 };
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'cross-env-shell']);
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'su', 'cross-env-shell']);
 const RUNNERS = new Set(['npx', 'bunx', 'pnpx', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'corepack']);
 const RUNNER_VALUES = /^(?:-[pCFw]|--(?:package|dir|cwd|filter|workspace|prefix))$/;
 const SEARCHERS = new Set(['grep', 'egrep', 'fgrep', 'ggrep', 'rg', 'ag', 'ack']);
@@ -925,7 +925,8 @@ function readVerdict(line, cwd, root) {
       }
       if (INLINE_CODE.test(program)) {
         const at = args.findIndex(a => /^(?:-[a-zA-Z]*[ceEpr]|--eval|--print|eval)$/.test(a));
-        if (at >= 0) readCode(args[at + 1] || '', state, depth);
+        const joined = args.find(a => /^--(?:eval|print)=/.test(a));
+        if (at >= 0 || joined) readCode(joined ?? (args[at + 1] || ''), state, depth);
         else if (/\/(?:rimraf|del-cli|trash-cli|premove)(?:\/|$)/.test(args[0] || '')) { argv = ['rimraf', ...args.slice(1)]; continue; }
         else if (io.text && !operandsOf(args).some(a => a !== '-')) readCode(io.text, state, depth);
         return {};
@@ -953,6 +954,7 @@ function readVerdict(line, cwd, root) {
         case 'mapfile': case 'readarray':
           state.vars[operandsOf(args, /^-[dnOsuCc]$/)[0] || 'MAPFILE'] = [io.feed ? TEST_ITEM : HIDDEN];
           return {};
+        case 'awk': case 'gawk': readCode(operandsOf(args, /^-[Fvf]$/)[0] || '', state, depth); return { feed: io.feed };
         case 'mv': case 'gmv': readMove(args, state); return {};
         case 'git': return readGit(args, state, io, depth);
         case 'gio': case 'gvfs-trash':
@@ -1161,7 +1163,9 @@ function readVerdict(line, cwd, root) {
       let before = {};
       let given; // whether < <( ) lists tests
       const finish = (op) => {
-        const first = words.findIndex(w => !KEYWORDS.has(w.bare));
+        // function NAME { is followed by a command, as { is.
+        const head = words[0]?.bare === 'function' ? 2 : 0;
+        const first = words.findIndex((w, k) => k >= head && !KEYWORDS.has(w.bare));
         if (given && deletesLater && words[0]?.bare === 'done') report('delete-test');
         if (first >= 0) before = command(words.slice(first), state, { piped, feed: (piped && before.feed) || given, text: input ?? (piped ? before.output : undefined), inPipe: piped || op === '|' }, depth);
         words = [];
