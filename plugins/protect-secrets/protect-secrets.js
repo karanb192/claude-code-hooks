@@ -249,7 +249,7 @@ const BASH_PATTERNS = [
   // CRITICAL
   // A word is a run of pieces (quoted span, escape, plain char). Each kind starts with a
   // different character, so a non-match stays linear, and `-F'='` or `".env"` still match.
-  { level: 'critical', id: 'grep-env',           regex: /\b(grep|rg|egrep|fgrep|ag|awk|gawk)\b(?:\s+(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s|;&"'\\])+)*\s+(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s|;&"'\\])*?(?:'[^']*|"[^"]*)?\.env\b/i, reason: 'Reading .env via text tools exposes secrets' },
+  { level: 'critical', id: 'grep-env',           regex: /\b(grep|rg|egrep|fgrep|ag|awk|gawk)\b(?:\s+(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s|;&"'\\])+)*\s+(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s|;&"'\\])*?(?:'[^']*|"[^"]*)?\.env\b/i, searchPattern: true, reason: 'Reading .env via text tools exposes secrets' },
   { level: 'critical', id: 'cat-env',            regex: /\b(cat|less|head|tail|more|bat|view)\s+[^|;]*\.env\b/i,           reason: 'Reading .env file exposes secrets' },
   { level: 'critical', id: 'cat-ssh-key',        regex: /\b(cat|less|head|tail|more|bat)\s+[^|;]*(id_rsa|id_ed25519|id_ecdsa|id_dsa|\.pem|\.key)\b/i, reason: 'Reading private key' },
   { level: 'critical', id: 'cat-aws-creds',      regex: /\b(cat|less|head|tail|more)\s+[^|;]*\.aws\/credentials/i,         reason: 'Reading AWS credentials' },
@@ -1016,6 +1016,182 @@ function spacedMatch(p, cmd) {
   return shellViews(spaced).some(v => p.regex.test(maskTemplates(v.text)) || p.regex.test(maskTemplates(maskSeparatorsApart(v.text))));
 }
 
+// grep-env reads .env in any word after a search tool, and the text to search for is one of those
+// words. searchPattern: the rule lets go when .env is only that text, as in grep -rn "process.env" src.
+// Shown means the options are ones listed here, every word is one the shell passes on as typed, and no
+// command on the line can run anything (lineIsPlain), so the names a search prints (ls -a | grep .env)
+// reach no xargs, substitution or loop that opens them. A git command after the pipe could take them
+// with --pathspec-from-file, so that is refused too. Anything else stays refused. awk is not listed:
+// its first operand is a program, which can open a file itself.
+const RG_LONG_FLAG = new Set(['--ignore-case', '--smart-case', '--case-sensitive', '--fixed-strings', '--word-regexp',
+  '--line-number', '--no-line-number', '--count', '--files-with-matches', '--heading', '--no-heading', '--only-matching',
+  '--invert-match', '--with-filename', '--no-filename', '--quiet']);
+const RG_LONG_VALUE = new Set(['--glob', '--type', '--type-not', '--context', '--after-context', '--before-context',
+  '--max-count', '--regexp', '--color']);
+const GREP_SEARCH = {
+  flag: GREP_SHORT_FLAG + 'rR0123456789', value: 'ABCme',
+  longFlag: new Set([...GREP_LONG_FLAG, '--recursive', '--dereference-recursive']),
+  longValue: new Set([...GREP_LONG_VALUE, '--include', '--exclude', '--exclude-dir'].filter(o => !/^--(?:devices|directories)$/.test(o))),
+  // BSD grep reads a value of --context only after =.
+  attachedOnly: '--context',
+};
+const SEARCH_TOOLS = {
+  grep: GREP_SEARCH, egrep: GREP_SEARCH, fgrep: GREP_SEARCH,
+  rg: { flag: 'niSswxFvoclNHIqp', value: 'ABCmgtTe', longFlag: RG_LONG_FLAG, longValue: RG_LONG_VALUE },
+  ag: { flag: 'isSwQvlc', value: '', longFlag: new Set(), longValue: new Set() },
+};
+const NAME_FILTER = /^(?:g|--glob|--include)$/;
+const SECRET_DIR_PART = /(?:^|[\/=])\.(?:ssh|aws|kube|gnupg|azure|docker|config\/gcloud)(?:\/|$)/;
+// Extensions and rg type names of source code. A filter for anything else (*.json, *.yml, *.txt)
+// could pick a file that holds secrets, such as credentials.json.
+const SOURCE_EXT = new Set(['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rb', 'go', 'rs', 'rust', 'java', 'kt', 'kts',
+  'kotlin', 'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'php', 'vue', 'svelte', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'md', 'mdx',
+  'markdown', 'sql', 'lua', 'dart', 'ex', 'exs', 'scala', 'ruby', 'python']);
+// A file filter that keeps source files only (*.ts, *.{ts,tsx}), or for rg one that leaves names
+// out (!dist/**). grep reads a leading ! as part of the name.
+function plainFilter(v, negatable) {
+  if (v.startsWith('!')) return negatable;
+  const m = /^\*\.(?:(\w+)|\{(\w+(?:,\w+)*)\})$/.exec(v);
+  return !!m && (m[1] || m[2]).split(',').every(ext => SOURCE_EXT.has(ext.toLowerCase()));
+}
+// head, tail and wc with options that only cut or count the lines they are piped: -5, -n5, -n 5,
+// -c 5, wc -l. Any other word would be a file to read.
+function onlyCuts(c) {
+  const args = argv(c);
+  const w = args[0];
+  if (args.length !== c.words.length || !w || args.some(x => x.spans.length || x.dynamic)) return false;
+  if (w.value === 'wc') return args.slice(1).every(x => /^-[lwcm]+$/.test(x.value));
+  if (w.value !== 'head' && w.value !== 'tail') return false;
+  for (let i = 1; i < args.length; i++) {
+    if (/^-(?:\d+|[nc]\d+)$/.test(args[i].value)) continue;
+    if (!/^-[nc]$/.test(args[i].value) || !/^\d+$/.test(args[++i]?.value || '')) return false;
+  }
+  return true;
+}
+// ls with options and plain paths: it prints names, which a search may filter.
+function onlyLists(c, src) {
+  const args = argv(c);
+  const w = args[0];
+  return args.length === c.words.length && !!w && !w.spans.length && !w.dynamic && w.value === 'ls'
+    && args.slice(1).every(x => !x.dynamic && !activeGlob(x, src));
+}
+// The shell passes the word on as typed, or expands a * that cannot name a dotfile. The braces of
+// --include=*.{ts,tsx} and --exclude-dir={a,b} only repeat the option. $'...' and $"..." are not read
+// here exactly as every shell reads them.
+function plainWord(word, src) {
+  if (word.dynamic || SECRET_DIR_PART.test(word.value)) return false;
+  if (word.spans.some(s => s.kind === 'ansi' || (s.kind === 'dq' && src[s.start - 2] === '$'))) return false;
+  // A * ? [ or { outside quotes is expanded by the shell, into other words than the ones typed:
+  // --exclude={a,b} becomes two words, and * can become a file named like an option.
+  for (let p = word.start; p < word.end; p++) {
+    if (/[*?[{]/.test(src[p]) && !word.spans.some(s => p >= s.start && p < s.end)) return false;
+    // A $ or a backtick outside single quotes starts an expansion in some form ($x, $(..), ${..},
+    // $[..], $'..'), unless the $ ends the word or the quoted text, as in "^.env$".
+    if (src[p] !== '$' && src[p] !== '`') continue;
+    if (word.spans.some(s => s.kind === 'sq' && p >= s.start && p < s.end)) continue;
+    if (src[p] === '`' || !(p + 1 >= word.end || src[p + 1] === '"')) return false;
+  }
+  return true;
+}
+// The words of one search that hold its pattern, each with the option it is glued to; null when the
+// options are not all known. A glob in or before the pattern can become several words, and only the
+// first of them is the pattern. An operand before -e is the pattern when POSIXLY_CORRECT is set.
+function patternWords(tool, ops, src) {
+  const given = [];
+  const operands = [];
+  let options = true;
+  for (let j = 0; j < ops.length; j++) {
+    const v = ops[j].value;
+    if (options && v === '--') { options = false; continue; }
+    if (!options || !/^-./.test(v)) { operands.push(ops[j]); continue; }
+    // An option after the first operand: with POSIXLY_CORRECT set the tool takes it for a file name.
+    if (operands.length) return null;
+    let name = v.replace(/=[\s\S]*$/, '');
+    let glued = v.length > name.length ? name.length + 1 : 0;
+    if (v.startsWith('--')) {
+      if (!glued && tool.longFlag.has(name)) continue;
+      if (!tool.longValue.has(name) || (!glued && name === tool.attachedOnly)) return null;
+    } else {
+      let c = 1;
+      while (c < v.length && tool.flag.includes(v[c])) c++;
+      if (c === v.length) continue;
+      name = v[c];
+      if (!tool.value.includes(name)) return null;
+      glued = c + 1 < v.length ? c + 1 : 0;
+    }
+    const word = glued ? ops[j] : ops[++j];
+    if (!word) return null;
+    if (NAME_FILTER.test(name) && !plainFilter(word.value.slice(glued), name !== '--include')) return null;
+    if ((name === 't' || name === '--type') && !SOURCE_EXT.has(word.value.slice(glued))) return null;
+    if (name !== 'e' && name !== '--regexp') continue;
+    if (operands.length) return null;
+    given.push({ word, option: v.slice(0, glued) });
+  }
+  const found = given.length ? given : operands.slice(0, 1).map(word => ({ word, option: '' }));
+  if (!found.length) return null;
+  const last = found[found.length - 1].word;
+  // A glob anywhere among the words can add an option (a file named -eKEY) or name a secret file (id_*).
+  if (ops.some(w => !/^--(?:include|exclude|exclude-dir)=/.test(w.lead) && activeGlob(w, src))) return null;
+  // The words the tool opens: every operand, or every one after the pattern.
+  found.files = given.length ? operands : operands.slice(1);
+  return found;
+}
+function onlySearchedFor(cmd, safetyLevel) {
+  // A joined line or a carriage return is not read here as every shell reads it. The length bound
+  // keeps the checks below fast.
+  if (cmd.length > 5000 || /\\\n|\r/.test(cmd)) return false;
+  const read = readShell(cmd);
+  const words = read.top.cmds.flatMap(c => c.words).filter(w => !w.op);
+  if (!read.sure || read.frames.length > 1 || !words.every(w => plainWord(w, cmd))) return false;
+  if (read.top.cmds.some(c => c.words.some(w => w.target))) return false;
+  // The line is one search, alone, after an ls whose names it filters, or piped into head, tail or wc
+  // that only cut or count its lines. The refusal also covers what the rest of a longer line does
+  // (grep process.env src; cat id_*), so next to any other command it stays.
+  const cmds = read.top.cmds;
+  const at = cmds.length > 1 && onlyLists(cmds[0], cmd) ? 1 : 0;
+  if (cmds.length <= at || cmds[cmds.length - 1].op || cmds.slice(0, -1).some(c => c.op !== '|') || cmds.some(c => c.group)
+    || commandIndex(argv(cmds[at])) !== 0 || !Object.hasOwn(SEARCH_TOOLS, argv(cmds[at])[0]?.value || '')
+    || !cmds.slice(at + 1).every(onlyCuts)) return false;
+  const patterns = [];
+  const names = [];
+  let piped = false;
+  for (const c of read.top.cmds) {
+    const args = argv(c);
+    const k = commandIndex(args);
+    const w = args[k];
+    if (!w || w.spans.length || !Object.hasOwn(SEARCH_TOOLS, w.value)) {
+      if (piped && /^(?:git|gh)$/.test(w?.value)) return false;
+      if (names.length && /^\|&?$/.test(c.op)) piped = true;
+      // Only the arguments of echo and printf may name a secret file: they print the name.
+      const prints = /^(?:echo|printf)$/.test(w?.value);
+      if (c.words.some(x => !x.op && (x.target || !prints) && (/\.env\b/i.test(x.value) || checkFilePath(x.value.replace(/^[^=]*=/, ''), 'strict').blocked))) return false;
+      continue;
+    }
+    // No redirect: shells do not agree with each other on where 2&>x or 12>&1 begins, and a
+    // number left over would be a word of the search.
+    if (c.words.some(x => x.target)) return false;
+    const found = patternWords(SEARCH_TOOLS[w.value], args.slice(k + 1), cmd);
+    // A pattern that is a path to .env (grep "/tmp/.env") is a file name with the pattern left out.
+    if (!found || found.some(f => /\/\.env\b/i.test(f.word.value))) return false;
+    // Each file the search names is judged here, as a file: the later check of the whole line reads
+    // an attached option value (-tvue) differently and could take the file for a pattern.
+    if (found.files.some(f => /\.env\b/i.test(f.value) || checkFilePath(f.value, 'strict').blocked)) return false;
+    if (/^\|&?$/.test(c.op)) piped = true;
+    patterns.push(...found);
+    names.push(w);
+  }
+  const swap = (spots, to) => spots.reduceRight((out, s) => out.slice(0, (s.word || s).start) + to(s) + out.slice((s.word || s).end), cmd);
+  // lineIsPlain knows grep as a command that runs nothing; the other search tools here are the same.
+  if (!patterns.length || !lineIsPlain(readShell(swap(names, () => 'grep')))) return false;
+  // Without the pattern nothing on the line is refused at any level, and with only .env taken out of it
+  // nothing is at this level, so no other refusal is lost or lowered.
+  const aside = swap(patterns, s => s.option + 'x');
+  const renamed = swap(patterns, s => cmd.slice(s.word.start, s.word.end).replace(/\.env/gi, '_env'));
+  // An unchanged line (quotes inside the text: 'process.'env) would be checked for ever.
+  return aside !== cmd && renamed !== cmd
+    && !checkBashCommand(aside, 'strict').blocked && !checkBashCommand(renamed, safetyLevel).blocked;
+}
+
 // The xargs and find -exec rules refuse any line with cat after them, whatever the cat is. That refusal
 // is lifted only for a plain line taken apart at ; && and ||, when every part passes on its own:
 // - a list of file names that xargs or find -exec hands to a program that prints none of their text;
@@ -1483,6 +1659,7 @@ function checkBashCommand(cmd, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
 
 function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
   if (!cmd) return { blocked: false, pattern: null };
+  const typed = cmd;
   cmd = cmd.replace(/\\\r?\n\s*/g, ' ');
   const threshold = LEVELS[safetyLevel] || 2;
   const read = shellViews(cmd);
@@ -1495,7 +1672,8 @@ function judgeBashCommand(cmd, safetyLevel, rules = BASH_PATTERNS) {
   let rule = rules.find(p => LEVELS[p.level] <= threshold
     && ((p.quoted ? quoted : views).some(v => (!p.pre || p.pre.test(v)) && p.regex.test(v)) || (p.also && texts.some(t => p.also(t))))
     && (!p.stdinGrep || stdinGrepMatch(p, texts))
-    && (!p.spaced || spacedMatch(p, cmd)));
+    && (!p.spaced || spacedMatch(p, cmd))
+    && (!p.searchPattern || !onlySearchedFor(typed, safetyLevel)));
   if (rule && rule.unseen && !views.some(v => /\.env/i.test(v))) rule = { ...rule, reason: rule.unseen };
   // env-dump also reads each command in code, so a dump anywhere in the line counts.
   const dump = BASH_PATTERNS.find(p => p.id === 'env-dump');
