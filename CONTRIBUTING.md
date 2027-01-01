@@ -151,8 +151,9 @@ any commands.
 
 `<name>.js` is the hook (and, for card plugins, its own render CLI). It must:
 
-- Read the event JSON from **stdin**, `JSON.parse` it, and branch on
-  `data.hook_event_name`.
+- Read the event JSON from **stdin** as UTF-8 text (`process.stdin.setEncoding('utf8')`
+  before the first read, so a character split across two reads is decoded as it was
+  sent), `JSON.parse` it, and branch on `data.hook_event_name`.
 - **Never crash the agent loop**: on any error (bad JSON included) print `{}` and
   `exit 0`. Wrap `main()` in try/catch. (`cache-tax` is the one plugin that prints
   nothing on bad input; it also exits 0.)
