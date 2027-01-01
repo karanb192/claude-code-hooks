@@ -54,7 +54,7 @@ All optional, set via environment variables:
 | `HOOK_ASK_STRICT` | unset (deny) | Same, for `strict`-level matches. |
 | `HOOK_FAIL_OPEN` | unset (deny) | The literal string `true` lets the call through when the guard's own check throws, instead of denying it. See [When the guard fails](#when-the-guard-fails). |
 
-Ask mode is strictly opt-in and per level: only the literal string `true` enables it (`"1"` does not), and enabling it for one level never softens another. A common setup: keep `critical` on deny, set `HOOK_ASK_STRICT=true` so cautionary patterns prompt instead of blocking.
+Ask mode is strictly opt-in and per level: only the literal string `true` enables it (`"1"` does not), and enabling it for one level never softens another: when a line matches rules of two levels in different readings, a deny wins over a question. A common setup: keep `critical` on deny, set `HOOK_ASK_STRICT=true` so cautionary patterns prompt instead of blocking.
 
 Pair it with `protect-secrets` for coverage of secrets exposure (cat .env, printenv, ~/.ssh reads): that lives in a separate hook by design.
 
@@ -78,7 +78,7 @@ Before matching, the guard reads the command the way bash splits it, so the spel
 | `/`, `/home`, `/Users`, every home folder (`~`, `$HOME`, `${HOME:?}`, `~root`, `/Users/alice`) | the folder, and everything in it by a glob | a path below a home folder |
 | the current folder (`.`, `*`, `"$PWD"`, `$(pwd)`) and its parents (`..`) | the folder, and everything in it by a glob | a name in it |
 
-A name is compared without regard to case (`/VAR/log`), since a macOS disk ignores it. The full path macOS prints is the same place (`/private/etc`, `/System/Volumes/Data/Users/alice`). A quoted path may hold spaces (`"/etc/my dir"`). A brace list is read word by word (`/{etc,usr}`), and a glob counts when it matches a protected folder (`/e*`). A path below an entry of a temp folder is an ordinary path when it is written in full: `/private/var/folders/ab/cd/T/tmp.X1/repo/dist`.
+A glob counts as everything in a folder only when it covers all names (`*`, `?*`). In a home folder and the current one, a glob of the hidden names (`.*`, `.[!.]*`, `.??*`) counts too. A name is compared without regard to case (`/VAR/log`), since a macOS disk ignores it. The full path macOS prints is the same place (`/private/etc`, `/System/Volumes/Data/Users/alice`). A quoted path may hold spaces (`"/etc/my dir"`). A brace list is read word by word (`/{etc,usr}`), and a glob in the name of a folder counts when it matches a protected one (`/e*`, `/[[:lower:]]*/x`). A path below an entry of a temp folder is an ordinary path when it is written in full: `/private/var/folders/ab/cd/T/tmp.X1/repo/dist`.
 
 ### Harmless forms
 
@@ -123,7 +123,7 @@ The `rm` rules read the line as text, so a path that belongs to another command 
   - a variable, a glob, a brace list or a backslash, and an `rm` with anything in front of it but the redirects listed above. So `sudo`, `env` or `/bin/` there keeps the refusal, and `2>/dev/null rm -f /var/tmp/x.log` is allowed.
 - **`git rm --cached` leaves the files**, so `git rm -r --cached .` is allowed. It must be the only command on a literal line, with no other option than `-r`, `-q` and `--`, and the options before the paths.
 
-A line that any other rule refuses, and any other line, is judged as a whole. So `rm -rf out && ls "$HOME"`, `rm -f a.txt; ls / | sort` and `git rm -r --cached . && git add .` are refused. When the line holds a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it.
+A line that any other rule refuses, and any other line, is judged as a whole. So `rm -rf out && ls "$HOME"`, `rm -f a.txt; ls / | sort` and `git rm -r --cached . && git add .` are refused. When such a reading refuses a line with a command separator (`;`, `&`, `|` or a line break), the reason says so: "This rule reads the whole line, so a path that belongs to another command on the line can trigger it." It states the cause and gives no advice, and no verdict depends on it. A refusal that comes only from the operands of an `rm` (`rm a.txt -rf /; ls`) does not say it, because there the path is an operand of that `rm`.
 
 ### What it does not catch
 

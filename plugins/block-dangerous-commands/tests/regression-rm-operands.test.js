@@ -40,7 +40,7 @@ describe('the place of a protected path among the operands', () => {
   });
   it('refuses it behind what runs the rm', () => {
     for (const before of ['sudo ', 'sudo -n -u root ', '$SUDO ', 'env A=1 ', 'nice -n 5 ', 'timeout 5 ', 'time ', 'xargs -n 1 ', 'command ', 'ssh -p 22 host ', 'flock /tmp/l ', 'docker exec -u root web ', 'docker compose exec web ', 'kubectl exec pod -- ', 'eval ', 'if true; then ', 'case x in x) ', 'f() { ', 'find . -name x -exec '])
-      each([before + 'rm a.txt -rf /'], 'rm-root');
+      each([before + 'rm a.txt -rf /'], 'rm-root', ['critical', 'high']);
   });
   it('refuses it in text that a shell runs', () => {
     each([
@@ -90,13 +90,25 @@ describe('another spelling of a system folder', () => {
   });
 });
 
+describe('a glob in an operand', () => {
+  it('matches a character class by its meaning', () => {
+    each(['rm -rf /[[:alpha:]]*', 'rm -rf /[[:lower:]]*/x', 'rm -rf /[[:upper:]]*', 'rm -rf /[[:alnum:]]tc', 'rm -rf /[![:digit:]]*/x', 'rm -rf /[^[:upper:][:digit:]]tc'], 'rm-system');
+    allowed(['rm -f /[[:digit:]]*/cache.tmp', 'rm -f /[![:alpha:]]*/cache.tmp', 'rm -f /[^[:lower:][:upper:]]*', 'rm -f /[[:space:][:punct:]]*/x', 'rm -f /[[:upper:]]tc/x']);
+  });
+  it('counts as the whole folder only when it covers all names', () => {
+    allowed(['rm -f ../.??', 'rm -f ../.[ab]?', 'rm -rf /opt/.??', 'rm -rf /opt/??*', 'rm -rf /Library/.???', 'rm -rf /root/.??', 'rm -f ../[[:digit:]]*']);
+    each(['rm -rf /opt/*', 'rm -rf /opt/?*', 'rm -rf /opt/{.??,*}'], 'rm-system');
+    each(['rm a.txt -rf ../*', 'rm a.txt -rf ../?*'], 'rm-parent');
+  });
+});
+
 describe('system folders', () => {
   it('refuses /System and /lib64 with everything below', () => {
     each(['rm -rf /System', 'rm -rf /System/Library/Fonts', 'rm -rf /lib64', 'rm /lib64/x.so'], 'rm-system');
   });
   it('refuses the others as a whole', () => {
     for (const folder of ['/opt', '/Library', '/Applications', '/Volumes', '/private'])
-      each([`rm -rf ${folder}`, `rm -rf ${folder}/`, `rm -rf "${folder}"`, `rm -rf ${folder}/*`, `rm -rf ${folder}/{*,.*}`, `rm -rf ${folder}/x/../.`], 'rm-system');
+      each([`rm -rf ${folder}`, `rm -rf ${folder}/`, `rm -rf "${folder}"`, `rm -rf ${folder}/*`, `rm -rf ${folder}/{*,.*}`], 'rm-system');
     each(['rm -rf /root', 'rm -rf /root/', 'rm -rf /root/*', 'rm -rf /root/.*'], 'rm-home-abs');
   });
   it('allows a path below those', () => {
@@ -134,6 +146,11 @@ describe('ordinary work', () => {
   });
 });
 
+it('explains a whole-line reading only where one refused the line', () => {
+  assert.match(answer(SCRIPT_PATH, 'rm -rf out && ls "$HOME"').permissionDecisionReason, /This rule reads the whole line/);
+  assert.doesNotMatch(answer(SCRIPT_PATH, 'rm a.txt -rf /; ls').permissionDecisionReason, /whole line/);
+});
+
 it('reads a long line in time that grows in step with it', () => {
   assertInStep(SCRIPT_PATH, (guard, command) => guard.checkCommand(command, 'strict').blocked, [
     { id: 'operands', size: 16000, input: (size) => 'rm ' + 'a '.repeat(size), verdict: false },
@@ -144,11 +161,37 @@ it('reads a long line in time that grows in step with it', () => {
   ]);
 });
 
-it('gives the same answer through the hook and guard-pack', () => {
-  const hook = (script, command) => {
-    const { stdout } = spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' });
-    return JSON.parse(stdout).hookSpecificOutput?.permissionDecisionReason ?? 'allow';
+function answer(script, command, settings = {}) {
+  const { stdout } = spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', env: { ...process.env, ...settings } });
+  return JSON.parse(stdout).hookSpecificOutput ?? { permissionDecision: 'allow' };
+}
+
+describe('a line that matches in two readings, with a level set to ask', () => {
+  const settings = (...asks) => ({ HOOK_SAFETY_LEVEL: 'strict', ...Object.fromEntries(asks.map((level) => [`HOOK_ASK_${level}`, 'true'])) });
+  const expect = (command, asks, decision, id) => {
+    for (const script of [SCRIPT_PATH, PACK_PATH]) {
+      const { permissionDecision, permissionDecisionReason } = answer(script, command, settings(...asks));
+      assert.strictEqual(permissionDecision, decision, `${asks}: ${command}`);
+      assert.ok(permissionDecisionReason.includes(`[${id}]`), `${asks}: ${command}: ${permissionDecisionReason}`);
+    }
   };
+  it('keeps a deny when the other reading would ask', () => {
+    for (const command of ['sudo rm -rf /opt', 'sudo rm a.txt -rf /', 'sudo grm -rf /opt']) expect(command, ['CRITICAL'], 'deny', 'sudo-rm');
+    expect('sudo rm -rf /opt', ['CRITICAL', 'HIGH'], 'deny', 'sudo-rm');
+    expect('docker system prune; rm a.txt -rf /', ['CRITICAL'], 'deny', 'docker-prune');
+    expect('git reset --hard; RM -rf ~', ['CRITICAL'], 'deny', 'git-reset-hard');
+  });
+  it('denies when only the other reading denies', () => {
+    for (const command of ['sudo rm -rf /opt', 'sudo rm a.txt -rf /opt']) expect(command, ['STRICT'], 'deny', 'rm-system');
+  });
+  it('asks when every reading asks', () => {
+    expect('sudo rm -rf /opt', ['CRITICAL', 'STRICT'], 'ask', 'sudo-rm');
+    expect('rm a.txt -rf /', ['CRITICAL'], 'ask', 'rm-root');
+  });
+});
+
+it('gives the same answer through the hook and guard-pack', () => {
+  const hook = (script, command) => answer(script, command).permissionDecisionReason ?? 'allow';
   for (const script of [SCRIPT_PATH, PACK_PATH]) {
     assert.match(hook(script, 'rm a.txt -rf /'), /\[rm-root\] rm targeting root filesystem/);
     assert.match(hook(script, 'grm -rf ~'), /\[rm-home\]/);

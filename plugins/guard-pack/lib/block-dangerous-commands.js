@@ -1802,7 +1802,7 @@ function judgedWhole(words) {
 // directly in /tmp, or holds no slash, no .. and no ~ at the start.
 function passesInParts(line, safetyLevel) {
   if (line.length > MAX_LITERAL_LENGTH || checkAsText(line, safetyLevel, OTHER_RULES).blocked) return false;
-  const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel, PATTERNS, false).blocked);
+  const passes = (text) => !checkAsText(text, safetyLevel).blocked && !(RM_NAMED.test(text) && checkAsText('rm -r ' + text, safetyLevel).blocked);
   const commands = literalCommands(line);
   const rest = withoutMention(line, commands);
   if (rest !== null) return passes(rest);
@@ -2060,6 +2060,15 @@ function firstBraceList(w) {
   return null;
 }
 
+// One [...] of a glob as a regex. A class the shell does not know matches nothing, as there.
+const CLASSES = { alpha: 'A-Za-z', digit: '0-9', alnum: 'A-Za-z0-9', upper: 'A-Z', lower: 'a-z', word: '\\w', xdigit: '0-9A-Fa-f', space: '\\s', blank: ' \\t', punct: '!-\\/:-@\\[-`{-~', cntrl: '\\x00-\\x1f\\x7f', graph: '!-~', print: ' -~', ascii: '\\x00-\\x7f' };
+const NOTHING = /[^]^/;
+function bracketRegex(token) {
+  const negated = /^\[[!^]/.test(token);
+  const body = token.slice(negated ? 2 : 1, -1).replace(/\[:([a-z]+):\]|[\\\]^[]/g, (c, name) => (name ? (Object.prototype.hasOwnProperty.call(CLASSES, name) ? CLASSES[name] : '') : '\\' + c));
+  try { return new RegExp(`^[${negated ? '^' : ''}${body}]$`); } catch { return NOTHING; }
+}
+
 // Whether a name typed in a path can be this folder. A plain name is compared as a disk that
 // ignores case does; a glob is matched against the folder's own spelling, as the shell does.
 const MAX_NAME = 255;
@@ -2067,11 +2076,7 @@ function canName(typed, folder) {
   if (typed.length > MAX_NAME) return false;
   if (!/[*?[]/.test(typed)) return typed.toLowerCase() === folder.toLowerCase();
   const tokens = typed.match(/\*+|\[[!^]?\]?(?:\[:[a-z]+:\]|[^\]])*\]|[^]/g);
-  const one = (token, ch) => {
-    if (token === '?') return true;
-    if (token.length < 3) return token === ch;
-    try { return new RegExp('^' + token.replace(/^\[!/, '[^').replace(/\\/g, '\\\\').replace(/\[:[a-z]+:\]/g, 'A-Za-z') + '$').test(ch); } catch { return true; }
-  };
+  const one = (token, ch) => token === '?' || (token.length < 3 ? token === ch : bracketRegex(token).test(ch));
   let t = 0;
   let i = 0;
   let star = -1;
@@ -2095,9 +2100,13 @@ const TEMP_ENTRY_ANY_CASE = new RegExp(TEMP_ENTRY.source, 'i');
 // What macOS prints as the full path of a temp folder (pwd -P, realpath) starts with /private. A path
 // below an entry in it is the working folder of many a tool, and stays an ordinary path.
 const BELOW_TEMP_ENTRY = new RegExp('^' + TEMP_FOLDER + TEMP_NAME.replace(/\$$/, '(?:\\/|$)'), 'i');
-// A glob of every name, or of every hidden one: the forms rm-cwd and the home rules read.
-const EVERY_NAME = /^(?:\*+(?:\?\**)?|\?\*+|\[[!^]\.\]\*+|\.(?:\?|\*|\[(?:\[:[a-z]+:\]|[^\]\s\/])*\])+)$/;
+// A glob stands for a whole folder only when it covers all names in it.
+const EVERY_NAME = /^(?:\*+(?:\?\**)?|\?\*+|\[[!^]\.\]\*+)$/;
+// In a home folder and the current one, a glob of the hidden names counts too, as rm-home and rm-cwd
+// have it (.*, .[!.]*, .??*). Without a * it selects names of one length only.
+const HIDDEN_NAMES = /^\.(?=[^*]*\*)(?:\?|\*|\[[!^]\.\])+$/;
 const isEveryName = (n) => n.length <= MAX_NAME && EVERY_NAME.test(n);
+const isEveryOrHidden = (n) => isEveryName(n) || (n.length <= MAX_NAME && HIDDEN_NAMES.test(n));
 // The home folder stands for /home/<someone>, so one reading serves ~, $HOME and ~/../x.
 const HOME_VAR = /^\/*\$(?:HOME(?!\w)|\{HOME(?::?[-=?][^{}]*|%%?\/)?\})/;
 const HOME_TILDE = /^~([A-Za-z][\w-]*)?(?=\/|$)/;
@@ -2125,26 +2134,26 @@ function protectedPlace(operand) {
 }
 
 function protectedFromHere(names, slash) {
-  if (names[0] === '..') return names.every((n) => n === '..' || isEveryName(n)) ? 'rm-parent' : null;
+  if (names[0] === '..') return names.every((n) => n === '..' || n === '.*' || isEveryName(n)) ? 'rm-parent' : null;
   // **/* is every name here and below.
   const rest = names.filter((n, i) => n !== '**' || i === names.length - 1);
   if (!rest.length) return 'rm-cwd';
-  return rest.length === 1 && isEveryName(rest[0]) && (!slash || rest[0][0] === '.') ? 'rm-cwd' : null;
+  return rest.length === 1 && (slash ? HIDDEN_NAMES.test(rest[0]) : isEveryOrHidden(rest[0])) ? 'rm-cwd' : null;
 }
 
 // Other spellings of the root on macOS. /etc, /var and /tmp are links into /private there.
 const ROOT_LINKS = [['System', 'Volumes', 'Data'], ['Volumes', 'Macintosh HD'], ['Volumes', 'Macintosh_HD']];
 function protectedFromRoot(names, slash, homeRule, tempEntry = TEMP_ENTRY_ANY_CASE) {
   const within = (k, folders) => names.length > k && folders.some((f) => canName(names[k], f));
-  const everyNameFrom = (k) => names.slice(k).every(isEveryName);
+  const everyNameFrom = (k, covers = isEveryName) => names.slice(k).every(covers);
   if (everyNameFrom(0)) return 'rm-root';
   for (const link of ROOT_LINKS) {
     if (link.every((folder, k) => names[k]?.toLowerCase() === folder.toLowerCase())) return protectedFromRoot(names.slice(link.length), slash, homeRule);
   }
   if (within(0, SYSTEM_TREES) && !tempEntry.test('/' + names.join('/') + (slash ? '/' : ''))) return 'rm-system';
   if (within(0, SYSTEM_FOLDERS) && everyNameFrom(1)) return 'rm-system';
-  if (within(0, ['root']) && everyNameFrom(1)) return 'rm-home-abs';
-  if (within(0, ['home', 'Users']) && everyNameFrom(2)) return homeRule;
+  if (within(0, ['root']) && everyNameFrom(1, isEveryOrHidden)) return 'rm-home-abs';
+  if (within(0, ['home', 'Users']) && everyNameFrom(2, isEveryOrHidden)) return homeRule;
   return within(0, ['private']) && within(1, ['etc', 'var', 'tmp']) ? protectedFromRoot(names.slice(1), slash, homeRule, BELOW_TEMP_ENTRY) : null;
 }
 
@@ -2152,6 +2161,7 @@ function protectedFromRoot(names, slash, homeRule, tempEntry = TEMP_ENTRY_ANY_CA
 const PWD_CALL = /\$\([ \t]*(?:\/bin\/)?pwd(?:[ \t]+-[LP])?[ \t]*\)|`[ \t]*(?:\/bin\/)?pwd(?:[ \t]+-[LP])?[ \t]*`/g;
 function rmTargets(cmd, depth = 0) {
   const ids = new Set();
+  cmd = cmd.replace(/\\\r?\n/g, '');
   if (!/rm/i.test(cmd) && !/["'\\$`]/.test(cmd)) return ids;
   const src = literalCharsBlanked(cmd.replace(PWD_CALL, '$PWD'));
   // renderShell writes the body of a heredoc as lines of its own, so its << reads nothing any more.
@@ -2169,13 +2179,19 @@ function rmTargets(cmd, depth = 0) {
   return ids;
 }
 
+// A line can match in three readings: the rules on the text as typed, the places its rm operands
+// name, and the other rules on the plain names. The first match that denies decides, since a level
+// can be set to ask: a match in a later reading never turns a deny into a question.
 function checkCommand(cmd, safetyLevel = SAFETY_LEVEL) {
-  const verdict = judge(cmd, safetyLevel);
+  const denies = (verdict) => verdict.blocked && ASK[verdict.pattern.level] !== true;
+  const typed = judge(cmd, safetyLevel);
+  if (denies(typed)) return typed;
+  const ids = rmTargets(cmd);
+  const pattern = PATTERNS.find((p) => ids.has(p.id)) || null;
   const named = plainNames(cmd);
-  if (named === cmd) return verdict;
-  // rmTargets has read every rm under its own name, so only the other rules are left.
-  const other = judge(named, safetyLevel, OTHER_RULES);
-  return other.blocked && (!verdict.blocked || LEVELS[other.pattern.level] < LEVELS[verdict.pattern.level]) ? other : verdict;
+  const verdicts = [typed, { blocked: pattern !== null, pattern }];
+  if (named !== cmd) verdicts.push(judge(named, safetyLevel, OTHER_RULES));
+  return verdicts.find(denies) || verdicts.find((verdict) => verdict.blocked) || typed;
 }
 
 function judge(cmd, safetyLevel, rules = PATTERNS) {
@@ -2187,8 +2203,7 @@ function judge(cmd, safetyLevel, rules = PATTERNS) {
   return passesInParts(cmd, safetyLevel) ? { blocked: false, pattern: null } : verdict;
 }
 
-// operands: false for a text that is no command line of its own.
-function checkAsText(cmd, safetyLevel, rules = PATTERNS, operands = true) {
+function checkAsText(cmd, safetyLevel, rules = PATTERNS) {
   const threshold = LEVELS[safetyLevel] || 2;
   const typed = cmd;
   // bash removes a backslash-newline outright, joining the two lines.
@@ -2204,7 +2219,6 @@ function checkAsText(cmd, safetyLevel, rules = PATTERNS, operands = true) {
     return out.length ? out : null;
   };
   let reduced;
-  let targets;
   for (const p of rules) {
     if (LEVELS[p.level] > threshold) continue;
     const full = quoted && p.quoted ? p.quoted : p.regex;
@@ -2216,10 +2230,6 @@ function checkAsText(cmd, safetyLevel, rules = PATTERNS, operands = true) {
       if (reduced.views) found = judge(reduced.views, globViews ? reduced.globViews || globViews : null);
     }
     if (found) return { blocked: true, pattern: withWholeLineNote(p, cmd) };
-    if (operands && p.id.startsWith('rm-')) {
-      targets ??= rmTargets(cmd);
-      if (targets.has(p.id)) return { blocked: true, pattern: p };
-    }
   }
   return { blocked: false, pattern: null };
 }
