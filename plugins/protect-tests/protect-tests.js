@@ -94,9 +94,25 @@ const LITERAL_TEST_TOKEN = testTokenPattern('[\\w.-]');
 // even when part of it reads like one (*.unit.test.js).
 const literalTestWord = (cmd) => TEST_WORD.test(cmd) && (cmd.match(/"[^"]*"|'[^']*'|[^\s;&|()<>]+/g) || [])
   .some(w => !/[*?[\]{}]/.test(w) && LITERAL_TEST_TOKEN.test(w.replace(/^(["'])(.*)\1$/, '$2')));
-const pairedWith = (cmd, parts, verb) =>
+const pairedWith = (cmd, parts, verb) => charge(parts.length) ||
   (verb(cmd) && (literalTestWord(cmd) || (FEEDS_ITEMS.test(cmd) && testToken(cmd)))) ||
   parts.some(part => testToken(part) && verb(part));
+
+// The work of judging one line. Everything that goes through a list or a text
+// charges for it: a member costs MEMBER, and a character one. A line that costs
+// more than MOST_WORK is refused, so what two long lists do to each other inside
+// a check can make it refuse a line, and never make it slow. Weights follow
+// what a visit takes, so the most costly line below the bound takes the hook about
+// 0.3 seconds of CPU. Nothing is charged outside checkTool.
+const MEMBER = 8;
+const MOST_WORK = 10e6;
+let workLeft = Infinity;
+class TooDeep extends Error {}
+class TooMuchText extends TooDeep {}
+function charge(members, characters = 0) {
+  workLeft -= members * MEMBER + characters;
+  if (workLeft < 0) throw new TooMuchText('this line is too long for the guard to follow');
+}
 
 // Rust keeps unit tests inline in src/, and a test class can sit outside any
 // test folder: a file whose own text defines tests is a test file too.
@@ -161,9 +177,10 @@ const END_SLASHES = /(?<!\/)\/+$/;
 function moveWords(args) {
   const words = [];
   for (const [, dq, sq, bare] of args.matchAll(/"([^"]*)"|'([^']*)'|((?:\\.|[^\s"'\\])+)/g)) {
+    charge(0, 4);
     const word = dq ?? sq ?? bare.replace(/\\(.)/g, '$1');
     const brace = bare && word.match(/^(.*)\{([^{}]*,[^{}]*)\}(.*)$/);
-    if (brace) for (const alt of brace[2].split(',')) words.push(brace[1] + alt + brace[3]);
+    if (brace) for (const alt of brace[2].split(',')) { charge(1, word.length - brace[2].length); words.push(brace[1] + alt + brace[3]); }
     else words.push(word);
   }
   return words;
@@ -171,8 +188,11 @@ function moveWords(args) {
 
 // Every look a check takes at the disk goes through here and is counted, so
 // judgedApart can tell a verdict that depends on it.
+const LOOK = 128; // a look at the disk costs what so many members do
 const disk = {
-  looks: 0,
+  count: 0,
+  get looks() { return this.count; },
+  set looks(count) { charge(LOOK); this.count = count; },
   stat(p) { this.looks++; return fs.statSync(p); },
   read(p) { this.looks++; return fs.readFileSync(p, 'utf8'); },
 };
@@ -210,10 +230,12 @@ function moveVerdict(cmd, cwd) {
     if (verb !== 'mv' && options.some(w => w === '--dry-run' || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(w))) continue;
     const { operands, target, flagged } = moveOperands(words);
     if (!target || !operands.length) continue;
+    charge(1, operands.length + target.length);
     const intoDir = flagged || operands.length > 1 || /\/$/.test(target) || isDirectory(path.resolve(cwd || process.cwd(), target));
     // In a folder the last name decides, so a long target is read once and not for every operand.
     const intoTests = TESTS_FOLDER.test(intoDir ? `${target}/` : target);
     for (const raw of operands) {
+      charge(0, 4 + raw.length);
       const src = raw.replace(END_SLASHES, '');
       const file = TEST_NAME.test(src);
       const folder = TEST_DIR_NAME.test(src);
@@ -271,7 +293,7 @@ function forLastText(compute) {
   };
 }
 
-const countMarker = (marker, text) => (text.match(new RegExp(marker.source, marker.flags + 'g')) || []).length;
+const countMarker = (marker, text) => charge(1, text.length >> 2) || (text.match(new RegExp(marker.source, marker.flags + 'g')) || []).length;
 const markerCount = forLastText(countMarker);
 
 // Counts, not presence: a file that already has one it.skip( must still trip
@@ -294,6 +316,7 @@ function readExisting(filePath, cwd) {
     const abs = path.resolve(cwd || process.cwd(), filePath);
     const st = disk.stat(abs);
     if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
+    charge(0, st.size >> 4);
     return disk.read(abs);
   } catch {
     return null;
@@ -333,6 +356,7 @@ const SUB_CALL = /\bg?sub!?\s*\(\s*\/((?:\\.|[^\/\\])*)\/\s*,\s*(["'])((?:\\.|(?
 const BACKREF = /\\[0-9]|\$[0-9&]|\$\{[0-9]+\}|(?<!\\)&/g;
 
 function scriptPairs(script) {
+  charge(1, script.length);
   const unesc = (t) => t.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1');
   const pairs = [];
   for (const [, , pat, rep] of script.matchAll(S_ANY)) pairs.push([pat, rep]);
@@ -471,6 +495,7 @@ function shellCommands(cmd) {
         afterPipe = true;
         continue;
       }
+      charge(1);
       if (!groups.length && i > start) parts.push(cmd.slice(start, i));
       if ((ch === '|' && cmd[i + 1] === '|') || (ch === '&' && cmd[i + 1] === '&')) i++;
       if (!groups.length) start = i + 1;
@@ -497,7 +522,6 @@ const POPD = /^\s*popd\s*$/;
 // level reads its text again, so following more costs that much each time.
 const MAX_DIR_LENGTH = 4096;
 const MAX_GROUP_DEPTH = 32;
-class TooDeep extends Error {}
 
 // path.resolve(dir, arg), without reading dir again for one name or one .. of it.
 function stepInto(dir, arg) {
@@ -513,14 +537,16 @@ function commandsWithDir(cmd, cwd, parts = shellCommands(cmd)) {
   const walk = (parts, dir, stack, depth = 0) => {
     if (depth > MAX_GROUP_DEPTH) throw new TooDeep('a command wrapped in more ( ) than can be followed');
     for (const part of parts) {
+      charge(1);
       const first = part.trimStart()[0];
       const group = first === '(' && part.match(/^\s*\(([\s\S]*)\)\s*$/);
-      if (group) { walk(shellCommands(group[1]), dir, [...stack], depth + 1); continue; }
+      if (group) { charge(stack.length, group[1].length); walk(shellCommands(group[1]), dir, [...stack], depth + 1); continue; }
       if (first === 'p' && POPD.test(part)) { dir = stack.length ? stack.pop() : dir; continue; }
       const cd = (first === 'c' || first === 'p') && part.match(CD);
       if (cd) {
         const arg = cd[2].replace(/^(["'])(.*)\1$/, '$2');
         if (cd[1] === 'pushd') stack.push(dir);
+        charge(1, (dir.length + arg.length) >> 1);
         dir = /[$`~*?]/.test(arg) ? base : stepInto(dir, arg);
         if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed');
         continue;
@@ -539,6 +565,7 @@ function commandsWithDir(cmd, cwd, parts = shellCommands(cmd)) {
 const WRAPPER = /^(?:sudo|doas|env|command|nohup|nice|time|exec)$/;
 
 function operandPaths(part, dir, editor = false) {
+  charge(1, part.length);
   const words = [...part.matchAll(/(?:^|\s)(?:"([^"]*)"|'([^']*)'|([^\s"';&|<>()]+))/g)].map(([, dq, sq, bare]) => dq ?? sq ?? bare);
   let i = 0;
   while (i < words.length && WRAPPER.test(words[i])) { i++; while (i < words.length && words[i].startsWith('-')) i++; }
@@ -555,6 +582,7 @@ function operandPaths(part, dir, editor = false) {
     operands.push(w);
   }
   if (editor && !scriptGiven) operands.shift();
+  charge(2 * words.length + operands.length, (operands.length * dir.length * 5) >> 3);
   return operands.map(w => ({ word: w, abs: path.resolve(dir, w).replace(/\\/g, '/') }));
 }
 
@@ -631,6 +659,7 @@ const NODE = { values: 'erpC', long: { eval: 'e', print: 'p', require: 'r', impo
 // long: name -> its letter, '=' for a name that takes a value, or another name.
 // A long name may be shortened, unless exact is set. stop: the first operand ends the options.
 function readOptions(args, spec, stop = false) {
+  charge(1, args.length);
   const { given, operands, next } = optionsFrom(args, 0, spec, stop);
   const rest = args.slice(next);
   return { given, rest, operands: stop ? rest : rest.length ? operands.concat(rest) : operands };
@@ -644,6 +673,7 @@ function optionsFrom(args, from, { values = '', optional = '', long = {}, exact 
   let i = from;
   for (; i < args.length; i++) {
     const word = args[i];
+    charge(1);
     if (word === '--') { i++; break; }
     if (word[0] !== '-' || word === '-') { if (stop) break; operands.push(word); continue; }
     if (word[1] === '-') {
@@ -656,6 +686,7 @@ function optionsFrom(args, from, { values = '', optional = '', long = {}, exact 
       continue;
     }
     for (let k = 1; k < word.length; k++) {
+      charge(1);
       if (values.includes(word[k])) { add(word[k], k + 1 < word.length ? word.slice(k + 1) : args[++i] ?? ''); break; }
       if (optional.includes(word[k])) { add(word[k], word.slice(k + 1)); break; }
       add(word[k], '');
@@ -829,6 +860,7 @@ const MAX_SPELLED = 2 * 1024 * 1024;
 const notFollowed = () => new TooDeep('a command that holds more scripts, substitutions or names than can be followed');
 const lengthOf = (names) => names.reduce((sum, n) => sum + n.length, 0);
 function spend(budget, amount) {
+  charge(0, amount);
   budget.left -= amount;
   if (budget.left < 0) throw notFollowed();
 }
@@ -844,10 +876,12 @@ function combine(starts, ends, budget) {
 // Every name a word with brace lists stands for. Braces without a comma, or
 // without an end, are characters of the name.
 function expandBraces(word, budget, [open, comma, close] = ['{', ',', '}']) {
+  charge(1, 2 * word.length);
   if (!word.includes(comma)) return [word];
   const stack = [{ lists: [], names: [''] }];
   const add = (names) => { const top = stack[stack.length - 1]; top.names = combine(top.names, names, budget); };
   for (const part of word.split(new RegExp(`([${open}${comma}${close}])`))) {
+    charge(1);
     const top = stack[stack.length - 1];
     if (part === open) stack.push({ lists: [], names: [''] });
     else if (part === comma && stack.length > 1) { top.lists.push(top.names); top.names = ['']; } else if (part === close && stack.length > 1) {
@@ -883,6 +917,7 @@ function takeWords(text, i, words) {
     while (text.charCodeAt(i) === SPACE) i++;
     const code = text.charCodeAt(i);
     if (CHARACTERS[code] !== PLAIN || code === HASH) return i;
+    charge(1);
     const end = plainEnd(text, i);
     if (end < text.length && CHARACTERS[text.charCodeAt(end)] !== ENDS_WORD) return i;
     const word = text.slice(i, end);
@@ -907,6 +942,7 @@ function namesTestFolder(name) {
   if (!/[*?[]/.test(name)) return false;
   const parts = name.toLowerCase().match(/\*+|\[[!^]?[\w-]+\]|[^]/g);
   if (parts.filter(p => p[0] !== '*').length > LONGEST_FOLDER || parts.filter(p => !/^[*?]/.test(p)).length < 3) return false;
+  charge(96); // a pattern to build
   const pattern = parts.map(p => p[0] === '*' ? '.*' : p === '?' ? '.' : p.length > 1 ? p.replace('[!', '[^') : /\w/.test(p) ? p : '\\' + p).join('');
   try { const re = new RegExp(`^${pattern}$`); return TEST_FOLDERS.some(f => re.test(f)); } catch { return false; }
 }
@@ -916,6 +952,7 @@ function namesTestFolder(name) {
 // dist/test. A package can be called build, so build counts there only when it
 // comes first. A path that ends in / is a folder.
 function kindOf(p, insideOutput = true) {
+  charge(2, p.length);
   const names = p.split('/').filter(n => n && n !== '.');
   const last = names.length - 1;
   const folder = p.endsWith('/');
@@ -1000,6 +1037,7 @@ function readVerdict(line, cwd, root) {
   };
   const isAbsolute = (p) => /^(?:\/|[A-Za-z]:\/)/.test(p);
   const resolveIn = (folder, p) => {
+    charge(1, p.length + ((folder.abs?.length ?? 0) * 3 >> 2));
     if (isAbsolute(p)) return path.posix.normalize(p).replace(/(.)\/$/, '$1');
     return folder.abs === null || p[0] === HIDDEN || ITEM.test(p[0]) ? null : path.posix.join(folder.abs, p).replace(/(.)\/$/, '$1');
   };
@@ -1008,13 +1046,20 @@ function readVerdict(line, cwd, root) {
   const tooLong = (abs) => { if (abs.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed'); };
   // trail: the names below the project, for a folder inside it. below: folders
   // already entered from here. kinds: operands already judged here.
+  const places = new Map(); // path -> what folderAt found out about it
   const folderAt = (abs) => {
     if (abs === null) return { abs, kind: 'other', trail: null, below: null, kinds: null };
     tooLong(abs);
-    const top = root && isInside(abs, root) ? root : !root && !baseIsTest && isInside(abs, base) ? base : null;
-    let trail = null;
-    if (top !== null) { trail = NO_NAMES; for (const name of abs.slice(top.length).split('/')) if (name && name !== '.') trail = withName(trail, name, factsAbout(name)); }
-    return { abs, kind: trail ? kindOfTrail(trail, true) : kindOfAbsolute(abs + '/'), trail, below: null, kinds: null };
+    charge(1, abs.length >> 2);
+    let place = places.get(abs);
+    if (place === undefined) {
+      charge(8, 2 * abs.length);
+      const top = root && isInside(abs, root) ? root : !root && !baseIsTest && isInside(abs, base) ? base : null;
+      let trail = null;
+      if (top !== null) { trail = NO_NAMES; for (const name of abs.slice(top.length).split('/')) if (name && name !== '.') trail = withName(trail, name, factsAbout(name)); }
+      places.set(abs, place = { kind: trail ? kindOfTrail(trail, true) : kindOfAbsolute(abs + '/'), trail });
+    }
+    return { abs, kind: place.kind, trail: place.trail, below: null, kinds: null };
   };
   const folderAbove = (folder) => folder.above ??= folderAt(path.posix.dirname(folder.abs));
   // One plain name down from a folder inside the project.
@@ -1022,6 +1067,7 @@ function readVerdict(line, cwd, root) {
     let next = folder.below?.get(name);
     if (next) return next;
     const abs = `${folder.abs}/${name}`;
+    charge(4, abs.length >> 1);
     tooLong(abs);
     const trail = withName(folder.trail, name, factsAbout(name));
     next = { abs, kind: kindOfTrail(trail, true), trail, below: null, kinds: null, above: folder, name };
@@ -1078,12 +1124,13 @@ function readVerdict(line, cwd, root) {
   // What a list of these names feeds to the next program: false, or the
   // stand-in for one of its tests.
   const textKinds = new Map();
-  const kindOfText = (name) => { let kind = textKinds.get(name); if (!kind) textKinds.set(name, kind = kindOf(name)); return kind; };
+  const kindOfText = (name) => { charge(1, name.length); let kind = textKinds.get(name); if (!kind) textKinds.set(name, kind = kindOf(name)); return kind; };
   const itemOf = (folder, names) => names.some(n => kindOfText(n) === 'test' || ITEM.test(n) && isTest(folder, n)) ? TEST_ITEM : names.some(n => isTest(folder, n)) && TEST_NAME_ITEM;
 
   const deletes = (operands, folder) => {
     let found = false;
     for (const w of operands) {
+      charge(1);
       const kind = kindIn(folder, w);
       if (kind === 'later') deletesLater = true;
       else if (kind === 'test' || (folder.or !== undefined && isTest(folder, w))) found = true;
@@ -1096,12 +1143,14 @@ function readVerdict(line, cwd, root) {
   const empties = (names, folder, state) => { if (deletes(names, folder)) loses(names.filter(n => !MADE_EMPTY.test(n)), folder, state); };
   // doubted: words of the command that come from a value the line does not fix; see fixed.
   const isNull = (folder, name, nothing, doubted) => {
+    charge(1, name.length);
     if (doubted?.has(name)) return false;
     if (nothing && /^(?:-|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/.test(name)) return true;
     return /null$/i.test(name) && resolveIn(folder, name)?.toLowerCase() === '/dev/null';
   };
   // Whether cat, head and the like print nothing: no operand of theirs is anything but the null device.
   const passesNothing = (spec, args, folder, { nothing, clobber, lists, doubted }) => {
+    charge(2 * args.length);
     if (lists === false || args.some(a => /^--(?:help|version)$/.test(a)) || (spec.follows && args.some(a => /^(?:-[a-zA-Z0-9]*[fF]|--follow)/.test(a)))) return false;
     let any = lists === true;
     let ended = false; // after --, which makes every other word an operand
@@ -1109,7 +1158,7 @@ function readVerdict(line, cwd, root) {
       const { given, next } = ended ? { given: new Map(), next: i } : optionsFrom(args, i, spec, true);
       ended ||= next > i && args[next - 1] === '--';
       // head -n 0, head -c0 and head -0, but not head -10.
-      if (spec.values === 'nc' && !doubtsOption(doubted) && (['n', 'c'].some(o => given.get(o)?.some(size => /^0+[a-z]*$/i.test(size) && !doubted?.has(size))) || (given.has('0') && ![...given.keys()].some(o => /[1-9]/.test(o))))) return true;
+      if (spec.values === 'nc' && !doubted?.option && (['n', 'c'].some(o => given.get(o)?.some(size => /^0+[a-z]*$/i.test(size) && !doubted?.has(size))) || (given.has('0') && ![...given.keys()].some(o => /[1-9]/.test(o))))) return true;
       i = next;
       if (i >= args.length) break;
       if (args[i] === clobber) continue;
@@ -1138,12 +1187,16 @@ function readVerdict(line, cwd, root) {
     let doubted;
     for (const word of words) {
       if (typeof word === 'string' || !word.guessed) continue;
-      doubted ??= new Set();
-      for (const n of word.names) { doubted.add(n); if (n[0] === '-') doubted.add(n.slice(2)); if (n.includes('=')) doubted.add(n.slice(n.indexOf('=') + 1)); }
+      doubted ??= Object.assign(new Set(), { option: false }); // option: one of them is an option
+      for (const n of word.names) {
+        charge(1, n.length);
+        doubted.add(n);
+        if (n[0] === '-') { doubted.option = true; doubted.add(n.slice(2)); }
+        if (n.includes('=')) doubted.add(n.slice(n.indexOf('=') + 1));
+      }
     }
     return doubted;
   };
-  const doubtsOption = (doubted) => { if (doubted !== undefined) for (const n of doubted) if (n[0] === '-') return true; return false; };
 
   const operandsOf = (args, spec) => readOptions(args, spec).operands;
 
@@ -1171,6 +1224,7 @@ function readVerdict(line, cwd, root) {
     }
     const move = (folder) => folderAt(to === '-' ? null : resolveIn(folder, to));
     const next = move(from);
+    charge(4 + (from.or?.length ?? 0));
     if (from.or) next.or = from.or.map(f => { const to = move(f); spend(budget, to.abs?.length ?? 1); return to; });
     const sure = state.errexit || next.abs === null || from.abs === null || isInside(from.abs, next.abs) || (next.kind === from.kind && !from.or);
     if (!sure) state.left ??= from;
@@ -1187,12 +1241,14 @@ function readVerdict(line, cwd, root) {
   // and without one the items follow the other words.
   const runWithItems = (argv, item, feed, state, depth) => {
     if (!argv.length) return;
+    charge(8, 2 * argv.length + lengthOf(argv));
     const mark = feed || HIDDEN;
     const filled = item ? argv.map(w => w.includes(item) ? w.split(item).join(mark) : w) : argv;
     run(filled.some((w, i) => w !== argv[i]) ? filled : [...argv, mark], inner(state), {}, deeper(depth));
   };
 
   const runScript = (text, args, state, depth) => {
+    charge(args.length);
     const nested = inner(state);
     args.forEach((w, i) => { nested.vars[i] = [w]; });
     nested.vars['@'] = nested.vars['*'] = args.length > 1 ? args.slice(1) : [HIDDEN];
@@ -1204,6 +1260,7 @@ function readVerdict(line, cwd, root) {
 
   // find: where it starts, what its name tests let through, and what it runs.
   const readFind = (args, state, depth) => {
+    charge(args.length);
     let i = 0;
     while (/^-(?:[HLPEXdsx]+|O\d|D)$/.test(args[i])) i += args[i] === '-D' ? 2 : 1;
     const starts = [];
@@ -1251,6 +1308,7 @@ function readVerdict(line, cwd, root) {
   };
 
   const readFd = (args, state, depth) => {
+    charge(24 + 2 * args.length, lengthOf(args));
     const at = args.findIndex(a => /^(?:-[HIuLasigFlpq01]*[xX]|--exec(?:-batch)?)$/.test(a));
     const { given, operands } = readOptions(at < 0 ? args : args.slice(0, at), FD);
     const base = given.get('base-directory');
@@ -1279,6 +1337,7 @@ function readVerdict(line, cwd, root) {
   };
 
   const readGit = (args, state, io, depth) => {
+    charge(4 * args.length, lengthOf(args));
     let { folder } = state;
     let pager = [io.env?.GIT_PAGER, state.vars.GIT_PAGER?.[0], io.env?.PAGER, state.vars.PAGER?.[0]].find(Boolean) || '';
     let i = 0;
@@ -1328,7 +1387,9 @@ function readVerdict(line, cwd, root) {
     const discards = TEMP_DEST.test(target) || (temp !== null && !isInside(base, temp)) || (home && isInside(at, `${home}/.Trash`));
     const intoDir = flagged || operands.length > 1 || /\/$/.test(target);
     const intoTests = TESTS_FOLDER.test(`${at}/`);
+    charge(1, 4 * at.length);
     for (const source of operands.filter(w => isTest(folder, w))) {
+      charge(8, 3 * source.length);
       if (discards) return report('delete-test');
       const src = path.posix.normalize(source).replace(/(.)\/$/, '$1');
       const file = TEST_NAME.test(src);
@@ -1342,6 +1403,7 @@ function readVerdict(line, cwd, root) {
 
   // tar: each -C moves the folder that the names after it are in.
   const readTar = (args, state, io) => {
+    charge(2 * args.length, lengthOf(args));
     if (!args.some(a => a.startsWith('--rem'))) return;
     let words = args;
     if (args.length && args[0][0] !== '-') { // tar cf FILE, with the values of the letters after them
@@ -1383,6 +1445,7 @@ function readVerdict(line, cwd, root) {
   const runProgram = (argv, state, io, depth) => {
     let from = 0; // where the program is, after those that start another one
     for (let starters = 0; starters < MAX_NESTED; starters++) {
+      charge(5, (argv[from] || '').length);
       const program = nameOf(argv[from] || '');
       if (Object.hasOwn(STARTERS, program) && program !== 'arch' && !(program === 'command' && /^-[vV]$/.test(argv[from + 1]))) {
         if (!selves.get(argv[from]) || io.doubted?.has(argv[from])) state.garbled = true;
@@ -1408,6 +1471,7 @@ function readVerdict(line, cwd, root) {
         continue;
       }
       if (from) { argv = argv.slice(from); from = 0; }
+      charge(1, 2 * argv.length);
       const args = argv.slice(1);
       if (!selves.get(argv[0] || '') || io.doubted?.has(argv[0])) state.garbled = true;
       if (FILE_DELETERS.has(program)) {
@@ -1417,7 +1481,7 @@ function readVerdict(line, cwd, root) {
         return {};
       }
       const takes = TAKES.get(program);
-      const sure = !state.doubt && !doubtsOption(io.doubted); // no option comes from such a value
+      const sure = !state.doubt && !io.doubted?.option; // no option comes from such a value
       if (program === 'tar' || program === 'gtar') { if (sure) readTar(args, state, io); }
       else if (takes !== undefined) {
         const names = takes(args, {
@@ -1525,6 +1589,7 @@ function readVerdict(line, cwd, root) {
           return {};
         }
         case 'sed': case 'gsed':
+          charge(args.length, lengthOf(args));
           // s/^tests/dist/ hands on other names than it was given.
           return { feed: io.feed && !args.some(a => [...a.matchAll(/s([^\w\s\\])(?:\\.|(?!\1)[^\\])*\1((?:\\.|(?!\1)[^\\])*)\1/g)].some(m => isOutput(m[2]))) && io.feed };
         case 'mv': case 'gmv': readMove(args, state); return {};
@@ -1535,6 +1600,7 @@ function readVerdict(line, cwd, root) {
         case 'find': case 'gfind': return readFind(args, state, depth);
         case 'fd': case 'fdfind': return readFd(args, state, depth);
         case 'xargs': case 'gxargs': {
+          charge(24, 2 * (io.text || '').length);
           const { given, rest } = readOptions(args, XARGS, true);
           const item = given.get('I')?.[0] || given.get('J')?.[0] || (given.has('i') ? given.get('i')[0] || '{}' : null);
           runWithItems(rest, item, io.feed || itemOf(state.folder, (io.text || '').split(/\s+/)), state, depth);
@@ -1551,6 +1617,7 @@ function readVerdict(line, cwd, root) {
         case 'which': return { output: args[args.length - 1] };
         case 'echo': case 'printf': {
           if (program === 'printf' && args[0] === '-v') setOnce(args[1] ?? '', false);
+          charge(4 * args.length + (io.words?.length ?? 0), 2 * lengthOf(args));
           const words = args.filter(a => !/^-[neE]+$/.test(a));
           const shown = program === 'printf' && words.length > 1 ? words.slice(1) : words;
           const { folder } = state;
@@ -1585,6 +1652,7 @@ function readVerdict(line, cwd, root) {
   let silent = false;
   let silentErrors = false;
   const read = (text, state, depth) => {
+    charge(1, text.length);
     let i = 0;
     let bodies = -1; // where the text of the last heredoc ends
     let nested = 0;
@@ -1598,6 +1666,7 @@ function readVerdict(line, cwd, root) {
       return at;
     };
     const nest = (close, from) => {
+      charge(12);
       if (++nested > MAX_NESTED) throw notFollowed();
       const result = list(close, inner(from));
       nested--;
@@ -1669,6 +1738,7 @@ function readVerdict(line, cwd, root) {
       let names = [''];
       const plain = close === '}' ? BRACED_RUN : QUOTED_RUN;
       while (i < text.length) {
+        charge(2);
         const run = runAt(plain, text, i);
         if (run) { i = plain.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
@@ -1683,6 +1753,7 @@ function readVerdict(line, cwd, root) {
       guessed = true;
       const start = ++i;
       while (i < text.length && text[i] !== '`') i += text[i] === '\\' ? 2 : 1;
+      charge(1, i - start);
       const script = text.slice(start, i++).replace(/\\([`$\\])/g, '$1');
       const { feed, output } = read(script, inner(from), deeper(depth));
       return output !== undefined ? output : feed || HIDDEN;
@@ -1698,6 +1769,7 @@ function readVerdict(line, cwd, root) {
       let marks = false;
       let marked = false; // whether it has quotes, so that it is a word even with nothing in it
       while (i < text.length && !/[\s;&|<>()]/.test(text[i])) {
+        charge(3);
         const run = runAt(WORD_RUN, text, i);
         if (run) { i = WORD_RUN.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
@@ -1714,6 +1786,7 @@ function readVerdict(line, cwd, root) {
           const values = dollar(from);
           names = put(names, values.some(v => /\s/.test(v)) ? values.flatMap(v => v.split(/\s+/)) : values);
         } else if (ch === '~') {
+          charge(6);
           const home = i === start && /[\s;&|)/]|$/.test(text[i + 1] ?? '') && !/[\w.-]/.test(text[i + 1] ?? '');
           names = combine(names, [home ? homeFolder() || HIDDEN : ch], budget);
           i++;
@@ -1775,6 +1848,7 @@ function readVerdict(line, cwd, root) {
     const mark = (lead, as) => {
       const steps = [lead];
       while (steps.length) {
+        charge(1);
         const step = steps.pop();
         if (!step || step.seen === as) continue;
         step.seen = as;
@@ -1814,6 +1888,7 @@ function readVerdict(line, cwd, root) {
         [quiet, calm] = outside;
       };
       const finish = (op) => {
+        charge(14, words.length);
         const { folder } = state;
         nothing = group ?? true;
         errorless = group === undefined || groupErrors;
@@ -1861,6 +1936,7 @@ function readVerdict(line, cwd, root) {
             const at = (name) => resolveIn(folder, name) ?? name;
             const kept = new Set(); // > NAME 2> NAME: the text of one of them stays
             if (opened.length > 1) for (const file of opened) if (written(file)) for (const name of named(file)) kept.add(at(name));
+            charge(4 * opened.length);
             for (const file of opened) if (!file.adds && !written(file)) empties(kept.size ? named(file).filter(name => !kept.has(at(name))) : named(file), folder, state);
           }
           none = nothing;
@@ -1881,6 +1957,7 @@ function readVerdict(line, cwd, root) {
         start = state.folder;
       };
       while (i < text.length) {
+        charge(1);
         i = takeWords(text, i, words);
         if (i >= text.length) break;
         const ch = text[i];
@@ -1933,6 +2010,7 @@ function readVerdict(line, cwd, root) {
             while (text[i] === ' ' || text[i] === '\t') i++;
             if (i >= text.length || /[\s;()]/.test(text[i])) continue;
             const target = nextWord(state);
+            charge(5);
             const number = descriptorBefore(text, from);
             if (ch === '<') {
               if (op === '<' && number <= 0) source = !state.doubt && !(typeof target !== 'string' && target.guessed) && namesOf(target).every(n => isNull(state.folder, n));
@@ -1943,6 +2021,7 @@ function readVerdict(line, cwd, root) {
             const fd = number < 0 ? 1 : number;
             const copy = op === '>&' && bareOf(target).match(/^(?:(\d+)-?|-)$/);
             if (copy) {
+              charge(8);
               const other = Number(copy[1]);
               // 2>&1 leads where 1 leads now, and not where it is sent later. >&- closes.
               if (copy[1] === undefined) ends.set(fd, null);
@@ -1972,6 +2051,7 @@ function readVerdict(line, cwd, root) {
     const start = i;
     let env; // the assignments in front of it
     for (; i < words.length && runAt(ASSIGNMENT, bareOf(words[i]), 0); i++) {
+      charge(12);
       const names = namesOf(words[i]);
       (env ??= {})[names[0].split(/\+?=/)[0]] = names.map(n => n.slice(n.indexOf('=') + 1));
     }
@@ -2095,12 +2175,14 @@ function simpleRedirectOutput(cmd, cwd) {
 
 // Files a command writes: redirect targets and every tee operand.
 function writeTargets(part) {
+  charge(1);
   const unesc = (s) => s.includes('\\') ? s.replace(/\\(.)/g, '$1') : s;
   const targets = [];
-  if (part.includes('>')) for (const [, op, dq, sq, bare] of part.matchAll(REDIRECT)) targets.push({ file: dq ?? sq ?? unesc(bare), append: op.startsWith('>>') });
+  if (part.includes('>')) for (const [, op, dq, sq, bare] of part.matchAll(REDIRECT)) { charge(2); targets.push({ file: dq ?? sq ?? unesc(bare), append: op.startsWith('>>') }); }
   if (part.includes('tee')) for (const [, opts, files] of part.matchAll(TEE)) {
     const append = /(?:^|\s)(?:-\w*a\w*|--append)\b/.test(opts);
     for (const [, dq, sq, bare] of files.matchAll(SHELL_WORD)) {
+      charge(2);
       const file = dq ?? sq ?? unesc(bare);
       if (file === '--' || file.startsWith('-')) continue;
       targets.push({ file, append });
@@ -2128,6 +2210,7 @@ function shellAddsMarker(cmd, cwd, parts = shellCommands(cmd), placed = commands
   const unesc = (s) => s.includes('\\') ? s.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1') : s;
   for (const { part: raw, dir, moved } of placed) {
     // $PWD is the directory the command runs in, after any cd.
+    charge(2);
     const part = raw.includes('PWD') ? raw.replace(/\$\{?PWD\}?(?=\/)/g, () => dir.replace(/\\/g, '/')) : raw;
     if (IN_PLACE.test(part) && (testToken(part) || testNameGlob(part) ||
         (moved && operandPaths(part, dir, true).some(({ abs }) => TEST_PATH.test(abs))))) {
@@ -2144,6 +2227,7 @@ function shellAddsMarker(cmd, cwd, parts = shellCommands(cmd), placed = commands
     for (const { file, append } of targets) {
       if (judged?.has(append + file)) continue;
       judged?.add(append + file);
+      charge(2, (dir.length + file.length) >> 1);
       written ??= output ?? unesc(part);
       if (!isTestFile(file, dir, [written]) && !TEST_PATH.test(stepInto(dir, file).replace(/\\/g, '/'))) continue;
       const existing = append ? '' : readExisting(file, dir);
@@ -2158,6 +2242,7 @@ function shellAddsMarker(cmd, cwd, parts = shellCommands(cmd), placed = commands
   // overwrites stops carrying the marker.
   const outputs = new Set();
   for (const part of parts) {
+    charge(1);
     const targets = targetsOf(part);
     if (STREAM_EDITOR.test(part) && marks('', part)) {
       const exact = simpleRedirectResult(part, cwd);
@@ -2343,12 +2428,25 @@ function judgedApart(line, safetyLevel, cwd, root) {
 // test file for Write and shell redirects, so it is unit-testable. cwd
 // resolves relative paths; it defaults to the process's working directory.
 function checkTool(toolName, toolInput = {}, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
-  const root = toolName === 'Bash' ? projectRoot(cwd) : null;
-  const verdict = checkAsText(toolName, toolInput, safetyLevel, cwd, root);
-  if (toolName !== 'Bash' || (verdict.id !== 'delete-test' && verdict.id !== 'rename-test')) return verdict;
-  const line = toolInput.command;
-  return judgedApart(line, safetyLevel, cwd, root) && !shellAddsMarker(line, cwd) ? { blocked: false } : verdict;
+  if (toolName !== 'Bash') return checkAsText(toolName, toolInput, safetyLevel, cwd, null);
+  const root = projectRoot(cwd);
+  workLeft = MOST_WORK;
+  try {
+    charge(0, (toolInput.command || '').length); // the rules that read all of it go over it a fixed number of times
+    let verdict = checkAsText(toolName, toolInput, safetyLevel, cwd, root);
+    if (verdict.id === 'delete-test' || verdict.id === 'rename-test') {
+      const line = toolInput.command;
+      if (judgedApart(line, safetyLevel, cwd, root) && !shellAddsMarker(line, cwd)) verdict = { blocked: false };
+    }
+    charge(0); // a check that catches its own errors does not hide that the work is used up
+    return verdict;
+  } catch (e) {
+    if (e instanceof TooMuchText) return { blocked: true, id: 'too-much-text', level: 'critical', reason: e.message };
+    throw e;
+  } finally { lastWork = MOST_WORK - workLeft; workLeft = Infinity; }
 }
+let lastWork = 0; // what the last line cost, for the tests
+const workDone = () => lastWork;
 
 function checkAsText(toolName, toolInput, safetyLevel, cwd, root) {
   const threshold = LEVELS[safetyLevel] || 2;
@@ -2364,7 +2462,7 @@ function checkAsText(toolName, toolInput, safetyLevel, cwd, root) {
     let placed;
     const parts = shellCommands(cmd);
     try { placed = commandsWithDir(cmd, cwd, parts); read = readVerdict(cmd, cwd, root); } catch (e) {
-      if (!(e instanceof TooDeep)) throw e;
+      if (!(e instanceof TooDeep) || e instanceof TooMuchText) throw e;
       return deny('critical', 'too-deep', e.message);
     }
     if (read === 'delete-test' || dropsTestSuite(cmd) || deletesInTestDir(placed)) return deny('critical', 'delete-test', 'deleting or emptying test file(s) or test directory');
@@ -2427,6 +2525,7 @@ function guardError(e) {
 function formatDenyReason(result) {
   const advice = result.id === 'too-deep'
     ? 'Simplify the command so the guard can check it.'
+    : result.id === 'too-much-text' ? 'Split it into shorter commands.'
     : "Fix the code, don't disable the test: or run this manually if the removal is intentional.";
   return `[${result.id}] ${result.reason}. ${advice}`;
 }
@@ -2462,5 +2561,5 @@ async function main() {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { SKIP_MARKERS, TEST_PATH, LEVELS, SAFETY_LEVEL, checkTool, formatDenyReason };
+  module.exports = { SKIP_MARKERS, TEST_PATH, LEVELS, SAFETY_LEVEL, checkTool, formatDenyReason, MOST_WORK, workDone };
 }

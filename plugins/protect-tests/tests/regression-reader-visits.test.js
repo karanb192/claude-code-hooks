@@ -17,7 +17,11 @@ const { visitsOf } = require('../../../tests/visits.js');
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 // All of the guard but the part that reads the call and prints the answer.
 const count = visitsOf(SCRIPT, { from: 'const LEVELS = ', to: 'async function main()' });
-const work = (command) => count((guard) => guard.checkTool('Bash', { command }, 'critical', '/protect-tests-no-such-folder/app').id);
+const work = (command) => {
+  let charged;
+  const seen = count((guard) => { const { id } = guard.checkTool('Bash', { command }, 'critical', '/protect-tests-no-such-folder/app'); charged = guard.workDone(); return id; });
+  return { ...seen, charged };
+};
 
 // Twice the line may take this much more. A row of cd makes the folder longer, up to
 // the longest path a system takes, and every name is resolved in it: that stays at
@@ -74,6 +78,43 @@ function tooMuch(name, line) {
 const everyPair = (names, line) => names.flatMap(a => names.flatMap(b => tooMuch(`${a}, ${b}`, line(a, b))));
 const outOfStep = (names, nest) => everyPair(names, (a, b) => (n) => nest((PIECES[a] + PIECES[b]).repeat(n)));
 
+// What a program can be given, each item with a name of its own and of one length, so that the
+// work for twice as many is exactly twice as much. Visits made once for each pair of items
+// then show as a difference, long before they are most of the work.
+const wide = (piece) => i => piece(1000 + i);
+const OPERANDS = {
+  'operands': wide(i => `f${i} `), 'standard input': () => '- ', 'null': () => '/dev/null ', 'names with a variable': wide(i => `f${i}"$v" `), 'values with a variable': wide(i => `a${i}=$v `), 'options with a variable': wide(i => `-x${i}$v `), 
+  'options': wide(i => `-x${i} `), 'one option': () => '-n 1 ', 'tests': wide(i => `tests/f${i}.log `), 'brace lists': wide(i => `{a${i},b} `), 'redirects': wide(i => `> f${i} `), 'copies': () => '2>&1 ', 'substitutions': wide(i => `$(a${i}) `), 'folders': wide(i => `-C d${i} `),
+};
+const PROGRAMS = ['head', 'tee', 'cp', 'dd', 'rsync -a --delete', 'zip -m t', 'tar --remove-files -cf t', 'rm', 'mv', 'echo', 'xargs'];
+const THREE = ['standard input', 'names with a variable', 'options with a variable', 'operands', 'redirects', 'tests'];
+
+// Visits for each pair of items: 0 when work grows in step with the line.
+function forEachPair(line) {
+  let least = Infinity;
+  let most = 0; // visits for a unit of work that was charged
+  // V8 can lose a few counts while it optimizes, so a pair that looks out of step is asked again at other sizes.
+  for (let round = 0; round < 10 && least > 0.5; round++) {
+    const size = SIZE + 4 * round;
+    const [one, two, three] = [1, 2, 3].map(times => work(line(size * times)));
+    if (one.result !== three.result) return { least: 0, most: 0 };
+    least = Math.min(least, (three.visits - 2 * two.visits + one.visits) / (2 * size * size));
+    most = three.visits / three.charged;
+  }
+  return { least, most };
+}
+// Every loop charges for what it does, or the bound on the work would not hold.
+const MOST_VISITS_FOR_A_UNIT = 20;
+function notInStep(programs, lists) {
+  const found = [];
+  for (const program of programs) for (const names of lists) {
+    const { least, most } = forEachPair((n) => `${program} ${names.map(name => many(OPERANDS[name], n)).join('')}< /dev/null`);
+    if (least > 0.5) found.push(`${program} with ${names}: ${least.toFixed(1)} visits for each pair`);
+    if (most > MOST_VISITS_FOR_A_UNIT) found.push(`${program} with ${names}: ${most.toFixed(1)} visits for each unit of work`);
+  }
+  return found;
+}
+
 describe('the work of protect-tests grows in step with the line', () => {
   it('for every two constructs, one after the other', () => {
     assert.deepStrictEqual(outOfStep(Object.keys(PIECES), (text) => text), []);
@@ -85,6 +126,13 @@ describe('the work of protect-tests grows in step with the line', () => {
   }
   it('for every two lists, one after the other', () => {
     assert.deepStrictEqual(everyPair(Object.keys(LISTS), (a, b) => (n) => many(LISTS[a], n) + many(LISTS[b], n)), []);
+  });
+  it('for every program with two lists, and charges for all of it', () => {
+    const names = Object.keys(OPERANDS);
+    assert.deepStrictEqual(notInStep(PROGRAMS, names.flatMap(a => names.map(b => [a, b]))), []);
+  });
+  it('for programs with three lists, and charges for all of it', () => {
+    assert.deepStrictEqual(notInStep(['head', 'mv', 'tar --remove-files -cf t'], THREE.flatMap(a => THREE.flatMap(b => THREE.map(c => [a, b, c])))), []);
   });
   it('where a list meets many blocks, names or operands', () => {
     assert.deepStrictEqual(Object.entries(MEET).flatMap(([name, line]) => tooMuch(name, line)), []);
