@@ -678,15 +678,21 @@ class Places {
     this.fsx = fsx;
     this.roots = new Map();
     this.last = null;
-    this.followsXargs = false; // the line has an xargs command: count the work
-    this.work = 0;
+    this.work = 0; // counted for every line
+    this.followsXargs = false; // and bounded once the reader has an xargs command to follow
     const home = os.homedir();
     for (const root of [cwd, home]) if (root && path.isAbsolute(root)) this.trust(root);
     this.home = path.isAbsolute(home) ? this.at(path.resolve(home)) : null;
     this.lost = new Place(this, this.root(path.sep), '\0'); // stands for a folder that is not followed any more
   }
   spend(characters) {
-    if (this.followsXargs && (this.work += characters) > MOST_WORK) throw new TooMuchText();
+    this.work += characters;
+    if (this.followsXargs && this.work > MOST_WORK) throw new TooMuchText();
+  }
+  // What was read before this point is in the count already.
+  followXargs() {
+    this.followsXargs = true;
+    this.spend(0);
   }
   askDisk() { this.spend(DISK_COST); return this.fsx; }
   spendOn(tok) { this.spend(tok.text.length + WORD_COST); }
@@ -804,11 +810,12 @@ function repeatedText(templates, items, repl) {
 
 // Following xargs is the one thing here whose work can grow with the product of two or
 // more parts of a line: its items, the words and places they go into, the string that
-// marks the places, and the folders the names may be in. So in a line with an xargs all
-// work is counted, where it happens and before it is done: the characters that are looked
-// at or written, WORD_COST for each word, DISK_COST for each question to the disk, and the
-// folders a step adds up. Past the bound the line is refused. The dearest lines under it
-// take about 170 ms with Node 18 on a laptop; everyday lines need a few thousand.
+// marks the places, and the folders the names may be in. So all work is counted, where it
+// happens and before it is done, and in a line where the reader follows an xargs the count
+// has a bound. It adds up the characters that are looked at or written, WORD_COST for each
+// word, DISK_COST for each question to the disk, and the folders a step adds up. Past the
+// bound the line is refused. The dearest lines under it take about 170 ms with Node 18 on
+// a laptop; everyday lines need a few thousand.
 const WORD_COST = 32; // what one more word counts for, in characters
 const MOST_WORK = 1 << 21;
 const TIMES_READ = 3; // the line itself: without comments, as commands, as words
@@ -1012,6 +1019,12 @@ function twoStepRename(m, cwd, hit, fsx) {
   return typed.every(w => w.startsWith("'")) ? 'literal' : 'rewritable';
 }
 
+// Does the first substitution in this word run mktemp? Then it leads to a new folder.
+function makesFolder(text) {
+  const at = text.search(/\$\(|`/), inner = text.slice(at + (text[at] === '`' ? 1 : 2), spanEnd(text, at) - 1);
+  return splitSegments(inner).some((part) => programName(peelWrappers(tokenize(part.text)).tokens[0]?.text || '') === 'mktemp');
+}
+
 // Commands that do not put a file back under a name the line has freed.
 const LEAVES_NAMES = new Set(['echo', 'printf', 'cat', 'true', ':', 'test', '[', 'ls', 'pwd', 'sleep', 'grep', 'sed', 'awk', 'sort', 'head', 'tail', 'tr', 'cut', 'jq', 'wc']);
 
@@ -1120,7 +1133,14 @@ function walk(command, cwd, tree, plain) {
 
   // The place a token names for the system, from folder d.
   const isRelative = (tok) => !path.isAbsolute(tok.text) && !tree.inHome(tok);
-  const spendOnAll = (toks) => { if (tree.followsXargs) for (const tok of toks) tree.spendOn(tok); };
+  const spendOnAll = (toks) => { for (const tok of toks) tree.spendOn(tok); };
+  // The command behind its wrappers. Only here does a word turn out to be an xargs,
+  // however it is spelled, so only here does the bound on the work begin.
+  const peel = (toks, asBefore) => {
+    const peeled = peelWrappers(toks, asBefore);
+    if (peeled.xargs) tree.followXargs();
+    return peeled;
+  };
   const place = (tok, d) => tok.unresolvable || hasGlob(tok) ? null
     : d === tree.lost && isRelative(tok) ? d.sub(path.basename(tok.text))
     : tree.throughLinks(tok, d) ?? tree.resolve(tok, d);
@@ -1246,14 +1266,7 @@ function walk(command, cwd, tree, plain) {
   };
 
   const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
-  let counted = false;
-  const countAll = () => {
-    if (counted) return;
-    counted = tree.followsXargs = true;
-    for (const { text } of segs) tree.spend(TIMES_READ * text.length + WORD_COST);
-  };
-  // An xargs that is spelled in another way is seen when its command is read.
-  if (tree.followsXargs || segs.some(({ text }) => /xargs/i.test(text))) countAll();
+  for (const { text } of segs) tree.spend(TIMES_READ * text.length + WORD_COST);
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
   let piped = new Set(); // the words of the pipeline so far
   for (let si = 0; si < segs.length; si++) {
@@ -1328,7 +1341,7 @@ function walk(command, cwd, tree, plain) {
       }
     }
 
-    const peeled = peelWrappers(raw.slice(lo, hi).filter(t => t.quoted || (t.text !== '(' && t.text !== ')')), plain);
+    const peeled = peel(raw.slice(lo, hi).filter(t => t.quoted || (t.text !== '(' && t.text !== ')')), plain);
     let tokens = peeled.tokens;
     const negated = peeled.negated;
     if (!tokens.length) { closeSubshells(); continue; }
@@ -1358,7 +1371,8 @@ function walk(command, cwd, tree, plain) {
       // `cd "$(git rev-parse --show-toplevel)"` usually lands where we already
       // are, so keep checking the current cwd rather than forgetting it.
       if (target?.unresolvable && /\$\(|`/.test(target.text)) {
-        if (/\bmktemp\b/.test(target.text)) near = null;
+        tree.spendOn(target);
+        if (makesFolder(target.text)) near = null;
         lastStatus = 'unknown'; closeSubshells(); continue;
       }
       const landsIn = (before) => { // null when the text does not say
@@ -1445,7 +1459,6 @@ function walk(command, cwd, tree, plain) {
     // output lies under PATHS, so deleting it is a delete under those paths.
     let appended = !!peeled.xargs && !peeled.xargs.repl;
     if (peeled.xargs && src) {
-      countAll();
       const found = src.cmd === 'find' ? findArgs(src.args) : null;
       if (found && DELETERS.test(cmd) && findPrintsPaths(found.expr)) {
         const hit = firstHit(found.paths);
@@ -1574,7 +1587,7 @@ function walk(command, cwd, tree, plain) {
       if (!plain) {
         const execs = findExecs(expr);
         for (const e of execs) {
-          const inner = peelWrappers(expr.slice(e.at + 1, e.end)).tokens;
+          const inner = peel(expr.slice(e.at + 1, e.end)).tokens;
           // -execdir and -okdir run in the folder of each match.
           const from = /dir$/.test(expr[e.at].text) ? null : nearDirs;
           const name = inner.length ? programName(inner[0].text) : '';

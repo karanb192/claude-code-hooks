@@ -516,7 +516,47 @@ it('the work counted for xargs is in step with what it reads and writes, whateve
   }
   const places = new Places(fsx, '/repo');
   collisions('rm a; echo x > b; mv c d', '/repo', fsx, places);
-  assert.strictEqual(places.work, 0, 'nothing is counted without xargs');
+  assert.strictEqual(places.followsXargs, false, 'without an xargs there is no bound');
+});
+
+describe('the bound on the work belongs to an xargs that is followed, and to nothing else', () => {
+  const names = Array.from({ length: 8000 }, (_, i) => `p${i}`).join(' ');
+  const follows = (line) => { const places = new Places(fsx, '/repo'); collisions(line, '/repo', fsx, places); return places.followsXargs; };
+  const answer = (line, level = 'strict') => { const { hit } = checkCommand(line, '/repo', level, fsx); return hit ? hit.id ?? hit.level : 'pass'; };
+  it('a long line that only has the letters in it is judged as any other', () => {
+    for (const level of Object.keys(LEVELS)) {
+      assert.strictEqual(answer(`echo maxArgs; touch ${names}`, level), 'pass', level);
+      assert.strictEqual(answer(`echo maxSize; touch ${names}`, level), 'pass', level);
+    }
+    assert.strictEqual(answer(`echo maxArgs; touch ${names} readme.md`), 'strict');
+  });
+  it('an xargs with quotes in its name is counted like any other', () => {
+    for (const line of [`xarg"s" touch ${names}`, `xargs touch ${names}`, `touch ${names}; echo a | xarg"s" touch`]) {
+      for (const level of Object.keys(LEVELS)) assert.strictEqual(answer(line, level), 'too-much-text', line.slice(0, 20));
+    }
+    const work = (line) => { const places = new Places(fsx, '/repo'); collisions(line, '/repo', fsx, places); return places.work; };
+    assert.ok(work('echo a | xarg"s" touch b') >= work('echo a | xargs touch b'));
+  });
+  it('however it is spelled, and wherever it stands', () => {
+    for (const line of [
+      'echo a | xargs rm', 'xargs rm', 'echo a | xarg"s" rm', "echo a | 'xargs' rm", 'echo a | x\\args rm', "echo a | $'xargs' rm", "echo a | $'x\\x61rgs' rm", 'echo a | "x"args rm', 'echo a | xar\\\ngs rm', 'echo a | /usr/bin/xargs rm',
+      'echo a | XARGS rm', 'echo a | /usr/bin/Xargs rm', 'echo a | gxargs rm', 'echo a | GXARGS rm', 'echo a | xargs.exe rm', 'echo a | sudo xargs rm', 'echo a | sudo -u me env A=1 nice -n 5 xargs rm', 'echo a | command xargs rm', 'echo a | time xargs rm', 'echo a | A=1 xargs rm',
+      'echo a | ! xargs rm', '(echo a | xargs rm)', 'if true; then echo a | xargs rm; fi', 'for i in 1; do echo $i | xargs rm; done', '{ echo a | xargs rm; }', 'true && echo a | xargs rm', 'ls\nls | xargs ls', 'echo a | xargs', 'echo a | xargs xargs rm', 'find . -exec xargs rm {} +', 'echo a | {xargs,rm}',
+    ]) assert.ok(follows(line), line);
+  });
+  it('and not where it is only text, another program, or a command that is not read', () => {
+    for (const line of [
+      'echo maxArgs', 'echo xargs', 'echo "a | xargs rm"', "echo 'a | xargs rm'", 'echo a \\| xargs rm', 'rm xargs', 'rm xargs.md', 'cat docs/xargs', 'rm ./xargs/a', 'touch gxargs', 'cd xargs', 'echo x > xargs', 'grep -rn xargs src', 'git commit -m "use xargs"', 'ls # | xargs rm', '# xargs rm',
+      'cat > a.sh <<EOF\nls | xargs rm\nEOF', "cat <<'xargs'\na\nxargs", 'xargs=1', 'XARGS=rm ls', 'export xargs', 'echo $xargs', '$xargs rm', 'echo a | $XARGS rm', 'maxargs rm', 'echo a | xargs2 rm', 'echo a | myxargs rm', 'echo a | xargs-old rm', 'echo a | ggxargs rm', 'echo a | xarg rm',
+      'echo a | /opt/xargs/rm b', 'man xargs', 'which xargs', 'type xargs', 'command ls xargs', 'sudo rm xargs', 'env xargs=1 rm a', 'find . -name xargs -delete', 'find . -exec rm xargs {} +', 'echo a | tee xargs',
+      'sh -c "ls | xargs rm"', 'echo $(ls | xargs rm)', 'echo `ls | xargs rm`', 'eval "ls | xargs rm"', // what these run is not read here at all
+    ]) assert.ok(!follows(line), line);
+  });
+});
+
+it('only a substitution that runs mktemp leads to a new folder', () => {
+  all('pass', ['cd "$(mktemp -d)"; echo x > readme.md', 'cd $(mktemp -d) && echo x > readme.md', 'cd `mktemp -d`; echo x > readme.md', 'cd "$(TMPDIR=/v command mktemp -d)/a"; echo x > readme.md', 'cd "$(/usr/bin/mktemp -d)"; echo x > readme.md', 'cd "$(umask 77; mk"temp" -d)"; echo x > readme.md']);
+  all('high', ['cd "$(git rev-parse --show-toplevel)"; echo x > readme.md', 'cd "$(cat mktemp)"; echo x > readme.md', 'cd "$(echo mktemp-dir)"; echo x > readme.md', 'cd "$(git rev-parse --show-toplevel)/mktemp"; echo x > readme.md', 'cd "$(dirname /v/mktemp/a)" && cp other.md readme.md']);
 });
 
 it('following xargs takes time that grows in step with the line, whatever grows together', () => {
