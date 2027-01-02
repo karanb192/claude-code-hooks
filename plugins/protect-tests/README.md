@@ -78,8 +78,12 @@ A test can be lost without a delete. These get the verdict of `rm tests/a.test.j
 | A compressor that puts a packed file in the place of the test: `gzip`, `bzip2`, `xz` and the like without `-k` or `-c`, `zstd --rm`, `lz4 --rm`, `brotli -j` | `gzip tests/a.test.js` |
 
 - **Writing a test is allowed.** A redirect whose command may print something is not read as emptying: `cat > tests/a.test.js <<'EOF'` with text, `echo "$BODY" > tests/a.test.js`, `cp src/a.js tests/a.test.js`, `npm test > tests/out.txt`. So are appends (`>>`, `tee -a`).
-- **A command is judged for each value the line gives it.** `for src in src/a.js /dev/null; do cat "$src" > tests/a.test.js; done` is refused, because one turn of the loop empties the test. The same holds for a variable that is set in a branch or after `&&`, for a parameter of `sh -c`, and for the items of `xargs` and `parallel` that the line shows. A value the line does not show, such as `$1` or the output of a command, is not taken for empty.
-- Text is empty only when nothing is written but the end of the line. A space, and `%s` or `\n` where nothing reads it as more than text, is content: `echo "%s" > tests/format.txt` is allowed.
+- **Redirects are read in their order.** `2>&1 > tests/a.test.js` sends only the output to the test, and `> tests/a.test.js 2>&1` the errors too. A program that prints nothing but may write an error, such as `touch`, is refused in the first form and allowed in the second.
+- **`echo` and `printf` print nothing only in these forms.** Every other text, format or escape counts as content: `echo "%s" > tests/format.txt` is allowed, and so is a line that writes a single space with `echo " "`.
+  - `echo` with no words or with empty ones, after any of `-n`, `-e` and `-E`.
+  - `echo -e` with one word made of `\n`, which may end in `\c`.
+  - `printf` with no words, or with a format made of `%s`, `%b` and `\n`, which may end in `\c`, and no other word but empty ones.
+  - `printf '%b'` with the one word `\n` or `\c`.
 - A program counts as `true`, `test`, `cat` and so on only by that name. `./scripts/test.js > tests/expected.txt` runs a script, and is allowed.
 - Output in a test folder may be emptied, as it may be deleted: `truncate -s 0 tests/out.log`. So may `__init__.py`, `py.typed`, `.gitkeep` and `.keep`, which are made empty on purpose.
 - The same programs are allowed without the option that removes, in a dry run, on other folders and towards another machine: `rsync -a src/ tests/`, `rsync -avn --delete empty/ tests/`, `rsync -a --delete build/ dist/`, `rsync -a --delete tests/ host:app/tests/`, `gzip -k tests/fixtures/a.json`.

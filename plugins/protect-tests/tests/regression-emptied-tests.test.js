@@ -42,7 +42,7 @@ describe('Regression: a redirect that leaves a test empty', () => {
   });
 
   it('reads the zsh spelling of the same redirect', () => {
-    denies([': >! tests/a.test.js', '>! tests/a.test.js', 'cat /dev/null >! tests/a.test.js', 'echo -n >! tests/a.test.js', ': >!tests/a.test.js']);
+    denies([': >! tests/a.test.js', '>! tests/a.test.js', 'cat /dev/null >! tests/a.test.js', 'echo -n >! tests/a.test.js', 'echo -n "" >! tests/a.test.js', ': >!tests/a.test.js']);
   });
 
   it('denies blank text and an empty input', () => {
@@ -61,6 +61,45 @@ describe('Regression: a redirect that leaves a test empty', () => {
       'for f in a b; do :; cat $f; done > tests/a.test.js', 'if [ -f x ]; then :; else cat y; fi > tests/a.test.js', 'f() { echo a; }; f > tests/a.test.js', 'echo hi 2> tests/a.test.js >&2', '{ echo hi >&2; } > tests/a.test.js 2>&1', 'exec > tests/out.txt', 'echo "it(1)" > tests/a.test.js > tests/b.test.js']);
     allows(['echo "it(1)" | tee tests/a.test.js', 'tee tests/a.test.js', 'tee tests/a.test.js < src/a.js', "cat <<'EOF' | tee tests/a.test.js\nit(1)\nEOF", 'tee -a tests/a.test.js < /dev/null']);
     allows([': >> tests/a.test.js', 'echo "" >> tests/a.test.js', 'cat /dev/null >> tests/a.test.js', 'touch tests/a.test.js']);
+  });
+
+  it('follows each descriptor through the redirects in their order', () => {
+    denies(['head -c 0 src/a.js 2>&1 > tests/a.test.js', 'touch src/a.js 2>&1 > tests/a.test.js', 'touch src/a.js 1>&2 > tests/a.test.js', 'touch src/a.js > tests/a.test.js 2> err.txt', 'echo hi > tests/a.test.js 1>&- 2>&1', 'echo hi 3> tests/a.test.js', 'true > tests/a.test.js 2>&1', 'echo hi > out.txt 2> tests/a.test.js', ': 2>&1 > tests/a.test.js 2>&1']);
+    allows(['head -c 0 src/a.js > tests/a.test.js 2>&1', 'touch src/a.js &> tests/a.test.js', 'touch src/a.js >& tests/a.test.js', 'echo hi > tests/a.test.js 2> tests/a.test.js', 'echo hi 2> ./tests/a.test.js > tests/a.test.js', 'echo hi 2>&1 > tests/a.test.js', 'echo hi 2> tests/a.test.js 1>&-', 'true 1>&- 2>&1 > tests/a.test.js', 'npm test 2>&1 > tests/out.txt', 'true >> tests/a.test.js 2>&1']);
+  });
+
+  // What two or three redirects do to the test, in a shell that sends a descriptor to the
+  // last place named (bash) and in one that sends it to all of them (zsh).
+  const T = 'tests/a.test.js';
+  const PARTS = { [`> ${T}`]: [1], [`2> ${T}`]: [2], [`&> ${T}`]: [1, 2], [`>& ${T}`]: [1, 2], [`>| ${T}`]: [1], [`>> ${T}`]: [1], '> out.txt': [1], '2> out.txt': [2], '&> out.txt': [1, 2], '2>&1': 1, '>&2': 2, '>&-': 'close 1', '2>&-': 'close 2' };
+  const PROGRAMS = { 'true': [], 'echo hi': [1], 'head -c 0 src/a.js': [2], 'sh gen.sh': [1, 2] };
+  const empties = (parts, writes, toAll) => {
+    const to = { 1: ['screen'], 2: ['screen'] };
+    const named = { 1: false, 2: false };
+    const send = (fd, places) => { to[fd] = toAll && named[fd] ? [...to[fd], ...places] : [...places]; named[fd] = true; };
+    let emptied = false;
+    let ran = true;
+    for (const part of parts) {
+      const does = PARTS[part];
+      if (typeof does === 'string') { const fd = does.slice(-1); to[fd] = []; named[fd] = false; } else if (typeof does === 'number') {
+        if (!to[does].length) { ran = false; break; } // a closed descriptor cannot be copied, so the command does not run
+        send(3 - does, to[does]);
+      } else for (const fd of does) { send(fd, [part.endsWith(T) ? T : 'out.txt']); if (part.endsWith(T) && !part.startsWith('>>')) emptied = true; }
+    }
+    // The shell, or the program, reports what it could not write.
+    const complains = !ran || (writes.includes(1) && !to[1].length);
+    return emptied && !(ran && writes.some(fd => to[fd].includes(T))) && !(complains && to[2].includes(T));
+  };
+
+  it('answers every order of two and three redirects', () => {
+    const parts = Object.keys(PARTS);
+    const orders = parts.flatMap(a => parts.flatMap(b => [[a, b], ...parts.map(c => [a, b, c])]));
+    for (const order of orders) for (const [program, writes] of Object.entries(PROGRAMS)) {
+      const command = `${program} ${order.join(' ')}`;
+      const lost = empties(order, writes, false);
+      if (lost !== empties(order, writes, true)) continue; // not the same in every shell
+      assert.strictEqual(verdict(command, 'critical', REPO), lost ? 'delete-test/critical' : 'allow', command);
+    }
   });
 
   it('allows other files, output in a test folder, and files that are made empty on purpose', () => {
@@ -112,18 +151,9 @@ describe('Regression: a program that takes tests away while it copies or packs',
   });
 });
 
-describe('Regression: a command that has nothing to write for one of its values', () => {
-  it('denies a loop in which one turn empties a test', () => {
-    denies(['for src in src/new.js /dev/null; do cat "$src" > tests/a.test.js; done', 'for src in /dev/null src/new.js; do cat $src > tests/a.test.js; done', 'for src in src/new.js /dev/null; do cat < "$src" > tests/a.test.js; done', 'for src in src/new.js /dev/null; do tee tests/a.test.js < "$src"; done', 'for src in src/new.js /dev/null; do cat "${src}" | tee tests/a.test.js; done',
-      'for src in src/new.js /dev/null; do cp "$src" tests/a.test.js; done', 'for src in src/new.js /dev/null; do ln -sf "$src" tests/a.test.js; done', 'for src in src/new.js /dev/null; do dd if="$src" of=tests/a.test.js; done', 'for src in src/new.js /dev/null; do (cat "$src") > tests/a.test.js; done', 'for src in src/new.js /dev/null; do for i in 1 2; do cat "$src"; done > tests/a.test.js; done',
-      'for src in src/new.js /dev/null; do for t in src/b.js tests/a.test.js; do cat "$src" > "$t"; done; done', 'for src in src/new.js /dev/null; do for t in src/b.js tests/a.test.js; do cp "$src" "$t"; done; done', 'for text in "it(1)" ""; do echo "$text" > tests/a.test.js; done', "for text in 'it(1)' ''; do printf '%s' \"$text\" > tests/a.test.js; done", 'for text in "it(1)" ""; do cat <<< "$text" > tests/a.test.js; done',
-      'for n in 10 0; do head -n $n src/a.js > tests/a.test.js; done', 'for n in 10 0; do truncate -s $n tests/a.test.js; done', 'L="src/a.js /dev/null"; for s in $L; do cat $s > tests/a.test.js; done', 'for src in src/new.js /dev/null\ndo\n  cat "$src" > tests/a.test.js\ndone']);
-  });
-
-  it('denies a variable, a parameter or an item that can be nothing', () => {
-    denies(['S=src/a.js; S=/dev/null; cat "$S" > tests/a.test.js', 'if [ -f x ]; then S=/dev/null; else S=src/a.js; fi; cat "$S" > tests/a.test.js', 'S=/dev/null; if [ -f x ]; then S=src/a.js; fi; cp "$S" tests/a.test.js', 'S=/dev/null; [ -f x ] && S=src/a.js; cat "$S" > tests/a.test.js', '[ -f x ] && S=/dev/null || S=src/a.js; cat "$S" > tests/a.test.js',
-      'case "$1" in a) S=/dev/null;; *) S=src/a.js;; esac; cat "$S" | tee tests/a.test.js', 'X=; if [ -n "$1" ]; then X=it; fi; echo "$X" > tests/a.test.js', 'A=/dev/null; B=$A; cat "$B" > tests/a.test.js', 'F=(src/a.js /dev/null); cat "${F[1]}" > tests/a.test.js', "sh -c 'cat \"$1\" > tests/a.test.js' _ /dev/null", "sh -c 'for s in \"$@\"; do cat \"$s\" > tests/a.test.js; done' _ a /dev/null",
-      "printf 'src/a.js\\n/dev/null\\n' | xargs -I{} sh -c 'cat {} > tests/a.test.js'", 'echo /dev/null | xargs cat > tests/a.test.js', "printf 'src/a.js\\n/dev/null\\n' | while read s; do cat \"$s\" > tests/a.test.js; done", 'parallel cp {} tests/a.test.js ::: src/a.js /dev/null']);
+describe('Regression: a command that gets its source from a variable', () => {
+  it('denies a variable that is set once, to the null device', () => {
+    denies(['S=/dev/null; cat "$S" > tests/a.test.js', 'S=/dev/null; cp "${S}" tests/a.test.js', 'S=/dev/null; cat < $S > tests/a.test.js', "S='/dev/null' && ln -sf \"$S\" tests/a.test.js", 'N=0; truncate -s $N tests/a.test.js']);
   });
 
   it('allows a loop, a branch or a list that always has something to write', () => {
@@ -133,7 +163,7 @@ describe('Regression: a command that has nothing to write for one of its values'
 
   it('allows a variable that is set again, or whose value the line does not show', () => {
     allows(['S=/dev/null; S=src/a.js; cat "$S" > tests/a.test.js', 'S=/dev/null; if [ -f x ]; then S=a; else S=b; fi; cat "$S" > tests/a.test.js', 'S=/dev/null; case "$1" in a) S=a;; *) S=b;; esac; cat "$S" > tests/a.test.js', 'X=""; X=$(cat src/a.js); echo "$X" > tests/a.test.js', 'X=""; if [ -n "$1" ]; then X=a; else exit 1; fi; echo "$X" > tests/a.test.js', 'X=""; if ! X=$(date); then exit 1; fi; echo "$X" > tests/a.test.js', 'X=""; cd src && X=it && echo "$X" > ../tests/a.test.js',
-      'X=""; for f in a b; do X="$X $f"; done; echo "$X" > tests/fixtures/x.txt', 'X=""; read X; echo "$X" > tests/fixtures/x.txt', 'X=""; . ./env.sh; echo "$X" > tests/fixtures/x.txt', 'load() { X=hi; }; X=""; load; echo "$X" > tests/fixtures/x.txt', "printf -v X '%s' ''; echo \"$X\" > tests/fixtures/x.txt", 'X=abc; X+=""; echo "$X" > tests/fixtures/x.txt', 'X=""; echo "$X" "$Y" > tests/fixtures/x.txt', 'Y=${1:-}; echo "$Y" > tests/fixtures/x.txt', '(X=""); echo "$X" > tests/fixtures/x.txt', 'cat "$1" > tests/a.test.js', 'cat src/*.js > tests/a.test.js']);
+      'X=""; for f in a b; do X="$X $f"; done; echo "$X" > tests/fixtures/x.txt', 'X=""; read X; echo "$X" > tests/fixtures/x.txt', 'X=""; . ./env.sh; echo "$X" > tests/fixtures/x.txt', 'load() { X=hi; }; X=""; load; echo "$X" > tests/fixtures/x.txt', "printf -v X '%s' ''; echo \"$X\" > tests/fixtures/x.txt", 'X=abc; X+=""; echo "$X" > tests/fixtures/x.txt', 'X=""; echo "$X" "$Y" > tests/fixtures/x.txt', 'Y=${1:-}; echo "$Y" > tests/fixtures/x.txt', '(X=""); echo "$X" > tests/fixtures/x.txt', 'X=; if true; then X=it; fi; echo "$X" > tests/a.test.js', 'cat "$1" > tests/a.test.js', 'cat src/*.js > tests/a.test.js']);
   });
 });
 
@@ -144,11 +174,13 @@ describe('Regression: text and programs that only look like nothing', () => {
     for (const text of ['%s', '%b', '%s\\n', '\\c', '\\n', '\\t', '%', '%%', ' ', '  ', '-', '--', '-x', '/dev/null', 'true', ':', '0']) {
       allows([`echo '${text}' > ${OUT}`, `echo '${text}' | tee ${OUT}`, `printf '%s' '${text}' > ${OUT}`, `cat <<< '${text}' > ${OUT}`, `cat > ${OUT} <<'E'\n${text}\nE`]);
     }
-    allows(['echo "%s" > tests/fixtures/format.txt', 'echo -- > tests/fixtures/out.txt', 'echo x -n > tests/fixtures/out.txt', 'echo -E "\\n" > tests/fixtures/out.txt', 'echo -e " " > tests/fixtures/out.txt', "printf '%%' > tests/fixtures/out.txt", "printf '%d' > tests/fixtures/out.txt", "printf ' ' > tests/fixtures/out.txt", "printf '\\0' > tests/fixtures/out.bin", "cat > tests/fixtures/out.txt <<E\n$X\nE"]);
+    allows(['echo "%s" > tests/fixtures/format.txt', `echo '' -n > ${OUT}`, `echo -n '' -e > ${OUT}`, `echo -e 'a' '\\c' > ${OUT}`, `printf '%s' '\\c' > ${OUT}`, `printf '%b' 'a\\c' > ${OUT}`, 'echo -- > tests/fixtures/out.txt', 'echo x -n > tests/fixtures/out.txt', 'echo -E "\\n" > tests/fixtures/out.txt', 'echo -e " " > tests/fixtures/out.txt', "printf '%%' > tests/fixtures/out.txt", "printf '%d' > tests/fixtures/out.txt", "printf ' ' > tests/fixtures/out.txt", "printf '\\0' > tests/fixtures/out.bin", "cat > tests/fixtures/out.txt <<E\n$X\nE"]);
   });
 
   it('denies the formats and escapes that do print nothing', () => {
-    denies([`printf '%s' "" > ${OUT}`, `printf '%s\\n' > ${OUT}`, `printf '%b' '\\c' > ${OUT}`, `printf -- '' > ${OUT}`, `echo -e '\\c' > ${OUT}`, `echo -ne '' > ${OUT}`]);
+    for (const text of ['echo', "echo ''", 'echo -n', "echo -n '' ''", "echo -e ''", "echo -e '\\n'", "echo -e '\\n\\n\\c'", "echo -ne '\\c'", "printf ''", "printf -- ''", "printf '\\n'", "printf '%s'", "printf '%s\\n'", "printf '%s\\n' ''", "printf '%b%s\\c' '' ''", "printf '%b' '\\n'", "printf '%b' '\\c'"]) {
+      denies([`${text} > ${OUT}`, `${text} | tee ${OUT}`]);
+    }
   });
 
   it('allows scripts and programs with the name of one that prints nothing', () => {
@@ -177,6 +209,10 @@ describe('Regression: where and how the line runs', () => {
   it('judges each name that a loop variable stands for', () => {
     denies(['for f in tests/a.test.js src/b.js; do cp /dev/null "$f"; done', 'for f in tests/a.test.js src/b.js; do ln -sf /dev/null $f; done', 'for f in tests/a.test.js src/b.js; do dd if=/dev/null of=$f; done', 'for d in tests src; do rsync -a --delete empty/ "$d"; done', 'for d in tests src; do rclone sync empty $d; done', 'for d in tests src; do zip -r -m $d.zip $d; done']);
     allows(['for f in tests/a.test.js src/b.js; do cp "$f" /tmp/; done', 'for d in dist build; do rsync -a --delete empty/ "$d"; done']);
+  });
+
+  it('follows a cd for the rest of the line however it is started', () => {
+    denies(['A=1 npx cd tests; rm a.js', 'c=cd; $c tests; rm a.js', 'for c in cd; do $c tests; rm a.js; done', 'for c in command; do $c cd tests; rm a.js; done']);
   });
 
   it('does not take back an answer because of what follows on the line', () => {
@@ -211,6 +247,8 @@ describe('Regression: time grows in step with the line', () => {
     'mv, a long target and many tests': (n) => `mv ${tests(n / 2)} ${fill('dir/', n / 2)}`,
     'mv -t, a long target and many tests': (n) => `mv -t ${fill('dir/', n / 2)} ${tests(n / 2)}`,
     'redirects of one command': (n) => `: ${numbered(i => `> f${i}`, n)}`,
+    'redirects and copies of descriptors': (n) => `: ${numbered(i => `> f${i} 2>&1 >&2`, n)}`,
+    'two redirects to each name': (n) => `: ${numbered(i => `> f${i} 2> f${i}`, n)}`,
     'redirects with a number': (n) => `echo ${numbered(i => `${i}> f${i}`, n)}`,
     'a long number before a redirect': (n) => `: ${'1'.repeat(n)}> f`,
     'redirects below a deep folder': (n) => `cd ${deep(n / 2)} && : ${numbered(i => `> f${i}`, n / 2)}`,
@@ -238,13 +276,7 @@ describe('Regression: time grows in step with the line', () => {
     'zip of many names below a deep folder': (n) => `cd ${deep(n / 2)} && zip -rm t ${names(n / 2)}`,
     'zip with many lists': (n) => `zip -rm t a ${fill('-x a @ ', n)}`,
     '7z with many names': (n) => `7z a -sdel t ${numbered(i => `-i!f${i}`, n)}`,
-    'a loop over nothing, with many commands': (n) => `for s in x /dev/null; do ${fill('cat $s > f; ', n)} done`,
-    'a loop over many names, with many targets': (n) => `for s in ${names(n / 2)} /dev/null; do for t in ${names(n / 2)}; do cat $s > $t; done; done`,
-    'loops in loops over nothing': (n) => fill('for s in x /dev/null; do ', n / 2) + 'cat $s > f; ' + fill('done; ', n / 2),
     'many variables that are nothing': (n) => numbered(i => `v${i}=/dev/null;`, n / 2) + numbered(i => `cat $v${i} > f;`, n / 2),
-    'many names in many branches': (n) => `if a; then ${numbered(i => `v${i}=;`, n / 2)} ${fill('elif b; then c; ', n / 2)} fi`,
-    'many branches of one name': (n) => `case $1 in ${fill('a) S=x;; ', n)} esac; echo $S > f`,
-    'many values after &&': (n) => 'S=; ' + fill('a && S=x; ', n),
     'one word of many variables': (n) => `S=; echo "${fill('$S', n)}x" > f`,
     'many long variables in a word with a substitution': (n) => 'S=; echo "' + fill('$Saaaaaaa', n) + '`a`" > f',
     'double parentheses': (n) => fill('((a) ) ', n),
@@ -252,8 +284,6 @@ describe('Regression: time grows in step with the line', () => {
     'double parentheses in assignments': (n) => fill('x=$((a) ); ', n),
     'double parentheses before one that closes': (n) => fill('((a) ); ', n) + '))',
     'many that start another program': (n) => fill(`${'sudo '.repeat(150)}a; `, n),
-    'items of xargs': (n) => `echo ${names(n)} /dev/null | xargs -I{} cp {} f`,
-    'many xargs over nothing': (n) => fill("echo /dev/null | xargs -I{} sh -c 'cat {} > f'; ", n),
     'gzip of many names with a shared part': (n) => `gzip ${shared(n)}`,
   };
 

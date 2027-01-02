@@ -672,7 +672,7 @@ function optionsFrom(args, from, { values = '', optional = '', long = {}, exact 
 //   feed      the stand-in for the tests that come before it in a pipeline
 //   isNull    whether a name is the null device, or an input that is empty
 //   sameWord  every name that the word of a name stands for, as $f does in a loop
-//   alone     whether each word stands for one name here, as in one turn of a loop
+//   isZero    whether a size is zero
 const withGnuNames = (table) => new Map(Object.entries(table).flatMap(([name, value]) => [[name, value], ['g' + name, value]]));
 // Programs that may print nothing: true for those that never print anything, so a
 // redirect of theirs leaves an empty file, 'input' for those that print their input
@@ -684,20 +684,26 @@ const PRINTS = new Map([
 ]);
 // Of those, the ones that cannot fail either, so they write no errors.
 const NEVER_FAILS = new Set([':', 'true', 'gtrue', 'false', 'gfalse']);
-// Text that leaves a file with no content. A blank is content, and so is %s or \n
-// where nothing reads it as more than text.
+// The shapes of echo and printf that leave a file with no text. Nothing else is
+// worked out: any other format, escape or argument counts as text.
+//   echo     no words, or empty ones, after -n, -e and -E. afterEmpty: how many
+//            words follow the first empty one, and so are no options
+//   echo -e  the same, or one word of \n, which may end in \c
+//   printf   no words, or a format of %s, %b and \n, which may end in \c, with no
+//            other word but empty ones
+//   printf   %b with the one word \n or \c
 const NO_TEXT = /^\n*$/;
-const NO_TEXT_ESCAPED = /^(?:\n|\\n)*(?:\\c[^]*)?$/;
-const NO_TEXT_FORMAT = /^(?:\n|\\n|%[sb])*(?:\\c[^]*)?$/;
-function printsNoText(program, args) {
+const ONLY_LINE_ENDS = /^(?:\n|\\n)*(?:\\c)?$/;
+const EMPTY_FORMAT = /^(?:\n|\\n|%[sb])*(?:\\c)?$/;
+function printsNoText(program, args, afterEmpty) {
   if (program === 'echo') {
     let from = 0;
-    while (from < args.length && /^-[neE]+$/.test(args[from])) from++;
-    const escaped = args.slice(0, from).some(a => a.includes('e'));
-    return args.slice(from).every(a => (escaped ? NO_TEXT_ESCAPED : NO_TEXT).test(a));
+    while (args.length - from > Math.max(afterEmpty, 0) && /^-[neE]+$/.test(args[from])) from++;
+    const words = args.slice(from);
+    return words.every(a => NO_TEXT.test(a)) || (words.length === 1 && ONLY_LINE_ENDS.test(words[0]) && args.slice(0, from).some(a => a.includes('e')));
   }
-  const [format = '', ...data] = args[0] === '--' ? args.slice(1) : args;
-  return NO_TEXT_FORMAT.test(format) && data.every(a => (format.includes('%b') ? NO_TEXT_ESCAPED : NO_TEXT).test(a));
+  const words = args[0] === '--' ? args.slice(1) : args;
+  return words.length === 0 || (words.length === 1 && EMPTY_FORMAT.test(words[0])) || (words.length === 2 && words[0] === '%b' && /^\\[nc]$/.test(words[1]));
 }
 // The program a word names, and not a script or a file of the project with its
 // name: ./scripts/test.js is no test, and bin/true no true.
@@ -708,11 +714,11 @@ const ZERO_SIZE = /^<?0+[a-z]*$/i;
 const MADE_EMPTY = /(?:^|\/)(?:__init__\.py|py\.typed|\.(?:git)?keep)$/i;
 
 // The last operand of cp, install and ln when the one before it is the null device.
-const ontoItsTarget = (spec) => (args, { isNull, sameWord, alone }) => {
+const ontoItsTarget = (spec) => (args, { isNull, sameWord }) => {
   const { given, operands } = readOptions(args, spec);
   if (operands.length < 2 || given.has('t')) return [];
   const targets = sameWord(operands[operands.length - 1]);
-  const source = operands[operands.length - 1 - (alone ? 1 : targets.length)];
+  const source = operands[operands.length - 1 - targets.length];
   return source !== undefined && isNull(source) ? targets.filter(t => !t.endsWith('/')) : [];
 };
 const intoItsTargets = (args, { nothing }) => {
@@ -726,15 +732,15 @@ const EMPTIES = withGnuNames({
   install: ontoItsTarget({ values: 'tSmog', long: { 'target-directory': 't', suffix: 'S', mode: 'm', owner: 'o', group: 'g' } }),
   tee: intoItsTargets,
   sponge: intoItsTargets,
-  truncate: (args, { isNull }) => {
+  truncate: (args, { isNull, isZero }) => {
     const { given, operands } = readOptions(args, { values: 'sr', long: { size: 's', reference: 'r' } });
-    return given.get('s')?.some(size => ZERO_SIZE.test(size.trim())) || given.get('r')?.some(isNull) ? operands : [];
+    return given.get('s')?.some(isZero) || given.get('r')?.some(isNull) ? operands : [];
   },
-  dd: (args, { isNull, nothing }) => {
+  dd: (args, { isNull, isZero, nothing }) => {
     const given = new Map(args.map(a => [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]));
     const empty = given.has('if') ? isNull(given.get('if')) : nothing;
     const part = /notrunc/.test(given.get('conv')) || !/^0*$/.test(given.get('seek') ?? given.get('oseek') ?? '');
-    return !part && (empty || ZERO_SIZE.test(given.get('count') ?? '')) ? args.filter(a => a.startsWith('of=')).map(a => a.slice(3)) : [];
+    return !part && (empty || isZero(given.get('count') ?? '')) ? args.filter(a => a.startsWith('of=')).map(a => a.slice(3)) : [];
   },
 });
 
@@ -984,9 +990,7 @@ function readVerdict(line, cwd, root) {
   let deletesLater = false;
   const budget = { left: MAX_SPELLED };
   const deeper = (depth) => { if (depth >= MAX_SCRIPTS) throw notFollowed(); return depth + 1; };
-  // muted: while a command is read once more for what it can empty; see tryEach.
-  let muted = false;
-  const report = (found, emptied = false) => { if (found && verdict !== 'delete-test' && (emptied || !muted)) verdict = found; };
+  const report = (found) => { if (found && verdict !== 'delete-test') verdict = found; };
 
   const kindOfAbsolute = (abs) => {
     if (root && isInside(abs, root)) return kindOf(abs.slice(root.length));
@@ -1088,14 +1092,16 @@ function readVerdict(line, cwd, root) {
   };
 
   // What a program or a redirect takes away. A garbled text is not read for it.
-  const loses = (names, folder, state) => { if (names.length && !state.garbled && deletes(names, folder)) report('delete-test', true); };
+  const loses = (names, folder, state) => { if (names.length && !state.garbled && deletes(names, folder)) report('delete-test'); };
   const empties = (names, folder, state) => { if (deletes(names, folder)) loses(names.filter(n => !MADE_EMPTY.test(n)), folder, state); };
-  const isNull = (folder, name, nothing) => {
+  // doubted: words of the command that come from a value the line does not fix; see fixed.
+  const isNull = (folder, name, nothing, doubted) => {
+    if (doubted?.has(name)) return false;
     if (nothing && /^(?:-|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/.test(name)) return true;
     return /null$/i.test(name) && resolveIn(folder, name)?.toLowerCase() === '/dev/null';
   };
   // Whether cat, head and the like print nothing: no operand of theirs is anything but the null device.
-  const passesNothing = (spec, args, folder, { nothing, clobber, lists }) => {
+  const passesNothing = (spec, args, folder, { nothing, clobber, lists, doubted }) => {
     if (lists === false || args.some(a => /^--(?:help|version)$/.test(a)) || (spec.follows && args.some(a => /^(?:-[a-zA-Z0-9]*[fF]|--follow)/.test(a)))) return false;
     let any = lists === true;
     let ended = false; // after --, which makes every other word an operand
@@ -1103,118 +1109,41 @@ function readVerdict(line, cwd, root) {
       const { given, next } = ended ? { given: new Map(), next: i } : optionsFrom(args, i, spec, true);
       ended ||= next > i && args[next - 1] === '--';
       // head -n 0, head -c0 and head -0, but not head -10.
-      if (spec.values === 'nc' && (['n', 'c'].some(o => given.get(o)?.some(size => /^0+[a-z]*$/i.test(size))) || (given.has('0') && ![...given.keys()].some(o => /[1-9]/.test(o))))) return true;
+      if (spec.values === 'nc' && !doubtsOption(doubted) && (['n', 'c'].some(o => given.get(o)?.some(size => /^0+[a-z]*$/i.test(size) && !doubted?.has(size))) || (given.has('0') && ![...given.keys()].some(o => /[1-9]/.test(o))))) return true;
       i = next;
       if (i >= args.length) break;
       if (args[i] === clobber) continue;
-      if (!isNull(folder, args[i], nothing)) return false;
+      if (!isNull(folder, args[i], nothing, doubted)) return false;
       any = true;
     }
     return any || Boolean(nothing);
   };
 
-  // state: folder, vars (name -> the values it can have), could (name -> facts),
-  // stack (pushd), garbled, level (of loops), branch and chain (see know).
-  const inner = (state) => ({ ...state, vars: Object.create(state.vars), owns: false, branch: null, chain: null });
-  // could is shared with the state it came from until something is put into it.
-  const learn = (state, name, facts) => { if (!state.owns) { state.could = Object.create(state.could); state.owns = true; } state.could[name] = facts; };
+  // state: folder, vars (name -> the values it can have), stack (pushd), garbled,
+  // maybe (in a branch, a loop or a pipeline, or after && or ||), doubt (a script put
+  // together from values the line does not fix).
+  const inner = (state) => ({ ...state, vars: Object.create(state.vars) });
 
-  // vars holds what a variable was set to last. could says whether one of its
-  // possible values is nothing: nul, the null device or a size of zero; empty, an
-  // empty string that the line shows; level, the loop that has to be in the right
-  // turn for it, or 0. Values the line does not show say nothing.
-  const hints = { nul: false, empty: false }; // whether any variable has such a value
-  const UNKNOWN = { nul: undefined, empty: false, level: 0, list: false };
-  const NULLISH = /^(?:\S*null|<?0+[a-z]*)$/i;
-  const factsFrom = (names, empty, level) => {
-    const nul = names.find(n => /^\S*null$/i.test(n)) ?? names.find(n => NULLISH.test(n));
-    hints.nul ||= nul !== undefined;
-    hints.empty ||= empty;
-    return { nul, empty, level, list: false };
-  };
-  const either = (a = UNKNOWN, b = UNKNOWN) => ({ nul: a.nul ?? b.nul, empty: a.empty || b.empty, level: Math.max(a.level, b.level), list: a.list || b.list });
-  // Sets the facts of a variable. In a branch, or after && or ||, the value it had
-  // stays possible: branch and chain keep it until they end.
-  const know = (state, name, facts) => {
-    const before = state.could[name];
-    const branch = state.branch?.asks ? state.branch.outer : state.branch;
-    if (branch && !branch.here.has(name)) branch.here.set(name, before);
-    if (state.tentative && !state.chain?.has(name)) (state.chain ??= new Map()).set(name, before);
-    learn(state, name, state.unsure ? UNKNOWN : facts);
-  };
-  const forget = (state) => { state.could = Object.create(null); state.owns = true; };
-  const endChain = (state) => {
-    for (const [name, before] of state.chain) learn(state, name, either(before, state.could[name]));
-    state.chain = null;
-  };
-  const startBranches = (state) => { state.branch = { outer: state.branch, here: new Map(), names: new Map(), ended: 0, covers: false, open: true, asks: false, left: false }; };
-  const endBranch = (state) => {
-    const { here, names, left } = state.branch;
-    if (!left) state.branch.ended++;
-    state.branch.left = false;
-    for (const [name, start] of here) {
-      const seen = names.get(name);
-      if (!left) names.set(name, { start, end: seen ? either(seen.end, state.could[name]) : state.could[name] ?? UNKNOWN, times: (seen?.times ?? 0) + 1 });
-      learn(state, name, start);
+  // What a command reads from is known only where the line says it: as a word, or as a
+  // variable that is set once, outright, to plain text. fixed says so for each name
+  // that was set. Every other value (a loop, a branch, a parameter, an element, an
+  // item) leaves the command as it was before emptied files were looked for.
+  const fixed = new Map();
+  let period = 0; // a new one begins where anything can have changed the variables
+  let functions = false;
+  const setOnce = (name, sure) => { fixed.set(name, sure && !functions && !fixed.has(name) ? period : -1); };
+  const isFixed = (name) => fixed.get(name) === period;
+  // The words of a command that come from other values, with what an option in them holds.
+  const doubtedIn = (words) => {
+    let doubted;
+    for (const word of words) {
+      if (typeof word === 'string' || !word.guessed) continue;
+      doubted ??= new Set();
+      for (const n of word.names) { doubted.add(n); if (n[0] === '-') doubted.add(n.slice(2)); if (n.includes('=')) doubted.add(n.slice(n.indexOf('=') + 1)); }
     }
-    if (here.size) state.branch.here = new Map();
+    return doubted;
   };
-  const endBranches = (state) => {
-    const { names, ended, covers, outer } = state.branch;
-    state.branch = outer;
-    for (const [name, { start, end, times }] of names) know(state, name, covers && times === ended ? end : either(start, end));
-  };
-  // The text of a word with one value for each variable: one that is nothing where
-  // there is one. null for a word that holds more than text, quotes and variables.
-  // It stops where the rest does not fit, and (?!\w) leaves one way to read a name.
-  const SIMPLE = /(?:[^$`'\\{}]|\$(?:\w+(?!\w)|\{\w+(?:\[[^@*\]$`"']+\])?(?::?-[^{}$`'"\\]*)?\}))*/y;
-  const choose = (bare, state, pick) => {
-    runAt(SIMPLE, bare, 0);
-    if (SIMPLE.lastIndex < bare.length) return null;
-    const chosen = { text: '', used: false, one: true, level: 0, names: [] };
-    chosen.text = bare.replace(/"/g, '').replace(/\$(?:(\d)|(\w+)|\{(\w+)(\[[^\]]*\])?(?::?-([^}]*))?\})/g, (_, digit, plain, braced, index, otherwise) => {
-      const name = digit ?? plain ?? braced;
-      // $F is the first element of an array, and ${F[1]} can be any of them.
-      const facts = state.could[name]?.list && index === undefined ? undefined : state.could[name];
-      if (!facts) chosen.one = false;
-      const empty = pick === 'empty' && facts?.empty;
-      if (empty && otherwise !== undefined) return otherwise;
-      if (empty || (pick === 'nul' && facts?.nul !== undefined)) { chosen.used = true; chosen.names.push(name); chosen.level = Math.max(chosen.level, facts.level); return empty ? '' : facts.nul; }
-      return state.vars[name]?.[0] || HIDDEN;
-    });
-    return chosen;
-  };
-  // A command reads a variable with every value at once. Where a value can be
-  // nothing, it is read once more with that value alone, and only what it can
-  // empty counts. Returns when it prints nothing: the level, and the values.
-  const tryEach = (words, first, state, io, depth) => {
-    let found = null;
-    if (HEADS.has(bareOf(words[first])) || words.length - first < 2) return found;
-    for (const pick of ['nul', 'empty']) {
-      if (!hints[pick]) continue;
-      const all = new Map(); // the chosen name -> every name of its word
-      let used = false;
-      let level = 0;
-      const names = new Set();
-      const chosen = words.slice(first).map((w) => {
-        if (typeof w === 'string' || !w.bare.includes('$')) return w;
-        const one = choose(w.bare, state, pick);
-        if (one === null || !(one.used || one.one)) return w;
-        // The null device as the only value has been read already.
-        if (one.used && (pick === 'empty' || w.names.length > 1 || w.names[0] !== one.text)) { used = true; level = Math.max(level, one.level); for (const name of one.names) names.add(name); }
-        if (w.names.length > 1) { all.set(one.text, w.names); if (one.text.includes('=')) all.set(one.text.slice(one.text.indexOf('=') + 1), w.names.map(n => n.slice(n.indexOf('=') + 1))); }
-        return one.text || (one.used ? '' : HIDDEN);
-      }).filter(w => w !== '');
-      if (!used || !chosen.length) continue;
-      const before = [budget.left, deletesLater];
-      muted = true;
-      const result = command(chosen, 0, inner(state), { ...io, words: chosen, all }, depth);
-      muted = false;
-      [budget.left, deletesLater] = before;
-      if (result.nothing && (found === null || level < found.level)) found = { level, pick, names };
-    }
-    return found;
-  };
+  const doubtsOption = (doubted) => { if (doubted !== undefined) for (const n of doubted) if (n[0] === '-') return true; return false; };
 
   const operandsOf = (args, spec) => readOptions(args, spec).operands;
 
@@ -1257,10 +1186,10 @@ function readVerdict(line, cwd, root) {
   // A command started once per item of a list: {} or the -I word is the item,
   // and without one the items follow the other words.
   const runWithItems = (argv, item, feed, state, depth) => {
-    if (!argv.length) return {};
+    if (!argv.length) return;
     const mark = feed || HIDDEN;
     const filled = item ? argv.map(w => w.includes(item) ? w.split(item).join(mark) : w) : argv;
-    return run(filled.some((w, i) => w !== argv[i]) ? filled : [...argv, mark], inner(state), {}, deeper(depth));
+    run(filled.some((w, i) => w !== argv[i]) ? filled : [...argv, mark], inner(state), {}, deeper(depth));
   };
 
   const runScript = (text, args, state, depth) => {
@@ -1269,20 +1198,6 @@ function readVerdict(line, cwd, root) {
     nested.vars['@'] = nested.vars['*'] = args.length > 1 ? args.slice(1) : [HIDDEN];
     read(text, nested, deeper(depth));
   };
-
-  // The same for the items that the line shows, when one of them is the null device.
-  // Returns whether the command prints nothing for all of them.
-  const tryItems = (argv, item, items, each, state, depth) => {
-    const nul = muted || state.garbled ? undefined : items.find(n => /null$/i.test(n));
-    if (nul === undefined || (!each && items.length > 1)) return false;
-    const before = [budget.left, deletesLater];
-    muted = true;
-    const { nothing } = runWithItems(argv, item, nul, state, depth);
-    muted = false;
-    [budget.left, deletesLater] = before;
-    return nothing === true && items.every(n => /null$/i.test(n));
-  };
-  const itemsIn = (text) => (text || '').split(/\s+|\\n/).filter(Boolean);
 
   // The name a search pattern looks for: \.test\.js$ is x.test.js.
   const nameIn = (pattern) => pattern.replace(/\\(.)/g, '$1').replace(/^\^|\$$/g, '').replace(/^(?=[._])/, 'x');
@@ -1455,15 +1370,22 @@ function readVerdict(line, cwd, root) {
   // One command. io: env (assignments in front of it), piped and feed (what
   // comes before it in the pipeline, and whether that lists tests), text (its
   // input, when the line shows it), nothing (its input is empty), words (as
-  // read), all (see tryEach), reports (time or nohup, which write errors of their
+  // read), doubted (see isNull), reports (time or nohup, which write errors of their
   // own, is in front). Returns feed and, when known, output, nothing (it prints
   // nothing) and calm (it writes no errors).
   const run = (argv, state, io, depth) => {
+    // Set for this command only. A cd in it still moves the shell.
+    const { garbled } = state;
+    const result = runProgram(argv, state, io, depth);
+    state.garbled = garbled;
+    return result;
+  };
+  const runProgram = (argv, state, io, depth) => {
     let from = 0; // where the program is, after those that start another one
     for (let starters = 0; starters < MAX_NESTED; starters++) {
       const program = nameOf(argv[from] || '');
       if (Object.hasOwn(STARTERS, program) && program !== 'arch' && !(program === 'command' && /^-[vV]$/.test(argv[from + 1]))) {
-        if (!selves.get(argv[from]) && !state.garbled) state = { ...inner(state), garbled: true };
+        if (!selves.get(argv[from]) || io.doubted?.has(argv[from])) state.garbled = true;
         const spec = STARTERS[program];
         const { given, next } = optionsFrom(argv, from + 1, spec, true);
         if (!IN_SHELL.has(argv[from])) state = inner(state);
@@ -1487,7 +1409,7 @@ function readVerdict(line, cwd, root) {
       }
       if (from) { argv = argv.slice(from); from = 0; }
       const args = argv.slice(1);
-      if (!selves.get(argv[0] || '') && !state.garbled) state = { ...inner(state), garbled: true };
+      if (!selves.get(argv[0] || '') || io.doubted?.has(argv[0])) state.garbled = true;
       if (FILE_DELETERS.has(program)) {
         const del = /^del(?:-cli)?$/.test(program); // it has a dry run, and !name keeps a file
         const operands = operandsOf(args, /shred$/.test(program) ? { values: 'ns', long: { iterations: 'n', size: 's', 'random-source': '=' } } : {});
@@ -1495,14 +1417,16 @@ function readVerdict(line, cwd, root) {
         return {};
       }
       const takes = TAKES.get(program);
-      if (program === 'tar' || program === 'gtar') readTar(args, state, io);
+      const sure = !state.doubt && !doubtsOption(io.doubted); // no option comes from such a value
+      if (program === 'tar' || program === 'gtar') { if (sure) readTar(args, state, io); }
       else if (takes !== undefined) {
         const names = takes(args, {
-          nothing: io.nothing, feed: io.feed, isNull: (name) => isNull(state.folder, name, io.nothing),
-          alone: io.all !== undefined,
+          nothing: io.nothing, feed: io.feed, isNull: (name) => !state.doubt && isNull(state.folder, name, io.nothing, io.doubted),
+          isZero: (size) => sure && !io.doubted?.has(size) && ZERO_SIZE.test(size.trim()),
           sameWord: (name) => { const word = io.words?.find(w => typeof w !== 'string' && w.names.length > 1 && w.bare.includes('$') && w.names.includes(name)); return word ? word.names.filter(n => n !== '') : [name]; },
         });
-        (EMPTIES.has(program) ? empties : loses)(io.all === undefined ? names : names.flatMap(n => io.all.get(n) ?? [n]), state.folder, state);
+        if (EMPTIES.has(program)) empties(names, state.folder, state);
+        else if (sure) loses(names, state.folder, state);
       }
       if (program === 'command') return { output: args[1] }; // command -v
       if (program === 'arch') { argv = ['setsid', ...args.filter((w, k) => w !== '-arch' && args[k - 1] !== '-arch')]; continue; }
@@ -1510,7 +1434,7 @@ function readVerdict(line, cwd, root) {
         if (program === 'cross-env-shell') { runScript(args.join(' '), [], state, depth); return {}; }
         if (program === 'su') { runScript(readOptions(args, { values: 'cgGsw', long: { command: 'c' } }).given.get('c')?.[0] || '', [], state, depth); return {}; }
         const { given, rest } = readOptions(args, { values: 'oO', long: { rcfile: '=', 'init-file': '=' } }, true);
-        if (given.has('c')) { runScript(rest[0] || '', rest.slice(1), state, depth); return { nothing: silent && !state.garbled, calm: silentErrors && !io.reports && !state.garbled }; }
+        if (given.has('c')) { runScript(rest[0] || '', rest.slice(1), io.doubted?.has(rest[0]) ? { ...state, doubt: true } : state, depth); return { nothing: silent && !state.garbled, calm: silentErrors && !io.reports && !state.garbled }; }
         if (io.text && (given.has('s') || !rest.length || rest[0] === '-')) runScript(io.text, [], state, depth);
         return {};
       }
@@ -1530,7 +1454,7 @@ function readVerdict(line, cwd, root) {
         if (i >= args.length || (!starts && !PACKAGE_DELETERS.has(nameOf(args[i])))) return {};
         argv = args.slice(i);
         // npx test starts a package with that name, and not the program.
-        if (starts && program !== 'pnpm' && program !== 'yarn' && !Object.hasOwn(STARTERS, nameOf(argv[0]))) state = { ...inner(state), garbled: true };
+        if (starts && program !== 'pnpm' && program !== 'yarn' && !Object.hasOwn(STARTERS, nameOf(argv[0]))) state.garbled = true;
         continue;
       }
       if (program === 'node' || program === 'bun' || program === 'deno') {
@@ -1560,7 +1484,6 @@ function readVerdict(line, cwd, root) {
           if (args.some((a, k) => /^-[a-zA-Z]*e/.test(a) || (a === 'errexit' && args[k - 1] === '-o'))) state.errexit = true;
           return {};
         case 'exit': case 'return':
-          if (state.branch && !state.tentative) state.branch.left = true; // nothing after the fi comes from here
           // cd src || exit: whatever follows runs only when the cd worked.
           if (state.failing) state.folder = { ...state.folder, or: undefined };
           return {};
@@ -1568,24 +1491,29 @@ function readVerdict(line, cwd, root) {
           if (state.stack) { state.folder = state.stack.folder; state.stack = state.stack.next; }
           return {};
         case 'eval': case 'concurrently':
-          for (const text of program === 'eval' ? [(args[0] === '--' ? args.slice(1) : args).join(' ')] : args) read(text, state, deeper(depth));
+          for (const text of program === 'eval' ? [(args[0] === '--' ? args.slice(1) : args).join(' ')] : args) {
+            const before = state.doubt;
+            state.doubt ||= io.doubted !== undefined;
+            read(text, state, deeper(depth));
+            state.doubt = before;
+          }
           return { nothing: program === 'eval' && silent, calm: program === 'eval' && silentErrors };
         case 'trap': runScript(operandsOf(args)[0] || '', [], state, depth); return {};
         case 'export': case 'declare': case 'local': case 'typeset': case 'readonly':
-          for (const a of args) { const [, name, value] = a.match(/^(\w+)=([\s\S]*)$/) || []; if (name) { state.vars[name] = [value]; know(state, name, factsFrom([value], false, 0)); } else if (/^\w+$/.test(a)) know(state, a, UNKNOWN); }
+          for (const a of args) { const [, name, value] = a.match(/^(\w+)=([\s\S]*)$/) || []; if (name) state.vars[name] = [value]; setOnce(name ?? a, false); }
           return {};
         case 'unset': case 'getopts':
-          for (const a of args) if (/^\w+$/.test(a)) know(state, a, UNKNOWN);
+          for (const a of args) setOnce(a, false);
           return { nothing: !state.garbled && program === 'unset' };
         case '.': case 'source': // it can set every variable
-          forget(state);
+          period++;
           return {};
         case 'read':
         {
           const { given, operands } = readOptions(args, { values: 'adnNptui' });
           for (const name of [...operands, ...(given.get('a') || [])]) {
             state.vars[name] = [io.feed || (io.piped ? HIDDEN : LATER)];
-            know(state, name, io.piped ? factsFrom(itemsIn(io.text).filter(n => /null$/i.test(n)), false, state.level) : UNKNOWN);
+            setOnce(name, false);
           }
           return {};
         }
@@ -1593,7 +1521,7 @@ function readVerdict(line, cwd, root) {
         {
           const name = operandsOf(args, { values: 'dnOsuCc' })[0] || 'MAPFILE';
           state.vars[name] = [io.feed || HIDDEN];
-          know(state, name, UNKNOWN);
+          setOnce(name, false);
           return {};
         }
         case 'sed': case 'gsed':
@@ -1610,19 +1538,19 @@ function readVerdict(line, cwd, root) {
           const { given, rest } = readOptions(args, XARGS, true);
           const item = given.get('I')?.[0] || given.get('J')?.[0] || (given.has('i') ? given.get('i')[0] || '{}' : null);
           runWithItems(rest, item, io.feed || itemOf(state.folder, (io.text || '').split(/\s+/)), state, depth);
-          return { nothing: tryItems(rest, item, itemsIn(io.text), item !== null || given.get('n')?.[0] === '1' || given.get('L')?.[0] === '1', state, depth) };
+          return {};
         }
         case 'parallel': {
           const at = args.indexOf(':::');
           const { given, rest } = readOptions(at < 0 ? args : args.slice(0, at), PARALLEL, true);
           runWithItems(rest, given.get('I')?.[0] || '{}', at < 0 ? io.feed : itemOf(state.folder, args.slice(at + 1)), state, depth);
-          return { nothing: tryItems(rest, given.get('I')?.[0] || '{}', at < 0 ? itemsIn(io.text) : args.slice(at + 1), true, state, depth) };
+          return {};
         }
         case 'pwd': return { output: state.folder.abs ?? HIDDEN };
         case 'mktemp': return { output: '/tmp/mktemp' };
         case 'which': return { output: args[args.length - 1] };
         case 'echo': case 'printf': {
-          if (program === 'printf' && args[0] === '-v') know(state, args[1] ?? '', UNKNOWN);
+          if (program === 'printf' && args[0] === '-v') setOnce(args[1] ?? '', false);
           const words = args.filter(a => !/^-[neE]+$/.test(a));
           const shown = program === 'printf' && words.length > 1 ? words.slice(1) : words;
           const { folder } = state;
@@ -1630,7 +1558,7 @@ function readVerdict(line, cwd, root) {
             get feed() { return itemOf(folder, shown); }, get output() { return shown.join(' '); },
             calm: !io.reports && !state.garbled && (program === 'echo' || !/%[^%sb]/.test(args[0])),
             // Text that comes from a variable or a substitution is not known to be empty.
-            nothing: !state.garbled && io.lists === undefined && io.words !== undefined && printsNoText(program, io.clobber === undefined ? args : args.filter(w => w !== io.clobber)) && io.words.every(w => typeof w === 'string' || !/\$(?!['"])|`/.test(w.bare)),
+            nothing: !state.garbled && !state.doubt && io.lists === undefined && io.words !== undefined && (io.clobber === undefined ? printsNoText(program, args, io.afterEmpty) : printsNoText(program, args.filter(w => w !== io.clobber), io.afterEmpty - 1)) && io.words.every(w => typeof w === 'string' || !/\$(?!['"])|`/.test(w.bare)),
           };
         }
         case 'ls': {
@@ -1645,17 +1573,16 @@ function readVerdict(line, cwd, root) {
           const prints = PRINTS.get(program);
           return {
             get feed() { return io.feed || (!io.piped && args.some(w => kindOfText(w) === 'test') && TEST_ITEM); },
-            nothing: prints === undefined || state.garbled ? false : typeof prints === 'object' ? passesNothing(prints, args, state.folder, io) : prints === 'input' ? io.nothing : argv[0].endsWith(program),
-            calm: !io.reports && !state.garbled && (NEVER_FAILS.has(program) || (typeof prints === 'object' && args.length > 0 && args.every(a => isNull(state.folder, a, io.nothing)))),
+            nothing: prints === undefined || state.garbled ? false : typeof prints === 'object' ? !state.doubt && passesNothing(prints, args, state.folder, io) : prints === 'input' ? io.nothing : argv[0].endsWith(program),
+            calm: !io.reports && !state.garbled && (NEVER_FAILS.has(program) || (typeof prints === 'object' && args.length > 0 && args.every(a => isNull(state.folder, a, io.nothing, io.doubted)))),
           };
       }
     }
     throw notFollowed();
   };
 
-  // Whether the list of commands that was read last prints nothing, at which level, and whether it writes no errors.
+  // Whether the list of commands that was read last prints nothing, and whether it writes no errors.
   let silent = false;
-  let silentLevel = 0;
   let silentErrors = false;
   const read = (text, state, depth) => {
     let i = 0;
@@ -1684,7 +1611,9 @@ function readVerdict(line, cwd, root) {
       i = end + 2;
       return true;
     };
+    let guessed = false; // whether the word being read holds a value the line does not fix
     const substitution = (from) => {
+      guessed = true;
       const { feed, output } = nest(')', from);
       if (output === undefined) return feed || HIDDEN;
       let end = output.length;
@@ -1715,12 +1644,14 @@ function readVerdict(line, cwd, root) {
       i = PARAMETER.lastIndex;
       const key = found[1] ?? (/^\d/.test(found[2]) ? found[2][0] : found[2]);
       if (found[2] !== undefined && key !== found[2]) i -= found[2].length - 1;
+      if (!isFixed(key) && !/^(?:PWD|HOME|TMPDIR)$/.test(key)) guessed = true;
       let values = key === 'PWD' ? [from.folder.abs ?? HIDDEN] : from.vars[key] ?? (key === 'HOME' ? [homeFolder() || HIDDEN] : key === 'TMPDIR' ? ['/tmp'] : null);
       if (found[1] !== undefined) {
         const plain = text[i] === '}';
         if (runAt(OTHERWISE, text, i)) {
           i = OTHERWISE.lastIndex;
           const word = otherwiseText(from);
+          guessed = true;
           values ??= word;
         } else if (!plain) { otherwiseText(from); values = [HIDDEN]; } else i++;
       }
@@ -1749,6 +1680,7 @@ function readVerdict(line, cwd, root) {
       return names;
     };
     const backticks = (from) => {
+      guessed = true;
       const start = ++i;
       while (i < text.length && text[i] !== '`') i += text[i] === '\\' ? 2 : 1;
       const script = text.slice(start, i++).replace(/\\([`$\\])/g, '$1');
@@ -1759,13 +1691,17 @@ function readVerdict(line, cwd, root) {
     // One word: every name it stands for.
     const word = (from) => {
       const start = i;
+      const around = guessed;
+      guessed = false;
       let names = [''];
       let braces = false;
       let marks = false;
+      let marked = false; // whether it has quotes, so that it is a word even with nothing in it
       while (i < text.length && !/[\s;&|<>()]/.test(text[i])) {
         const run = runAt(WORD_RUN, text, i);
         if (run) { i = WORD_RUN.lastIndex; names = combine(names, [run[0]], budget); continue; }
         const ch = text[i];
+        if (ch === "'" || ch === '"') marked = true;
         if (ch === "'") {
           const end = text.indexOf("'", i + 1);
           names = combine(names, [text.slice(i + 1, end < 0 ? text.length : end)], budget);
@@ -1789,7 +1725,9 @@ function readVerdict(line, cwd, root) {
         }
       }
       if (braces) names = names.flatMap(n => expandBraces(n, budget, [OPEN, COMMA, CLOSE]));
-      return { names: marks ? names.map(withBraces) : names, bare: text.slice(start, i) };
+      const read = { names: marks ? names.map(withBraces) : names, bare: text.slice(start, i), guessed, marked };
+      guessed = around;
+      return read;
     };
 
     // The same for most words: nothing in them is special, so the text is the name.
@@ -1829,6 +1767,22 @@ function readVerdict(line, cwd, root) {
       return body;
     };
 
+    // Where the redirects of a command send a descriptor, in their order: null when it is
+    // closed, or else a list of steps, each a file or the steps of the descriptor it
+    // copies. zsh writes to every file it is sent to, and bash to the last one. A file
+    // counts as written when either writes it.
+    const leads = (ends, number, step) => { ends.set(number, { ...step, before: ends.get(number) ?? undefined, seen: undefined }); };
+    const mark = (lead, as) => {
+      const steps = [lead];
+      while (steps.length) {
+        const step = steps.pop();
+        if (!step || step.seen === as) continue;
+        step.seen = as;
+        if (step.file) step.file[as] = true;
+        steps.push(step.same, step.before);
+      }
+    };
+
     // Commands up to close. Returns what the last pipeline feeds or prints.
     const list = (nested, state) => {
       let words = [];
@@ -1838,54 +1792,41 @@ function readVerdict(line, cwd, root) {
       let given; // what < <( ) lists
       let start = state.folder; // where this chain of && began
       let source; // whether a redirect gives the command an empty input
-      let sourceLevel = 0; // at which level it does
       let none = false; // whether the command before a | prints nothing
-      let noneLevel = 0;
       let lists; // whether all its < <( ) and <( ) print nothing
       let group; // whether the ( ) in front of the redirects prints nothing
-      let groupLevel = 0;
       let groupErrors = false;
       let operator = ''; // in front of the command
-      let opened = null; // the files that redirects write
-      let copied = false; // whether one descriptor is made to write where another does
+      let opened = null; // the files that redirects write, in order
+      let ends = null; // descriptor -> where it leads; see leads
+      let broken = false; // whether a redirect failed, so that the command does not run
       let quiet = true; // whether the commands so far print nothing, in the innermost { if while for that is open
-      let quietLevel = 0;
       let calm = true; // whether they write no errors
       let around = null; // the same for each one around it
-      let nothing; // whether the command that ends prints nothing, at which level, and whether it writes no errors
-      let level;
+      let nothing; // whether the command that ends prints nothing, and whether it writes no errors
       let errorless;
-      const opens = () => { (around ??= []).push([quiet, quietLevel, calm]); quiet = calm = true; quietLevel = 0; };
-      const closes = (loop) => {
-        const outside = around?.pop() ?? [false, 0, false];
+      let branches = 0; // open if, while, until, for and case, whose commands may not run
+      const opens = () => { (around ??= []).push([quiet, calm]); quiet = calm = true; };
+      const closes = () => {
+        const outside = around?.pop() ?? [false, false];
         nothing = around !== null && quiet;
-        level = quietLevel;
         errorless = around !== null && calm;
-        // What holds for one turn of the loop does not hold for all of it.
-        if (loop && state.level > 0) { if (level >= state.level) nothing = false; state.level--; }
-        [quiet, quietLevel, calm] = outside;
+        [quiet, calm] = outside;
       };
       const finish = (op) => {
         const { folder } = state;
         nothing = group ?? true;
-        level = groupLevel;
         errorless = group === undefined || groupErrors;
-        let inTurn = null;
-        state.tentative = operator === '&&' || operator === '||';
+        const { maybe } = state;
+        state.maybe ||= branches > 0 || piped || op === '|' || operator === '&&' || operator === '||';
         // function NAME { is followed by a command, as { is.
         if (words.length) {
           const opening = bareOf(words[0]);
           let first = opening === 'function' ? 2 : 0;
-          if (first) { state.unsure = true; forget(state); }
+          if (first) functions = true;
           for (; first < words.length && KEYWORDS.has(bareOf(words[first])); first++) {
             const keyword = bareOf(words[first]);
-            if (OPENS.has(keyword)) { opens(); if (keyword === 'if') { startBranches(state); state.branch.asks = true; } else if (keyword !== '{') state.level++; } else if (CLOSES.has(keyword)) closes(keyword === 'done');
-            if (keyword === 'then' && state.branch) state.branch.asks = false;
-            if (state.branch && (keyword === 'elif' || keyword === 'else' || keyword === 'fi')) {
-              endBranch(state);
-              if (keyword === 'else') state.branch.covers = true;
-              else if (keyword === 'fi') endBranches(state);
-            }
+            if (OPENS.has(keyword)) { opens(); if (keyword !== '{') branches++; } else if (CLOSES.has(keyword)) { closes(); if (keyword !== '}' && branches > 0) branches--; }
           }
           if (given && deletesLater && opening === 'done') report('delete-test');
           if (first < words.length) {
@@ -1893,50 +1834,44 @@ function readVerdict(line, cwd, root) {
             const program = bareOf(words[first]);
             const io = {
               piped, feed: (piped && before.feed) || given || false, text: input ?? (piped ? before.output : undefined), inPipe: piped || op === '|', env: undefined,
-              nothing: source ?? (piped && none), lists, words, clobber: clobber < 0 || !words[clobber] ? undefined : namesOf(words[clobber])[0], all: undefined, reports: false,
+              nothing: source ?? (piped && none), lists, words, clobber: clobber < 0 || !words[clobber] ? undefined : namesOf(words[clobber])[0], doubted: doubtedIn(words), reports: false,
             };
-            const turn = (hints.nul || hints.empty) && !muted ? tryEach(words, first, state, io, depth) : null;
             before = command(words, first, state, io, depth);
             if (HEADS.has(program)) {
               opens();
-              if (program === 'case') { quiet = calm = false; startBranches(state); } else state.level++;
+              branches++;
+              if (program === 'case') quiet = calm = false;
             } else if (program === 'esac') {
-              closes(false);
-              if (state.branch) { if (state.branch.open) endBranch(state); endBranches(state); }
+              closes();
+              if (branches > 0) branches--;
             } else if (first !== clobber) {
               nothing = Boolean(before.nothing);
               errorless = Boolean(before.calm);
-              level = source !== undefined ? sourceLevel : piped ? noneLevel : 0;
-              if (!nothing && turn !== null) { nothing = true; level = Math.max(level, turn.level); inTurn = turn; }
             }
-            if (program === '*' && op === ')' && state.branch) state.branch.covers = true;
           }
         }
-        if (op === ';;' && state.branch) { endBranch(state); state.branch.open = false; } else if (op === ')' && state.branch) state.branch.open = true;
+        state.maybe = maybe;
         if (words.length || group !== undefined || opened !== null) {
-          if (opened !== null) for (const { target, next, errors, both } of opened) {
-            // Its command writes nothing there.
-            if (errors && !copied ? errorless : nothing && (errorless || !(both || copied))) {
-              // > $f.js after cat $f names one file in the turn in which $f is nothing.
-              const same = inTurn === null || next >= 0 ? null : choose(bareOf(target), state, inTurn.pick);
-              empties(same?.used && same.names.every(n => inTurn.names.has(n)) ? [same.text] : namesOf(words[next] ?? target), folder, state);
-            }
+          if (opened !== null) {
+            // A program whose output is closed says so, if it has anything to say.
+            if (ends.get(1) === null && !nothing) errorless = false;
+            for (const [number, lead] of ends) mark(lead, number === 1 ? 'output' : number === 2 ? 'errors' : 'more');
+            const written = ({ output, errors, more }) => broken ? errors : ((output && !nothing) || (errors && !errorless) || (more && !nothing && !errorless));
+            const named = (file) => namesOf(words[file.next] ?? file.target);
+            const at = (name) => resolveIn(folder, name) ?? name;
+            const kept = new Set(); // > NAME 2> NAME: the text of one of them stays
+            if (opened.length > 1) for (const file of opened) if (written(file)) for (const name of named(file)) kept.add(at(name));
+            for (const file of opened) if (!file.adds && !written(file)) empties(kept.size ? named(file).filter(name => !kept.has(at(name))) : named(file), folder, state);
           }
           none = nothing;
-          noneLevel = level;
-          if (op !== '|') {
-            quiet &&= nothing;
-            quietLevel = Math.max(quietLevel, level);
-          }
+          if (op !== '|') quiet &&= nothing;
           calm &&= errorless;
           if (words.length) words = [];
-          opened = null;
-          copied = false;
+          opened = ends = null;
+          broken = false;
           group = undefined;
-          groupLevel = 0;
         }
         operator = op;
-        if (state.chain && op !== '&&' && op !== '|') endChain(state);
         input = given = source = lists = undefined;
         piped = op === '|';
         if (op === '|' || op === '&&' || op === '' || op === ')') return; // nothing runs yet that the cd could fail for
@@ -1966,10 +1901,10 @@ function readVerdict(line, cwd, root) {
         } else if (ch === ')') {
           i++;
           finish(')');
-          if (nested) { silent = quiet && !around?.length; silentLevel = quietLevel; silentErrors = calm && !around?.length; return before; }
+          if (nested) { silent = quiet && !around?.length; silentErrors = calm && !around?.length; return before; }
         } else if (ch === '(') {
           const last = words[words.length - 1];
-          if (last && runAt(NO_ARGUMENTS, text, i)) { i = NO_ARGUMENTS.lastIndex; words = []; state.unsure = true; forget(state); } // the head of a function
+          if (last && runAt(NO_ARGUMENTS, text, i)) { i = NO_ARGUMENTS.lastIndex; words = []; functions = true; } // the head of a function
           else if (last && bareOf(last).endsWith('=') && text[i - 1] === '=') {
             i++;
             const values = [];
@@ -1980,8 +1915,8 @@ function readVerdict(line, cwd, root) {
             i++;
             words.pop();
             state.vars[bareOf(last).slice(0, -1)] = values;
-            know(state, bareOf(last).slice(0, -1), { ...factsFrom(values, false, 0), list: true });
-          } else if (!shifts()) { i++; before = nest(')', state); group = silent; groupLevel = silentLevel; groupErrors = silentErrors; }
+            setOnce(bareOf(last).slice(0, -1), false);
+          } else if (!shifts()) { i++; before = nest(')', state); group = silent; groupErrors = silentErrors; }
         } else if (ch === '<' || ch === '>') {
           if (text[i + 1] === '(') { i += 2; given = nest(')', state).feed || given; if (ch === '<') lists = silent && lists !== false; continue; }
           if (text.startsWith('<<<', i)) {
@@ -1989,11 +1924,8 @@ function readVerdict(line, cwd, root) {
             while (text[i] === ' ') i++;
             const line = word(state);
             input = line.names.join(' ');
-            source = !/[$`]/.test(line.bare) && NO_TEXT.test(input);
-            sourceLevel = 0;
-            const none = source || !hints.empty ? null : choose(line.bare, state, 'empty');
-            if (none?.used && none.text === '') { source = true; sourceLevel = none.level; }
-          } else if (text.startsWith('<<', i)) { input = heredoc(state); source = NO_TEXT.test(input); sourceLevel = 0; }
+            source = !state.doubt && !/[$`]/.test(line.bare) && NO_TEXT.test(input);
+          } else if (text.startsWith('<<', i)) { input = heredoc(state); source = !state.doubt && NO_TEXT.test(input); }
           else {
             const from = i;
             while (/[<>&|]/.test(text[i])) i++;
@@ -2001,25 +1933,35 @@ function readVerdict(line, cwd, root) {
             while (text[i] === ' ' || text[i] === '\t') i++;
             if (i >= text.length || /[\s;()]/.test(text[i])) continue;
             const target = nextWord(state);
-            if (op.startsWith('>>')) continue;
             const number = descriptorBefore(text, from);
             if (ch === '<') {
-              if (op !== '<' || number > 0) continue;
-              source = namesOf(target).every(n => isNull(state.folder, n));
-              sourceLevel = 0;
-              const nul = source || !hints.nul ? null : choose(bareOf(target), state, 'nul');
-              if (nul?.used && isNull(state.folder, nul.text)) { source = true; sourceLevel = nul.level; }
+              if (op === '<' && number <= 0) source = !state.doubt && !(typeof target !== 'string' && target.guessed) && namesOf(target).every(n => isNull(state.folder, n));
+              continue;
             }
-            else if (op === '>&' && /^(?:\d+-?|-)$/.test(bareOf(target))) copied = true;
+            if (broken) continue; // the shell stops at the first redirect that fails
+            ends ??= new Map();
+            const fd = number < 0 ? 1 : number;
+            const copy = op === '>&' && bareOf(target).match(/^(?:(\d+)-?|-)$/);
+            if (copy) {
+              const other = Number(copy[1]);
+              // 2>&1 leads where 1 leads now, and not where it is sent later. >&- closes.
+              if (copy[1] === undefined) ends.set(fd, null);
+              else if (ends.get(other) === null) broken = true;
+              else leads(ends, fd, { file: undefined, same: ends.get(other) });
+              continue;
+            }
             // zsh: >! NAME writes NAME as >| does. Elsewhere ! is the file and NAME a word of the command.
-            else (opened ??= []).push({ target: bareOf(target).startsWith('!') ? bareOf(target).slice(1) : target, next: bareOf(target) === '!' ? words.length : -1, errors: op === '>' && number > 1, both: text[from - 1] === '&' || (op === '>&' && number < 0) });
+            const file = { target: bareOf(target).startsWith('!') ? bareOf(target).slice(1) : target, next: bareOf(target) === '!' ? words.length : -1, output: false, errors: false, more: false, adds: op.startsWith('>>') };
+            leads(ends, fd, { file, same: undefined });
+            if (text[from - 1] === '&' || (op === '>&' && number < 0)) leads(ends, 2, { file, same: undefined });
+            (opened ??= []).push(file);
           }
         } else {
           words.push(word(state));
         }
       }
       finish('');
-      silent = quiet && !around?.length; silentLevel = quietLevel; silentErrors = calm && !around?.length;
+      silent = quiet && !around?.length; silentErrors = calm && !around?.length;
       return before;
     };
     return list('', state);
@@ -2038,40 +1980,39 @@ function readVerdict(line, cwd, root) {
       for (const word of words.slice(start)) {
         const bare = bareOf(word);
         const at = bare.indexOf('=');
-        const value = bare.slice(at + 1);
-        const nul = hints.nul && value.includes('$') ? choose(value, state, 'nul') : null;
-        const empty = hints.empty && value.includes('$') ? choose(value, state, 'empty') : null;
-        const facts = bare[at - 1] === '+' ? UNKNOWN : factsFrom([...(nul?.used ? [nul.text] : []), ...namesOf(word).map(n => n.slice(n.indexOf('=') + 1))], /^(?:\$?""|\$?'')*$/.test(value) || (empty?.used === true && empty.text === ''), Math.max(nul?.used ? nul.level : 0, empty?.used ? empty.level : 0));
-        know(state, bare.slice(0, at).replace(/\+$/, ''), facts);
-        if (/[$`]/.test(value)) calm = false;
+        const plain = !/[$`]/.test(bare);
+        setOnce(bare.slice(0, at).replace(/\+$/, ''), plain && !state.maybe && bare[at - 1] !== '+' && namesOf(word).length === 1);
+        calm &&= plain;
       }
       Object.assign(state.vars, env);
       return { nothing: true, calm };
     }
     const program = bareOf(words[i]);
     if ((program === 'for' || program === 'select') && i + 2 < words.length && bareOf(words[i + 2]) === 'in') {
-      const values = words.slice(i + 3).flatMap(namesOf);
       const name = namesOf(words[i + 1])[0];
-      const more = hints.nul ? words.slice(i + 3).flatMap(w => typeof w !== 'string' && choose(w.bare, state, 'nul')?.used ? [choose(w.bare, state, 'nul').text] : []) : [];
-      learn(state, name, factsFrom([...more, ...values], words.slice(i + 3).some(w => /^(?:""|'')$/.test(bareOf(w))), state.level + 1));
-      state.vars[name] = values;
+      setOnce(name, false);
+      state.vars[name] = words.slice(i + 3).flatMap(namesOf);
       return {};
     }
-    if ((program === 'for' || program === 'select') && i + 1 < words.length && state.vars['@']) learn(state, bareOf(words[i + 1]), factsFrom(state.vars['@'], false, state.level + 1));
     const argv = [];
+    let empty = -1; // where the first "" was; no program but echo needs to know
     for (; i < words.length; i++) {
       const word = words[i];
       if (typeof word === 'string') argv.push(word);
-      else for (const name of word.names) if (name !== '') argv.push(name);
+      else {
+        for (const name of word.names) if (name !== '') argv.push(name);
+        if (empty < 0 && word.marked && word.names[0] === '') empty = argv.length;
+      }
     }
     if (!argv.length) return {};
+    io.afterEmpty = empty < 0 ? 0 : argv.length - empty;
     if (env) { for (const name of Object.keys(env)) env[name] = env[name][0]; io.env = env; }
     // A cd inside a pipeline moves only its own part of it.
     return run(argv, io.inPipe && /^(?:cd|pushd|popd)$/.test(argv[0]) ? inner(state) : state, io, depth);
   };
 
   const vars = Object.create(null);
-  read(line.replace(/[\0-\x06]/g, ''), { folder: folderAt(base), vars, could: Object.create(null), owns: true, stack: null, garbled: false, level: 0, branch: null, chain: null, tentative: false, unsure: false }, 0);
+  read(line.replace(/[\0-\x06]/g, ''), { folder: folderAt(base), vars, stack: null, garbled: false, maybe: false, doubt: false }, 0);
   return verdict;
 }
 
