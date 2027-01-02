@@ -346,10 +346,10 @@ function writeAtomic(file, text) {
   }
 }
 
-// Recorded only after the start-up audit came back clean or its lock was
-// saved, with the mode and level it ran under, so deleting a lock flag clears
-// it instead of re-auditing and relocking, and a stricter registration audits
-// again. A marker that fails to save only means the audit runs again.
+// Recorded only by a start-up audit that read every file, and came back clean
+// or saved its lock, with the mode and level it ran under. So deleting a lock
+// flag clears it instead of re-auditing and relocking, and a stricter
+// registration audits again. A marker that fails to save only means the audit runs again.
 function markAudited(sessionId, mode = auditMode()) {
   try {
     writeAtomic(auditedPath(sessionId), JSON.stringify({ ts: new Date().toISOString(), enforce: mode.enforce, level: mode.level }));
@@ -375,7 +375,7 @@ function auditCovers(sessionId, mode = auditMode()) {
 // Saves the lock and returns where. Tries an atomic write in the state dir,
 // then in the fallback dir, then a direct write to either: a partial file
 // still reads as a lock. Throws only when nothing could be written.
-function writeFlag(sessionId, info, mode = auditMode()) {
+function writeFlag(sessionId, info) {
   const text = JSON.stringify({ ts: new Date().toISOString(), ...info });
   let saved = null;
   for (const f of flagPaths(sessionId)) {
@@ -385,7 +385,6 @@ function writeFlag(sessionId, info, mode = auditMode()) {
     try { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, text); saved = f; break; } catch {}
   }
   if (!saved) throw new Error('the session lock could not be written');
-  markAudited(sessionId, mode);
   return saved;
 }
 
@@ -441,6 +440,8 @@ const SPARE_STEPS = 10000;
 const MAX_NAME = 255;
 // A name can be longer in the text than on the disk: "\ " for a space, and a letter with its accents apart.
 const NAME_SLACK = 4;
+// The errors that say that nothing is there. Every other one means that the
+// audit cannot tell, so it is not complete.
 const ABSENT = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG']);
 
 // The plain reading of @path imports: after a space, outside code fences and
@@ -502,7 +503,7 @@ const TEXT_ENDS_BEFORE = '*_~[]`<!\\#';
 const PUNCTUATION = '.,;:!?)]}';
 const SLASH = -1;
 const WORD = /(?:[^\s\\]|\\[ [\]])+/y;
-const PATH_START = /^(?:~\/|[A-Za-z0-9._\-/])/;
+const PATH_START = /[^\s`'"()<>[\]\\]/; // as in importsOf()
 
 function otherImportsOf(content) {
   // The same word gives the same paths, so each is taken once.
@@ -626,7 +627,7 @@ function readLine(line, code, { mentions, seen, anywhere }) {
       word = null;
     }
     if (!(at === 0 || isBehindAddress || anywhere || /\s/.test(before) || TEXT_STARTS_AFTER.includes(before) || line[at - 2] === '\\')) continue;
-    if (!PATH_START.test(line.slice(at + 1, at + 3))) continue;
+    if (!PATH_START.test(line[at + 1] || ' ')) continue;
     if (wordEnd - at <= MAX_NAME) {
       const text = line.slice(at, wordEnd);
       if (seen.has(text)) continue;
@@ -655,9 +656,10 @@ function stopsIn(line, at, end, anywhere) {
   const hasOneEnd = bare === end && bares.every((n) => n === SLASH);
   places.push(end);
   bares.push(bare);
-  // "/." can be "/../", which makes a path shorter again.
   const isPlain = !/[^\0-\x7f]/.test(line.slice(at, end));
-  return { end, hasOneEnd, isPlain, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
+  const goesUp = line.slice(at, end).includes('..');
+  // "/." can be "/../", which makes a path shorter again.
+  return { end, hasOneEnd, isPlain, goesUp, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
 }
 
 // Some versions make a link of an address, and the text before it ends there.
@@ -744,8 +746,6 @@ function yamlValue(text) {
   return text.slice(0, end).replace(/^[ \t]+/, '');
 }
 
-const NOT_THERE = new Set(['missing', 'unreadable']);
-
 // The real path of a folder that is there. Every folder is looked at once,
 // however many files are in it.
 function realFolders() {
@@ -761,13 +761,13 @@ function realFile(file, realFolder) {
   return process.platform === 'win32' || fs.lstatSync(at).isSymbolicLink() ? fs.realpathSync(at) : at;
 }
 
-// Which file is at a path.
+// Which file is at a path: an id, or null when nothing is there, or the error.
 function lookAt(file) {
   try {
     const st = fs.statSync(file, { throwIfNoEntry: false });
-    return st ? `${st.dev}:${st.ino}` : 'missing';
+    return { id: st ? `${st.dev}:${st.ino}` : null };
   } catch (e) {
-    return ABSENT.has(e.code) ? 'missing' : 'unreadable';
+    return ABSENT.has(e.code) ? { id: null } : { id: null, error: `cannot read ${file} (${e.code || e.message})` };
   }
 }
 
@@ -778,11 +778,18 @@ function lookAt(file) {
 // the folder can start with this text. Null for a file.
 function listNames(dir, platform) {
   let list;
-  try { list = platform === 'win32' ? null : fs.readdirSync(dir); } catch (e) {
+  try {
+    if (platform !== 'win32') {
+      const names = fs.readdirSync(dir);
+      fs.accessSync(dir, fs.constants.X_OK);
+      list = names;
+    }
+  } catch (e) {
     if (ABSENT.has(e.code)) return null;
   }
-  // Not readable, or Windows, where a file has more names than the one in the list.
-  if (!list) return { has: () => true, canGrow: (text) => text.length <= MAX_NAME };
+  // Windows, where a file has more names than the one in the list, or a folder
+  // that cannot be read or entered. Then each name is looked up, as for a plain import.
+  if (!list) return { has: () => true, canGrow: (text) => text.length <= MAX_NAME * NAME_SLACK };
   const names = new Set();
   const longest = new Map(); // by the first letter, and '' for any
   for (const name of list) {
@@ -792,17 +799,40 @@ function listNames(dir, platform) {
   }
   return {
     has: (name) => names.has(plainLetters(name)),
-    canGrow: (text) => text.length <= (longest.get(plainLetters(text.slice(0, NAME_SLACK).replace(/^\\/, '')).slice(0, 1)) || 0),
+    canGrow: (text) => visibleLength(text) <= (longest.get(plainLetters(text.slice(0, NAME_SLACK).replace(/^\\/, '')).slice(0, 1)) || 0),
   };
+}
+
+// Some disks take a name with invisible characters in it for the name without them.
+function visibleLength(text) {
+  return /[^\0-\x7f]/.test(text) ? text.replace(/\p{Default_Ignorable_Code_Point}/gu, '').length : text.length;
 }
 
 function plainLetters(name) {
   if (!/[^\0-\x7f]/.test(name)) return name.toUpperCase();
-  return name.normalize('NFKD').toUpperCase().normalize('NFKD').replace(/[^\0-\x7f]/g, '');
+  // Down before up: the capital of \u00df is a letter of its own, or two.
+  return name.normalize('NFKD').toLowerCase().toUpperCase().normalize('NFKD').replace(/[^\0-\x7f]/g, '');
 }
 
-// With plainOnly, only the imports that importsOf() finds are followed.
-function startupFiles(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME, plainOnly = false) {
+function startupFiles(...where) {
+  const { files, error } = scanStartup(...where);
+  if (error) throw error;
+  return files;
+}
+
+// Returns the files, and the first error when they are not all there are. A
+// file or folder that cannot be audited does not keep the others from it, and
+// neither does a limit for the scan as a whole: then the files found with the
+// plain imports are added.
+function scanStartup(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME) {
+  const all = scanFiles(cwd, home, platform, configDir, false);
+  if (!all.isCut) return all;
+  const known = new Set(all.files.map(({ real }) => real));
+  const plain = scanFiles(cwd, home, platform, configDir, true).files.filter(({ real }) => !known.has(real));
+  return { files: [...all.files, ...plain], error: all.error };
+}
+
+function scanFiles(cwd, home, platform, configDir, plainOnly) {
   // File contents are read once per real path. A path-scoped rule is read to
   // classify it but not admitted, so it counts only against the discovery
   // budget. Import expansion is tracked per alias directory, since two
@@ -811,6 +841,8 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
   const entries = new Map();
   const expanded = new Map();
   const files = [];
+  let error = null;
+  const fail = (message) => { error ||= new Error(message); };
   let reads = 0;
   let readBytes = 0;
   let total = 0;
@@ -823,31 +855,29 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
   };
   // Each path is looked up once. One that is there costs more looks after that,
   // and links can give one file any number of paths.
-  const look = (state) => {
-    lookups += state === 'missing' ? 1 : 5;
-    if (lookups > MAX_LOOKUPS) throw new Error(`more than ${MAX_LOOKUPS} lookups for @ imports`);
-    return state;
-  };
   const states = new Map();
-  const sameFile = new Map();
-  const stateOf = (at) => {
-    if (!states.has(at)) states.set(at, look(lookAt(at)));
+  const idOf = (at) => {
+    if (!states.has(at)) {
+      const { id, error: message } = lookAt(at);
+      if (message) fail(message);
+      states.set(at, id);
+      lookups += id === null ? 1 : 5;
+      if (lookups > MAX_LOOKUPS) throw new Error(`more than ${MAX_LOOKUPS} lookups for @ imports`);
+    }
     return states.get(at);
   };
   const realFolder = realFolders();
   const listings = new Map();
   const folders = new Map();
   const folderAt = (at) => {
-    if (!folders.has(at)) folders.set(at, { at, names: undefined, parts: new Map(), taken: new Map() });
+    if (!folders.has(at)) folders.set(at, { at, names: undefined, parts: new Map(), found: new Map() });
     return folders.get(at);
   };
   const namesIn = (folder) => {
     if (folder.names === undefined) {
-      const state = stateOf(folder.at);
-      if (NOT_THERE.has(state)) {
-        step(folder.at.length >> 6);
-        folder.names = null;
-      } else {
+      folder.names = null;
+      if (idOf(folder.at) === null) step(folder.at.length >> 6);
+      else {
         const real = realFolder(folder.at);
         if (!listings.has(real)) listings.set(real, listNames(real, platform));
         folder.names = listings.get(real);
@@ -870,20 +900,20 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
       real = realFile(file, realFolder);
       st = fs.statSync(real);
     } catch (e) {
-      if (ABSENT.has(e.code)) return;
-      throw new Error(`cannot read ${file} (${e.code || e.message})`);
+      if (!ABSENT.has(e.code)) fail(`cannot read ${file} (${e.code || e.message})`);
+      return;
     }
     if (st.isDirectory()) return;
     // A FIFO or device would hang the hook; Claude Code cannot load one as text either.
-    if (!st.isFile()) throw new Error(`${file} is not a regular file`);
+    if (!st.isFile()) return fail(`${file} is not a regular file`);
     let entry = entries.get(real);
     if (!entry) {
-      if (st.size > MAX_FILE_BYTES) throw new Error(`${file} is larger than ${MAX_FILE_BYTES} bytes`);
+      if (st.size > MAX_FILE_BYTES) return fail(`${file} is larger than ${MAX_FILE_BYTES} bytes`);
       if (++reads > MAX_READS) throw new Error(`more than ${MAX_READS} instruction files to classify`);
       readBytes += st.size;
       if (readBytes > MAX_READ_BYTES) throw new Error(`instruction files to classify exceed ${MAX_READ_BYTES} bytes`);
       let content;
-      try { content = fs.readFileSync(real, 'utf8'); } catch (e) { throw new Error(`cannot read ${file} (${e.code || e.message})`); }
+      try { content = fs.readFileSync(real, 'utf8'); } catch (e) { return fail(`cannot read ${file} (${e.code || e.message})`); }
       entry = { content, admitted: false };
       entries.set(real, entry);
     }
@@ -893,69 +923,103 @@ function startupFiles(cwd, home = HOME, platform = process.platform, configDir =
       total += Buffer.byteLength(entry.content);
       if (total > MAX_TOTAL_BYTES) throw new Error(`start-up instruction files exceed ${MAX_TOTAL_BYTES} bytes`);
       entry.admitted = true;
-      files.push({ file, content: entry.content });
+      files.push({ file, real, content: entry.content });
     }
     const key = `${path.dirname(file)}\0${real}`;
     if (expanded.has(key) && expanded.get(key) <= depth) return;
     expanded.set(key, depth);
     if (depth >= MAX_IMPORT_DEPTH) return;
+    // Claude Code takes the real folder of the file. The one it was named in is audited too.
     const dirs = new Set([path.dirname(file), path.dirname(real)]);
-    entry.imports ??= new Set(importsOf(entry.content));
+    if (!entry.imports) {
+      try { entry.imports = new Set(importsOf(entry.content)); } catch (e) { fail(e.message); entry.imports = new Set(); }
+    }
     for (const name of entry.imports) {
-      for (const dir of dirs) {
-        const at = path.resolve(dir, name.startsWith('~/') ? path.join(home, name.slice(2)) : name);
-        if (stateOf(at) !== 'missing') add(at, depth + 1);
-      }
+      for (const dir of dirs) reach(path.resolve(dir, name.startsWith('~/') ? path.join(home, name.slice(2)) : name), depth + 1);
     }
     if (plainOnly) return;
     entry.others ??= otherImportsOf(entry.content).filter((mention) => !entry.imports.has(onlyPath(mention)));
-    const take = (folder, part) => {
-      if (part === '..' || folder.taken.get(part) <= depth) return;
-      folder.taken.set(part, depth);
-      const isItself = part === '' || part === '.';
-      if (isItself ? namesIn(folder) : !namesIn(folder)?.has(part)) return;
-      const target = isItself ? folder.at : path.join(folder.at, part);
-      const state = stateOf(target);
-      if (NOT_THERE.has(state)) return;
-      // The two spellings of a name can be one file.
-      const id = `${state} ${plainLetters(target)}`;
-      if (!sameFile.has(id)) sameFile.set(id, target);
-      if (sameFile.get(id) === target) add(target, depth + 1);
-    };
-    // Links to one folder give it many names, and its files are the same under each.
-    for (const dir of new Set([...dirs].map(realFolder))) {
+    entry.hits ??= new Map();
+    for (const dir of dirs) {
       const from = folderAt(dir);
-      maxSteps += 2 * entry.content.length + SPARE_STEPS;
+      const below = dir.endsWith(path.sep) ? dir : dir + path.sep;
+      // Under another name of the same folder the same files are there, so only
+      // paths that go up from it are followed again.
+      const isKnown = entry.hits.has(realFolder(dir));
+      if (!isKnown) entry.hits.set(realFolder(dir), new Set());
+      const hits = entry.hits.get(realFolder(dir));
+      maxSteps += (isKnown ? 0 : 2 * entry.content.length) + SPARE_STEPS;
+      const targets = [];
       for (const mention of entry.others) {
+        if (isKnown && !mention.word.goesUp) continue;
+        const take = (folder, part) => {
+          const target = targetIn(folder, part);
+          if (!target) return;
+          if (!mention.word.goesUp && target.startsWith(below)) hits.add(target.slice(below.length));
+          targets.push(target);
+        };
         for (const spell of spellingsIn(mention.word)) followMention(mention, spell, { from, into, namesIn, take });
       }
+      if (isKnown) for (const name of hits) targets.push(below + name);
+      for (const target of targets) reach(target, depth + 1);
     }
+  };
+  // The file that a path can end in, or null.
+  const targetIn = (folder, part) => {
+    if (!folder.found.has(part)) folder.found.set(part, findIn(folder, part));
+    return folder.found.get(part);
+  };
+  const sameFile = new Map();
+  const findIn = (folder, part) => {
+    if (part === '..') return null;
+    const isItself = part === '' || part === '.';
+    if (isItself ? namesIn(folder) : !namesIn(folder)?.has(part)) return null;
+    const target = isItself ? folder.at : path.join(folder.at, part);
+    const id = idOf(target);
+    if (id === null) return null;
+    // Two spellings of a name can be one file. Under another folder it is taken
+    // again, because its own imports start from there.
+    const key = JSON.stringify([id, idOf(path.dirname(target)), path.dirname(target).normalize('NFC')]);
+    if (!sameFile.has(key)) sameFile.set(key, target);
+    return sameFile.get(key) === target ? target : null;
+  };
+  const reached = new Map();
+  const reach = (at, depth) => {
+    if (reached.get(at) <= depth || idOf(at) === null) return;
+    reached.set(at, depth);
+    add(at, depth);
   };
   const rules = (dir, depth = 0) => {
     let list;
     try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) {
-      if (ABSENT.has(e.code)) return;
-      throw new Error(`cannot read ${dir} (${e.code || e.message})`);
+      if (!ABSENT.has(e.code)) fail(`cannot read ${dir} (${e.code || e.message})`);
+      return;
     }
     list.sort((a, b) => (a.name < b.name ? -1 : 1));
     for (const e of list) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (depth >= MAX_RULE_DEPTH) throw new Error(`${p} is more than ${MAX_RULE_DEPTH} directories deep in a rules folder`);
-        rules(p, depth + 1);
+        if (depth >= MAX_RULE_DEPTH) fail(`${p} is more than ${MAX_RULE_DEPTH} directories deep in a rules folder`);
+        else rules(p, depth + 1);
       } else if (e.name.endsWith('.md')) add(p, 0, true);
     }
   };
-  for (const f of MANAGED_FILES[platform] || []) add(f);
-  add(path.join(configDir, 'CLAUDE.md'));
-  rules(path.join(configDir, 'rules'));
-  // The project files in the working directory and every parent up to, but
-  // not including, the filesystem root.
-  for (const d of foldersTo(path.resolve(cwd))) {
-    for (const f of PROJECT_FILES) add(path.join(d, f));
-    rules(path.join(d, '.claude', 'rules'));
+  let isCut = false;
+  try {
+    for (const f of MANAGED_FILES[platform] || []) add(f);
+    add(path.join(configDir, 'CLAUDE.md'));
+    rules(path.join(configDir, 'rules'));
+    // The project files in the working directory and every parent up to, but
+    // not including, the filesystem root.
+    for (const d of foldersTo(path.resolve(cwd))) {
+      for (const f of PROJECT_FILES) add(path.join(d, f));
+      rules(path.join(d, '.claude', 'rules'));
+    }
+  } catch (e) {
+    fail(e.message);
+    isCut = true;
   }
-  return files;
+  return { files, error, isCut };
 }
 
 // The folders on the way to cwd that are there, the deepest first. It starts at
@@ -973,26 +1037,20 @@ function foldersTo(cwd) {
   return folders.reverse();
 }
 
-// The start-up files. When one of the less plain imports leads to something
-// that cannot be audited, a finding in the other files still counts.
-function auditable(data, mode, home, configDir) {
-  const files = (plainOnly) => startupFiles(data.cwd || process.cwd(), home, process.platform, configDir, plainOnly);
-  try { return files(false); } catch (e) {
-    const found = files(true);
-    if (found.some(({ content }) => auditContent(content, mode.level).length)) return found;
-    throw e;
-  }
-}
-
 // Audit the start-up files once per session. Returns the lock on a finding
 // (with unsaved: true when it could not be written; the finding still
-// blocks), or null. Throws only when the files cannot be read in full, so the
-// caller can fail closed; the audited marker is written only on success.
+// blocks), or null. Every finding in the files that could be read counts, also
+// when others could not. Only an audit of all files is recorded as done. One
+// that is not complete says so in the lock (incomplete), or throws when there
+// is no lock, so the caller can fail closed.
 function auditStartup(data, mode = auditMode(), home = HOME, configDir = CLAUDE_HOME) {
   let hit = null;
   let flagged = 0;
-  for (const { file, content } of auditable(data, mode, home, configDir)) {
-    const findings = auditContent(content, mode.level);
+  const scan = scanStartup(data.cwd || process.cwd(), home, process.platform, configDir);
+  let { error } = scan;
+  for (const { file, content } of scan.files) {
+    let findings;
+    try { findings = auditContent(content, mode.level); } catch (e) { error ||= e; continue; }
     if (!findings.length) continue;
     flagged++;
     log({
@@ -1004,17 +1062,18 @@ function auditStartup(data, mode = auditMode(), home = HOME, configDir = CLAUDE_
     if (!hit) hit = { file, count: findings.length, first: `${findings[0].id} line ${findings[0].line}` };
   }
   if (hit && flagged > 1) hit.others = flagged - 1;
+  if (hit && error) hit.incomplete = error.message.slice(0, 200);
   if (hit && mode.enforce) {
     try {
-      hit.path = writeFlag(data.session_id, hit, mode);
+      hit.path = writeFlag(data.session_id, hit);
     } catch (e) {
       log({ level: 'ERROR', error: `lock not saved: ${e.message}`, session_id: data.session_id, cwd: data.cwd });
       hit.unsaved = true;
     }
-    return hit;
-  }
-  if (data.session_id) markAudited(data.session_id, mode);
-  return null;
+    if (error) log({ level: 'ERROR', error: error.message, session_id: data.session_id, cwd: data.cwd });
+  } else if (error) throw error;
+  if (data.session_id && !error && !hit?.unsaved) markAudited(data.session_id, mode);
+  return mode.enforce ? hit : null;
 }
 
 function auditContent(content, safetyLevel = SAFETY_LEVEL) {
@@ -1070,7 +1129,8 @@ async function main() {
       // HOOK_FAIL_OPEN covers audits that could not run, not findings.
       const recover = flag.unsaved
         ? 'The session lock could not be saved, so the next prompt or tool call audits the start-up files again.'
-        : `If the findings are false positives, delete ${flag.path || flagPath(session_id)} to clear the lock.`;
+        : `If the findings are false positives, delete ${flag.path || flagPath(session_id)} to clear the lock.` +
+          (flag.incomplete ? ` Not every start-up file could be audited (${flag.incomplete}), so the next prompt or tool call then audits them again.` : '');
       // The flag does not record which arm wrote it, so the scope sentence has
       // to be true for a file that loaded as well as for one that did not.
       const scope = 'The start-up audit deliberately includes files your current configuration may not load, such as an AGENTS.md beside a CLAUDE.md.';
@@ -1114,7 +1174,7 @@ async function main() {
       // universal continue:false is emitted too for builds that honor it.
       let saved = true;
       try {
-        writeFlag(session_id, { file: label, count: findings.length, first: `${top.id} line ${top.line}` }, mode);
+        writeFlag(session_id, { file: label, count: findings.length, first: `${top.id} line ${top.line}` });
       } catch (e) {
         saved = false;
         log({ level: 'ERROR', error: `lock not saved: ${e.message}`, session_id, cwd });

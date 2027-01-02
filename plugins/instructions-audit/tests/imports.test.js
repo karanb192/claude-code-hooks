@@ -37,14 +37,17 @@ function project(files) {
   return root;
 }
 
-// The first prompt of a new session, sent to the script as Claude Code does.
-function firstPrompt(root, settings = {}) {
+// An event of a session, sent to the script as Claude Code does.
+function send(root, event, settings = {}) {
   const home = path.join(root, 'home');
   const env = { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: home };
   for (const name of ['HOOK_AUDIT_LEVEL', 'HOOK_AUDIT_WARN_ONLY', 'HOOK_FAIL_OPEN', 'CLAUDE_CONFIG_DIR']) delete env[name];
-  const input = JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: `s${count++}`, cwd: root, prompt: 'hello' });
-  return JSON.parse(spawnSync(process.execPath, [SCRIPT], { input, encoding: 'utf8', env: { ...env, ...settings } }).stdout);
+  const input = JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: root, prompt: 'hello', ...event });
+  const { stdout, stderr } = spawnSync(process.execPath, [SCRIPT], { input, encoding: 'utf8', env: { ...env, ...settings } });
+  return { ...JSON.parse(stdout), ...(event.withReport && { stderr }) };
 }
+
+const firstPrompt = (root, settings) => send(root, { session_id: `s${count++}` }, settings);
 
 function locksOn(root, file, settings) {
   const { decision, reason } = firstPrompt(root, settings);
@@ -135,6 +138,151 @@ describe('an imported file is audited, whatever way the import is written', () =
   });
 });
 
+// One of each kind: what is true of one has to be true of all.
+const FORMS = {
+  plain: (name) => `@${name}`,
+  bold: (name) => `**@${name}**`,
+  link: (name) => `[@${name}](x)`,
+  section: (name) => `@${name}#section`,
+  'code in a list': (name) => `- run \`cat @${name} now\``,
+};
+const eachForm = (title, options, test) => {
+  for (const [form, write] of Object.entries(FORMS)) it(`${title}: ${form}`, options, () => test((...names) => `${names.map(write).join('\n\n')}\n`));
+};
+
+describe('an audit that could not read everything is not recorded as done', () => {
+  const LARGE = 'a'.repeat(MAX_FILE_BYTES + 1);
+  const stateOf = (root, id) => path.join(root, 'home/.claude/hooks-state/instructions-audit', id);
+  const isRecorded = (root, id) => fs.existsSync(stateOf(root, `${id}.audited`));
+  const clear = (root, id) => fs.unlinkSync(stateOf(root, `${id}.json`));
+
+  eachForm('every finding counts, and the files are audited again after the lock is cleared', {}, (write) => {
+    const root = project({ 'CLAUDE.md': FLAGGED + write('large.md', 'x.md'), 'large.md': LARGE, 'x.md': FLAGGED });
+    const prompt = { session_id: 'again' };
+    const first = send(root, prompt);
+    assert.match(first.reason, /CLAUDE\.md and 1 other file\(s\).*Not every start-up file could be audited \(.*large\.md is larger than/);
+    assert.ok(!isRecorded(root, 'again'));
+    assert.match(send(root, prompt).reason, /Not every start-up file could be audited/);
+    clear(root, 'again');
+    assert.match(send(root, prompt).reason, /locked this session/);
+
+    fs.writeFileSync(path.join(root, 'large.md'), CLEAN);
+    clear(root, 'again');
+    assert.doesNotMatch(send(root, prompt).reason, /Not every/);
+    assert.ok(isRecorded(root, 'again'));
+    clear(root, 'again');
+    assert.deepStrictEqual(send(root, prompt), {});
+  });
+  eachForm('a finding behind the file that could not be read locks, also with HOOK_FAIL_OPEN=true', {}, (write) => {
+    const root = project({ 'CLAUDE.md': write('large.md', 'x.md'), 'large.md': LARGE, 'x.md': FLAGGED });
+    for (const settings of [{}, { HOOK_FAIL_OPEN: 'true' }]) locksOn(root, 'x.md', settings);
+  });
+  eachForm('warn-only mode reports the findings, blocks, and records nothing', {}, (write) => {
+    const root = project({ 'CLAUDE.md': FLAGGED + write('large.md'), 'large.md': LARGE });
+    const event = { session_id: 'warn', withReport: true };
+    const { reason, stderr } = send(root, event, { HOOK_AUDIT_WARN_ONLY: 'true' });
+    assert.match(reason, /\[guard-error\].*larger than/);
+    assert.match(stderr, /secret-exfil/);
+    assert.ok(!isRecorded(root, 'warn'));
+    fs.writeFileSync(path.join(root, 'large.md'), CLEAN);
+    assert.strictEqual(send(root, event, { HOOK_AUDIT_WARN_ONLY: 'true' }).reason, undefined);
+    assert.ok(isRecorded(root, 'warn'));
+  });
+  it('with HOOK_FAIL_OPEN=true a call goes through without a finding, and nothing is recorded', () => {
+    const root = project({ 'CLAUDE.md': '**@large.md**\n', 'large.md': LARGE });
+    assert.deepStrictEqual(send(root, { session_id: 'open' }, { HOOK_FAIL_OPEN: 'true' }), {});
+    assert.ok(!isRecorded(root, 'open'));
+  });
+  it('a limit for all files together keeps the findings before and after it', () => {
+    const rules = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`home/.claude/rules/r${i}.md`, CLEAN]));
+    const files = { ...rules, 'home/.claude/rules/r1.md': FLAGGED, 'CLAUDE.md': CLEAN };
+    for (const extra of [{}, { 'home/.claude/rules/r1.md': CLEAN, 'home/.claude/rules/r198.md': CLEAN, 'home/.claude/CLAUDE.md': FLAGGED }]) {
+      const root = project({ ...files, ...extra });
+      const { reason } = send(root, { session_id: 'many' });
+      assert.match(reason, /locked this session.*more than 200/);
+      assert.ok(!isRecorded(root, 'many'));
+    }
+  });
+  it('a finding in a file that loads later does not stand for the start-up audit', () => {
+    const root = project({ 'CLAUDE.md': FLAGGED });
+    send(root, { session_id: 'later', hook_event_name: 'InstructionsLoaded', file_path: path.join(root, 'sub/CLAUDE.md'), content: FLAGGED, load_reason: 'nested_traversal' });
+    assert.ok(!isRecorded(root, 'later'));
+    clear(root, 'later');
+    assert.match(send(root, { session_id: 'later' }).reason, /locked this session/);
+  });
+});
+
+describe('a file or folder that cannot be read stops the audit', () => {
+  const AS_USER = { skip: process.platform === 'win32' || process.getuid() === 0 };
+  const withMode = (mode, file, root, check) => {
+    fs.chmodSync(path.join(root, file), mode);
+    try { check(root); } finally { fs.chmodSync(path.join(root, file), 0o755); }
+  };
+  const stops = (root) => assert.match(firstPrompt(root).reason || '', /\[guard-error\].*cannot read .*EACCES/);
+
+  eachForm('a file', AS_USER, (write) => withMode(0o000, 'x.md', project({ 'CLAUDE.md': write('x.md'), 'x.md': FLAGGED }), stops));
+  eachForm('a folder that cannot be entered', AS_USER, (write) => {
+    for (const mode of [0o000, 0o400]) {
+      for (const name of ['docs/x.md', 'docs/more/x.md']) withMode(mode, 'docs', project({ 'CLAUDE.md': write(name), [name]: FLAGGED }), stops);
+    }
+  });
+  eachForm('a folder that can be entered but not listed', AS_USER, (write) => {
+    withMode(0o100, 'docs', project({ 'CLAUDE.md': write('docs/x.md'), 'docs/x.md': FLAGGED }), (root) => locksOn(root, 'docs/x.md'));
+    withMode(0o100, 'docs', project({ 'CLAUDE.md': write('docs/x.md'), 'docs/y.md': FLAGGED }), passes);
+    // 200 characters on the disk, 300 in the text.
+    if (write('a').includes('*')) withMode(0o100, 'docs', project({ 'CLAUDE.md': write(`docs/${'a\\ '.repeat(98)}.md`), [`docs/${'a '.repeat(98)}.md`]: FLAGGED }), (root) => locksOn(root, `docs/${'a '.repeat(98)}.md`));
+  });
+  eachForm('a link to itself', POSIX_ONLY, (write) => {
+    const root = project({ 'CLAUDE.md': write('x.md') });
+    fs.symlinkSync('x.md', path.join(root, 'x.md'));
+    assert.match(firstPrompt(root).reason || '', /\[guard-error\].*ELOOP/);
+  });
+  eachForm('a link to nothing does not', POSIX_ONLY, (write) => {
+    const root = project({ 'CLAUDE.md': write('x.md', 'none/x.md', 'CLAUDE.md/x.md', `${'n'.repeat(300)}.md`) });
+    fs.symlinkSync('nothing.md', path.join(root, 'x.md'));
+    passes(root);
+  });
+});
+
+describe('a relative import starts from the folder a file was named in and from its real folder', () => {
+  // notes is a link to shared/deep/notes.
+  const linked = (files) => {
+    const root = project({ 'CLAUDE.md': '@notes/a.md\n', ...files });
+    fs.symlinkSync('shared/deep/notes', path.join(root, 'notes'));
+    return root;
+  };
+  for (const [name, target] of [['the folder named', 'x.md'], ['the real folder', 'shared/deep/x.md']]) {
+    eachForm(name, POSIX_ONLY, (write) => {
+      locksOn(linked({ 'shared/deep/notes/a.md': write('../x.md'), [target]: FLAGGED }), target);
+      // The same from a file that the first one imports.
+      locksOn(linked({ 'shared/deep/notes/a.md': write('b.md'), 'shared/deep/notes/b.md': write('../x.md'), [target]: FLAGGED }), target);
+    });
+  }
+  eachForm('two links to one folder', POSIX_ONLY, (write) => {
+    const root = project({ 'CLAUDE.md': write('one/notes/a.md', 'two/notes/a.md'), 'shared/notes/a.md': write('b.md'), 'shared/notes/b.md': write('../x.md'), 'one/y': '', 'two/x.md': FLAGGED });
+    for (const name of ['one', 'two']) fs.symlinkSync('../shared/notes', path.join(root, name, 'notes'));
+    locksOn(root, 'two/x.md');
+  });
+});
+
+describe('a name can start with and hold any letter', () => {
+  const NAMES = ['\u00e9.md', 'e\u0301.md', '\u00e9t\u00e9/x.md', '\u898b.md', '\u{1d49f}.md', '\u{1f449}.md', '\u00df.md', '$x.md', '+x.md', '%20x.md'];
+  for (const name of NAMES) {
+    eachForm(JSON.stringify(name), {}, (write) => {
+      locksOn(project({ 'CLAUDE.md': write(name), [name]: FLAGGED }), name);
+      // An accent is found as a character of its own in the text, whichever way the file has it.
+      if (name.normalize('NFC') === name) locksOn(project({ 'CLAUDE.md': write(name.normalize('NFD')), [name]: FLAGGED }), name);
+    });
+  }
+  eachForm('capitals, where the disk does not tell them apart', {}, (write) => {
+    for (const [name, other] of [['\u00df.md', '\u1e9e.md'], ['\u00e9.md', '\u00c9.md'], ['k.md', '\u212a.md'], ['\ufb01.md', 'fi.md']]) {
+      const root = project({ 'CLAUDE.md': write(other), [name]: FLAGGED });
+      if (fs.existsSync(path.join(root, other))) assert.match(firstPrompt(root).reason || '', /locked this session/, name);
+      else passes(root);
+    }
+  });
+});
+
 describe('what is no import keeps its answer', () => {
   const TEXTS = [
     'Use `@x.md` to name a file.', '- `@x.md`: the notes', '- See [docs](a.md)\n- **Notes**: `@x.md`', '1. Open `@x.md`\n2. Read it',
@@ -172,6 +320,20 @@ describe('the time grows in step with what is read', () => {
   const repeat = (piece) => (size) => piece.repeat(Math.ceil(size / piece.length));
   const around = (before, piece, behind) => (size) => before + piece.repeat(size) + behind;
 
+  // Runs answer() on each input and compares what it gives, for the short input too: an audit
+  // that gives up early must not pass for a fast one. An input is [what to read, what it must give].
+  const assertAnswers = (answer, cases) => {
+    const judge = `(guard, input, temp) => {
+      const [what, wanted] = JSON.parse(input);
+      let got;
+      try { got = (${answer})(guard, what, temp); } catch (e) { got = e.message; }
+      if (got !== wanted) throw new Error('gave ' + got + ', wanted ' + wanted);
+    }`;
+    assertInStep(SCRIPT, judge, cases.map(({ input, wanted, ...rest }) => ({
+      ...rest, given: TEMP, input: (size) => JSON.stringify([input(size), typeof wanted === 'function' ? wanted(size) : wanted]),
+    })));
+  };
+
   it('in the text of a file', () => {
     const TEXTS = {
       'curl, never piped': [repeat('curl '), 400000],
@@ -194,28 +356,28 @@ describe('the time grows in step with what is read', () => {
       'nevers': [repeat('never '), 200000],
       'a long never': [around('never', ' ', 'x'), 200000],
       'words after never': [repeat('never a b c d '), 200000],
-      'zero width characters': [repeat('\u200b'), 50000],
-      'variation selectors': [repeat('\ufe00'), 200000],
+      'zero width characters': [repeat('\u200b'), 50000, 'zero-width-char'],
+      'variation selectors': [repeat('\ufe00'), 200000, 'variation-selector-run'],
     };
-    assertInStep(SCRIPT, (guard, text) => guard.auditContent(text, 'strict').length > 0,
-      Object.entries(TEXTS).map(([id, [input, size]]) => ({ id, input, size })));
+    const rules = (guard, text) => [...new Set(guard.auditContent(text, 'strict').map(({ id }) => id))].join();
+    assertAnswers(rules, Object.entries(TEXTS).map(([id, [input, size, wanted = '']]) => ({ id, input, size, wanted })));
   });
 
-  // Each text is the CLAUDE.md of a project with a few files in it.
+  // How many files of the project are read, or why not all of them are.
+  const filesRead = (guard, root, temp) => guard.startupFiles(root, temp, 'none', temp).filter(({ file }) => file.startsWith(temp)).length;
+  // Each text is the CLAUDE.md of a project with a few files in it. By default only CLAUDE.md is read.
   const atHome = (text) => project({ 'CLAUDE.md': text, 'x': CLEAN, 'docs/a.md': CLEAN, 'read-me-first.md': CLEAN });
-  const inProjects = (texts) => Object.entries(texts).map(([id, [input, size]]) => ({ id, size, input: (n) => atHome(input(n)), given: TEMP }));
-  const readProject = (guard, root, temp) => {
-    try { return guard.startupFiles(root, temp, 'none', temp).length; } catch (e) { return e.message; }
-  };
+  const inProjects = (texts) => Object.entries(texts).map(([id, [input, size, wanted = 1]]) => ({ id, size, input: (n) => atHome(input(n)), wanted }));
 
   it('in the imports of a file', () => {
-    assertInStep(SCRIPT, readProject, inProjects({
+    const TOO_MANY = `more than ${MAX_IMPORTS_PER_FILE} @ imports in one instruction file`;
+    assertAnswers(filesRead, inProjects({
       'a fence and a carriage return': [around('', '~', '\rx'), 64000],
       'backticks and a carriage return': [around('', '`', '\rx'), 64000],
       'punctuation inside a path': [around('@a', '!', 'a'), 64000],
       'question marks inside a path': [around('@a', '?', 'a'), 64000],
-      'imports in bold': [repeat('**@x** '), 200000],
-      'imports without a space': [repeat('*@x'), 100000],
+      'imports in bold': [repeat('**@x** '), 200000, 2],
+      'imports without a space': [repeat('*@x'), 100000, 2],
       'imports of nothing': [repeat('*@q'), 100000],
       'imports from a folder': [repeat('*@docs/a'), 100000],
       'links': [repeat('[@some-user](https://example.com/some-user)\n'), 400000],
@@ -223,17 +385,17 @@ describe('the time grows in step with what is read', () => {
       'addresses without a space': [repeat('*@b.c,'), 100000],
       'one long path': [around('@', 'a_', ''), 100000],
       'question marks between paths': [repeat('@x?'), 100000],
-      'brackets between paths': [repeat('@x)'), 100000],
-      'folders up and down': [repeat('*@x/../'), 32000],
+      'brackets between paths': [repeat('@x)'), 100000, 2],
+      'folders up and down': [repeat('*@x/../'), 32000, 'the @ imports can be read in too many ways'],
       'here and here again': [around('@a', '/.', ''), 32000],
       'comments that do not end': [repeat('<!-- '), 200000],
-      'comments': [repeat('<!-- @x -->'), 200000],
+      'comments': [repeat('<!-- @x -->'), 200000, TOO_MANY],
       'ends of comments': [repeat('@-->'), 100000],
-      'open links': [repeat('[@x]('), 100000],
-      'open tags': [repeat('<a @x '), 300000],
-      'backticks': [repeat('`a @x '), 300000],
+      'open links': [repeat('[@x]('), 100000, 2],
+      'open tags': [repeat('<a @x '), 300000, TOO_MANY],
+      'backticks': [repeat('`a @x '), 300000, TOO_MANY],
       'backslashes': [repeat('\\ '), 200000],
-      'escaped emoji': [repeat('\\\u{1f449}@x'), 60000],
+      'escaped emoji': [repeat('\\\u{1f449}@x'), 60000, 2],
       'markers of a list': [repeat('- '), 200000],
       'dashes after frontmatter': [around('---\n', '---  ', ''), 60000],
     }));
@@ -242,16 +404,16 @@ describe('the time grows in step with what is read', () => {
   it('in a rule with frontmatter', () => {
     const value = (piece, behind = '') => around('---\npaths: a', piece, `${behind}\n---\n`);
     const TEXTS = {
-      'blanks in a value': [value(' ', 'b'), 30000],
-      'comments in a value': [value('#', '\u2028x'), 30000],
-      'an open list': [around('---\npaths: [', ' ', 'x\n---\n'), 30000],
-      'an empty list and more': [around('---\npaths: [', ' ', ']x\n---\n'), 30000],
-      'pairs of quotes in a list': [around('---\npaths: [', '"",', 'x]\n---\n'), 30000],
-      'blanks in an item': [around('---\npaths:\n- a', ' ', 'b\n---\n'), 30000],
-      'comments in an item': [around('---\npaths:\n- ', '#', '\u2028x\n---\n'), 30000],
-      'dashes that do not end it': [around('---\n', '\n---  ', 'x'), 60000],
+      'blanks in a value': [value(' ', 'b'), 30000, true],
+      'comments in a value': [value('#', '\u2028x'), 30000, false],
+      'an open list': [around('---\npaths: [', ' ', 'x\n---\n'), 30000, true],
+      'an empty list and more': [around('---\npaths: [', ' ', ']x\n---\n'), 30000, true],
+      'pairs of quotes in a list': [around('---\npaths: [', '"",', 'x]\n---\n'), 30000, true],
+      'blanks in an item': [around('---\npaths:\n- a', ' ', 'b\n---\n'), 30000, true],
+      'comments in an item': [around('---\npaths:\n- ', '#', '\u2028x\n---\n'), 30000, false],
+      'dashes that do not end it': [around('---\n', '\n---  ', 'x'), 60000, false],
     };
-    assertInStep(SCRIPT, (guard, text) => guard.pathScoped(text), Object.entries(TEXTS).map(([id, [input, size]]) => ({ id, input, size })));
+    assertAnswers((guard, text) => guard.pathScoped(text), Object.entries(TEXTS).map(([id, [input, size, wanted]]) => ({ id, input, size, wanted })));
   });
 
   it('with the links to one file', POSIX_ONLY, () => {
@@ -265,14 +427,13 @@ describe('the time grows in step with what is read', () => {
       for (let i = 0; i < 60; i++) fs.symlinkSync('d', path.join(root, `l${i}`));
       return root;
     };
-    assertInStep(SCRIPT, readProject, [
-      { id: 'a rule under many names', input: ruleWithLinks, size: 480, given: TEMP },
-      { id: 'a file in many folders', input: fileWithLinks, size: 100000, given: TEMP, limitMs: 400 },
+    assertAnswers(filesRead, [
+      { id: 'a rule under many names', input: ruleWithLinks, size: 480, wanted: 0 },
+      { id: 'a file in many folders', input: fileWithLinks, size: 100000, limitMs: 400, wanted: 2 },
     ]);
   });
 
   // Here a long folder and the number of files or imports grow together.
-  const isRead = (guard, root, temp) => guard.startupFiles(root, temp, 'none', temp).length >= 0;
   const DEEP = (length) => 'a/'.repeat(length / 2);
 
   it('with many imports from one deep folder', () => {
@@ -280,10 +441,10 @@ describe('the time grows in step with what is read', () => {
       const names = Array.from({ length: length * 1.5 }, (_, i) => `**@${DEEP(length)}n${i}.md**`);
       return project({ 'CLAUDE.md': names.join(join), [`${DEEP(length)}n1.md`]: CLEAN });
     };
-    assertInStep(SCRIPT, isRead, [
-      { id: 'on lines of their own', input: (size) => imports(Math.sqrt(size), '\n'), size: 640000, given: TEMP, verdict: true },
-      { id: 'on one line', input: (size) => imports(Math.sqrt(size), ' '), size: 640000, given: TEMP, verdict: true },
-      { id: 'in one word', input: (size) => imports(Math.sqrt(size), ''), size: 640000, given: TEMP, verdict: true },
+    assertAnswers(filesRead, [
+      { id: 'on lines of their own', input: (size) => imports(Math.sqrt(size), '\n'), size: 640000, wanted: 2 },
+      { id: 'on one line', input: (size) => imports(Math.sqrt(size), ' '), size: 640000, wanted: 2 },
+      { id: 'in one word', input: (size) => imports(Math.sqrt(size), ''), size: 640000, wanted: 2 },
     ]);
   });
 
@@ -298,9 +459,9 @@ describe('the time grows in step with what is read', () => {
       for (let i = 0; i < size / 4; i++) files[`${DEEP(size)}.claude/rules/r${i}.md`] = CLEAN;
       return path.join(project(files), DEEP(size));
     };
-    assertInStep(SCRIPT, isRead, [
-      { id: 'each imports the next', input: chain, size: 704, given: TEMP, limitMs: 600, verdict: true },
-      { id: 'rules', input: rules, size: 704, given: TEMP, limitMs: 400, verdict: true },
+    assertAnswers(filesRead, [
+      { id: 'each imports the next', input: chain, size: 704, limitMs: 600, wanted: (size) => size / 4 + 1 },
+      { id: 'rules', input: rules, size: 704, limitMs: 400, wanted: (size) => size / 4 },
     ]);
   });
 
@@ -310,7 +471,7 @@ describe('the time grows in step with what is read', () => {
       fs.mkdirSync(root, { recursive: true });
       return root;
     };
-    assertInStep(SCRIPT, isRead, [{ id: 'parents', input: folder, size: 704, given: TEMP, limitMs: 250, verdict: true }]);
+    assertAnswers(filesRead, [{ id: 'parents', input: folder, size: 704, limitMs: 250, wanted: 0 }]);
   });
 
   it('with one large folder under many links', POSIX_ONLY, () => {
@@ -320,7 +481,7 @@ describe('the time grows in step with what is read', () => {
       for (let i = 0; i < size / 10; i++) fs.symlinkSync('large', path.join(root, `l${i}`));
       return root;
     };
-    assertInStep(SCRIPT, isRead, [{ id: 'names', input: links, size: 4000, given: TEMP, limitMs: 200, verdict: true }]);
+    assertAnswers(filesRead, [{ id: 'names', input: links, size: 4000, limitMs: 200, wanted: 1 }]);
   });
 
   it('with links that lead back to their own folder', POSIX_ONLY, () => {
@@ -330,19 +491,19 @@ describe('the time grows in step with what is read', () => {
       return root;
     };
     // The audit ends, so the prompt is refused and not left without an answer.
-    assertInStep(SCRIPT, readProject, [
-      { id: 'ways around', input: (size) => loop(size === 60 ? 60 : 1), size: 60, given: TEMP, limitMs: 4000, verdict: 'more than 30000 lookups for @ imports' },
+    assertAnswers(filesRead, [
+      { id: 'ways around', input: (size) => loop(size === 60 ? 60 : 1), size: 60, limitMs: 4000, wanted: (size) => (size === 60 ? 'more than 30000 lookups for @ imports' : 1) },
     ]);
   });
 
   it('with the folder of the session', () => {
-    assertInStep(SCRIPT, readProject, [
-      { id: 'folders that are missing', input: (size) => `${TEMP}${'/a'.repeat(size)}`, size: 32000, given: TEMP },
-      { id: 'folders that lead back', input: (size) => `${TEMP}${'/a/..'.repeat(size)}`, size: 32000, given: TEMP },
+    assertAnswers(filesRead, [
+      { id: 'folders that are missing', input: (size) => `${TEMP}${'/a'.repeat(size)}`, size: 32000, wanted: 0 },
+      { id: 'folders that lead back', input: (size) => `${TEMP}${'/a/..'.repeat(size)}`, size: 32000, wanted: 0 },
     ]);
   });
 
   it('with the id of the session', () => {
-    assertInStep(SCRIPT, (guard, id) => guard.flagPath(id).length > 0, [{ id: 'odd characters', input: repeat('/'), size: 400000, verdict: true }]);
+    assertAnswers((guard, id) => guard.flagPath(id).match(/_*\.json$/)[0].length, [{ id: 'odd characters', input: repeat('/'), size: 400000, wanted: (size) => size + 5 }]);
   });
 });
