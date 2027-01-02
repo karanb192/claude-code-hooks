@@ -265,6 +265,53 @@ describe('a relative import starts from the folder a file was named in and from 
   });
 });
 
+describe('a file that is reached again by a shorter way is followed again', () => {
+  const link = (root, to, at) => fs.symlinkSync(to, path.join(root, at));
+  // One start-up file leads to `far` at the end of a chain, where its imports are too deep to load,
+  // and another one to `near`. Both are the same file, and only the second leads to the flagged file.
+  const bothWays = (write, { far, near, files, links = () => {}, target = 'x.md', length = MAX_IMPORT_DEPTH - 1 }) => {
+    for (const first of [['1.md', near], [near, '1.md']]) {
+      const chain = Object.fromEntries(Array.from({ length }, (_, i) => [`${i + 1}.md`, write(i + 1 < length ? `${i + 2}.md` : far)]));
+      const root = project({ ...chain, ...files(write), 'CLAUDE.md': write(first[0]), 'AGENTS.md': write(first[1]), [target]: FLAGGED });
+      links(root);
+      const [, file] = /locked this session: .* in (.*) \(first/.exec(firstPrompt(root).reason) || [];
+      assert.strictEqual(file && fs.realpathSync(file), path.join(root, target));
+    }
+  };
+
+  eachForm('the same name', {}, (write) => bothWays(write, { far: 'a.md', near: 'a.md', files: () => ({ 'a.md': write('x.md') }) }));
+  eachForm('two links in one folder', POSIX_ONLY, (write) => bothWays(write, {
+    far: 'a.md', near: 'b.md', files: () => ({ 's.md': write('x.md') }),
+    links: (root) => { link(root, 's.md', 'a.md'); link(root, 's.md', 'b.md'); },
+  }));
+  eachForm('a hard link', {}, (write) => bothWays(write, {
+    far: 'a.md', near: 'b.md', files: () => ({ 'a.md': write('x.md') }),
+    links: (root) => fs.linkSync(path.join(root, 'a.md'), path.join(root, 'b.md')),
+  }));
+  eachForm('two links to hard links in different folders', POSIX_ONLY, (write) => bothWays(write, {
+    far: 'a.md', near: 'b.md', files: () => ({ 'one/s.md': write('x.md'), 'two/y': '' }), target: 'two/x.md',
+    links: (root) => {
+      fs.linkSync(path.join(root, 'one/s.md'), path.join(root, 'two/s.md'));
+      link(root, 'one/s.md', 'a.md');
+      link(root, 'two/s.md', 'b.md');
+    },
+  }));
+  for (const [title, name, target] of [['what is in it', 'x.md', 'shared/x.md'], ['what is above it', '../x.md', 'x.md']]) {
+    eachForm(`two links to one folder, ${title}`, POSIX_ONLY, (write) => bothWays(write, {
+      far: 'one/a.md', near: 'two/a.md', files: () => ({ 'shared/a.md': write(name) }), target,
+      links: (root) => { link(root, 'shared', 'one'); link(root, 'shared', 'two'); },
+    }));
+  }
+  eachForm('links in a linked folder', POSIX_ONLY, (write) => bothWays(write, {
+    far: 'one/a.md', near: 'two/b.md', files: () => ({ 'shared/s.md': write('../x.md') }),
+    links: (root) => { for (const name of ['a.md', 'b.md']) link(root, 's.md', `shared/${name}`); link(root, 'shared', 'one'); link(root, 'shared', 'two'); },
+  }));
+  eachForm('a file in the home folder', POSIX_ONLY, (write) => bothWays(write, {
+    far: 'one/a.md', near: 'two/a.md', files: () => ({ 'shared/a.md': write('~/b.md'), 'home/b.md': write('~/x.md') }), target: 'home/x.md', length: MAX_IMPORT_DEPTH - 2,
+    links: (root) => { link(root, 'shared', 'one'); link(root, 'shared', 'two'); },
+  }));
+});
+
 describe('a name can start with and hold any letter', () => {
   const NAMES = ['\u00e9.md', 'e\u0301.md', '\u00e9t\u00e9/x.md', '\u898b.md', '\u{1d49f}.md', '\u{1f449}.md', '\u00df.md', '$x.md', '+x.md', '%20x.md'];
   for (const name of NAMES) {
@@ -309,6 +356,16 @@ describe('the limits', () => {
     const { decision, reason } = firstPrompt(project({ 'CLAUDE.md': '**@x.md**\n', 'x.md': 'a'.repeat(MAX_FILE_BYTES + 1) }));
     assert.strictEqual(decision, 'block');
     assert.match(reason, /\[guard-error\].*larger than/);
+  });
+  it('more ways through links than are looked up block the prompt, also with HOOK_FAIL_OPEN=true', POSIX_ONLY, () => {
+    // Eight folders with links to each other. What is not reached could be a file that loads.
+    const folders = Array.from({ length: 8 }, (_, i) => i);
+    const root = project({
+      'CLAUDE.md': '@d0/a.md\n@x.md\n', 'x.md': FLAGGED,
+      ...Object.fromEntries(folders.map((i) => [`d${i}/a.md`, folders.map((n) => `@l${n}/a.md\n`).join('')])),
+    });
+    for (const i of folders) for (const n of folders) fs.symlinkSync(`../d${n}`, path.join(root, `d${i}/l${n}`));
+    for (const settings of [{}, { HOOK_FAIL_OPEN: 'true' }]) assert.match(firstPrompt(root, settings).reason || '', /more than 30000 lookups/);
   });
   it('a finding beside it still locks the session, also with HOOK_FAIL_OPEN=true', () => {
     const root = project({ 'CLAUDE.md': `${FLAGGED}**@x.md**\n`, 'x.md': 'a'.repeat(MAX_FILE_BYTES + 1) });
@@ -490,9 +547,81 @@ describe('the time grows in step with what is read', () => {
       for (let i = 0; i < links; i++) fs.symlinkSync('.', path.join(root, `s${i}`));
       return root;
     };
-    // The audit ends, so the prompt is refused and not left without an answer.
+    // With links between folders the ways are not the same. That audit ends too, so the prompt is
+    // refused and not left without an answer.
+    const mesh = (folders) => {
+      const root = project({
+        'CLAUDE.md': '@d0/a.md\n',
+        ...Object.fromEntries(Array.from({ length: folders }, (_, i) => [`d${i}/a.md`, Array.from({ length: folders }, (_, n) => `@l${n}/a.md\n`).join('')])),
+      });
+      for (let i = 0; i < folders; i++) for (let n = 0; n < folders; n++) fs.symlinkSync(`../d${n}`, path.join(root, `d${i}/l${n}`));
+      return root;
+    };
     assertAnswers(filesRead, [
-      { id: 'ways around', input: (size) => loop(size === 60 ? 60 : 1), size: 60, limitMs: 4000, wanted: (size) => (size === 60 ? 'more than 30000 lookups for @ imports' : 1) },
+      { id: 'ways around', input: loop, size: 60, limitMs: 400, wanted: 1 },
+      { id: 'ways between', input: (size) => mesh(size === 32 ? 32 : 2), size: 32, limitMs: 4000, wanted: (size) => (size === 32 ? 'more than 30000 lookups for @ imports' : 3) },
+    ]);
+  });
+
+  // Here the names of a file or folder grow together with what is in it.
+  const numbered = (size, write) => Array.from({ length: size }, (_, i) => write(i));
+  const bold = (names) => names.map((name) => `**@${name}**\n`).join('');
+  const withNames = (size, { text, files = {}, names, links }) => {
+    const root = project({ 'CLAUDE.md': text || bold(numbered(size, names)), ...files });
+    numbered(size, (i) => {
+      const [at, to] = links(i);
+      fs.mkdirSync(path.dirname(path.join(root, at)), { recursive: true });
+      fs.symlinkSync(to, path.join(root, at));
+    });
+    return root;
+  };
+  const inFolder = (imports) => (size) => withNames(size, { files: { 'd/a.md': bold(numbered(size, imports)) }, names: (i) => `l${i}/a.md`, links: (i) => [`l${i}`, 'd'] });
+  const inFolders = (imports) => (size) => withNames(size, { files: { 'd/a.md': bold(numbered(size, imports)) }, names: (i) => `q${i}/l/a.md`, links: (i) => [`q${i}/l`, '../d'] });
+
+  it('with many names for a file that has many imports', POSIX_ONLY, () => {
+    const allThere = (size) => {
+      const root = inFolder((i) => `x${i}.md`)(size);
+      numbered(size, (i) => fs.writeFileSync(path.join(root, `d/x${i}.md`), CLEAN));
+      return root;
+    };
+    const plain = (size) => withNames(size, {
+      text: numbered(size, (i) => `@l${i}/a.md\n`).join(''), links: (i) => [`l${i}`, 'd'],
+      files: { 'd/a.md': numbered(size, (i) => `@x${i}.md\n`).join(''), ...Object.fromEntries(numbered(size, (i) => [`d/x${i}.md`, CLEAN])) },
+    });
+    const fileLinks = (size) => withNames(size, { files: { 'd/a.md': bold(numbered(size, (i) => `x${i}.md`)) }, names: (i) => `q${i}/a.md`, links: (i) => [`q${i}/a.md`, '../d/a.md'] });
+    assertAnswers(filesRead, [
+      { id: 'links in one folder, imports above it', input: inFolder((i) => `../x${i}.md`), size: 1200, wanted: 2 },
+      { id: 'links in one folder, imports that are there', input: allThere, size: 190, wanted: (size) => size + 2 },
+      { id: 'links in one folder, plain imports', input: plain, size: MAX_IMPORTS_PER_FILE, wanted: (size) => size + 2 },
+      { id: 'links in many folders, imports above them', input: inFolders((i) => `../x${i}.md`), size: 1200, wanted: 2 },
+      { id: 'links in many folders, imports above them all', input: inFolders((i) => `../../x${i}.md`), size: 1200, wanted: 2 },
+      { id: 'links to the file in many folders', input: fileLinks, size: 1600, wanted: 2 },
+    ]);
+  });
+
+  it('with many spellings of a large folder', () => {
+    const spelled = (i) => [...'abcdefgh'].map((letter, n) => ((i >> n) & 1 ? letter.toUpperCase() : letter)).join('');
+    const input = (size) => project({ 'CLAUDE.md': bold(numbered(size, (i) => `${spelled(i)}/a.md`)), ...Object.fromEntries(numbered(size * 20, (i) => [`abcdefgh/n${i}`, ''])) });
+    assertAnswers(filesRead, [{ id: 'spellings', input, size: 256, wanted: 1 }]);
+  });
+
+  it('with a working folder whose parents share a rules folder or a file', POSIX_ONLY, () => {
+    const parents = (size, files, [at, to]) => {
+      const root = project(files);
+      let folder = path.join(root, 'w');
+      for (let i = 0; i < size; i++) {
+        fs.mkdirSync(path.dirname(path.join(folder, at)), { recursive: true });
+        fs.symlinkSync(path.join(root, to), path.join(folder, at));
+        folder = path.join(folder, 'a');
+      }
+      return path.dirname(folder);
+    };
+    const rules = (size, text) => parents(size, Object.fromEntries(numbered(size, (i) => [`r/r${i}.md`, text])), ['.claude/rules', 'r']);
+    const shared = (size) => parents(size, { 's.md': bold(numbered(size * 20, (i) => `x${i}.md`)) }, ['CLAUDE.md', 's.md']);
+    assertAnswers(filesRead, [
+      { id: 'rules for some files', input: (size) => rules(size, '---\npaths: src\n---\n'), size: 190, wanted: 0 },
+      { id: 'rules', input: (size) => rules(size, CLEAN), size: 190, wanted: (size) => size },
+      { id: 'a file with imports', input: shared, size: 190, wanted: 1 },
     ]);
   });
 
