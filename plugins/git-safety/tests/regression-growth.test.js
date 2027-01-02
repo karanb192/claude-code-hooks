@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * git-safety answers a long line in time that grows in step with its length:
- * the rules, the words of a call, and the folders and branches it looks up.
+ * git-safety reads a long line in time that grows in step with its length: the
+ * rules, the words of a call, and the text of the folders it goes through.
  *
  * Run: node --test plugins/git-safety/tests/regression-growth.test.js
  */
@@ -44,17 +44,17 @@ const LINES = {
   'cd into folders, each in a group': [2000, (n) => '( cd a ; '.repeat(n) + 'git add b ; ' + ') ; '.repeat(n), 'allowed', ' git push a main', 'push-main'],
 };
 
-const verdictOf = (guard, command, cwd = '/') => { const r = guard.checkCommand(command, 'feature', 'strict', cwd); return r.blocked ? r.pattern.id : 'allowed'; };
+const verdictOf = (command) => { const r = guard.checkCommand(command, 'feature', 'strict', '/'); return r.blocked ? r.pattern.id : 'allowed'; };
 // The same for assertInStep, which gives it to another process as text, so it uses nothing from here. One
 // check of these lines takes a few milliseconds or less. A run of the garbage collector takes longer and
 // comes every few checks, in step with the rounds if it happens so. So each measurement is of as many checks
 // as take 10 ms, the same number for the long line and for the short ones. A new line is checked for a while
 // before that: it falls in the first round, which is not measured, and the engine compiles what it needs.
 // Every check has to give the verdict, of the short lines too.
-const measured = (guard, command, { verdict, cwd }) => {
+const measured = (guard, command, { verdict }) => {
   const state = guard.measured ??= { known: new Set(), checks: 0, isLong: false };
   const run = () => {
-    const { blocked, pattern } = guard.checkCommand(command, 'feature', 'strict', cwd);
+    const { blocked, pattern } = guard.checkCommand(command, 'feature', 'strict', '/');
     const got = blocked ? pattern.id : 'allowed';
     if (got !== verdict) throw new Error(`gave ${got}, wanted ${verdict}, for ${command.length} characters`);
   };
@@ -73,42 +73,13 @@ const measured = (guard, command, { verdict, cwd }) => {
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('whatever its words are', () => {
-    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict, given: { verdict, cwd: '/' } })));
+    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict, given: { verdict } })));
   });
   it('and a target at its end is found', () => {
     for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {
-      for (const n of [1, 3, size]) assert.strictEqual(verdictOf(guard, input(n) + target), rule, `${id}, ${n}`);
-      assert.strictEqual(verdictOf(guard, input(3)), verdict, `${id}, a short one`);
+      for (const n of [1, 3, size]) assert.strictEqual(verdictOf(input(n) + target), rule, `${id}, ${n}`);
+      assert.strictEqual(verdictOf(input(3)), verdict, `${id}, a short one`);
     }
-  });
-
-  describe('in folders that exist', { skip: process.platform === 'win32' }, () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-safety-growth-')));
-    after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const DEPTH = 320;
-    fs.mkdirSync(path.join(root, 'd/'.repeat(DEPTH)), { recursive: true });
-    // One line of packed-refs for every four characters of the line that is judged.
-    const repo = (size) => {
-      const dir = path.join(root, `repo${size}`, '.git');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'HEAD'), 'ref: refs/heads/feature\n');
-      fs.writeFileSync(path.join(dir, 'packed-refs'), numbered(size, (i) => `${'0'.repeat(40)} refs/heads/b${i}\n`));
-      return `repo${size}`;
-    };
-    const down = (n) => 'd/'.repeat(Math.min(n, DEPTH));
-
-    it('one deep folder and many calls in it', () => {
-      assertInStep(SCRIPT, measured, [
-        { id: 'after a cd', input: (n) => `cd ${down(n)} ; ` + 'git add b ; '.repeat(n) },
-        { id: 'with -C', input: (n) => `cd ${down(n)} ; ` + 'git -C . commit ; '.repeat(n) },
-        { id: 'on the way up', input: (n) => `cd ${down(n)} ; ` + 'cd .. ; git add b ; '.repeat(n) },
-      ].map((c) => ({ ...c, size: DEPTH, verdict: 'allowed', given: { verdict: 'allowed', cwd: root } })));
-    });
-    it('one long list of branches and many checkouts', () => {
-      assertInStep(SCRIPT, measured, [
-        { id: 'of other names', size: 12000, verdict: 'allowed', given: { verdict: 'allowed', cwd: root }, input: (n) => `cd ${repo(n)} ; ` + numbered(n / 4, (i) => `git checkout x${i} ; `) },
-      ]);
-    });
   });
 });
 

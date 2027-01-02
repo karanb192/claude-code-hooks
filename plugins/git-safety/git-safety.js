@@ -1773,42 +1773,13 @@ function writesCommit(p, views, branch) {
   return p.sub === 'pull' ? calls.some(w => pullMerges(w, branch)) : !calls.every(w => commitFree(p.sub, w));
 }
 
-// What the disk answered for the line that is judged. A call to the file system is made once, and the same
-// call, with the very same path, gets the same answer for the rest of the line, an error included. So the
-// line is judged as if every call were made, and no call is made that would not be. checkCommand drops it
-// all with the line: the disk can change before the next one.
-//
-// starts, above and names hold what follows from such answers alone. left is how much text may still be
-// kept. What does not fit is read again each time, so it changes the work and never an answer.
-let disk = null;
-const newDisk = () => ({ stats: new Map(), texts: new Map(), left: 1 << 24, starts: new Map(), above: new Map(), names: new Map() });
-function kept(known, key, work) {
-  if (!known.has(key)) known.set(key, work(key));
-  return known.get(key);
-}
-function answerTo(call, file) {
-  try { return { value: call(file) }; } catch (error) { return { error }; }
-}
-function given({ value, error }) {
-  if (error) throw error;
-  return value;
-}
-const statOnce = (file) => given(kept(disk.stats, file, () => answerTo((f) => fs.statSync(f), file)));
-const fits = (text) => text.length <= disk.left && (disk.left -= text.length) >= 0;
-function readOnce(file) {
-  if (disk.texts.has(file)) return given(disk.texts.get(file));
-  const read = answerTo((f) => fs.readFileSync(f, 'utf8'), file);
-  if (read.error || fits(read.value)) disk.texts.set(file, read);
-  return given(read);
-}
-
 // Another repository the command names is not trusted yet (its config can name
 // programs git runs), so its branch is read from files and nothing is run there.
 // Only small regular files are read: a FIFO or device would hang the hook.
 function readSmall(file, max = 4096) {
   try {
-    const st = statOnce(file);
-    return st.isFile() && st.size <= max ? readOnce(file) : null;
+    const st = fs.statSync(file);
+    return st.isFile() && st.size <= max ? fs.readFileSync(file, 'utf8') : null;
   } catch {
     return null;
   }
@@ -1816,27 +1787,20 @@ function readSmall(file, max = 4096) {
 
 // The git dir that serves a work directory: a .git directory, or the gitdir:
 // line of a .git file (a linked worktree), in it or the nearest parent.
-const findGitDir = (start) => kept(disk.starts, start, () => {
-  try { if (!statOnce(start).isDirectory()) return null; } catch { return null; }
-  const passed = [];
-  let found = null;
+function findGitDir(start) {
+  try { if (!fs.statSync(start).isDirectory()) return null; } catch { return null; }
   for (let d = start; ; d = path.dirname(d)) {
-    if (disk.above.has(d)) { found = disk.above.get(d); break; }
-    passed.push(d);
     const dotgit = path.join(d, '.git');
     let st = null;
-    try { st = statOnce(dotgit); } catch {}
-    if (st && st.isDirectory()) { found = dotgit; break; }
+    try { st = fs.statSync(dotgit); } catch {}
+    if (st && st.isDirectory()) return dotgit;
     if (st && st.isFile()) {
       const m = /^gitdir: *(.+?)\s*$/m.exec(readSmall(dotgit) || '');
-      found = m ? path.resolve(d, m[1]) : null;
-      break;
+      return m ? path.resolve(d, m[1]) : null;
     }
-    if (path.dirname(d) === d) break;
+    if (path.dirname(d) === d) return null;
   }
-  for (const d of passed) disk.above.set(d, found);
-  return found;
-});
+}
 
 // The branch HEAD names, or '' when it is detached or cannot be read.
 function headBranch(gitDir) {
@@ -1850,19 +1814,11 @@ function hasBranch(gitDir, name) {
   if (!gitDir || !/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
   const common = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
   for (const d of new Set([gitDir, common ? path.resolve(gitDir, common) : gitDir])) {
-    try { if (statOnce(path.join(d, 'refs', 'heads', name)).isFile()) return true; } catch {}
+    try { if (fs.statSync(path.join(d, 'refs', 'heads', name)).isFile()) return true; } catch {}
     const packed = readSmall(path.join(d, 'packed-refs'), 1 << 20) || '';
-    if (namesIn(packed).has(' refs/heads/' + name)) return true;
+    if (packed.split('\n').some(l => l.endsWith(' refs/heads/' + name))) return true;
   }
   return false;
-}
-
-// The end of each line of a packed-refs, from its last space on.
-function namesIn(packed) {
-  if (disk.names.has(packed)) return disk.names.get(packed);
-  const names = new Set(packed.split('\n').map((l) => l.slice(l.lastIndexOf(' '))));
-  if (fits(packed)) disk.names.set(packed, names);
-  return names;
 }
 
 // What each of these folders, taken one after the other, leads to from dir, as path.resolve gives it.
@@ -2283,11 +2239,7 @@ function pushesIdToSideBranch(typed) {
 // cwd is the folder the command runs in (the payload's cwd); branches are read
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
-  const outer = disk;
-  disk ??= newDisk();
-  try {
-    return withRoom(String(cmd), () => checkReadings(cmd, branch, safetyLevel, cwd), () => ({ blocked: true, pattern: TOO_MUCH_TEXT, reason: TOO_MUCH_TEXT.reason }));
-  } finally { disk = outer; }
+  return withRoom(String(cmd), () => checkReadings(cmd, branch, safetyLevel, cwd), () => ({ blocked: true, pattern: TOO_MUCH_TEXT, reason: TOO_MUCH_TEXT.reason }));
 }
 
 function checkReadings(cmd, branch, safetyLevel, cwd) {
