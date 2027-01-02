@@ -11,7 +11,10 @@ require('../../../tests/isolate.js');
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const Module = require('node:module');
 const path = require('node:path');
+const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = path.join(__dirname, '..', 'protect-tests.js');
 const PACK = path.join(__dirname, '../../guard-pack/guard-pack.js');
@@ -97,5 +100,116 @@ describe('the work for one line has a bound', () => {
       assert.strictEqual(verdict(command, 'strict'), 'allow', name);
       assert.ok(workDone() < MOST_WORK / 2, `${name}: ${workDone()}`);
     }
+  });
+});
+
+// The guard with a listener for every cost that is charged.
+function listeningGuard() {
+  const opening = 'function charge(members, characters = 0) {\n';
+  const source = fs.readFileSync(SCRIPT, 'utf8');
+  assert.strictEqual(source.split(opening).length, 2);
+  const copy = new Module(SCRIPT);
+  copy.filename = SCRIPT;
+  copy.paths = Module._nodeModulePaths(path.dirname(SCRIPT));
+  copy._compile(source.replace(opening, `${opening}  module.exports.onCharge?.(members, characters);\n`), SCRIPT);
+  return copy.exports;
+}
+const below = (folderLength, rest) => `cd /${'d'.repeat(folderLength - 1)}; ${rest}`;
+const answers = (command, level = 'high') => { const { blocked, id } = checkTool('Bash', { command }, level, REPO); return { id: blocked ? id : 'allow', work: workDone() }; };
+
+describe('the count of the work is exact and only goes up', () => {
+  const TOO_MANY = 2 ** 31; // from here on a 32-bit number is negative
+
+  it('on both sides of 2^31 for operands below a long folder', () => {
+    for (const length of [4096, 1000]) {
+      const edge = Math.ceil(TOO_MANY / (length * 5)); // five eighths of a unit for each character of each resolved operand
+      for (const operands of [edge - 1, edge, edge + 1, 2 * edge, 2 * edge + 1]) {
+        for (const program of ['rm', 'git rm', 'rm -rf']) {
+          const { id, work } = answers(below(length, `${program} ${'a '.repeat(operands)}`));
+          assert.strictEqual(id, 'too-much-text', `${program} of ${operands} names below ${length} characters: ${work}`);
+          assert.ok(work > MOST_WORK, `${work}`);
+        }
+      }
+    }
+  });
+
+  it('on both sides of 2^31 for the names of two brace lists', () => {
+    for (const names of [46340, 46341, 65536]) {
+      const list = `{${'a,'.repeat(names - 1)}a}`;
+      const { id, work } = answers(`rm ${list}${list}`);
+      assert.strictEqual(id, 'too-much-text', `${names} names twice`);
+      assert.ok(work > MOST_WORK, `${work}`);
+    }
+  });
+
+  it('on both sides of 2^31 for text that stands for a long folder', () => {
+    for (const times of [3000, 2 ** 19 - 1, 2 ** 19, 2 ** 19 + 1]) {
+      const { id, work } = answers(below(4096, `echo '${'$PWD/'.repeat(times)}'`));
+      assert.strictEqual(id, 'too-much-text', `${times} times`);
+      assert.ok(work > MOST_WORK, `${work}`);
+    }
+  });
+
+  it('for the size of a file, whatever the disk says it is', () => {
+    const line = "echo 'it.skip(1)' > tests/a.test.js";
+    const sized = (size) => {
+      const { statSync, readFileSync } = fs;
+      fs.statSync = () => ({ size, isFile: () => true, isDirectory: () => false });
+      fs.readFileSync = () => '';
+      try { return answers(line); } finally { Object.assign(fs, { statSync, readFileSync }); }
+    };
+    for (const size of [2 ** 31 - 1, 2 ** 31, 3e9, 2 ** 40]) { // too large to be read
+      const { id, work } = sized(size);
+      assert.ok(work > 0 && work < MOST_WORK, `${size}: ${id}, ${work}`);
+    }
+    // A cost that is no count is refused, also where the check catches its own errors.
+    for (const size of [-1, -3e9, NaN, -Infinity]) assert.strictEqual(sized(size).id, 'too-much-text', `${size}`);
+  });
+
+  it('for random lines: no cost is negative, and they add up', () => {
+    const guard = listeningGuard();
+    let state = 20270102; // mulberry32
+    const random = (n) => { state = (state + 0x6D2B79F5) >>> 0; let t = Math.imul(state ^ (state >>> 15), state | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) % n; };
+    const pick = (list) => list[random(list.length)];
+    const pieces = ['a ', 'tests/a.test.js ', '$PWD/ ', '"$v" ', '{a,b} ', '> f ', '2>&1 ', '; rm a ', '; mv a b ', '; cd a ', '; cd .. ', '| xargs rm ', '$(a) ', '<<E\na\nE\n', '; sed -i s/a/b/ ', '; tee ', '; cp /dev/null ', 'sudo ', '; git rm ', '; tar --remove-files -cf t ', "'it.skip(' ", '\n', '; pushd a ', '*.a ', '~/a '];
+    const seen = new Set();
+    for (let n = 0; n < 600; n++) {
+      const unit = Array.from({ length: 1 + random(3) }, () => pick(pieces)).join('');
+      const command = random(12)
+        ? (random(3) ? '' : below(2 + random(4094), '')) + (pick(['', 'rm ', 'echo ']) + unit).repeat(10 ** (1 + random(4)) * (1 + random(3)))
+        // As many short names below a long folder as the reader takes before the bound.
+        : below(3700 + random(396), pick(['rm ', 'git rm ', 'rm -r '])) + pick(['a ', 'b ']).repeat(100000 + random(20000));
+      if (seen.has(command)) continue;
+      seen.add(command);
+      let sum = 0;
+      guard.onCharge = (members, characters) => {
+        assert.ok(members >= 0 && characters >= 0 && members + characters < Infinity, `${members} members, ${characters} characters: ${command.slice(0, 20)} ... ${JSON.stringify(command.slice(-30))}`);
+        sum += members * 8 + characters;
+      };
+      const { id } = guard.checkTool('Bash', { command }, 'strict', REPO);
+      guard.onCharge = undefined;
+      assert.strictEqual(guard.workDone(), sum);
+      assert.strictEqual(sum > MOST_WORK, id === 'too-much-text', `${id}: ${sum}`);
+    }
+    assert.ok(seen.size > 500, `${seen.size} different lines`);
+  });
+
+  it('with no 32-bit operator in what is charged or limited', () => {
+    const lines = fs.readFileSync(SCRIPT, 'utf8').split('\n').filter(line => /\b(?:charge|spend)\(|MAX_|MOST_|workLeft|\.left\b/.test(line));
+    assert.ok(lines.length > 60);
+    for (const line of lines) assert.doesNotMatch(line.replace(/\/\/.*$/, '').replace(/'[^']*'|`[^`]*`/g, "''").replace(/\/(?:\\.|\[(?:\\.|[^\]])*\]|[^/\\\n[])+\/[a-z]*/g, ' '), />>|<<|~|\^|[^|]\|[^|]|[^&]&[^&]|imul|\|0/, line.trim());
+  });
+});
+
+describe('the rules that read a line as text read it once', () => {
+  it('for starts that lead nowhere', () => {
+    const SHAPES = {
+      'open mktemp substitutions': (n) => `echo '${'$(mktemp '.repeat(n / 9)}'`,
+      'wrappers on lines of their own': (n) => `echo "${'time \n'.repeat(n / 6)}"`,
+      'wrappers with options on lines of their own': (n) => 'sudo -a\n'.repeat(n / 8),
+      'copies in a group after a script that adds a marker': (n) => `sed 's/it(/it.skip(/' x > y; { cat y; ${'mv '.repeat(n / 3)}\n}`,
+    };
+    const judge = (guard, command) => guard.checkTool('Bash', { command }, 'high', '/protect-tests-no-such-folder/app').id;
+    assertInStep(SCRIPT, judge, Object.entries(SHAPES).map(([id, input]) => ({ id, input, size: 100000 })));
   });
 });

@@ -109,8 +109,14 @@ const MOST_WORK = 10e6;
 let workLeft = Infinity;
 class TooDeep extends Error {}
 class TooMuchText extends TooDeep {}
+// For a catch that answers for a failed check: used up work is not its to answer for.
+const unlessTooMuch = (e, answer) => { if (e instanceof TooMuchText) throw e; return answer; };
+// The count only ever goes up. It stays exact because it uses no 32-bit operator such as
+// >>, which makes a large product negative. A cost that is no count uses up all that is
+// left, and stays that way even if a caller catches the error.
 function charge(members, characters = 0) {
-  workLeft -= members * MEMBER + characters;
+  const cost = members * MEMBER + characters;
+  workLeft = cost >= 0 && cost < Infinity ? workLeft - cost : -1;
   if (workLeft < 0) throw new TooMuchText('this line is too long for the guard to follow');
 }
 
@@ -152,7 +158,7 @@ const DISCARD_DEST = /\s["']?(?:\/tmp|\/var\/tmp|\/private\/tmp|\/(?:private\/)?
 const MV_TAIL = /(?<!\s)\s+(?:#|\d*[<>]|\|)[\s\S]*$/;
 
 function dropsTestSuite(cmd) {
-  return cmd.replace(/\\\r?\n/g, '').split(/[;&\n]+|\|\|/).some(seg =>
+  return cmd.replace(/\\\r?\n/g, '').split(/[;&\n]+|\|\|/).some(seg => charge(0, 4) ||
     BARE_DIR_DELETE.test(seg) ||
     ((FIND_DELETE.test(seg) || XARGS_DELETE.test(seg)) && testNameGlob(seg)) ||
     (RENAME_VERB.test(seg) && testNameGlob(seg) && DISCARD_DEST.test(seg.replace(MV_TAIL, ''))));
@@ -164,7 +170,26 @@ function dropsTestSuite(cmd) {
 // counts (after a separator, a group opener or a wrapper), so a mention
 // such as `echo mv a b` is text. A newline opens a command only as the last
 // one of its run, so a long run of them is read once.
-const MOVE = /(?:(?:^|[;&|({])\s*|\n[^\S\n]*)(?:(?:sudo|doas|env|command|nohup|nice|time|exec)\s+(?:-\S+\s+)*)*(git\s+mv|mv)\s+([^;&|\n)]*)/g;
+const MOVE_START = /(?:[;&|({]|^)\s*|\n[^\S\n]*/g;
+const MOVE_WRAPPER = /(?:sudo|doas|env|command|nohup|nice|time|exec)\s+(?:-\S+\s+)*/y;
+const MOVE_CALL = /(git\s+mv|mv)\s+([^;&|\n)]*)/y;
+function* moveCalls(text) {
+  const passed = new Set(); // where wrappers led that start no mv: one that leads there again starts none either
+  MOVE_START.lastIndex = 0;
+  for (let start; (start = MOVE_START.exec(text)) !== null;) {
+    const next = start.index + 1;
+    let at = start.index + start[0].length;
+    let call = null;
+    while (!passed.has(at) && (call = runAt(MOVE_CALL, text, at)) === null) {
+      charge(0, 4);
+      passed.add(at);
+      if (!runAt(MOVE_WRAPPER, text, at)) break;
+      at = MOVE_WRAPPER.lastIndex;
+    }
+    if (call) yield [call[1], call[2]];
+    MOVE_START.lastIndex = call ? MOVE_CALL.lastIndex : next;
+  }
+}
 const TEST_NAME = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.\w+|[^/]+\.(?:test|spec)\.\w+|[^/]+_spec\.rb)$|(?:^|\/)(?:[^/]*Tests?|Test[^/]*)\.(?:java|kt|cs)$/;
 const TESTS_FOLDER = /(?:^|\/)__tests__\//;
 const TEST_DIR_NAME = /(?:^|\/)(?:tests?|__tests__|specs?)$/i;
@@ -197,7 +222,7 @@ const disk = {
   read(p) { this.looks++; return fs.readFileSync(p, 'utf8'); },
 };
 
-const isDirectory = (p) => { try { return disk.stat(p).isDirectory(); } catch { return false; } };
+const isDirectory = (p) => { try { return disk.stat(p).isDirectory(); } catch (e) { return unlessTooMuch(e, false); } };
 
 function moveOperands(words) {
   const operands = [];
@@ -214,6 +239,24 @@ function moveOperands(words) {
   return { operands, target, flagged };
 }
 
+// $(mktemp ...) and `mktemp ...` up to the first character that closes them, as $MKTEMP.
+// Once nothing closes one that opens with $(, nothing closes the next ones either.
+function namedMktemp(text) {
+  const out = [];
+  const closes = { '$': ')', '`': '`' };
+  let from = 0;
+  for (const start = /(?:\$\(|`)\s*mktemp\b/g; ;) {
+    const found = start.exec(text);
+    if (!found) break;
+    const close = closes[found[0][0]];
+    const end = close ? text.indexOf(close, start.lastIndex) : -1;
+    if (end < 0) { closes[found[0][0]] = null; continue; }
+    out.push(text.slice(from, found.index), '$MKTEMP');
+    from = start.lastIndex = end + 1;
+  }
+  return from ? out.join('') + text.slice(from) : text;
+}
+
 // A test moved to a temp or trash folder is a delete; one renamed to a
 // disabled suffix, or from a test name to a name no runner collects, or a
 // test folder renamed to a non-test name, is a rename-away.
@@ -221,8 +264,8 @@ function moveOperands(words) {
 // rename found first cannot hide a later move to a temp folder.
 function moveVerdict(cmd, cwd) {
   let verdict = null;
-  const text = cmd.replace(/\\\r?\n/g, '').replace(/\$\(\s*mktemp\b[^)]*\)|`\s*mktemp\b[^`]*`/g, '$MKTEMP');
-  for (const [, verb, args] of text.matchAll(MOVE)) {
+  const text = namedMktemp(cmd.replace(/\\\r?\n/g, ''));
+  for (const [verb, args] of moveCalls(text)) {
     const words = moveWords(args.replace(MV_TAIL, ''));
     // git mv -n is a dry run; plain mv -n only refuses to overwrite.
     const end = words.indexOf('--');
@@ -293,7 +336,7 @@ function forLastText(compute) {
   };
 }
 
-const countMarker = (marker, text) => charge(1, text.length >> 2) || (text.match(new RegExp(marker.source, marker.flags + 'g')) || []).length;
+const countMarker = (marker, text) => charge(1, text.length / 4) || (text.match(new RegExp(marker.source, marker.flags + 'g')) || []).length;
 const markerCount = forLastText(countMarker);
 
 // Counts, not presence: a file that already has one it.skip( must still trip
@@ -316,10 +359,10 @@ function readExisting(filePath, cwd) {
     const abs = path.resolve(cwd || process.cwd(), filePath);
     const st = disk.stat(abs);
     if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
-    charge(0, st.size >> 4);
+    charge(0, st.size / 16);
     return disk.read(abs);
-  } catch {
-    return null;
+  } catch (e) {
+    return unlessTooMuch(e, null);
   }
 }
 
@@ -546,7 +589,7 @@ function commandsWithDir(cmd, cwd, parts = shellCommands(cmd)) {
       if (cd) {
         const arg = cd[2].replace(/^(["'])(.*)\1$/, '$2');
         if (cd[1] === 'pushd') stack.push(dir);
-        charge(1, (dir.length + arg.length) >> 1);
+        charge(1, (dir.length + arg.length) / 2);
         dir = /[$`~*?]/.test(arg) ? base : stepInto(dir, arg);
         if (dir.length > MAX_DIR_LENGTH) throw new TooDeep('a command that changes into a directory deeper than can be followed');
         continue;
@@ -582,7 +625,7 @@ function operandPaths(part, dir, editor = false) {
     operands.push(w);
   }
   if (editor && !scriptGiven) operands.shift();
-  charge(2 * words.length + operands.length, (operands.length * dir.length * 5) >> 3);
+  charge(2 * words.length + operands.length, operands.length * dir.length * 0.625);
   return operands.map(w => ({ word: w, abs: path.resolve(dir, w).replace(/\\/g, '/') }));
 }
 
@@ -593,7 +636,7 @@ const GENERATED = /(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|coverage|\
 // a brace list has to be output.
 function isGenerated(word) {
   if (!GENERATED.test(word)) return false;
-  try { return expandBraces(word, { left: MAX_SPELLED }).every(w => GENERATED.test(path.posix.normalize(w))); } catch { return false; }
+  try { return expandBraces(word, { left: MAX_SPELLED }).every(w => GENERATED.test(path.posix.normalize(w))); } catch (e) { return unlessTooMuch(e, false); }
 }
 
 function deletesInTestDir(placed) {
@@ -1037,7 +1080,7 @@ function readVerdict(line, cwd, root) {
   };
   const isAbsolute = (p) => /^(?:\/|[A-Za-z]:\/)/.test(p);
   const resolveIn = (folder, p) => {
-    charge(1, p.length + ((folder.abs?.length ?? 0) * 3 >> 2));
+    charge(1, p.length + (folder.abs?.length ?? 0) * 0.75);
     if (isAbsolute(p)) return path.posix.normalize(p).replace(/(.)\/$/, '$1');
     return folder.abs === null || p[0] === HIDDEN || ITEM.test(p[0]) ? null : path.posix.join(folder.abs, p).replace(/(.)\/$/, '$1');
   };
@@ -1050,7 +1093,7 @@ function readVerdict(line, cwd, root) {
   const folderAt = (abs) => {
     if (abs === null) return { abs, kind: 'other', trail: null, below: null, kinds: null };
     tooLong(abs);
-    charge(1, abs.length >> 2);
+    charge(1, abs.length / 4);
     let place = places.get(abs);
     if (place === undefined) {
       charge(8, 2 * abs.length);
@@ -1067,7 +1110,7 @@ function readVerdict(line, cwd, root) {
     let next = folder.below?.get(name);
     if (next) return next;
     const abs = `${folder.abs}/${name}`;
-    charge(4, abs.length >> 1);
+    charge(4, abs.length / 2);
     tooLong(abs);
     const trail = withName(folder.trail, name, factsAbout(name));
     next = { abs, kind: kindOfTrail(trail, true), trail, below: null, kinds: null, above: folder, name };
@@ -2192,10 +2235,14 @@ function writeTargets(part) {
 }
 
 // mv or cp onto a test file: the last operand, unless -t names the target.
+// Only one whose operands end the text counts. Each start is asked where it is and not
+// whether the rest of the text fits, which would read the rest once for each start.
+const COPY = /(?<=^|[\s;&|(])(?:mv|cp)\s+/g;
 function copiesOntoTest(part) {
-  const m = part.match(/(?:^|[\s;&|(])(?:git\s+)?(?:mv|cp)\s+(.*)$/);
-  if (!m) return false;
-  const words = [...m[1].replace(MV_TAIL, '').matchAll(SHELL_WORD)].map(([, dq, sq, bare]) => dq ?? sq ?? bare);
+  const lastLine = Math.max(...['\n', '\r', '\u2028', '\u2029'].map(end => part.lastIndexOf(end))) + 1;
+  const first = [...part.matchAll(COPY)].find(m => m.index + m[0].length >= lastLine);
+  if (!first) return false;
+  const words = [...part.slice(first.index + first[0].length).replace(MV_TAIL, '').matchAll(SHELL_WORD)].map(([, dq, sq, bare]) => dq ?? sq ?? bare);
   const t = words.findIndex(w => w === '-t' || w.startsWith('--target-directory'));
   const dest = t >= 0 ? words[t + 1] : words[words.length - 1];
   return typeof dest === 'string' && TEST_PATH.test(dest);
@@ -2210,7 +2257,7 @@ function shellAddsMarker(cmd, cwd, parts = shellCommands(cmd), placed = commands
   const unesc = (s) => s.includes('\\') ? s.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1') : s;
   for (const { part: raw, dir, moved } of placed) {
     // $PWD is the directory the command runs in, after any cd.
-    charge(2);
+    charge(2, (raw.split('PWD').length - 1) * dir.length); // each one becomes the folder
     const part = raw.includes('PWD') ? raw.replace(/\$\{?PWD\}?(?=\/)/g, () => dir.replace(/\\/g, '/')) : raw;
     if (IN_PLACE.test(part) && (testToken(part) || testNameGlob(part) ||
         (moved && operandPaths(part, dir, true).some(({ abs }) => TEST_PATH.test(abs))))) {
@@ -2227,7 +2274,7 @@ function shellAddsMarker(cmd, cwd, parts = shellCommands(cmd), placed = commands
     for (const { file, append } of targets) {
       if (judged?.has(append + file)) continue;
       judged?.add(append + file);
-      charge(2, (dir.length + file.length) >> 1);
+      charge(2, (dir.length + file.length) / 2);
       written ??= output ?? unesc(part);
       if (!isTestFile(file, dir, [written]) && !TEST_PATH.test(stepInto(dir, file).replace(/\\/g, '/'))) continue;
       const existing = append ? '' : readExisting(file, dir);
