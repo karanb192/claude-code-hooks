@@ -59,6 +59,9 @@ const ASK = {
   strict:   envBool('HOOK_ASK_STRICT', false),
 };
 
+// >>> rule-search: kept identical in block-dangerous-commands, git-safety and protect-secrets;
+// tests/rule-search.test.js pins the three copies.
+
 // A rule of the form "a name, anything, a target" makes the engine's own search start again at every
 // name, so its time grows with the square of a long line. RuleRegExp has the same source and gives the
 // same answer, but keeps for each place in the rule where in the text it cannot match, so it looks at
@@ -333,6 +336,7 @@ function ruleMatches({ start, opening }, text) {
   inUse.length = 0;
   return matches;
 }
+// <<< rule-search
 
 // Reads a text for several rules at once and can go on from any point of it, so that what many texts
 // begin with is read once. A point holds the states the rules can be in there, and points with the same
@@ -1528,7 +1532,7 @@ function programsIn(words) {
     if (!SHELL_NAME.test(base(words[j].value))) continue;
     let m = j + 1;
     while (m < words.length && /^[-+][A-Za-z]+$/.test(words[m].value) && !words[m].value.includes('c')) m++;
-    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(words[m]?.value || '') && words[m + 1]) programs.push(words[m + 1].value);
+    if (/^-[abd-zA-Z]*c[A-Za-z]*$/.test(words[m]?.value || '') && words[m + 1]) programs.push(words[m + 1].value);
   }
   const k = commandIndex(words);
   if (words[k]?.value === 'eval') programs.push(words.slice(k + 1).map(w => w.value).join(' '));
