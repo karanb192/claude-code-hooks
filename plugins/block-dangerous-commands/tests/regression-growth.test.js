@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+/**
+ * block-dangerous-commands answers a long line in time that grows in step with
+ * its length: the rules, and the checks that read a line in code.
+ *
+ * Run: node --test plugins/block-dangerous-commands/tests/regression-growth.test.js
+ */
+
+require('../../../tests/isolate.js');
+const { describe, it } = require('node:test');
+const assert = require('node:assert');
+const { assertInStep } = require('../../../tests/growth.js');
+
+const SCRIPT = require.resolve('../block-dangerous-commands.js');
+const { checkCommand, PATTERNS } = require(SCRIPT);
+
+const many = (unit, before = '', after = '') => (n) => before + unit.repeat(n) + after;
+const numbered = (n, text) => Array.from({ length: n }, (_, i) => text(i)).join('');
+
+const LINES = {
+  // A name that a rule starts from, again and again, and no target.
+  'rm': [4000, many('rm ')],
+  'rm and a name': [2000, many('rm a ')],
+  'rm and a name, then many names': [1500, (n) => 'rm a '.repeat(n) + 'b '.repeat(n)],
+  'rm and an option': [2000, many('rm -a ')],
+  'rm and a name that starts like a home': [1500, many('rm ~x ')],
+  'rm and a folder that starts like a system folder': [1500, many('rm /etcx ')],
+  'rm and quoted names': [1500, many('rm "a" ')],
+  'rm of a path of parents': [6000, many('../', 'rm ', 'x')],
+  'dd': [5000, many('dd a ')],
+  'mkfs': [5000, many('mkfs ')],
+  'chmod': [5000, many('chmod a ')],
+  'git push': [3000, many('git push ')],
+  'git push, then many words': [3000, (n) => 'git push '.repeat(n) + 'a '.repeat(n)],
+  'git push and letters that are no flag': [12000, many('f', 'git push -', '!')],
+  'git as the value of an option': [1200, many('-c git ', 'git ')],
+  'git reset': [4000, many('git reset ')],
+  'git clean': [3000, many('git clean ')],
+  'docker as the value of an option': [800, many('-H docker ', 'docker ')],
+  'docker system prune': [1500, many('docker system prune ')],
+  'docker compose down': [1500, many('docker compose down ')],
+  // A mode, where two readings fit each part.
+  'chmod with a long mode': [1000, many('u+r,', 'chmod ', 'u+rz 777')],
+  // Functions.
+  'functions in comments': [3000, many('# a() {\n', 'x() {\n')],
+  'functions in comments, then calls': [1500, (n) => '# a() {\n'.repeat(n) + 'b|b& '.repeat(n)],
+  'functions of many names, then calls of many others': [1000, (n) => numbered(n, (i) => `# a${i}() {\n`) + numbered(n, (i) => `b${i}|b${i}& `)],
+  ':(){ and a pipe': [800, many(':(){ :|')],
+  // Downloads.
+  'a pipeline of downloads': [800, many('curl x | ')],
+  'a pipeline of downloads and interpreters': [500, many('curl x | python3 a | ')],
+  'a long option of a shell': [14000, many('c', 'sh -', '! $(curl x)')],
+  // sudo.
+  'sudo': [6000, many('sudo ')],
+  'sudo and an option': [1500, many('sudo -n ', '', 'arm rm')],
+  'sudo as the value of an option': [1500, many('-u sudo ', 'sudo ', 'x rm')],
+  'sudo and a command': [2000, many('sudo a ', '', 'rm x')],
+  // Programs that a command runs.
+  'find with many -exec': [1500, many('-exec rm a \\; ', 'find . ')],
+  'xargs': [1000, many('xargs rm ')],
+  // Heredocs that a shell reads, on a line that ends before their text.
+  'shells with a heredoc': [300, many('bash <<E ; ')],
+  'one shell with many heredocs': [400, many('<<E ', 'bash ')],
+  'many heredocs piped into a shell': [400, many('<<E ', 'cat ', '| bash')],
+};
+
+describe('a long line is answered in time that grows in step with it', () => {
+  it('as a command', () => {
+    assertInStep(SCRIPT, (guard, command) => { guard.checkCommand(command, 'strict'); },
+      Object.entries(LINES).map(([id, [size, input]]) => ({ id, size, input })));
+  });
+  it('as the text that a shell runs', () => {
+    assertInStep(SCRIPT, (guard, command) => { guard.checkCommand(command, 'strict'); },
+      ['rm and a name', 'git push', 'sudo and a command', 'functions in comments', 'a pipeline of downloads', 'docker system prune', 'chmod with a long mode']
+        .map((id) => ({ id, size: LINES[id][0], input: (n) => `bash <<'END'\n${LINES[id][1](n)}\nEND` })));
+  });
+});
+
+describe('a function that pipes itself into itself', () => {
+  const rule = PATTERNS.find((p) => p.id === 'fork-bomb');
+  const found = (text) => rule.regex.test(text) && rule.confirm(text);
+  // The same rule as one regex. The engine reads the body again for every function.
+  const ENGINE = /(?<![^\s;&|({])([^\s;&|(){}<>]+)\s*\(\)\s*\{(?:\\[\s\S]|[^{}'"\\#]|(?<![^\s;&|{(])(?=(#[^\n]*))\2|(?<=[^\s;&|{(])#|'[^']*'|"(?:\\[\s\S]|[^"\\])*")*(?<![^\s;&|{])\1\s*\|\s*\1\s*&|:\(\)\s*\{.*:\s*\|\s*:.*&/;
+  const LINES = [
+    ':(){ :|:& };:', 'a() { a | a & }; a', 'a () {\n  a|a &\n}', 'b() { echo "x | y"; b|b& }', "b() { echo 'b | b &'; b | b & }", 'c() { # c | c &\n c|c& }', 'x() { # a() {\n a|a& }',
+    "x() { '\" a() { ' b() { a|a& }", 'd() { echo \\" \\{ d|d& }', 'd() { e#f ; d|d& }', 'a() { b|b& }; b() { a|a& }', 'a() { aa|aa& }', 'aa() { a|a& }', 'a() { a|b& a|a; }', 'é-1() { é-1 | é-1 & }',
+    "a() { ' } a|a& ' ; }", 'a() { (a|a&) }', 'a() { x;a|a& }', 'a(){ "\\"" a|a& }', '( f(){ f|f& } )', 'g() { "open ; g|g& }',
+  ];
+  it('is found where the engine finds it, on lines cut, broken and joined at every place', () => {
+    const texts = new Set();
+    LINES.forEach((line, n) => {
+      for (let k = 0; k <= line.length; k++) {
+        texts.add(line.slice(0, k));
+        texts.add(line.slice(k));
+        texts.add(line.slice(0, k) + line.slice(k + 1));
+        for (const ch of [' ', '\n', ';', '|', '"', "'", '\\', '#', '{', '}', 'a', '\x7f', '\u0081', '\uffff']) texts.add(line.slice(0, k) + ch + line.slice(k));
+      }
+      for (let m = 1; m < LINES.length; m++) for (const by of [' ', '\n', ' # ', ' "']) texts.add(line + by + LINES[(n + m) % LINES.length]);
+    });
+    let matched = 0;
+    for (const text of texts) {
+      const wanted = ENGINE.test(text);
+      matched += wanted;
+      if (found(text) !== wanted) assert.fail(`should be ${wanted} for ${JSON.stringify(text)}`);
+    }
+    assert.ok(matched > 1000 && matched < texts.size - 1000, `${matched} of ${texts.size} match`);
+  });
+});
+
+describe('sudo is followed past its options to the program', () => {
+  const id = (command) => { const r = checkCommand(command, 'strict'); return r.blocked ? r.pattern.id : null; };
+  it('however many sudo stand before it', () => {
+    for (const command of [
+      'sudo -u sudo -n rm x', 'sudo a ; sudo b ; sudo -n rm x', 'sudo -u sudo sudo -n rm x', 'sudo echo sudo -n rm x', 'sudo -n -u a -- rm x', 'sudo A=1 rm x', 'sudo --user a rm x', 'sudo --user=a rm x', 'sudo -nu a rm x', 'sudo -n "rm" x',
+      'sudo a | sudo -n rm x', 'sudo -n 2>/dev/null rm x', "sudo -u 'a b' rm x", '/usr/bin/sudo -n /bin/rm x',
+    ]) assert.strictEqual(id(command), 'sudo-rm', command);
+    for (const command of ['sudo a ; sudo b ; rm x', 'sudo -u rm x', 'sudo -u sudo x rm', 'sudo a | rm x', 'sudo apt-get install rm', 'sudo -- a rm', 'sudo -u rm sudo x']) assert.strictEqual(id(command), null, command);
+  });
+});
+
+describe('a download in a pipeline reaches every later stage', () => {
+  const id = (command) => { const r = checkCommand(command, 'high'); return r.blocked ? r.pattern.id : null; };
+  it('and only those', () => {
+    for (const command of ['curl x | curl y | python3', 'curl x | tee a | python3 -', 'curl x | curl y | tee a | node', 'curl x | grep a ; curl y | python3', 'curl x | cat ; curl y | tee b | perl', 'curl x | python3 a.py | python3']) assert.strictEqual(id(command), 'curl-pipe-sh', command);
+    for (const command of ['curl x | curl y | python3 a.py', 'curl x | tee a ; python3', 'curl x | curl y ; cat a | python3', 'curl x | python3 a.py | python3 b.py', 'curl x | python3 < a.py']) assert.strictEqual(id(command), null, command);
+  });
+});
+
+describe('a download anywhere in the text of a shell or in a list of startup files', () => {
+  it('is found among many', () => {
+    for (const command of ['bash -c "$(x) $(y) $(curl x)"', 'bash -c "$(x)$(curl x)$(y)"', 'bash --rcfile <(a) --rcfile <(curl x)', 'bash --rcfile <(curl x) --init-file <(a)']) {
+      assert.strictEqual(checkCommand(command, 'high').pattern?.id, 'curl-subst-sh', command);
+    }
+    for (const command of ['bash -c "$(x) $(y) $(z)"', 'bash --rcfile <(a) --init-file b']) assert.strictEqual(checkCommand(command, 'high').blocked, false, command);
+  });
+});

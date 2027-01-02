@@ -51,6 +51,285 @@ const ASK = {
   strict:   envBool('HOOK_ASK_STRICT', false),
 };
 
+// >>> rule-search: kept identical in block-dangerous-commands, git-safety and protect-secrets;
+// tests/rule-search.test.js pins the three copies.
+
+// A rule of the form "a name, anything, a target" makes the engine's own search start again at every
+// name, so its time grows with the square of a long line. RuleRegExp has the same source and gives the
+// same answer, but keeps for each place in the rule where in the text it cannot match, so it looks at
+// each pair once. It knows the syntax the rules use, and its first test throws on any other.
+class RuleRegExp extends RegExp {
+  // Private: a pattern is part of what check returns, and may be printed or serialized.
+  #parsed;
+  #needs;
+  #rule;
+  test(text) {
+    this.#parsed ??= parseRule(this.source);
+    this.#needs ??= neededBy(this.#parsed).map((words) => new RegExp(words.join('|'), this.flags));
+    if (!this.#needs.every((words) => words.test(text))) return false;
+    this.#rule ??= buildRule(this.#parsed, this.flags);
+    return ruleMatches(this.#rule, String(text));
+  }
+}
+
+const MATCH = 0; const CHAR = 1; const BRANCH = 2; const ASSERT = 3; const LOOK = 4; const ATOMIC = 5;
+const NOT_ASCII = 128;
+const AT_END = 129;
+const ruleSets = new Map();
+
+// Which characters one piece of a rule (a letter, \s, [^;|&]) takes. The engine itself is asked, once for
+// each character.
+function ruleSet(source, flags) {
+  const key = flags + source;
+  if (!ruleSets.has(key)) {
+    const known = new Map();
+    const ascii = new Int8Array(128);
+    let regex;
+    const ask = (c) => { regex ??= new RegExp(`^${source}$`, flags); return regex.test(String.fromCharCode(c)); };
+    ruleSets.set(key, (c) => {
+      if (c < 128) return (ascii[c] ||= ask(c) ? 1 : -1) > 0;
+      if (!known.has(c)) known.set(c, ask(c));
+      return known.get(c);
+    });
+  }
+  return ruleSets.get(key);
+}
+
+function parseRule(source) {
+  let i = 0;
+  let groups = 0;
+  const unknown = () => { throw new Error(`a rule has syntax RuleRegExp does not read, at ${i}: ${source.slice(i, i + 20)}`); };
+  const eat = (s) => source.startsWith(s, i) && !!(i += s.length);
+  const either = () => {
+    const of = [sequence()];
+    while (eat('|')) of.push(sequence());
+    return of.length > 1 ? { either: of } : of[0];
+  };
+  const inside = () => { const body = either(); if (!eat(')')) unknown(); return body; };
+  const sequence = () => {
+    const all = [];
+    while (i < source.length && source[i] !== '|' && source[i] !== ')') all.push(repeated(piece()));
+    return { all };
+  };
+  const repeated = (body) => {
+    const count = /^(?:[*+?]|\{(\d+)(,(\d*))?\})(\??)/.exec(source.slice(i, i + 20));
+    if (!count) return body;
+    i += count[0].length;
+    const [min, max] = { '*': [0, Infinity], '+': [1, Infinity], '?': [0, 1] }[count[0][0]] || [Number(count[1]), count[2] ? Number(count[3] || Infinity) : Number(count[1])];
+    return { body, min, max, lazy: !!count[4] };
+  };
+  const piece = () => {
+    if (eat('(?:')) return inside();
+    for (const [open, behind, not] of [['(?=', false, false], ['(?!', false, true], ['(?<=', true, false], ['(?<!', true, true]]) {
+      if (!eat(open)) continue;
+      const look = inside();
+      const only = look.all?.length === 1 && look.all[0].group;
+      // (?=(...))\1 takes the first way its text matches and never another one.
+      if (open === '(?=' && only && (eat(`\\${only}`) || eat(`\\k<${look.all[0].name}>`))) return { atomic: look };
+      return { look, behind, not };
+    }
+    if (eat('(')) {
+      const name = /^\?<(\w+)>/.exec(source.slice(i, i + 40));
+      if (name) i += name[0].length; else if (source[i] === '?') unknown();
+      const group = ++groups;
+      return { all: [inside()], group, name: name?.[1] };
+    }
+    if (eat('^')) return { assert: '^' };
+    if (eat('$')) return { assert: '$' };
+    if (eat('\\b')) return { assert: 'b' };
+    const one = /^(?:\[(?:[^\]\\]|\\[^])+\]|\\[sSwWdDnrt]|\\[^A-Za-z0-9]|[^\\[\](){}*+?|^$])/.exec(source.slice(i, i + 200));
+    if (!one) unknown();
+    i += one[0].length;
+    return { set: one[0] };
+  };
+  const rule = either();
+  if (i < source.length) unknown();
+  return rule;
+}
+
+// The words a text must hold to match: lists, of each of which it holds at least one. The engine looks for
+// them first, which answers most texts.
+function neededBy(part) {
+  if (part.look) return part.not ? [] : neededBy(part.look);
+  if (part.atomic) return neededBy(part.atomic);
+  if (part.body) return part.min > 0 ? neededBy(part.body) : [];
+  if (part.either) {
+    // One list of each branch makes a list for the whole: all first ones, all second ones and so on.
+    const each = part.either.map(neededBy);
+    if (!each.every((lists) => lists.length)) return [];
+    const most = Math.max(...each.map((lists) => lists.length));
+    return Array.from({ length: most }, (_, k) => [...new Set(each.flatMap((lists) => lists[Math.min(k, lists.length - 1)]))]);
+  }
+  const lists = [];
+  let word = '';
+  const end = () => { if (word.replace(/\\/g, '').length > 1) lists.push([word]); word = ''; };
+  for (const p of part.all || []) {
+    if (p.set && /^(?:[^\\[.]|\\[^A-Za-z0-9])$/.test(p.set)) { word += p.set; continue; }
+    end();
+    lists.push(...neededBy(p));
+  }
+  end();
+  return lists;
+}
+
+// The states of a rule. back: the text is read from right to left, for (?<= ) and (?<! ).
+function buildRule(parsed, flags) {
+  if (/[^i]/.test(flags)) throw new Error(`a rule has a flag RuleRegExp does not know: ${flags}`);
+  let ids = 0;
+  const branch = (outs, atomic) => ({ op: BRANCH, id: ids++, outs, by: new Array(130), goesOn: new Uint8Array(130), atomic, seen: null });
+  const build = (part, next, back, atomic) => {
+    if (part.set) return { op: CHAR, takes: ruleSet(part.set, flags), source: part.set, next };
+    if (part.assert) return { op: ASSERT, kind: part.assert, next };
+    if (part.look) return { op: LOOK, start: program(part.look, part.behind, false), behind: part.behind, not: part.not, next };
+    if (part.atomic) {
+      if (back) throw new Error('a rule has (?=(...))\\1 in a (?<= )');
+      return { op: ATOMIC, start: program(part.atomic, false, true), next };
+    }
+    if (part.all) return (back ? part.all : [...part.all].reverse()).reduce((to, p) => build(p, to, back, atomic), next);
+    if (part.either) return branch(part.either.map(p => build(p, next, back, atomic)), atomic);
+    const order = (again, out) => (part.lazy ? [out, again] : [again, out]);
+    let to = next;
+    if (part.max === Infinity) {
+      to = branch([], atomic);
+      const again = build(part.body, to, back, atomic);
+      to.outs = order(again, next);
+      if (part.min > 0) to = again;
+    } else for (let k = part.min; k < part.max; k++) to = branch(order(build(part.body, to, back, atomic), next), atomic);
+    for (let k = part.max === Infinity ? 1 : 0; k < part.min; k++) to = build(part.body, to, back, atomic);
+    return to;
+  };
+  const program = (part, back, atomic) => branch([build(part, { op: MATCH }, back, atomic)], atomic);
+  const start = program(parsed, false, false);
+  return { start, opening: openingOf(start, flags) };
+}
+
+// A regex for the first characters of a match, by which the engine finds the places where one can begin.
+function openingOf(start, flags) {
+  for (let length = 4; ; length--) {
+    const openings = new Set();
+    const seen = new Set();
+    const add = (s, typed, left) => {
+      if (!left || s.op === MATCH) { openings.add(typed); return; }
+      if (s.op === BRANCH) {
+        const key = `${s.id} ${typed}`;
+        if (!seen.has(key) && seen.add(key)) for (const out of s.outs) { if (openings.size > 150) return; add(out, typed, left); }
+      } else if (s.op === CHAR) add(s.next, typed + s.source, left - 1);
+      else if (s.op === ATOMIC) openings.add(typed);
+      else add(s.next, s.op === ASSERT ? typed + (s.kind === 'b' ? '\\b' : s.kind) : typed, left);
+    };
+    add(start, '', length);
+    if (openings.size <= 150 || length === 1) return new RegExp([...openings].join('|'), `g${flags}`);
+  }
+}
+
+// Whether a state can go on when c is the next character.
+function canTake(state, c, busy = new Set()) {
+  switch (state.op) {
+    case MATCH: return true;
+    case CHAR: return c === NOT_ASCII || (c !== AT_END && state.takes(c));
+    case ATOMIC: return canTake(state.start, c, busy);
+    case BRANCH: return !busy.has(state) && !!busy.add(state) && state.outs.some(s => canTake(s, c, busy));
+    default: return canTake(state.next, c, busy);
+  }
+}
+
+// The states a branch leads to when c is the next character, in the order the rule tries them.
+function waysOn(state, c) {
+  const ways = [];
+  const seen = new Set();
+  const add = (s) => {
+    if (seen.has(s)) return;
+    seen.add(s);
+    if (s.op === BRANCH) s.outs.forEach(add);
+    else if (canTake(s, c)) ways.push(s);
+  };
+  add(state);
+  return ways;
+}
+
+// The character at a place as waysOn wants it.
+const kindAt = (text, at) => (at < 0 || at >= text.length ? AT_END : Math.min(text.charCodeAt(at), NOT_ASCII));
+const inUse = []; // the branches that hold something about the text at hand
+const isWord = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95;
+
+// Where the rule that begins at start ends when it matches at `from`, or -1. Each branch keeps, for each
+// place in the text, 1 when nothing matches from there, or the end it leads to plus 2. part: this is a
+// (?= ) or the like, which is asked again from other places, so the way to a match is kept as well.
+function runRule(start, text, from, back, part) {
+  const n = text.length;
+  const states = [start];
+  const places = [from];
+  const parents = [-1];
+  const passed = [];
+  const done = (end, parent) => {
+    for (let k = parent; k >= 0; k = passed[k + 2]) passed[k].seen[passed[k + 1]] = start.atomic ? end + 2 : 2;
+    return end;
+  };
+  while (states.length) {
+    let s = states.pop();
+    let p = places.pop();
+    let parent = parents.pop();
+    for (;;) {
+      if (s.op === BRANCH) {
+        if (!s.seen) { s.seen = s.atomic ? new Int32Array(n + 1) : new Uint8Array(n + 1); inUse.push(s); }
+        let known;
+        let c;
+        // Where the next character leads only back to this branch, as in the middle of [^;]*, the walk goes on.
+        for (;; p += back ? -1 : 1) {
+          known = s.seen[p];
+          if (known) break;
+          s.seen[p] = 1;
+          c = kindAt(text, back ? p - 1 : p);
+          if (!s.by[c]) {
+            s.by[c] = waysOn(s, c);
+            s.goesOn[c] = !part && c < NOT_ASCII && s.by[c].length === 1 && s.by[c][0].op === CHAR && s.by[c][0].next === s ? 1 : 0;
+          }
+          if (!s.goesOn[c]) break;
+        }
+        if (known === 1) break;
+        if (known) return done(known - 2, parent);
+        const ways = s.by[c];
+        if (!ways.length) break;
+        if (part) { passed.push(s, p, parent); parent = passed.length - 3; }
+        for (let k = ways.length - 1; k > 0; k--) { states.push(ways[k]); places.push(p); parents.push(parent); }
+        s = ways[0];
+        continue;
+      }
+      if (s.op === MATCH) return done(p, parent);
+      if (s.op === CHAR) {
+        const at = back ? p - 1 : p;
+        if (at < 0 || at >= n || !s.takes(text.charCodeAt(at))) break;
+        p = back ? p - 1 : p + 1;
+      } else if (s.op === ASSERT) {
+        if (s.kind === '^' ? p !== 0 : s.kind === '$' ? p !== n
+          : (p > 0 && isWord(text.charCodeAt(p - 1))) === (p < n && isWord(text.charCodeAt(p)))) break;
+      } else if (s.op === LOOK) {
+        if ((runRule(s.start, text, p, s.behind, true) >= 0) === s.not) break;
+      } else {
+        p = runRule(s.start, text, p, false, true);
+        if (p < 0) break;
+      }
+      s = s.next;
+    }
+  }
+  return -1;
+}
+
+function ruleMatches({ start, opening }, text) {
+  let matches = false;
+  for (let p = 0; p <= text.length && !matches; p++) {
+    opening.lastIndex = p;
+    const begin = opening.exec(text);
+    if (!begin) break;
+    p = begin.index;
+    matches = runRule(start, text, p, false, false) >= 0;
+  }
+  for (const s of inUse) s.seen = null;
+  inUse.length = 0;
+  return matches;
+}
+// <<< rule-search
+
 // git with global options before the subcommand (git -C repo push, git -c k=v push).
 // Option values may be quoted, attached (-C/repo) or a separate word (--git-dir /repo).
 // The alternatives never match the same text, so a long option run stays linear.
@@ -106,7 +385,7 @@ const CHMOD = '\\bchmod(?:\\s+(?:-[RfvchHLP]+|--(?:recursive|verbose|changes|sil
 const DISK = '\\/dev\\/(?:sd[a-z]|nvme|hd[a-z]|x?vd[a-z]|r?disk\\d|mmcblk\\d|disk\\/|mapper\\/)';
 const FORCE_FLAG = '\\s["\']?(?:--force|-[A-Za-np-z0-9]*f[A-Za-z0-9]*)["\']?(?=\\s|$|[;&|)<>"\'])';
 
-const SUBST_SH = new RegExp('(?:' + SHELL + SHELL_FLAGS + '|(?<![\\w.\\/-])source|(?:^|[;&|(]\\s*)\\.)\\s+(?:<\\s*)?<\\(\\s*' + FETCH + '|' + SHELL + SHELL_FLAGS + '\\s+<<<\\s*["\']?' + SUBST + FETCH + '|(?:' + SHELL + SHELL_FLAGS + '\\s+-[A-Za-z]*c[A-Za-z]*|(?<![\\w.\\/-])eval)\\s+["\']?' + SUBST + FETCH);
+const SUBST_SH = new RuleRegExp('(?:' + SHELL + SHELL_FLAGS + '|(?<![\\w.\\/-])source|(?:^|[;&|(]\\s*)\\.)\\s+(?:<\\s*)?<\\(\\s*' + FETCH + '|' + SHELL + SHELL_FLAGS + '\\s+<<<\\s*["\']?' + SUBST + FETCH + '|(?:' + SHELL + SHELL_FLAGS + '\\s+-[A-Za-z]*c[A-Za-z]*|(?<![\\w.\\/-])eval)\\s+["\']?' + SUBST + FETCH);
 
 const PATTERNS = [
   // CRITICAL - Catastrophic, unrecoverable
@@ -130,11 +409,9 @@ const PATTERNS = [
   { level: 'critical', id: 'rm-parent',        regex: /\brm\s+(?:-.+\s)?["']?([^\s"';&|]*\/)?\.\.(\/\.{1,2})*\/?(\*)?["']?(\s|$|[;&|)<>])/, reason: 'rm of a path ending in .. deletes a parent directory' },
   { level: 'critical', id: 'dd-disk',          regex: new RegExp('\\bdd\\b.+of=' + DISK),                                                     reason: 'dd writing to disk device' },
   { level: 'critical', id: 'mkfs',             regex: new RegExp('\\bmkfs(?:\\.\\w+)?\\b(?:[^;&|\\n<>]|[<>]&?|&>)*\\s' + DISK), confirm: mkfsWrites,          reason: 'mkfs formatting disk' },
-  // A function of any name that pipes itself into itself in the background.
-  // Quoted text and comments in the body are skipped whole, so a message or a
-  // note that spells the name (echo ' build | build &') is not a call. The classic :(){ ... } spelling is
-  // refused as it always was.
-  { level: 'critical', id: 'fork-bomb',        regex: /(?<![^\s;&|({])([^\s;&|(){}<>]+)\s*\(\)\s*\{(?:\\[\s\S]|[^{}'"\\#]|(?<![^\s;&|{(])(?=(#[^\n]*))\2|(?<=[^\s;&|{(])#|'[^']*'|"(?:\\[\s\S]|[^"\\])*")*(?<![^\s;&|{])\1\s*\|\s*\1\s*&|:\(\)\s*\{.*:\s*\|\s*:.*&/, reason: 'fork bomb detected' },
+  // A function of any name that pipes itself into itself in the background. The regex finds a
+  // function; forkBomb reads its body.
+  { level: 'critical', id: 'fork-bomb',        regex: /\(\)\s*\{/, confirm: (t) => forkBomb(t), reason: 'fork bomb detected' },
 
   // HIGH - Significant risk, data loss, security
   // The regex finds a fetch; fetchThenPipe finds a pipe after it on the same
@@ -169,6 +446,50 @@ const PATTERNS = [
   { level: 'strict', id: 'crontab-r',        regex: /\bcrontab\s+-r/,                                                      reason: 'removes all cron jobs' },
 ];
 
+// Whether a function on the line calls itself as name | name &. Quoted text and comments in the body are
+// skipped whole, so a message or a note that spells the name (echo ' build | build &') is not a call. The
+// classic :(){ ... } spelling is refused wherever the call stands after it.
+const FORK_START = /(?<![^\s;&|({])([^\s;&|(){}<>]+)\s*\(\)\s*\{/g;
+const FORK_CALL = /(?<![^\s;&|{])([^\s;&|(){}<>]+)\s*\|\s*\1\s*&/g;
+const FORK_CLASSIC = new RuleRegExp(/:\(\)\s*\{.*:\s*\|\s*:.*&/);
+function forkBomb(text) {
+  if (FORK_CLASSIC.test(text)) return true;
+  const calls = new Map();
+  for (const m of text.matchAll(FORK_CALL)) calls.set(m.index, m[1]);
+  if (!calls.size) return false;
+  // The names of the functions whose body is read on from a place. Two bodies that come to one place are
+  // read as one from there, so each place is read once.
+  const reading = new Map();
+  const goOn = (at, names) => {
+    const there = reading.get(at);
+    if (!there) { reading.set(at, names); return; }
+    const [few, many] = names.size < there.size ? [names, there] : [there, names];
+    for (const name of few) many.add(name);
+    reading.set(at, many);
+  };
+  for (const m of text.matchAll(FORK_START)) goOn(m.index + m[0].length, new Set([m[1]]));
+  for (let at = 0; at < text.length; at++) {
+    const names = reading.get(at);
+    if (!names) continue;
+    if (names.has(calls.get(at))) return true;
+    const next = afterBodyPart(text, at);
+    if (next > 0) goOn(next, names);
+  }
+  return false;
+}
+
+// Where the body of a function goes on after the character, quoted text or comment at this place, or -1.
+const DOUBLE_QUOTED = /"(?:\\[\s\S]|[^"\\])*"/y;
+function afterBodyPart(text, at) {
+  const ch = text[at];
+  if (ch === '{' || ch === '}') return -1;
+  if (ch === '\\') return at + 1 < text.length ? at + 2 : -1;
+  if (ch === "'") return text.indexOf("'", at + 1) + 1 || -1;
+  if (ch === '"') { DOUBLE_QUOTED.lastIndex = at; return DOUBLE_QUOTED.test(text) ? DOUBLE_QUOTED.lastIndex : -1; }
+  if (ch === '#' && (at === 0 || /[\s;&|{(]/.test(text[at - 1]))) { const end = text.indexOf('\n', at); return end < 0 ? text.length : end; }
+  return at + 1;
+}
+
 // The glob forms of the rm rules (~/*, ?*) read a * or ? as a glob, but one
 // that rm gets inside quotes or after a backslash is a literal character:
 // rm -f '??*' and rm -rf "$HOME/*" each name one file. The rendered view drops
@@ -189,6 +510,13 @@ for (const p of PATTERNS) {
   if (!/^(?:rm-|git-force-)/.test(p.id)) continue;
   if (p.regex.source.includes(')<>')) p.quoted = new RegExp(p.regex.source.split(')<>').join(''), p.regex.flags);
   if (p.plain && p.plain.source.includes(')<>')) p.plainQuoted = new RegExp(p.plain.source.split(')<>').join(''), p.plain.flags);
+}
+
+// A name that a rule starts from can stand on a line many times. The regex of the rules left out only
+// looks for a word, and code does the rest.
+for (const p of PATTERNS) {
+  if (['fork-bomb', 'curl-pipe-sh', 'curl-subst-sh'].includes(p.id)) continue;
+  for (const key of ['regex', 'plain', 'quoted', 'plainQuoted']) if (p[key]) p[key] = new RuleRegExp(p[key]);
 }
 
 const LEVELS = { critical: 1, high: 2, strict: 3 };
@@ -1083,7 +1411,7 @@ function programsIn(words) {
     if (!SHELL_NAME.test(base(words[j].value))) continue;
     let m = j + 1;
     while (m < words.length && /^[-+][A-Za-z]+$/.test(words[m].value) && !words[m].value.includes('c')) m++;
-    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(words[m]?.value || '') && words[m + 1]) programs.push(words[m + 1].value);
+    if (/^-[abd-zA-Z]*c[A-Za-z]*$/.test(words[m]?.value || '') && words[m + 1]) programs.push(words[m + 1].value);
   }
   const k = commandIndex(words);
   if (words[k]?.value === 'eval') programs.push(words.slice(k + 1).map(w => w.value).join(' '));
@@ -1608,15 +1936,16 @@ function pipesToInterpreter(src) {
     return runsFromStdin(stageProgram(argv(c).map((w) => src.slice(w.start, w.end)).join(' ')));
   };
   const compound = (c) => { const w = c.words[0]; return !!w && (w.op === '(' || (!w.op && !w.spans.length && OPENERS.has(w.value))); };
-  for (const f of read.frames) {
-    const cmds = f.cmds;
+  for (const { cmds } of read.frames) {
+    // A download early in a pipeline has gone through every stage that a later one reaches.
+    let readTo = 0;
     for (let i = 0; i < cmds.length; i++) {
       const p = programWord(argv(cmds[i]));
       if (!p || p.dynamic || !FETCHER.test(base(p.value)) || !PIPE_OP.test(cmds[i].op)) continue;
-      for (let j = i + 1; j < cmds.length; j++) {
-        if (compound(cmds[j])) return fetchStages(src).some((command) => runsFromStdin(stageProgram(command)));
+      for (let j = Math.max(i + 1, readTo); j < cmds.length && PIPE_OP.test(cmds[j - 1].op); j++) {
+        if (compound(cmds[j])) return asText();
         if (stage(cmds[j])) return true;
-        if (!PIPE_OP.test(cmds[j].op)) break;
+        readTo = j + 1;
       }
     }
   }
@@ -1710,14 +2039,14 @@ const SUBSTITUTION = /\$\(|`|<\(/;
 function shellInvocation(words, from, shell) {
   let dashC = false;
   let dashS = false;
-  const rc = [];
+  const rc = new Set();
   let k = from + 1;
   for (; k < words.length; k++) {
     const w = words[k].value;
     if (w === '--' || w === '-') { k++; break; }
     if (!/^[-+]./.test(w)) break;
     if (!shell) continue;
-    if (/^--(?:rcfile|init-file)$/.test(w)) { k++; if (words[k]) rc.push(words[k]); continue; }
+    if (/^--(?:rcfile|init-file)$/.test(w)) { k++; if (words[k]) rc.add(words[k]); continue; }
     if (/^[-+][A-Za-z]+$/.test(w)) {
       if (w[0] === '-' && w.includes('c')) dashC = true;
       if (w[0] === '-' && w.includes('s')) dashS = true;
@@ -1877,6 +2206,11 @@ function downloadRunsAsCode(cmd, depth = 0) {
     const info = startup.get(outer);
     return info.shell && info.values.has(word);
   };
+  const partsOfWord = new Map();
+  const partOf = (word, f) => {
+    if (!partsOfWord.has(word)) partsOfWord.set(word, new Map(word.parts.map((x) => [x.frame, x])));
+    return partsOfWord.get(word).get(f);
+  };
   for (const f of read.frames) {
     if ((f.kind !== 'proc' && f.kind !== 'subst') || !f.parent || !carries.has(f)) continue;
     const { cmd: outer, word } = f.parent;
@@ -1886,11 +2220,11 @@ function downloadRunsAsCode(cmd, depth = 0) {
     const { name, shell, from, index, run } = info;
     if (name === 'eval') { if ((index.has(word) ? index.get(word) : -1) > from) return true; continue; }
     if (!run) continue;
-    const part = word.parts.find((x) => x.frame === f);
+    const part = partOf(word, f);
     const stdinFd = ['', '0'].includes(redirectFd(cmd, word));
     if (part && part.open === '<(' && inputs.has(word)) { if (shell && run.readsStdin && stdinFd) return true; continue; }
     if (word.target === '<<<') { if (shell && run.readsStdin && stdinFd) return true; continue; }
-    if (part && part.open === '<(' && (word === run.script || run.rc.includes(word))) return true;
+    if (part && part.open === '<(' && (word === run.script || run.rc.has(word))) return true;
     if (shell && word === run.code) return true;
   }
   if (depth >= 3) return false;
@@ -1949,34 +2283,59 @@ function quotedGlobsBlanked(cmd) {
 // as text up to the next separator, and with the shell reader, which sets a
 // redirect and its target apart, so sudo 2>/dev/null rm x and
 // sudo -n >/dev/null rm x still run rm. A line the reader is not sure of is refused.
-function sudoWordsRunRm(words) {
+// wordAt(k) gives the word at a place and the place after it, or null at the end. seen holds the places read
+// for an earlier sudo that came to nothing, so many sudo on one line read each word once.
+function sudoWordsRunRm(wordAt, k, seen) {
   const [shortValue, longValue] = WRAPPERS.sudo;
-  let k = 0;
-  while (k < words.length) {
-    const w = words[k];
-    if (w === '--') { k++; break; }
-    if (/^[A-Za-z_]\w*=/.test(w)) { k++; continue; }
-    if (!w.startsWith('-') || w === '-') break;
-    k++;
-    if (w.startsWith('--')) { if (!w.includes('=') && longValue.includes(w.slice(2))) k++; continue; }
+  const skip = () => { k = wordAt(k)?.next ?? k; };
+  for (let at; !seen.has(k) && (at = wordAt(k)); ) {
+    seen.add(k);
+    const { word: w, next } = at;
+    if (w === '--' || (!/^[A-Za-z_]\w*=/.test(w) && (!w.startsWith('-') || w === '-'))) {
+      const program = w === '--' ? wordAt(next)?.word : w;
+      return program !== undefined && base(program) === 'rm';
+    }
+    k = next;
+    if (!w.startsWith('-')) continue;
+    if (w.startsWith('--')) { if (!w.includes('=') && longValue.includes(w.slice(2))) skip(); continue; }
     const letters = w.slice(1);
-    if ([...letters].findIndex(c => shortValue.includes(c)) === letters.length - 1) k++;
+    if ([...letters].findIndex(c => shortValue.includes(c)) === letters.length - 1) skip();
   }
-  return words[k] !== undefined && base(words[k]) === 'rm';
+  return false;
+}
+
+// The word of a text that starts at or after a place, as shellWords reads it, and the place after it, or
+// null when an unquoted separator, a redirect or the end comes first. The number of a redirect is no word.
+function typedWord(text, k) {
+  while (k < text.length && /\s/.test(text[k]) && text[k] !== '\n') k++;
+  let word = null;
+  let q = '';
+  const from = k;
+  for (; k < text.length; k++) {
+    const ch = text[k];
+    if (!q && /[\s;&()<>]/.test(ch)) break;
+    word ??= '';
+    if (ch === '\\' && q !== "'" && k + 1 < text.length) word += text[++k];
+    else if (q) { if (ch === q) q = ''; else word += ch; }
+    else if (ch === '"' || ch === "'") q = ch;
+    else word += ch;
+  }
+  return word === null || (/[<>]/.test(text[k]) && /^\d+$/.test(text.slice(from, k))) ? null : { word, next: k };
 }
 
 function sudoRunsRm(cmd) {
-  for (const m of cmd.matchAll(/(?<![\w.-])sudo(?=\s)/g)) {
-    if (sudoWordsRunRm(shellWords(firstCommand(cmd.slice(m.index + 4).split('|')[0])))) return true;
+  for (const stage of cmd.split('|')) {
+    const seen = new Set();
+    for (const m of stage.matchAll(/(?<![\w.-])sudo(?=\s)/g)) if (sudoWordsRunRm((k) => typedWord(stage, k), m.index + 4, seen)) return true;
   }
   const read = readShell(cmd);
   if (!read.sure) return true;
   for (const f of read.frames) {
     for (const c of f.cmds) {
       const words = argv(c).map((w) => w.value);
-      for (let j = 0; j < words.length; j++) {
-        if (base(words[j]) === 'sudo' && sudoWordsRunRm(words.slice(j + 1))) return true;
-      }
+      const seen = new Set();
+      const wordAt = (k) => (k < words.length ? { word: words[k], next: k + 1 } : null);
+      if (words.some((w, j) => base(w) === 'sudo' && sudoWordsRunRm(wordAt, j + 1, seen))) return true;
     }
   }
   return false;
@@ -1986,7 +2345,7 @@ function sudoRunsRm(cmd) {
 // redirects and their targets set apart; each list's .early counts the
 // arguments before the first redirect. null, so the caller refuses, when the
 // reader is not sure of the line or finds fewer such commands than the text names.
-function gitArgs(cmd, sub, textRegex) {
+function gitArgs(cmd, sub, source) {
   const read = readShell(cmd);
   if (!read.sure) return null;
   const lists = [];
@@ -2002,7 +2361,26 @@ function gitArgs(cmd, sub, textRegex) {
       lists.push(list);
     }
   }
-  return lists.length < (cmd.match(textRegex) || []).length ? null : lists;
+  return lists.length < countMatches(source, cmd) ? null : lists;
+}
+
+// How many matches of a rule a text holds, each after the end of the one before.
+const counted = new Map();
+function countMatches(source, text) {
+  if (!counted.has(source)) counted.set(source, buildRule(parseRule(source), ''));
+  const { start, opening } = counted.get(source);
+  let count = 0;
+  for (let at = 0; ; ) {
+    opening.lastIndex = at;
+    const begin = opening.exec(text);
+    if (!begin) break;
+    const end = runRule(start, text, begin.index, false, false);
+    if (end >= 0) count++;
+    at = Math.max(end, begin.index + 1);
+  }
+  for (const s of inUse) s.seen = null;
+  inUse.length = 0;
+  return count;
 }
 
 // git clean deletes only with a force flag and no dry run. The value of -e or
@@ -2010,8 +2388,8 @@ function gitArgs(cmd, sub, textRegex) {
 // after clean (-f, -nf, -fn, -efoo) counts on its own here, and a force flag
 // after a redirect counts too; a dry run after a redirect is not read.
 // cleansAreDryRuns lets -nf and -f -n through on a line it understands whole.
-const GIT_CLEAN = new RegExp(GIT + 'clean\\b', 'g');
-const GIT_CLEAN_FIRST = new RegExp(GIT + 'clean\\s+(-\\w*f|-f)');
+const GIT_CLEAN = GIT + 'clean\\b';
+const GIT_CLEAN_FIRST = new RuleRegExp(GIT + 'clean\\s+(-\\w*f|-f)');
 function cleanForces(cmd) {
   if (GIT_CLEAN_FIRST.test(cmd)) return true;
   const lists = gitArgs(cmd, 'clean', GIT_CLEAN);
@@ -2077,7 +2455,7 @@ function plainCommands(typed) {
 // enters a folder that is run; no options, because BSD chmod -R passes over a
 // link that running the name follows.
 const CHMOD_FLAG = /^(?:-[Rvfc]+|--(?:recursive|verbose|changes|silent|quiet))$/;
-const CHMOD_MODE = /^(?:0?[0-7]{2}[0145]|(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+)(?:,(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+))*)$/;
+const CHMOD_MODE = new RuleRegExp(/^(?:0?[0-7]{2}[0145]|(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+)(?:,(?:[ugoa]*[+=][rxX]+|[ugoa]+=|[ug]+[+=][rwxX]+|[ugoa]+-[rwxX]+))*)$/);
 const bareName = (w) => /^\w[\w.-]*$/.test(w) && !w.includes('..');
 function chmodSparesAll(typed) {
   const cmds = plainCommands(typed);
@@ -2130,8 +2508,8 @@ function cleansAreDryRuns(typed) {
 // A force flag, or a +ref refspec once each option has taken exactly its own
 // value: -o and --push-option take one word (-o +build), an attached value
 // (-ofoo, -oo) takes none, so -oo +topic and -o -o +x still push +refs.
-const GIT_PUSH = new RegExp(GIT + 'push\\b', 'g');
-const PUSH_FORCE_FLAG = new RegExp(GIT + 'push\\b(?=[^;&|\\n]*' + FORCE_FLAG + ')');
+const GIT_PUSH = GIT + 'push\\b';
+const PUSH_FORCE_FLAG = new RuleRegExp(GIT + 'push\\b(?=[^;&|\\n]*' + FORCE_FLAG + ')');
 const PUSH_VALUE = new Set(['-o', '--push-option']);
 function pushForces(cmd) {
   if (PUSH_FORCE_FLAG.test(maskQuotedSeparators(cmd))) return true;
@@ -2270,6 +2648,7 @@ const DOCKER_SWITCH = '-[dit]+|--(?:detach|init|interactive|tty)';
 const DOCKER_RUN_RM = new RegExp('^([ \\t]*docker[ \\t]+run(?:[ \\t]+(?:' + DOCKER_SWITCH + '))*[ \\t]+)--rm(' +
   '(?:[ \\t]+(?:' + DOCKER_SWITCH + '|(?:-[vwe][ \\t]+|--(?:volume|workdir|env)(?:=|[ \\t]+))' + DOCKER_VAR_WORD + '|--(?!(?:volume|workdir|env)=)[\\w-]+=' + DOCKER_WORD + ')(?=[ \\t]|$))*' +
   '(?:[ \\t]+(?:2>&1|[12]?>[ \\t]*\\/dev\\/null|' + DOCKER_WORD + ')(?=[ \\t]|$))+[ \\t]*)$');
+const DOCKER_RUN_RM_RULE = new RuleRegExp(DOCKER_RUN_RM);
 
 // git rm --cached takes paths out of the index and leaves the files.
 function unstagesOnly([program, sub, ...args]) {
@@ -2285,7 +2664,7 @@ function unstagesOnly([program, sub, ...args]) {
 // One command in which rm deletes no file of the user's, with the word taken
 // out, or null.
 function withoutMention(line, commands) {
-  const docker = DOCKER_RUN_RM.exec(line);
+  const docker = DOCKER_RUN_RM_RULE.test(line) ? DOCKER_RUN_RM.exec(line) : null;
   if (docker) return judgedWhole([docker[2]]) ? null : docker[1] + docker[2];
   if (!commands || commands.length !== 1 || commands[0].piped || !unstagesOnly(commands[0].words)) return null;
   const [{ text, at }] = commands;
@@ -2519,7 +2898,7 @@ function programTexts(read) {
 // The heredoc bodies a shell reads as its program.
 function shellBodies(read) {
   return read.heredocs
-    .filter((h) => shellsOf(h.cmd).length > 0 || pipesIntoShell(h.cmd))
+    .filter((h) => hasText(h) && (shellsOf(h.cmd).length > 0 || pipesIntoShell(h.cmd)))
     .map((h) => ({ from: h.bodyStart, to: h.bodyEnd }));
 }
 
@@ -2567,7 +2946,7 @@ function literalCharsBlanked(src, depth = 0) {
       for (let i = s.start; i < s.end; i++) {
         while (j < nested.length && nested[j].to <= i) j++;
         if (j < nested.length && i >= nested[j].from) { i = nested[j].to - 1; continue; }
-        if (s.kind === 'dq' && src[i] === '$' && src[i + 1] === '{') { const close = src.indexOf('}', i); i = close < 0 ? s.end : close; continue; }
+        if (s.kind === 'dq' && src[i] === '$' && src[i + 1] === '{') { while (i < s.end && src[i] !== '}') i++; continue; }
         if (!literal.test(src[i]) && !(tilde && src[i] === '~' && i <= w.start + 1)) continue;
         chars[i] = '_';
         if (s.kind === 'esc') chars[s.start] = '_';

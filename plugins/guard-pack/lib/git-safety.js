@@ -47,6 +47,285 @@ const SAFETY_LEVEL = ['critical', 'high', 'strict'].includes(process.env.HOOK_SA
 
 const PROTECTED_BRANCHES = ['main', 'master'];
 
+// >>> rule-search: kept identical in block-dangerous-commands, git-safety and protect-secrets;
+// tests/rule-search.test.js pins the three copies.
+
+// A rule of the form "a name, anything, a target" makes the engine's own search start again at every
+// name, so its time grows with the square of a long line. RuleRegExp has the same source and gives the
+// same answer, but keeps for each place in the rule where in the text it cannot match, so it looks at
+// each pair once. It knows the syntax the rules use, and its first test throws on any other.
+class RuleRegExp extends RegExp {
+  // Private: a pattern is part of what check returns, and may be printed or serialized.
+  #parsed;
+  #needs;
+  #rule;
+  test(text) {
+    this.#parsed ??= parseRule(this.source);
+    this.#needs ??= neededBy(this.#parsed).map((words) => new RegExp(words.join('|'), this.flags));
+    if (!this.#needs.every((words) => words.test(text))) return false;
+    this.#rule ??= buildRule(this.#parsed, this.flags);
+    return ruleMatches(this.#rule, String(text));
+  }
+}
+
+const MATCH = 0; const CHAR = 1; const BRANCH = 2; const ASSERT = 3; const LOOK = 4; const ATOMIC = 5;
+const NOT_ASCII = 128;
+const AT_END = 129;
+const ruleSets = new Map();
+
+// Which characters one piece of a rule (a letter, \s, [^;|&]) takes. The engine itself is asked, once for
+// each character.
+function ruleSet(source, flags) {
+  const key = flags + source;
+  if (!ruleSets.has(key)) {
+    const known = new Map();
+    const ascii = new Int8Array(128);
+    let regex;
+    const ask = (c) => { regex ??= new RegExp(`^${source}$`, flags); return regex.test(String.fromCharCode(c)); };
+    ruleSets.set(key, (c) => {
+      if (c < 128) return (ascii[c] ||= ask(c) ? 1 : -1) > 0;
+      if (!known.has(c)) known.set(c, ask(c));
+      return known.get(c);
+    });
+  }
+  return ruleSets.get(key);
+}
+
+function parseRule(source) {
+  let i = 0;
+  let groups = 0;
+  const unknown = () => { throw new Error(`a rule has syntax RuleRegExp does not read, at ${i}: ${source.slice(i, i + 20)}`); };
+  const eat = (s) => source.startsWith(s, i) && !!(i += s.length);
+  const either = () => {
+    const of = [sequence()];
+    while (eat('|')) of.push(sequence());
+    return of.length > 1 ? { either: of } : of[0];
+  };
+  const inside = () => { const body = either(); if (!eat(')')) unknown(); return body; };
+  const sequence = () => {
+    const all = [];
+    while (i < source.length && source[i] !== '|' && source[i] !== ')') all.push(repeated(piece()));
+    return { all };
+  };
+  const repeated = (body) => {
+    const count = /^(?:[*+?]|\{(\d+)(,(\d*))?\})(\??)/.exec(source.slice(i, i + 20));
+    if (!count) return body;
+    i += count[0].length;
+    const [min, max] = { '*': [0, Infinity], '+': [1, Infinity], '?': [0, 1] }[count[0][0]] || [Number(count[1]), count[2] ? Number(count[3] || Infinity) : Number(count[1])];
+    return { body, min, max, lazy: !!count[4] };
+  };
+  const piece = () => {
+    if (eat('(?:')) return inside();
+    for (const [open, behind, not] of [['(?=', false, false], ['(?!', false, true], ['(?<=', true, false], ['(?<!', true, true]]) {
+      if (!eat(open)) continue;
+      const look = inside();
+      const only = look.all?.length === 1 && look.all[0].group;
+      // (?=(...))\1 takes the first way its text matches and never another one.
+      if (open === '(?=' && only && (eat(`\\${only}`) || eat(`\\k<${look.all[0].name}>`))) return { atomic: look };
+      return { look, behind, not };
+    }
+    if (eat('(')) {
+      const name = /^\?<(\w+)>/.exec(source.slice(i, i + 40));
+      if (name) i += name[0].length; else if (source[i] === '?') unknown();
+      const group = ++groups;
+      return { all: [inside()], group, name: name?.[1] };
+    }
+    if (eat('^')) return { assert: '^' };
+    if (eat('$')) return { assert: '$' };
+    if (eat('\\b')) return { assert: 'b' };
+    const one = /^(?:\[(?:[^\]\\]|\\[^])+\]|\\[sSwWdDnrt]|\\[^A-Za-z0-9]|[^\\[\](){}*+?|^$])/.exec(source.slice(i, i + 200));
+    if (!one) unknown();
+    i += one[0].length;
+    return { set: one[0] };
+  };
+  const rule = either();
+  if (i < source.length) unknown();
+  return rule;
+}
+
+// The words a text must hold to match: lists, of each of which it holds at least one. The engine looks for
+// them first, which answers most texts.
+function neededBy(part) {
+  if (part.look) return part.not ? [] : neededBy(part.look);
+  if (part.atomic) return neededBy(part.atomic);
+  if (part.body) return part.min > 0 ? neededBy(part.body) : [];
+  if (part.either) {
+    // One list of each branch makes a list for the whole: all first ones, all second ones and so on.
+    const each = part.either.map(neededBy);
+    if (!each.every((lists) => lists.length)) return [];
+    const most = Math.max(...each.map((lists) => lists.length));
+    return Array.from({ length: most }, (_, k) => [...new Set(each.flatMap((lists) => lists[Math.min(k, lists.length - 1)]))]);
+  }
+  const lists = [];
+  let word = '';
+  const end = () => { if (word.replace(/\\/g, '').length > 1) lists.push([word]); word = ''; };
+  for (const p of part.all || []) {
+    if (p.set && /^(?:[^\\[.]|\\[^A-Za-z0-9])$/.test(p.set)) { word += p.set; continue; }
+    end();
+    lists.push(...neededBy(p));
+  }
+  end();
+  return lists;
+}
+
+// The states of a rule. back: the text is read from right to left, for (?<= ) and (?<! ).
+function buildRule(parsed, flags) {
+  if (/[^i]/.test(flags)) throw new Error(`a rule has a flag RuleRegExp does not know: ${flags}`);
+  let ids = 0;
+  const branch = (outs, atomic) => ({ op: BRANCH, id: ids++, outs, by: new Array(130), goesOn: new Uint8Array(130), atomic, seen: null });
+  const build = (part, next, back, atomic) => {
+    if (part.set) return { op: CHAR, takes: ruleSet(part.set, flags), source: part.set, next };
+    if (part.assert) return { op: ASSERT, kind: part.assert, next };
+    if (part.look) return { op: LOOK, start: program(part.look, part.behind, false), behind: part.behind, not: part.not, next };
+    if (part.atomic) {
+      if (back) throw new Error('a rule has (?=(...))\\1 in a (?<= )');
+      return { op: ATOMIC, start: program(part.atomic, false, true), next };
+    }
+    if (part.all) return (back ? part.all : [...part.all].reverse()).reduce((to, p) => build(p, to, back, atomic), next);
+    if (part.either) return branch(part.either.map(p => build(p, next, back, atomic)), atomic);
+    const order = (again, out) => (part.lazy ? [out, again] : [again, out]);
+    let to = next;
+    if (part.max === Infinity) {
+      to = branch([], atomic);
+      const again = build(part.body, to, back, atomic);
+      to.outs = order(again, next);
+      if (part.min > 0) to = again;
+    } else for (let k = part.min; k < part.max; k++) to = branch(order(build(part.body, to, back, atomic), next), atomic);
+    for (let k = part.max === Infinity ? 1 : 0; k < part.min; k++) to = build(part.body, to, back, atomic);
+    return to;
+  };
+  const program = (part, back, atomic) => branch([build(part, { op: MATCH }, back, atomic)], atomic);
+  const start = program(parsed, false, false);
+  return { start, opening: openingOf(start, flags) };
+}
+
+// A regex for the first characters of a match, by which the engine finds the places where one can begin.
+function openingOf(start, flags) {
+  for (let length = 4; ; length--) {
+    const openings = new Set();
+    const seen = new Set();
+    const add = (s, typed, left) => {
+      if (!left || s.op === MATCH) { openings.add(typed); return; }
+      if (s.op === BRANCH) {
+        const key = `${s.id} ${typed}`;
+        if (!seen.has(key) && seen.add(key)) for (const out of s.outs) { if (openings.size > 150) return; add(out, typed, left); }
+      } else if (s.op === CHAR) add(s.next, typed + s.source, left - 1);
+      else if (s.op === ATOMIC) openings.add(typed);
+      else add(s.next, s.op === ASSERT ? typed + (s.kind === 'b' ? '\\b' : s.kind) : typed, left);
+    };
+    add(start, '', length);
+    if (openings.size <= 150 || length === 1) return new RegExp([...openings].join('|'), `g${flags}`);
+  }
+}
+
+// Whether a state can go on when c is the next character.
+function canTake(state, c, busy = new Set()) {
+  switch (state.op) {
+    case MATCH: return true;
+    case CHAR: return c === NOT_ASCII || (c !== AT_END && state.takes(c));
+    case ATOMIC: return canTake(state.start, c, busy);
+    case BRANCH: return !busy.has(state) && !!busy.add(state) && state.outs.some(s => canTake(s, c, busy));
+    default: return canTake(state.next, c, busy);
+  }
+}
+
+// The states a branch leads to when c is the next character, in the order the rule tries them.
+function waysOn(state, c) {
+  const ways = [];
+  const seen = new Set();
+  const add = (s) => {
+    if (seen.has(s)) return;
+    seen.add(s);
+    if (s.op === BRANCH) s.outs.forEach(add);
+    else if (canTake(s, c)) ways.push(s);
+  };
+  add(state);
+  return ways;
+}
+
+// The character at a place as waysOn wants it.
+const kindAt = (text, at) => (at < 0 || at >= text.length ? AT_END : Math.min(text.charCodeAt(at), NOT_ASCII));
+const inUse = []; // the branches that hold something about the text at hand
+const isWord = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95;
+
+// Where the rule that begins at start ends when it matches at `from`, or -1. Each branch keeps, for each
+// place in the text, 1 when nothing matches from there, or the end it leads to plus 2. part: this is a
+// (?= ) or the like, which is asked again from other places, so the way to a match is kept as well.
+function runRule(start, text, from, back, part) {
+  const n = text.length;
+  const states = [start];
+  const places = [from];
+  const parents = [-1];
+  const passed = [];
+  const done = (end, parent) => {
+    for (let k = parent; k >= 0; k = passed[k + 2]) passed[k].seen[passed[k + 1]] = start.atomic ? end + 2 : 2;
+    return end;
+  };
+  while (states.length) {
+    let s = states.pop();
+    let p = places.pop();
+    let parent = parents.pop();
+    for (;;) {
+      if (s.op === BRANCH) {
+        if (!s.seen) { s.seen = s.atomic ? new Int32Array(n + 1) : new Uint8Array(n + 1); inUse.push(s); }
+        let known;
+        let c;
+        // Where the next character leads only back to this branch, as in the middle of [^;]*, the walk goes on.
+        for (;; p += back ? -1 : 1) {
+          known = s.seen[p];
+          if (known) break;
+          s.seen[p] = 1;
+          c = kindAt(text, back ? p - 1 : p);
+          if (!s.by[c]) {
+            s.by[c] = waysOn(s, c);
+            s.goesOn[c] = !part && c < NOT_ASCII && s.by[c].length === 1 && s.by[c][0].op === CHAR && s.by[c][0].next === s ? 1 : 0;
+          }
+          if (!s.goesOn[c]) break;
+        }
+        if (known === 1) break;
+        if (known) return done(known - 2, parent);
+        const ways = s.by[c];
+        if (!ways.length) break;
+        if (part) { passed.push(s, p, parent); parent = passed.length - 3; }
+        for (let k = ways.length - 1; k > 0; k--) { states.push(ways[k]); places.push(p); parents.push(parent); }
+        s = ways[0];
+        continue;
+      }
+      if (s.op === MATCH) return done(p, parent);
+      if (s.op === CHAR) {
+        const at = back ? p - 1 : p;
+        if (at < 0 || at >= n || !s.takes(text.charCodeAt(at))) break;
+        p = back ? p - 1 : p + 1;
+      } else if (s.op === ASSERT) {
+        if (s.kind === '^' ? p !== 0 : s.kind === '$' ? p !== n
+          : (p > 0 && isWord(text.charCodeAt(p - 1))) === (p < n && isWord(text.charCodeAt(p)))) break;
+      } else if (s.op === LOOK) {
+        if ((runRule(s.start, text, p, s.behind, true) >= 0) === s.not) break;
+      } else {
+        p = runRule(s.start, text, p, false, true);
+        if (p < 0) break;
+      }
+      s = s.next;
+    }
+  }
+  return -1;
+}
+
+function ruleMatches({ start, opening }, text) {
+  let matches = false;
+  for (let p = 0; p <= text.length && !matches; p++) {
+    opening.lastIndex = p;
+    const begin = opening.exec(text);
+    if (!begin) break;
+    p = begin.index;
+    matches = runRule(start, text, p, false, false) >= 0;
+  }
+  for (const s of inUse) s.seen = null;
+  inUse.length = 0;
+  return matches;
+}
+// <<< rule-search
+
 // git with global options before the subcommand (git -C repo push, git -c k=v push).
 // Option values may be quoted, attached (-C/repo) or a separate word (--git-dir /repo).
 // A value is one shell word, so quotes and escapes may sit anywhere in it
@@ -117,6 +396,9 @@ const PATTERNS = [
   { level: 'high', id: 'gh-release-delete',         regex: gh('release', 'delete'),                           reason: 'Deleting releases via gh CLI is not allowed' },
   { level: 'high', id: 'gh-repo-delete',            regex: gh('repo', 'delete'),                              reason: 'Deleting repos via gh CLI is not allowed' },
 ];
+
+// A name that a rule starts from can stand on a line many times.
+for (const p of PATTERNS) for (const key of ['regex', 'flags']) if (p[key]) p[key] = new RuleRegExp(p[key]);
 
 const LEVELS = { critical: 1, high: 2, strict: 3 };
 const EMOJIS = { critical: '🚨', high: '⛔', strict: '⚠️' };
@@ -1032,7 +1314,7 @@ function programsIn(words) {
     if (!SHELL_NAME.test(base(words[j].value))) continue;
     let m = j + 1;
     while (m < words.length && /^[-+][A-Za-z]+$/.test(words[m].value) && !words[m].value.includes('c')) m++;
-    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(words[m]?.value || '') && words[m + 1]) programs.push(words[m + 1].value);
+    if (/^-[abd-zA-Z]*c[A-Za-z]*$/.test(words[m]?.value || '') && words[m + 1]) programs.push(words[m + 1].value);
   }
   const k = commandIndex(words);
   if (words[k]?.value === 'eval') programs.push(words.slice(k + 1).map(w => w.value).join(' '));
@@ -1433,7 +1715,7 @@ function pullMerges(words, branch) {
   let dry = false;
   for (let i = 0; i < words.length; i++) {
     const a = words[i].value;
-    if (words[i].dynamic || /[*?[]|\{[^}]*(?:,|\.\.)/.test(a)) return true;
+    if (words[i].dynamic || /[*?[]|\{[^{}]*(?:,|\.\.)/.test(a)) return true;
     if (a === '--') { pos.push(...words.slice(i + 1)); break; }
     if (a === '--dry-run') dry = true;
     else if (/^(?:--no-ff|--rebase(?:=(?!false$).*)?|-[qvnfkpt46ae]*r[qvnfkpt46ae]*)$/.test(a)) merges = true;
@@ -1504,20 +1786,28 @@ function readSmall(file, max = 4096) {
 }
 
 // The git dir that serves a work directory: a .git directory, or the gitdir:
-// line of a .git file (a linked worktree), in it or the nearest parent.
-function findGitDir(start) {
+// line of a .git file (a linked worktree), in it or the nearest parent. known
+// holds the answers for the folders of one line, parents included.
+function findGitDir(start, known) {
   try { if (!fs.statSync(start).isDirectory()) return null; } catch { return null; }
+  const passed = [];
+  let found = null;
   for (let d = start; ; d = path.dirname(d)) {
+    if (known.has(d)) { found = known.get(d); break; }
+    passed.push(d);
     const dotgit = path.join(d, '.git');
     let st = null;
     try { st = fs.statSync(dotgit); } catch {}
-    if (st && st.isDirectory()) return dotgit;
+    if (st && st.isDirectory()) { found = dotgit; break; }
     if (st && st.isFile()) {
       const m = /^gitdir: *(.+?)\s*$/m.exec(readSmall(dotgit) || '');
-      return m ? path.resolve(d, m[1]) : null;
+      found = m ? path.resolve(d, m[1]) : null;
+      break;
     }
-    if (path.dirname(d) === d) return null;
+    if (path.dirname(d) === d) break;
   }
+  for (const d of passed) known.set(d, found);
+  return found;
 }
 
 // The branch HEAD names, or '' when it is detached or cannot be read.
@@ -1526,17 +1816,48 @@ function headBranch(gitDir) {
   return m ? m[1] : '';
 }
 
-// A local branch of that name exists: a loose ref or a packed-refs line, in
-// the git dir or, for a linked worktree, its common dir.
-function hasBranch(gitDir, name) {
-  if (!gitDir || !/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
+// The folders that hold the branches of a git dir, each with the names in its packed-refs: the git dir
+// and, for a linked worktree, its common dir.
+function branchFolders(gitDir) {
   const common = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
-  for (const d of new Set([gitDir, common ? path.resolve(gitDir, common) : gitDir])) {
-    try { if (fs.statSync(path.join(d, 'refs', 'heads', name)).isFile()) return true; } catch {}
-    const packed = readSmall(path.join(d, 'packed-refs'), 1 << 20) || '';
-    if (packed.split('\n').some(l => l.endsWith(' refs/heads/' + name))) return true;
+  return [...new Set([gitDir, common ? path.resolve(gitDir, common) : gitDir])].map((folder) => {
+    const packed = readSmall(path.join(folder, 'packed-refs'), 1 << 20) || '';
+    return { folder, packed: new Set(packed.split('\n').map((l) => l.slice(l.lastIndexOf(' ')))) };
+  });
+}
+
+// A local branch of that name exists, as a loose ref or a packed-refs line.
+function hasBranch(folders, name) {
+  if (!/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
+  return folders.some(({ folder, packed }) => {
+    try { if (fs.statSync(path.join(folder, 'refs', 'heads', name)).isFile()) return true; } catch {}
+    return packed.has(' refs/heads/' + name);
+  });
+}
+
+// What each of these folders, taken one after the other, leads to from dir, as path.resolve gives it.
+// dir is such an answer itself. Only what changes is read, so many short steps in a long folder stay cheap.
+function folderFrom(dir, steps) {
+  if (path.sep !== '/') return steps.reduce((from, step) => path.resolve(from, step), dir);
+  let up = 0;
+  let names = [];
+  for (const step of steps) {
+    if (step[0] === '/') { dir = '/'; up = 0; names = []; }
+    for (const name of step.split('/')) {
+      if (name === '' || name === '.') continue;
+      if (name !== '..') names.push(name);
+      else if (names.length) names.pop();
+      else up++;
+    }
   }
-  return false;
+  for (; up > 0 && dir !== '/'; up--) dir = path.dirname(dir);
+  return names.length ? (dir === '/' ? '' : dir) + '/' + names.join('/') : dir;
+}
+
+// What work answers for a key, worked out once. For one line only: the disk can change before the next.
+function keep(work) {
+  const known = new Map();
+  return (key) => { if (!known.has(key)) known.set(key, work(key)); return known.get(key); };
 }
 
 // A checkout that leaves the branch as it was, or moves only to a branch that
@@ -1572,7 +1893,7 @@ function switchTarget(sub, args, isBranch) {
   if (pos[0] === '-' || pos[0] === '@{-1}') return BACK;
   if (/^@\{-\d+\}$/.test(pos[0])) return null;
   // --track origin/main creates and checks out the local branch main.
-  if (args.some(a => /^(?:--track(?:=.*)?|-[A-Za-z]*t[A-Za-z]*)$/.test(a))) return norm(pos[0].replace(/^(?:refs\/)?(?:remotes\/)?[^/]+\//, ''));
+  if (args.some(a => /^(?:--track(?:=.*)?|-[A-Za-su-z]*t[A-Za-z]*)$/.test(a))) return norm(pos[0].replace(/^(?:refs\/)?(?:remotes\/)?[^/]+\//, ''));
   const t = norm(pos[0]);
   return sub === 'switch' || PROTECTED_BRANCHES.includes(t) || isBranch(t) ? t : KEEP;
 }
@@ -1599,6 +1920,11 @@ function resolveBranches(cmd, sessionBranch, cwd) {
   if (!/\bgit\b/.test(cmd)) return out;
   const read = readShell(cmd);
   const session = cwd ? path.resolve(cwd) : process.cwd();
+  const gitDirs = new Map();
+  const gitDirOf = keep((folder) => findGitDir(folder, gitDirs));
+  const headOf = keep(headBranch);
+  const foldersOf = keep(branchFolders);
+  const isBranchIn = (gitDir) => (name) => !!gitDir && hasBranch(foldersOf(gitDir), name);
   let known = read.sure && read.frames.length === 1 && !read.heredocs.length && !/\$\(|`|[<>]\(/.test(cmd);
   for (const f of read.frames) {
     let dir = session;
@@ -1625,7 +1951,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       if (w.dynamic || w.spans.length) { known = false; return; }
       if (w.value === 'cd' || w.value === 'pushd' || w.value === 'popd') {
         const t = words.slice(k + 1).find(x => !x.value.startsWith('-'));
-        dir = w.value !== 'popd' && dir && t && !t.dynamic && t.value !== '-' && !t.value.startsWith('~') ? path.resolve(dir, t.value) : null;
+        dir = w.value !== 'popd' && dir && t && !t.dynamic && t.value !== '-' && !t.value.startsWith('~') ? folderFrom(dir, [t.value]) : null;
         // Past any real path length the directory is unknown, which keeps a long cd run linear.
         if (dir && dir.length > 4096) dir = null;
         return;
@@ -1651,6 +1977,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       }
       if (!dir) { known = false; return; }
       let where = dir;
+      const steps = [];
       let gitDirArg = null;
       let j = g + 1;
       for (; j < words.length && words[j].value.startsWith('-'); j++) {
@@ -1660,18 +1987,19 @@ function resolveBranches(cmd, sessionBranch, cwd) {
           const val = m && m[2] !== undefined ? words[j] : words[++j];
           if (!val || val.dynamic) { where = null; break; }
           const value = m && m[2] !== undefined ? m[2] : val.value;
-          if (v === '-C') where = path.resolve(where, value);
+          if (v === '-C') steps.push(value);
           else if (m[1] === 'git-dir') gitDirArg = value;
         } else if (/^(?:-c|--(?:namespace|super-prefix|config-env|attr-source))$/.test(v)) { j++; known = false; }
         else if (/^--(?:namespace|super-prefix|config-env|attr-source)=|^-c./.test(v)) known = false;
       }
       const sub = words[j];
       if (!where || !sub || sub.dynamic) { known = false; return; }
+      where = folderFrom(where, steps);
       const args = words.slice(j + 1).map(x => x.value);
       if (!STEADY_GIT.test(sub.value) || (sub.value === 'rebase' && (args.filter(a => !a.startsWith('-')).length > 1 || args.some(a => /^(?:-x|--exec|--onto|--root)/.test(a))))) known = false;
       // git resolves --git-dir against the directory every -C leads to.
       const own = where === session && gitDirArg === null;
-      const gitDir = gitDirArg !== null ? path.resolve(where, gitDirArg) : findGitDir(where);
+      const gitDir = gitDirArg !== null ? path.resolve(where, gitDirArg) : gitDirOf(where);
       const repo = gitDir || where;
       // A switch is made for this call when an && chain joins them and nothing
       // earlier in its list can skip it. One away from a protected branch that
@@ -1680,7 +2008,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       const made = (rec) => rec.at >= 0 && lastBreak < rec.at;
       const effective = (rec) => {
         if (rec && rec.from && !made(rec)) return rec.from;
-        return rec && rec.branch !== null ? rec.branch : own ? sessionBranch() : headBranch(gitDir);
+        return rec && rec.branch !== null ? rec.branch : own ? sessionBranch() : headOf(gitDir);
       };
       if (sub.value === 'checkout' || sub.value === 'switch') {
         const now = effective(switched.get(repo));
@@ -1689,10 +2017,10 @@ function resolveBranches(cmd, sessionBranch, cwd) {
         // An expansion, glob, brace list or ~ in any operand is known only when
         // the shell runs, so the branch may become anything, main included: a
         // protected branch already reached stays, and nothing counts as certain.
-        const unresolved = words.slice(j + 1).some(x => x.dynamic || /[*?[~]|\{[^}]*(?:,|\.\.)/.test(x.value));
+        const unresolved = words.slice(j + 1).some(x => x.dynamic || /[*?[~]|\{[^{}]*(?:,|\.\.)/.test(x.value));
         if (wrapped || unresolved) {
           // A wrapped switch may still reach a protected branch it names.
-          let maybe = unresolved ? null : switchTarget(sub.value, args, (name) => hasBranch(gitDir, name));
+          let maybe = unresolved ? null : switchTarget(sub.value, args, isBranchIn(gitDir));
           if (maybe === BACK) maybe = before.get(repo);
           const onto = from || (typeof maybe === 'string' && PROTECTED_BRANCHES.includes(maybe) ? maybe : null);
           if (onto) switched.set(repo, { branch: onto, at: -1, from: null });
@@ -1701,7 +2029,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
           known = false;
           return;
         }
-        let t = switchTarget(sub.value, args, (name) => hasBranch(gitDir, name));
+        let t = switchTarget(sub.value, args, isBranchIn(gitDir));
         if (t === KEEP) return;
         if (t === BACK) t = before.has(repo) ? before.get(repo) : null;
         switched.set(repo, { branch: t, at, from });
@@ -1863,7 +2191,7 @@ function verdictInFolder(typed, safetyLevel, cwd) {
 // redirect boundary on the unmasked copy, so a quote this reader pairs
 // differently from bash ($'\'', an apostrophe in a heredoc) cannot hide a push.
 const REF_RULES = new Set(['force-push', 'push-main', 'push-master']);
-const unbounded = (re) => re && new RegExp(re.source.split(')<>]').join(']'));
+const unbounded = (re) => re && new RuleRegExp(re.source.split(')<>]').join(']'));
 for (const p of PATTERNS) if (REF_RULES.has(p.id)) { p.plain = unbounded(p.regex); p.plainFlags = unbounded(p.flags); }
 function maskQuotedOperators(s) {
   let out = '';
