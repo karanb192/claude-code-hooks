@@ -1037,7 +1037,11 @@ function readVerdict(line, cwd, root) {
       for (; p.startsWith('..', at) && /^\/?$/.test(p[at + 2] ?? ''); at += 3) folder = folderAbove(folder);
       return kindIn(folder, p.slice(at) || '.');
     }
-    if (holdsProjects(folder)) return kindOfAbsolute(resolveIn(folder, p));
+    if (holdsProjects(folder)) {
+      // What kindOfAbsolute says about a name in the session's own folder, without the way there.
+      if (folder.abs === base && !root && !baseIsTest) return kindOf(p.replace(/(.)\/$/, '$1'));
+      return kindOfAbsolute(resolveIn(folder, p));
+    }
     if (folder.kind === 'other') return kindOf(p);
     return folder.kind === 'test' && isOutput(p) ? 'output' : folder.kind;
   };
