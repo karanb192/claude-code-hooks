@@ -15,36 +15,54 @@ const path = require('node:path');
 const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = require.resolve('../git-safety.js');
-const { checkCommand } = require(SCRIPT);
+const guard = require(SCRIPT);
+const { checkCommand } = guard;
 
 const many = (unit, before = '', after = '') => (n) => before + unit.repeat(n) + after;
 const numbered = (n, text) => Array.from({ length: n }, (_, i) => text(i)).join('');
 
+// Each case: the size, the line of a size, the verdict for it, then a target to put at its end and the rule
+// that finds it there. A check that gives up early would be fast as well, and would miss the target.
 const LINES = {
   // A name that a rule starts from, again and again, and no target.
-  'git push': [3000, many('git push ')],
-  'git push, then many words': [3000, (n) => 'git push '.repeat(n) + 'a '.repeat(n)],
-  'git push and a branch that is not protected': [2000, many('git push main- ')],
-  'git push and quoted words': [1000, many('git push "a" \'b\' ')],
-  'git as the value of an option': [1500, many('-c git ', 'git ')],
-  'git as an attached value': [1500, many('--exec-path=git ', 'git ')],
-  'git push and letters that are no flag': [800, many('git push -ffffffffffffffffffff! ')],
-  'gh as the value of an option': [3000, many('-gh pr ', 'gh pr ')],
+  'git push': [3000, many('git push '), 'allowed', ' origin main', 'push-main'],
+  'git push, then many words': [3000, (n) => 'git push '.repeat(n) + 'a '.repeat(n), 'allowed', ' main', 'push-main'],
+  'git push and a branch that is not protected': [2000, many('git push main- '), 'allowed', ' main', 'push-main'],
+  'git push and quoted words': [1000, many('git push "a" \'b\' '), 'allowed', " 'main'", 'push-main'],
+  'git as the value of an option': [1500, many('-c git ', 'git '), 'allowed', 'push origin main', 'push-main'],
+  'git as an attached value': [1500, many('--exec-path=git ', 'git '), 'allowed', 'push origin main', 'push-main'],
+  'git push and letters that are no flag': [800, many('git push -ffffffffffffffffffff! '), 'allowed', ' ; git push -ff a', 'force-push'],
+  'gh as the value of an option': [3000, many('-gh pr ', 'gh pr '), 'allowed', 'merge', 'gh-pr-merge'],
   // One long word.
-  'a pull of open braces': [12000, many('{', 'git pull ')],
-  'a checkout of open braces': [12000, many('{', 'git checkout ')],
-  'a checkout with letters that are no flag': [14000, many('t', 'git checkout a -', '!')],
+  'a pull of open braces': [12000, many('{', 'git pull '), 'allowed', ' ; git push a main', 'push-main'],
+  'a checkout of open braces': [12000, many('{', 'git checkout '), 'allowed', ' ; git push a main', 'push-main'],
+  'a checkout with letters that are no flag': [14000, many('t', 'git checkout a -', '!'), 'allowed', ' ; git push a main', 'push-main'],
   // A folder that grows with every step.
-  'git -C into folders': [5000, many('-C a ', 'git ', 'commit')],
-  'git -C in and out of folders': [5000, many('-C a/b -C .. ', 'git ', 'commit')],
-  'a long git -C and many short ones': [3000, (n) => `git -C ${'a/'.repeat(n)} ` + '-C b '.repeat(n) + 'commit'],
-  'cd into folders, each in a group': [2000, (n) => '( cd a ; '.repeat(n) + 'git add b ; ' + ') ; '.repeat(n)],
+  'git -C into folders': [5000, many('-C a ', 'git ', 'commit'), 'allowed', ' ; git push a main', 'push-main'],
+  'git -C in and out of folders': [5000, many('-C a/b -C .. ', 'git ', 'commit'), 'allowed', ' ; git push a main', 'push-main'],
+  'a long git -C and many short ones': [3000, (n) => `git -C ${'a/'.repeat(n)} ` + '-C b '.repeat(n) + 'commit', 'allowed', ' ; git push a main', 'push-main'],
+  'cd into folders, each in a group': [2000, (n) => '( cd a ; '.repeat(n) + 'git add b ; ' + ') ; '.repeat(n), 'allowed', ' git push a main', 'push-main'],
+};
+
+// Given to another process as text, so it uses nothing from here. A new line is read a few times more: that
+// is in the first round, which is not measured, and after it the engine has compiled what the line needs.
+const verdictOf = (guard, command, cwd = '/') => {
+  const known = guard.linesRead ??= new Set();
+  for (let more = known.has(command) ? 0 : 8; more > 0; more--) guard.checkCommand(command, 'feature', 'strict', cwd);
+  known.add(command);
+  const r = guard.checkCommand(command, 'feature', 'strict', cwd);
+  return r.blocked ? r.pattern.id : 'allowed';
 };
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('whatever its words are', () => {
-    assertInStep(SCRIPT, (guard, command) => guard.checkCommand(command, 'feature', 'strict', '/').blocked,
-      Object.entries(LINES).map(([id, [size, input]]) => ({ id, size, input })));
+    assertInStep(SCRIPT, verdictOf, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
+  });
+  it('and a target at its end is found', () => {
+    for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {
+      for (const n of [1, 3, size]) assert.strictEqual(verdictOf(guard, input(n) + target), rule, `${id}, ${n}`);
+      assert.strictEqual(verdictOf(guard, input(3)), verdict, `${id}, a short one`);
+    }
   });
 
   describe('in folders that exist', { skip: process.platform === 'win32' }, () => {
@@ -63,15 +81,15 @@ describe('a long line is answered in time that grows in step with it', () => {
     const down = (n) => 'd/'.repeat(Math.min(n, DEPTH));
 
     it('one deep folder and many calls in it', () => {
-      assertInStep(SCRIPT, (guard, command, cwd) => guard.checkCommand(command, 'feature', 'strict', cwd).blocked, [
+      assertInStep(SCRIPT, verdictOf, [
         { id: 'after a cd', input: (n) => `cd ${down(n)} ; ` + 'git add b ; '.repeat(n) },
         { id: 'with -C', input: (n) => `cd ${down(n)} ; ` + 'git -C . commit ; '.repeat(n) },
         { id: 'on the way up', input: (n) => `cd ${down(n)} ; ` + 'cd .. ; git add b ; '.repeat(n) },
-      ].map((c) => ({ ...c, size: DEPTH, given: root, verdict: false })));
+      ].map((c) => ({ ...c, size: DEPTH, given: root, verdict: 'allowed' })));
     });
     it('one long list of branches and many checkouts', () => {
-      assertInStep(SCRIPT, (guard, command, cwd) => guard.checkCommand(command, 'feature', 'strict', cwd).blocked, [
-        { id: 'of other names', size: 12000, given: root, verdict: false, input: (n) => `cd ${repo(n)} ; ` + numbered(n / 4, (i) => `git checkout x${i} ; `) },
+      assertInStep(SCRIPT, verdictOf, [
+        { id: 'of other names', size: 12000, given: root, verdict: 'allowed', input: (n) => `cd ${repo(n)} ; ` + numbered(n / 4, (i) => `git checkout x${i} ; `) },
       ]);
     });
   });

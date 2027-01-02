@@ -12,68 +12,87 @@ const assert = require('node:assert');
 const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = require.resolve('../block-dangerous-commands.js');
-const { checkCommand, PATTERNS } = require(SCRIPT);
+const guard = require(SCRIPT);
+const { checkCommand, PATTERNS } = guard;
 
 const many = (unit, before = '', after = '') => (n) => before + unit.repeat(n) + after;
 const numbered = (n, text) => Array.from({ length: n }, (_, i) => text(i)).join('');
 
+// Each case: the size, the line of a size, the verdict for it, then a target to put at its end and the rule
+// that finds it there. A check that gives up early would be fast as well, and would miss the target.
 const LINES = {
   // A name that a rule starts from, again and again, and no target.
-  'rm': [4000, many('rm ')],
-  'rm and a name': [2000, many('rm a ')],
-  'rm and a name, then many names': [1500, (n) => 'rm a '.repeat(n) + 'b '.repeat(n)],
-  'rm and an option': [2000, many('rm -a ')],
-  'rm and a name that starts like a home': [1500, many('rm ~x ')],
-  'rm and a folder that starts like a system folder': [1500, many('rm /etcx ')],
-  'rm and quoted names': [1500, many('rm "a" ')],
-  'rm of a path of parents': [6000, many('../', 'rm ', 'x')],
-  'dd': [5000, many('dd a ')],
-  'mkfs': [5000, many('mkfs ')],
-  'chmod': [5000, many('chmod a ')],
-  'git push': [3000, many('git push ')],
-  'git push, then many words': [3000, (n) => 'git push '.repeat(n) + 'a '.repeat(n)],
-  'git push and letters that are no flag': [12000, many('f', 'git push -', '!')],
-  'git as the value of an option': [1200, many('-c git ', 'git ')],
-  'git reset': [4000, many('git reset ')],
-  'git clean': [3000, many('git clean ')],
-  'docker as the value of an option': [800, many('-H docker ', 'docker ')],
-  'docker system prune': [1500, many('docker system prune ')],
-  'docker compose down': [1500, many('docker compose down ')],
+  'rm': [4000, many('rm '), 'allowed', '~', 'rm-home'],
+  'rm and a name': [2000, many('rm a '), 'allowed', '~', 'rm-home'],
+  'rm and a name, then many names': [1500, (n) => 'rm a '.repeat(n) + 'b '.repeat(n), 'allowed', '~', 'rm-home'],
+  'rm and an option': [2000, many('rm -a '), 'allowed', '~', 'rm-home'],
+  'rm and a name that starts like a home': [1500, many('rm ~x '), 'rm-home', '; rm -r /', 'rm-root'],
+  'rm and a folder that starts like a system folder': [1500, many('rm /etcx '), 'allowed', '/etc', 'rm-system'],
+  'rm and quoted names': [1500, many('rm "a" '), 'allowed', '"$HOME"', 'rm-home-var'],
+  'rm of a path of parents': [6000, many('../', 'rm ', 'x'), 'allowed', ' ..', 'rm-parent'],
+  'dd': [5000, many('dd a '), 'allowed', 'of=/dev/sda', 'dd-disk'],
+  'mkfs': [5000, many('mkfs '), 'allowed', '/dev/sda', 'mkfs'],
+  'chmod': [5000, many('chmod a '), 'allowed', '777 b', 'chmod-777'],
+  'git push': [3000, many('git push '), 'allowed', '-f origin main', 'git-force-main'],
+  'git push, then many words': [3000, (n) => 'git push '.repeat(n) + 'a '.repeat(n), 'allowed', '-f main', 'git-force-main'],
+  'git push and letters that are no flag': [12000, many('f', 'git push -', '!'), 'allowed', ' --force main', 'git-force-main'],
+  'git as the value of an option': [1200, many('-c git ', 'git '), 'allowed', 'push -f origin main', 'git-force-main'],
+  'git reset': [4000, many('git reset '), 'allowed', '--hard', 'git-reset-hard'],
+  'git clean': [3000, many('git clean '), 'allowed', '-fd', 'git-clean-f'],
+  'docker as the value of an option': [800, many('-H docker ', 'docker '), 'allowed', 'volume rm a', 'docker-vol-rm'],
+  'docker system prune': [1500, many('docker system prune '), 'docker-prune', '; docker volume rm a', 'docker-vol-rm'],
+  'docker compose down': [1500, many('docker compose down '), 'allowed', '-v', 'docker-vol-rm'],
   // A mode, where two readings fit each part.
-  'chmod with a long mode': [1000, many('u+r,', 'chmod ', 'u+rz 777')],
+  'chmod with a long mode': [1000, many('u+r,', 'chmod ', 'u+rz 777'), 'chmod-777', ' ; rm -r /', 'rm-root'],
   // Functions.
-  'functions in comments': [3000, many('# a() {\n', 'x() {\n')],
-  'functions in comments, then calls': [1500, (n) => '# a() {\n'.repeat(n) + 'b|b& '.repeat(n)],
-  'functions of many names, then calls of many others': [1000, (n) => numbered(n, (i) => `# a${i}() {\n`) + numbered(n, (i) => `b${i}|b${i}& `)],
-  ':(){ and a pipe': [800, many(':(){ :|')],
+  'functions in comments': [3000, many('# a() {\n', 'x() {\n'), 'allowed', 'x|x& }', 'fork-bomb'],
+  'functions in comments, then calls': [1500, (n) => '# a() {\n'.repeat(n) + 'b|b& '.repeat(n), 'allowed', 'a|a& }', 'fork-bomb'],
+  'functions of many names, then calls of many others': [1000, (n) => numbered(n, (i) => `# a${i}() {\n`) + numbered(n, (i) => `b${i}|b${i}& `), 'allowed', 'a0|a0& }', 'fork-bomb'],
+  ':(){ and a pipe': [800, many(':(){ :|'), 'allowed', ':& };:', 'fork-bomb'],
   // Downloads.
-  'a pipeline of downloads': [800, many('curl x | ')],
-  'a pipeline of downloads and interpreters': [500, many('curl x | python3 a | ')],
-  'a long option of a shell': [14000, many('c', 'sh -', '! $(curl x)')],
+  'a pipeline of downloads': [800, many('curl x | '), 'allowed', 'bash', 'curl-pipe-sh'],
+  'a pipeline of downloads and interpreters': [500, many('curl x | python3 a | '), 'allowed', 'python3', 'curl-pipe-sh'],
+  'a long option of a shell': [14000, many('c', 'sh -', '! $(curl x)'), 'allowed', ' ; sh -c "$(curl x)"', 'curl-subst-sh'],
   // sudo.
-  'sudo': [6000, many('sudo ')],
-  'sudo and an option': [1500, many('sudo -n ', '', 'arm rm')],
-  'sudo as the value of an option': [1500, many('-u sudo ', 'sudo ', 'x rm')],
-  'sudo and a command': [2000, many('sudo a ', '', 'rm x')],
+  'sudo': [6000, many('sudo '), 'allowed', 'rm x', 'sudo-rm'],
+  'sudo and an option': [1500, many('sudo -n ', '', 'arm rm'), 'allowed', ' ; sudo -n rm x', 'sudo-rm'],
+  'sudo as the value of an option': [1500, many('-u sudo ', 'sudo ', 'x rm'), 'allowed', ' ; sudo -u sudo rm x', 'sudo-rm'],
+  'sudo and a command': [2000, many('sudo a ', '', 'rm x'), 'allowed', ' ; sudo -n rm x', 'sudo-rm'],
   // Programs that a command runs.
-  'find with many -exec': [1500, many('-exec rm a \\; ', 'find . ')],
-  'xargs': [1000, many('xargs rm ')],
+  'find with many -exec': [1500, many('-exec rm a \\; ', 'find . '), 'allowed', '-exec rm ~ \\;', 'rm-home'],
+  'xargs': [1000, many('xargs rm '), 'allowed', '~', 'rm-home'],
   // Heredocs that a shell reads, on a line that ends before their text.
-  'shells with a heredoc': [300, many('bash <<E ; ')],
-  'shells with a heredoc, after an rm': [300, many('bash <<E ; ', 'rm a ; ')],
-  'one shell with many heredocs': [400, many('<<E ', 'bash ')],
-  'many heredocs piped into a shell': [400, many('<<E ', 'cat ', '| bash')],
+  'shells with a heredoc': [300, many('bash <<E ; '), 'allowed', 'rm -r ~', 'rm-home'],
+  'shells with a heredoc, after an rm': [300, many('bash <<E ; ', 'rm a ; '), 'too-much-text', 'rm -r ~', 'rm-home'],
+  'one shell with many heredocs': [400, many('<<E ', 'bash '), 'allowed', '; rm -r ~', 'rm-home'],
+  'many heredocs piped into a shell': [400, many('<<E ', 'cat ', '| bash'), 'allowed', ' ; rm -r ~', 'rm-home'],
 };
+
+// Given to another process as text, so it uses nothing from here. A new line is read a few times more: that
+// is in the first round, which is not measured, and after it the engine has compiled what the line needs.
+const verdictOf = (guard, command) => {
+  const known = guard.linesRead ??= new Set();
+  for (let more = known.has(command) ? 0 : 8; more > 0; more--) guard.checkCommand(command, 'strict');
+  known.add(command);
+  const r = guard.checkCommand(command, 'strict');
+  return r.blocked ? r.pattern.id : 'allowed';
+};
+// The text of a heredoc is read by the rules and as commands, which can find more.
+const asText = (line) => `bash <<'END'\n${line}\nEND`;
+const TEXTS = { 'rm and a name': 'allowed', 'git push': 'allowed', 'sudo and a command': 'sudo-rm', 'functions in comments': 'allowed', 'a pipeline of downloads': 'allowed', 'docker system prune': 'docker-prune', 'chmod with a long mode': 'chmod-777' };
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('as a command', () => {
-    assertInStep(SCRIPT, (guard, command) => { guard.checkCommand(command, 'strict'); },
-      Object.entries(LINES).map(([id, [size, input]]) => ({ id, size, input })));
+    assertInStep(SCRIPT, verdictOf, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
   });
   it('as the text that a shell runs', () => {
-    assertInStep(SCRIPT, (guard, command) => { guard.checkCommand(command, 'strict'); },
-      ['rm and a name', 'git push', 'sudo and a command', 'functions in comments', 'a pipeline of downloads', 'docker system prune', 'chmod with a long mode']
-        .map((id) => ({ id, size: LINES[id][0], input: (n) => `bash <<'END'\n${LINES[id][1](n)}\nEND` })));
+    assertInStep(SCRIPT, verdictOf, Object.entries(TEXTS).map(([id, verdict]) => ({ id, size: LINES[id][0], input: (n) => asText(LINES[id][1](n)), verdict })));
+  });
+  it('and a target at its end is found', () => {
+    for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {
+      for (const n of [1, 3, size]) assert.strictEqual(verdictOf(guard, input(n) + target), rule, `${id}, ${n}`);
+      if (verdict !== 'too-much-text') assert.strictEqual(verdictOf(guard, input(3)), verdict, `${id}, a short one`);
+    }
   });
 });
 

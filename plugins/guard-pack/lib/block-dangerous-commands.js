@@ -468,25 +468,38 @@ function forkBomb(text) {
     reading.set(at, many);
   };
   for (const m of text.matchAll(FORK_START)) goOn(m.index + m[0].length, new Set([m[1]]));
+  const ends = { quote: nextOf(text, "'"), line: nextOf(text, '\n') };
   for (let at = 0; at < text.length; at++) {
     const names = reading.get(at);
     if (!names) continue;
     if (names.has(calls.get(at))) return true;
-    const next = afterBodyPart(text, at);
+    const next = afterBodyPart(text, at, ends);
     if (next > 0) goOn(next, names);
   }
   return false;
 }
 
+// The next place of a character, or the length of the text, asked for places that only go up. Many places
+// can share one answer, so it is looked for once.
+function nextOf(text, ch) {
+  let found = -1;
+  return (at) => {
+    if (found < at) { found = text.indexOf(ch, at); if (found < 0) found = text.length; }
+    return found;
+  };
+}
+
 // Where the body of a function goes on after the character, quoted text or comment at this place, or -1.
-const DOUBLE_QUOTED = /"(?:\\[\s\S]|[^"\\])*"/y;
-function afterBodyPart(text, at) {
+function afterBodyPart(text, at, ends) {
   const ch = text[at];
   if (ch === '{' || ch === '}') return -1;
   if (ch === '\\') return at + 1 < text.length ? at + 2 : -1;
-  if (ch === "'") return text.indexOf("'", at + 1) + 1 || -1;
-  if (ch === '"') { DOUBLE_QUOTED.lastIndex = at; return DOUBLE_QUOTED.test(text) ? DOUBLE_QUOTED.lastIndex : -1; }
-  if (ch === '#' && (at === 0 || /[\s;&|{(]/.test(text[at - 1]))) { const end = text.indexOf('\n', at); return end < 0 ? text.length : end; }
+  if (ch === "'") { const end = ends.quote(at + 1); return end < text.length ? end + 1 : -1; }
+  if (ch === '"') {
+    for (let i = at + 1; i < text.length; i++) if (text[i] === '\\') i++; else if (text[i] === '"') return i + 1;
+    return -1;
+  }
+  if (ch === '#' && (at === 0 || /[\s;&|{(]/.test(text[at - 1]))) return ends.line(at);
   return at + 1;
 }
 

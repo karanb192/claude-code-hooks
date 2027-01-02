@@ -1776,20 +1776,35 @@ function writesCommit(p, views, branch) {
 // Another repository the command names is not trusted yet (its config can name
 // programs git runs), so its branch is read from files and nothing is run there.
 // Only small regular files are read: a FIFO or device would hang the hook.
+//
+// disk holds what was read for the line that is judged, so that no file is read twice for it, whichever
+// calls, repositories, worktrees and links on it lead there. A file is read when its answer is first
+// needed. checkCommand drops all of it with the line: the disk can change before the next one.
+let disk = null;
+const newDisk = () => ({ files: new Map(), gitDirs: new Map(), heads: new Map(), commonDirs: new Map(), packed: new Map(), names: new Map(), loose: new Map() });
+function kept(known, key, work) {
+  if (!known.has(key)) known.set(key, work(key));
+  return known.get(key);
+}
+
 function readSmall(file, max = 4096) {
   try {
     const st = fs.statSync(file);
-    return st.isFile() && st.size <= max ? fs.readFileSync(file, 'utf8') : null;
+    return st.isFile() && st.size <= max ? kept(disk.files, realPath(file), () => fs.readFileSync(file, 'utf8')) : null;
   } catch {
     return null;
   }
 }
 
 // The git dir that serves a work directory: a .git directory, or the gitdir:
-// line of a .git file (a linked worktree), in it or the nearest parent. known
-// holds the answers for the folders of one line, parents included.
-function findGitDir(start, known) {
-  try { if (!fs.statSync(start).isDirectory()) return null; } catch { return null; }
+// line of a .git file (a linked worktree), in it or the nearest parent. The
+// answer holds for every folder on the way up as well.
+function findGitDir(start) {
+  const known = disk.gitDirs;
+  if (known.has(start)) return known.get(start);
+  let isFolder = false;
+  try { isFolder = fs.statSync(start).isDirectory(); } catch {}
+  if (!isFolder) { known.set(start, null); return null; }
   const passed = [];
   let found = null;
   for (let d = start; ; d = path.dirname(d)) {
@@ -1812,27 +1827,26 @@ function findGitDir(start, known) {
 
 // The branch HEAD names, or '' when it is detached or cannot be read.
 function headBranch(gitDir) {
-  const m = gitDir ? /^ref: refs\/heads\/(.+?)\s*$/.exec(readSmall(path.join(gitDir, 'HEAD')) || '') : null;
-  return m ? m[1] : '';
+  if (!gitDir) return '';
+  return kept(disk.heads, path.join(gitDir, 'HEAD'), (file) => (/^ref: refs\/heads\/(.+?)\s*$/.exec(readSmall(file) || '') || [])[1] || '');
 }
 
-// The folders that hold the branches of a git dir, each with the names in its packed-refs: the git dir
-// and, for a linked worktree, its common dir.
-function branchFolders(gitDir) {
-  const common = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
-  return [...new Set([gitDir, common ? path.resolve(gitDir, common) : gitDir])].map((folder) => {
-    const packed = readSmall(path.join(folder, 'packed-refs'), 1 << 20) || '';
-    return { folder, packed: new Set(packed.split('\n').map((l) => l.slice(l.lastIndexOf(' ')))) };
-  });
-}
+// The names in the packed-refs of a folder, each as the end of its line.
+const packedRefs = (folder) => kept(disk.packed, path.join(folder, 'packed-refs'), (file) => {
+  const text = readSmall(file, 1 << 20) || '';
+  return kept(disk.names, text, () => new Set(text.split('\n').map((l) => l.slice(l.lastIndexOf(' ')))));
+});
 
-// A local branch of that name exists, as a loose ref or a packed-refs line.
-function hasBranch(folders, name) {
-  if (!/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
-  return folders.some(({ folder, packed }) => {
-    try { if (fs.statSync(path.join(folder, 'refs', 'heads', name)).isFile()) return true; } catch {}
-    return packed.has(' refs/heads/' + name);
+// A local branch of that name exists: a loose ref or a packed-refs line, in
+// the git dir or, for a linked worktree, its common dir.
+function hasBranch(gitDir, name) {
+  if (!gitDir || !/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
+  const common = kept(disk.commonDirs, gitDir, () => {
+    const named = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
+    return named ? path.resolve(gitDir, named) : gitDir;
   });
+  const isLoose = (file) => { try { return fs.statSync(file).isFile(); } catch { return false; } };
+  return [...new Set([gitDir, common])].some((folder) => kept(disk.loose, path.join(folder, 'refs', 'heads', name), isLoose) || packedRefs(folder).has(' refs/heads/' + name));
 }
 
 // What each of these folders, taken one after the other, leads to from dir, as path.resolve gives it.
@@ -1852,12 +1866,6 @@ function folderFrom(dir, steps) {
   }
   for (; up > 0 && dir !== '/'; up--) dir = path.dirname(dir);
   return names.length ? (dir === '/' ? '' : dir) + '/' + names.join('/') : dir;
-}
-
-// What work answers for a key, worked out once. For one line only: the disk can change before the next.
-function keep(work) {
-  const known = new Map();
-  return (key) => { if (!known.has(key)) known.set(key, work(key)); return known.get(key); };
 }
 
 // A checkout that leaves the branch as it was, or moves only to a branch that
@@ -1920,11 +1928,6 @@ function resolveBranches(cmd, sessionBranch, cwd) {
   if (!/\bgit\b/.test(cmd)) return out;
   const read = readShell(cmd);
   const session = cwd ? path.resolve(cwd) : process.cwd();
-  const gitDirs = new Map();
-  const gitDirOf = keep((folder) => findGitDir(folder, gitDirs));
-  const headOf = keep(headBranch);
-  const foldersOf = keep(branchFolders);
-  const isBranchIn = (gitDir) => (name) => !!gitDir && hasBranch(foldersOf(gitDir), name);
   let known = read.sure && read.frames.length === 1 && !read.heredocs.length && !/\$\(|`|[<>]\(/.test(cmd);
   for (const f of read.frames) {
     let dir = session;
@@ -1999,7 +2002,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       if (!STEADY_GIT.test(sub.value) || (sub.value === 'rebase' && (args.filter(a => !a.startsWith('-')).length > 1 || args.some(a => /^(?:-x|--exec|--onto|--root)/.test(a))))) known = false;
       // git resolves --git-dir against the directory every -C leads to.
       const own = where === session && gitDirArg === null;
-      const gitDir = gitDirArg !== null ? path.resolve(where, gitDirArg) : gitDirOf(where);
+      const gitDir = gitDirArg !== null ? path.resolve(where, gitDirArg) : findGitDir(where);
       const repo = gitDir || where;
       // A switch is made for this call when an && chain joins them and nothing
       // earlier in its list can skip it. One away from a protected branch that
@@ -2008,7 +2011,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
       const made = (rec) => rec.at >= 0 && lastBreak < rec.at;
       const effective = (rec) => {
         if (rec && rec.from && !made(rec)) return rec.from;
-        return rec && rec.branch !== null ? rec.branch : own ? sessionBranch() : headOf(gitDir);
+        return rec && rec.branch !== null ? rec.branch : own ? sessionBranch() : headBranch(gitDir);
       };
       if (sub.value === 'checkout' || sub.value === 'switch') {
         const now = effective(switched.get(repo));
@@ -2020,7 +2023,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
         const unresolved = words.slice(j + 1).some(x => x.dynamic || /[*?[~]|\{[^{}]*(?:,|\.\.)/.test(x.value));
         if (wrapped || unresolved) {
           // A wrapped switch may still reach a protected branch it names.
-          let maybe = unresolved ? null : switchTarget(sub.value, args, isBranchIn(gitDir));
+          let maybe = unresolved ? null : switchTarget(sub.value, args, (name) => hasBranch(gitDir, name));
           if (maybe === BACK) maybe = before.get(repo);
           const onto = from || (typeof maybe === 'string' && PROTECTED_BRANCHES.includes(maybe) ? maybe : null);
           if (onto) switched.set(repo, { branch: onto, at: -1, from: null });
@@ -2029,7 +2032,7 @@ function resolveBranches(cmd, sessionBranch, cwd) {
           known = false;
           return;
         }
-        let t = switchTarget(sub.value, args, isBranchIn(gitDir));
+        let t = switchTarget(sub.value, args, (name) => hasBranch(gitDir, name));
         if (t === KEEP) return;
         if (t === BACK) t = before.has(repo) ? before.get(repo) : null;
         switched.set(repo, { branch: t, at, from });
@@ -2264,7 +2267,11 @@ function pushesIdToSideBranch(typed) {
 // cwd is the folder the command runs in (the payload's cwd); branches are read
 // there and cd or -C in the command resolve from it.
 function checkCommand(cmd, branch = null, safetyLevel = SAFETY_LEVEL, cwd = undefined) {
-  return withRoom(String(cmd), () => checkReadings(cmd, branch, safetyLevel, cwd), () => ({ blocked: true, pattern: TOO_MUCH_TEXT, reason: TOO_MUCH_TEXT.reason }));
+  const outer = disk;
+  disk ??= newDisk();
+  try {
+    return withRoom(String(cmd), () => checkReadings(cmd, branch, safetyLevel, cwd), () => ({ blocked: true, pattern: TOO_MUCH_TEXT, reason: TOO_MUCH_TEXT.reason }));
+  } finally { disk = outer; }
 }
 
 function checkReadings(cmd, branch, safetyLevel, cwd) {
