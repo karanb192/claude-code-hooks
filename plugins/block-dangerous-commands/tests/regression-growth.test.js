@@ -60,6 +60,7 @@ const LINES = {
   'xargs': [1000, many('xargs rm ')],
   // Heredocs that a shell reads, on a line that ends before their text.
   'shells with a heredoc': [300, many('bash <<E ; ')],
+  'shells with a heredoc, after an rm': [300, many('bash <<E ; ', 'rm a ; ')],
   'one shell with many heredocs': [400, many('<<E ', 'bash ')],
   'many heredocs piped into a shell': [400, many('<<E ', 'cat ', '| bash')],
 };
@@ -73,6 +74,17 @@ describe('a long line is answered in time that grows in step with it', () => {
     assertInStep(SCRIPT, (guard, command) => { guard.checkCommand(command, 'strict'); },
       ['rm and a name', 'git push', 'sudo and a command', 'functions in comments', 'a pipeline of downloads', 'docker system prune', 'chmod with a long mode']
         .map((id) => ({ id, size: LINES[id][0], input: (n) => `bash <<'END'\n${LINES[id][1](n)}\nEND` })));
+  });
+});
+
+describe('a heredoc that a shell reads on a line that ends before its text', () => {
+  it('stands for the whole line once for each, in what the line may expand to', () => {
+    for (const [count, wanted] of [[1, null], [6, null], [7, 'too-much-text'], [300, 'too-much-text']]) {
+      for (const level of ['critical', 'high', 'strict']) {
+        const { blocked, pattern } = checkCommand('rm -rf a ; ' + 'bash <<E ; '.repeat(count), level);
+        assert.strictEqual(blocked ? pattern.id : null, wanted, `${count} at ${level}`);
+      }
+    }
   });
 });
 

@@ -2896,9 +2896,10 @@ function programTexts(read) {
 }
 
 // The heredoc bodies a shell reads as its program.
+const shellReads = (h) => shellsOf(h.cmd).length > 0 || pipesIntoShell(h.cmd);
 function shellBodies(read) {
   return read.heredocs
-    .filter((h) => hasText(h) && (shellsOf(h.cmd).length > 0 || pipesIntoShell(h.cmd)))
+    .filter((h) => hasText(h) && shellReads(h))
     .map((h) => ({ from: h.bodyStart, to: h.bodyEnd }));
 }
 
@@ -3115,7 +3116,19 @@ function rmTargets(cmd, depth = 0, budget = braceBudget()) {
     }
   }
   if (depth < 3) for (const w of programTexts(read)) for (const id of rmTargets(w.value.replace(ASSIGNMENT, ''), depth + 1, budget)) ids.add(id);
-  if (depth < 3 && src.includes('<<')) for (const { from, to } of shellBodies(readShell(src))) for (const id of rmTargets(src.slice(from, to), depth + 1, budget)) ids.add(id);
+  if (depth < 3 && src.includes('<<')) {
+    const again = readShell(src);
+    for (const { from, to } of shellBodies(again)) for (const id of rmTargets(src.slice(from, to), depth + 1, budget)) ids.add(id);
+    // The whole line stands for the text of each heredoc that has none. It is read once, and its text counts
+    // against the room of the line for each of them.
+    const without = again.heredocs.filter((h) => !hasText(h) && shellReads(h)).length;
+    if (without) {
+      const before = room;
+      for (const id of rmTargets(src, depth + 1, budget)) ids.add(id);
+      if (room !== null) room -= (before - room) * (without - 1);
+      if (room < 0) throw new TooMuchText();
+    }
+  }
   ids.delete(null);
   return ids;
 }
