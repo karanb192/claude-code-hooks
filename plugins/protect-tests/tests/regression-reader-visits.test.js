@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * protect-tests reads a line once: for a line twice as long it does twice the
- * work, whatever two constructs the line is made of. Work is counted, not timed
+ * work, whatever two constructs the line is made of, by turns or one list after
+ * the other. Work is counted, not timed
  * (see tests/visits.js), so the answer is the same on every machine.
  *
  * Run: node --test plugins/protect-tests/tests/regression-reader-visits.test.js
@@ -36,18 +37,42 @@ const PIECES = {
 const STRUCTURE = ['heredoc', 'heredoc with no text', '<<-', "$( )", 'open $(', '` `', "' '", '" "', 'open "', '${a:-b}', 'subshell', 'open (', '((a) )', '$((a) )', '(( )) with <<', 'open ((', ';', '|', '{ }', 'brace list', '>', '<( )', 'array', 'a=null', 'for', 'done', 'if', 'case', 'cat $a', 'sudo', 'xargs', 'sh -c'];
 const NESTED = { 'in " "': (text) => `x "${text}"`, 'in $( )': (text) => `x $(${text})`, 'in a loop': (text) => `for a in b /dev/null; do ${text}; done`, 'as operands': (text) => `rm ${text}` };
 
-function outOfStep(names, nest) {
-  const found = [];
-  for (const a of names) for (const b of names) {
-    const pair = PIECES[a] + PIECES[b];
-    const short = work(nest(pair.repeat(SIZE)));
-    const long = work(nest(pair.repeat(SIZE * 2)));
-    // A line that is refused for holding too much is not read to its end.
-    const times = long.visits / short.visits;
-    if (short.result === long.result && times > LIMIT) found.push(`${a}, ${b}: ${long.visits} visits, ${times.toFixed(2)} times those of half the line`);
+const many = (piece, size) => Array.from({ length: size }, (_, i) => piece(i)).join('');
+// Lists in which each item has a name of its own. Two of them on one line grow at once, and
+// each can be read again for every item of the other.
+const LISTS = {
+  'redirects': i => `> f${i} `, 'numbered redirects': i => `${i % 9 + 1}> f${i} `, 'copies': i => `${i % 9 + 1}>&${i % 7 + 1} `, '2>&1 > f': i => `2>&1 > f${i} `, '>> f': i => `>> f${i} `, '&> f': i => `&> f${i} `, 'two redirects to one file': () => '> f 2> f ', 'inputs': i => `< f${i} `,
+  'operands': i => `f${i} `, 'null operands': () => '/dev/null ', 'paths': i => `d${i}/f${i} `, 'options': i => `-x${i} `, 'starters': () => 'sudo ', 'starters with a value': i => `env a${i}=b `, 'brace lists': i => `{a${i},b} `, 'pipes': i => `| tee f${i} `, 'substitutions': i => `$(a${i}) `,
+  'heredocs': i => `cat <<E${i} > f${i}\nx\nE${i}\n`, 'heredoc marks': i => `<<E${i} `, 'here-strings': i => `<<< a${i} `, 'commands': i => `: > f${i}; `, 'copies of null': i => `cp /dev/null f${i}; `, 'xargs': i => `| xargs -I{} cp {} f${i} `, 'sh -c': i => `sh -c 'a > f${i}'; `,
+  'assignments': i => `v${i}=/dev/null; `, 'assignments of one name': () => 'v=/dev/null; ', 'assignments in front': i => `v${i}=a `, 'arrays': i => `v${i}=(a b); `, 'uses': i => `cat $v${i} > f; `, 'variables': i => `$v${i} `, 'reads': i => `read v${i}; `,
+  'if': i => `if a; then v${i}=; `, 'fi': () => 'fi; ', 'for': i => `for v${i} in a b; do `, 'done': () => 'done; ', 'branches of case': i => `a${i}) v${i}=;; `, '&&': i => `a && v${i}=; `, 'groups': i => `(v${i}=a); `, '{': () => '{ ', '} > f': i => `} > f${i}; `, 'functions': i => `g${i}() { a; }; `,
+};
+const BLOCKS = { 'if': ['if a; then ', 'fi; '], 'else': ['if a; then b; else ', 'fi; '], 'for': ['for s in b /dev/null; do ', 'done; '], 'while': ['while a; do ', 'done; '], 'case': ['case a in b) ', ';; esac; '], '{ }': ['{ ', '}; '] };
+const MEET = {
+  'many names of read and many words': n => `echo ${many(i => `w${i} `, n)}| read ${many(i => `v${i} `, n)}`,
+  'many names of read in a loop, and many lines': n => `printf '${many(i => `w${i}\\n`, n)}' | while read ${many(i => `v${i} `, n)}; do a; done`,
+  'many redirects on many commands, then on one': n => `${many(i => `: ${many(k => `> f${i}${k} `, 8)}; `, n)}: ${many(i => `> g${i} `, n)}`,
+  'copies of descriptors between redirects': n => `: ${many(i => `> f${i} 2>&1 >&2 `, n)}`,
+  'many programs that start one, and many operands': n => `${many(() => 'sudo ', n)}cat ${many(() => '/dev/null ', n)}> f`,
+  'many heredocs of one command, and many commands': n => `cat ${many(i => `<<E${i} `, n)}; ${many(i => `: > f${i}; `, n)}\n${many(i => `x\nE${i}\n`, n)}`,
+  'many uses in a script, and many parameters': n => `sh -c '${many(() => 'cat $1 > f; ', n)}' _ ${many(i => `p${i} `, n)}`,
+};
+for (const [block, [open, close]] of Object.entries(BLOCKS)) {
+  for (const list of ['assignments', 'reads', 'commands', 'heredocs']) {
+    MEET[`${list} inside many ${block}`] = n => `${many(() => open, n)}${many(LISTS[list], n)}${many(() => close, n)}`;
+    MEET[`${list} at each level of many ${block}`] = n => `${many(i => open + LISTS[list](i), n)}${many(() => close, n)}`;
   }
-  return found;
 }
+
+function tooMuch(name, line) {
+  const short = work(line(SIZE));
+  const long = work(line(SIZE * 2));
+  // A line that is refused for holding too much is not read to its end.
+  const times = long.visits / short.visits;
+  return short.result === long.result && times > LIMIT ? [`${name}: ${long.visits} visits, ${times.toFixed(2)} times those of half the line`] : [];
+}
+const everyPair = (names, line) => names.flatMap(a => names.flatMap(b => tooMuch(`${a}, ${b}`, line(a, b))));
+const outOfStep = (names, nest) => everyPair(names, (a, b) => (n) => nest((PIECES[a] + PIECES[b]).repeat(n)));
 
 describe('the work of protect-tests grows in step with the line', () => {
   it('for every two constructs, one after the other', () => {
@@ -58,4 +83,10 @@ describe('the work of protect-tests grows in step with the line', () => {
       assert.deepStrictEqual(outOfStep(STRUCTURE, nest), []);
     });
   }
+  it('for every two lists, one after the other', () => {
+    assert.deepStrictEqual(everyPair(Object.keys(LISTS), (a, b) => (n) => many(LISTS[a], n) + many(LISTS[b], n)), []);
+  });
+  it('where a list meets many blocks, names or operands', () => {
+    assert.deepStrictEqual(Object.entries(MEET).flatMap(([name, line]) => tooMuch(name, line)), []);
+  });
 });
