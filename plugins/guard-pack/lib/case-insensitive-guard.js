@@ -425,22 +425,21 @@ function programName(word) {
 // a wrapper counts only in lower case.
 function peelWrappers(tokens, plain = false) {
   let chdir = null, xargs = null, negated = false, inShell = true, plainRun = true, inert = false;
-  for (let guard = 0; guard < 1000 && tokens.length; guard++) {
-    let lead = 0;
-    while (lead < tokens.length && ENV_ASSIGN.test(tokens[lead].text)) lead++;
-    tokens = tokens.slice(lead);
-    if (!tokens.length) break;
-    const t = tokens[0].text;
+  let at = 0; // the first word that is not peeled off yet
+  for (let guard = 0; guard < 1000 && at < tokens.length; guard++) {
+    while (at < tokens.length && ENV_ASSIGN.test(tokens[at].text)) at++;
+    if (at === tokens.length) break;
+    const first = tokens[at], t = first.text;
     if (SHELL_KEYWORDS.has(t) || t === '!') {
       if (t === '!') negated = true;
-      tokens = tokens.slice(1);
+      at++;
       continue;
     }
     const name = plain || WRAPPERS[path.basename(t)] ? path.basename(t) : programName(t);
     const w = WRAPPERS[name];
     if (!w) break;
     const opts = [];
-    let i = 1;
+    let i = at + 1;
     while (i < tokens.length) {
       const a = tokens[i].text;
       if (a === '--') { i++; break; }
@@ -463,7 +462,7 @@ function peelWrappers(tokens, plain = false) {
       }
     }
     if (opts.some(([f]) => f !== '-p') || (opts.length && !/^(command|time)$/.test(name))) plainRun = false;
-    if (!/^(command|builtin|time)$/.test(t) || !plainRun || (t === 'time' && tokens[0].quoted)) inShell = false;
+    if (!/^(command|builtin|time)$/.test(t) || !plainRun || (t === 'time' && first.quoted)) inShell = false;
     const asks = { command: ['-v', '-V'], sudo: ['-l', '-v', '-K', '-V', '--list', '--validate', '--version'] }[name];
     if (asks && opts.some(([f]) => asks.includes(f))) inert = true;
     for (let s = 0; s < (w.skip || 0) && i < tokens.length; s++) i++;
@@ -479,9 +478,9 @@ function peelWrappers(tokens, plain = false) {
         else if ((f === '-d' || f === '--delimiter') && v) { xargs.split = 'delim'; xargs.delim = v === '\\n' ? '\n' : v === '\\t' ? '\t' : v[0]; }
       }
     }
-    tokens = tokens.slice(i);
+    at = i;
   }
-  return { tokens, chdir, xargs, negated, inShell, plainRun, inert };
+  return { tokens: tokens.slice(at), chdir, xargs, negated, inShell, plainRun, inert };
 }
 
 // `find [-H|-L|-P|-E|-X|-s|-x|-d|-D opts|-O<n>|-f path]… <paths…> <expression>`:
@@ -541,10 +540,12 @@ function findPrintsPaths(expr) {
 // What `echo ARGS` writes, split the way xargs reads it. Records the shell
 // output cannot pin down (globbed args, backslashes that some echos expand,
 // quotes xargs would reinterpret) are left out.
-function xargsItems(echoArgs, mode) {
+// `work` is told of every text before it is read, see MOST_WORK.
+function xargsItems(echoArgs, mode, work) {
   let k = 0, newline = true;
   while (k < echoArgs.length && /^-[neE]+$/.test(echoArgs[k].text)) { if (echoArgs[k].text.includes('n')) newline = false; k++; }
   let args = echoArgs.slice(k);
+  for (const { text } of args) work(text.length + WORD_COST);
   if (args.some(hasGlob)) {
     if (mode.split !== 'blank') return [];
     args = args.filter(t => !hasGlob(t));
@@ -557,6 +558,7 @@ function xargsItems(echoArgs, mode) {
   else records = output.split(/[ \t\n]+/);
   const literal = mode.split === 'nul' || mode.split === 'delim';
   const expands = args.some(t => t.unresolvable);
+  for (const record of records) work(record.length + WORD_COST);
   return [...new Set(records)]
     .filter(r => r && !r.includes('\\') && (literal || !/['"]/.test(r)))
     // xargs never globs or expands ~
@@ -578,12 +580,13 @@ function resolveTarget(text, cwd, quoted = false) {
 const realFsx = {
   listDir(dir) { try { return fs.readdirSync(dir); } catch { return null; } },
   pathExists(p) { try { return fs.existsSync(p); } catch { return false; } },
-  isDirectory(p) { try { return fs.statSync(p).isDirectory(); } catch { return false; } },
+  // Not by an error for a path that is missing: making one takes longer than the question.
+  isDirectory(p) { try { return !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(); } catch { return false; } },
   // Is the name free? A dangling link takes it, and so does anything unreadable.
   nameIsFree(p) { try { fs.lstatSync(p); return false; } catch (e) { return e.code === 'ENOENT'; } },
-  isLink(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } },
+  isLink(p) { try { return !!fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink(); } catch { return false; } },
   // With every link followed and every name spelled as on disk; null when missing.
-  realPath(p) { try { return fs.realpathSync.native(p); } catch { return null; } },
+  realPath(p) { try { return fs.existsSync(p) ? fs.realpathSync.native(p) : null; } catch { return null; } },
 };
 
 // The paths of one command line, as a tree of places. A folder that many names share
@@ -624,8 +627,8 @@ class Place {
     for (; at.text === undefined; at = at.up) names.push(at.name);
     return at.text + (at.up && names.length ? path.sep : '') + names.reverse().join(path.sep);
   }
-  get isDirectory() { return this.isFolder ??= this.tree.fsx.isDirectory(this.path); }
-  get exists() { return this.isThere ??= this.tree.fsx.pathExists(this.path); }
+  get isDirectory() { return this.isFolder ??= this.tree.askDisk().isDirectory(this.path); }
+  get exists() { return this.isThere ??= this.tree.askDisk().pathExists(this.path); }
   // Is it there, with every folder on the way to it?
   get isReached() {
     const way = [];
@@ -637,14 +640,15 @@ class Place {
   // The place with every link followed and every name spelled as on disk; null when missing.
   get real() {
     if (this.isReal === undefined) {
-      const real = this.tree.fsx.realPath ? this.tree.fsx.realPath(this.path) : this.path;
+      const real = this.tree.fsx.realPath ? this.tree.askDisk().realPath(this.path) : this.path;
       this.isReal = real ? this.tree.at(real) : null;
     }
     return this.isReal;
   }
   get entries() { // null when it cannot be listed
     if (this.listing === undefined) {
-      const names = this.tree.fsx.listDir(this.path);
+      const names = this.tree.askDisk().listDir(this.path);
+      this.tree.spend(names ? names.length : 0);
       this.listing = names ? { names, asked: 0, exact: null, folded: null } : null;
     }
     return this.listing;
@@ -674,11 +678,18 @@ class Places {
     this.fsx = fsx;
     this.roots = new Map();
     this.last = null;
+    this.followsXargs = false; // the line has an xargs command: count the work
+    this.work = 0;
     const home = os.homedir();
     for (const root of [cwd, home]) if (root && path.isAbsolute(root)) this.trust(root);
     this.home = path.isAbsolute(home) ? this.at(path.resolve(home)) : null;
     this.lost = new Place(this, this.root(path.sep), '\0'); // stands for a folder that is not followed any more
   }
+  spend(characters) {
+    if (this.followsXargs && (this.work += characters) > MOST_WORK) throw new TooMuchText();
+  }
+  askDisk() { this.spend(DISK_COST); return this.fsx; }
+  spendOn(tok) { this.spend(tok.text.length + WORD_COST); }
   root(name) {
     if (!this.roots.has(name)) { this.roots.set(name, new Place(this, null, name)); this.roots.get(name).clash = null; }
     return this.roots.get(name);
@@ -709,6 +720,7 @@ class Places {
   inHome(tok) { return !tok.quoted && /^~(\/|$)/.test(tok.text); }
   // The place a token names from a folder, by its text; null when that is not known.
   resolve(tok, from) {
+    this.spendOn(tok);
     if (this.inHome(tok)) return this.home ? this.home.down(tok.text.slice(1)) : from && from.down(os.homedir() + tok.text.slice(1));
     return path.isAbsolute(tok.text) ? this.at(path.resolve(tok.text)) : from && from.down(tok.text);
   }
@@ -716,6 +728,7 @@ class Places {
   // before it goes up, so `link/../a` is beside the folder that `link` points to.
   // null without a `..`, or when a folder on the way is missing (the call fails).
   throughLinks(tok, from) {
+    this.spendOn(tok);
     let { text } = tok;
     if (!this.fsx.realPath || !/(^|\/)\.\.(\/|$)/.test(text)) return null;
     let at = from;
@@ -750,18 +763,56 @@ class Places {
   }
 }
 
+// The parts of a text around each place of `marker`, as text.split(marker) gives them, in
+// one pass: split can compare a long marker again at every step. `back[i]` is how much of
+// the start of the marker also ends at its character i.
+function splitterAt(marker) {
+  const back = new Int32Array(marker.length);
+  const next = (code, k) => {
+    while (k && code !== marker.charCodeAt(k)) k = back[k - 1];
+    return code === marker.charCodeAt(k) ? k + 1 : 0;
+  };
+  for (let i = 1; i < marker.length; i++) back[i] = next(marker.charCodeAt(i), back[i - 1]);
+  return (text) => {
+    const parts = [];
+    let from = 0, k = 0;
+    for (let i = 0; i < text.length; i++) {
+      k = next(text.charCodeAt(i), k);
+      if (k < marker.length) continue;
+      parts.push(text.slice(from, i + 1 - k));
+      from = i + 1;
+      k = 0;
+    }
+    parts.push(text.slice(from));
+    return parts;
+  };
+}
+
 // xargs -I and -J put every item into every place of every word that has the string.
-// How much text does that make, beyond using each item once? Counted, not made.
-function repeatedText(words, items, repl) {
+// `templates` are the words, each split at the string once, for all items. How much text
+// do they make, beyond using each item once? Counted, not made.
+function repeatedText(templates, items, repl) {
   const length = items.reduce((n, item) => n + item.text.length, 0);
   let made = 0, used = 0;
-  for (const { text } of words) {
-    const places = text.split(repl).length - 1;
+  for (const { word, parts } of templates) {
+    const places = parts.length - 1;
     if (!places) continue;
-    made += items.length * (text.length - places * repl.length + (used++ ? WORD_COST : 0)) + places * length;
+    made += items.length * (word.text.length - places * repl.length + (used++ ? WORD_COST : 0)) + places * length;
   }
   return used ? made - length : 0;
 }
+
+// Following xargs is the one thing here whose work can grow with the product of two or
+// more parts of a line: its items, the words and places they go into, the string that
+// marks the places, and the folders the names may be in. So in a line with an xargs all
+// work is counted, where it happens and before it is done: the characters that are looked
+// at or written, WORD_COST for each word, DISK_COST for each question to the disk, and the
+// folders a step adds up. Past the bound the line is refused. The dearest lines under it
+// take about 170 ms with Node 18 on a laptop; everyday lines need a few thousand.
+const WORD_COST = 32; // what one more word counts for, in characters
+const MOST_WORK = 1 << 21;
+const TIMES_READ = 3; // the line itself: without comments, as commands, as words
+const DISK_COST = 128; // what a question to the disk counts for
 
 // Programs that empty, replace or delete a file named on their command line.
 // `arg` and `long`: options that take a value, as in WRAPPERS. `out`: options whose
@@ -842,7 +893,7 @@ function fileWrites(cmd, args, appended) {
   // A size after `+` or `>` only makes the file longer.
   if (cmd === 'truncate' && valueOf('-s', '--size').some(v => /^[+>]/.test(v.text))) return [];
   if (cmd === 'truncate' || cmd === 'shred') return operands.map(tok => ({ tok }));
-  if (cmd === 'dd' && ['oflag=\\S*append', 'conv=\\S*notrunc'].every(f => operands.some(t => new RegExp(`^${f}`).test(t.text)))) return [];
+  if (cmd === 'dd' && [/^oflag=\S*append/, /^conv=\S*notrunc/].every(f => operands.some(t => f.test(t.text)))) return [];
   if (cmd === 'dd') return operands.filter(t => t.text.startsWith('of=')).map(t => ({ tok: { ...t, text: t.text.slice(3) } }));
   if (writer.out) {
     // These keep a downloaded file that is there, or add to it. The other files the
@@ -988,7 +1039,6 @@ const LEAVES_NAMES = new Set(['echo', 'printf', 'cat', 'true', ':', 'test', '[',
 // `$` is unknown and names of programs count only in lower case.
 const MOST_DIRS = 64, MOST_SHELL_DIRS = 256;
 const MOST_REPEATED = 65536; // characters that xargs -I or -J adds by using its items again
-const WORD_COST = 32; // what one more word counts for, in characters
 const LONGEST_MISSING = 1024; // characters of a folder that is not on the disk
 function walk(command, cwd, tree, plain) {
   const { fsx } = tree, LOST = [tree.lost];
@@ -1058,6 +1108,7 @@ function walk(command, cwd, tree, plain) {
     if (a === null || a === b) return b;
     if (b === null) return a;
     if (a === LOST || b === LOST) return LOST;
+    tree.spend(WORD_COST + a.length + b.length);
     return [...new Set([...a, ...b])];
   };
   // Past this many folders, or in a long one that is not there, the folder is no
@@ -1069,6 +1120,7 @@ function walk(command, cwd, tree, plain) {
 
   // The place a token names for the system, from folder d.
   const isRelative = (tok) => !path.isAbsolute(tok.text) && !tree.inHome(tok);
+  const spendOnAll = (toks) => { if (tree.followsXargs) for (const tok of toks) tree.spendOn(tok); };
   const place = (tok, d) => tok.unresolvable || hasGlob(tok) ? null
     : d === tree.lost && isRelative(tok) ? d.sub(path.basename(tok.text))
     : tree.throughLinks(tok, d) ?? tree.resolve(tok, d);
@@ -1076,7 +1128,10 @@ function walk(command, cwd, tree, plain) {
   const onDisk = (d) => d.isDirectory || !!d.entries;
   // Folder d is not on the disk and the name does not lead out of it, so there is
   // nothing it can hit.
-  const nowhere = (tok, d) => !!d && !isLost(d) && !onDisk(d) && isRelative(tok) && !/(^|\/)\.\.(\/|$)/.test(tok.text);
+  const nowhere = (tok, d) => {
+    tree.spendOn(tok);
+    return !!d && !isLost(d) && !onDisk(d) && isRelative(tok) && !/(^|\/)\.\.(\/|$)/.test(tok.text);
+  };
   const placesIn = (tok, dirs) => (dirs || [null]).map(d => [place(tok, d), d]).filter(([p]) => p);
   // The same, where what the command does to the name matters to a later step.
   const placesHeld = (tok, dirs) => placesIn(tok, (dirs || [null]).filter(d => madeDirs.has(d) || !nowhere(tok, d)));
@@ -1125,6 +1180,7 @@ function walk(command, cwd, tree, plain) {
   // A name that was free is taken by what is written to it.
   const fill = (place) => { if (names.touched.length && entryOf(place).now === null) names.set(entryOf(place), place.name); };
   const judgeWrites = (cmd, args, dirs, appended) => {
+    spendOnAll(args);
     const writes = fileWrites(cmd, args, appended);
     // Is every written name on the line? `cp -n` and `tee -a` overwrite nothing, but
     // they do fill a name that is free.
@@ -1174,6 +1230,7 @@ function walk(command, cwd, tree, plain) {
   // A rename frees the old name, when the new one was not taken. Options other than
   // -f and -v can make it a dry run, or leave the file where it is.
   const noteRename = (args, dirs, sure, happens) => {
+    spendOnAll(args);
     const { opts, operands } = readOptions(args, COPY);
     const into = opts.some(([f]) => isOption(f, '-t', '--target-directory'));
     for (const t of into ? operands : operands.slice(0, -1)) for (const [p] of placesHeld(t, dirs)) markGone(p);
@@ -1189,6 +1246,14 @@ function walk(command, cwd, tree, plain) {
   };
 
   const segs = splitSegments(plain ? preprocess(command) : blankArithmetic(preprocess(command)), plain);
+  let counted = false;
+  const countAll = () => {
+    if (counted) return;
+    counted = tree.followsXargs = true;
+    for (const { text } of segs) tree.spend(TIMES_READ * text.length + WORD_COST);
+  };
+  // An xargs that is spelled in another way is seen when its command is read.
+  if (tree.followsXargs || segs.some(({ text }) => /xargs/i.test(text))) countAll();
   let pipeSrc = null; // the previous segment's command, read by a piped xargs
   let piped = new Set(); // the words of the pipeline so far
   for (let si = 0; si < segs.length; si++) {
@@ -1380,22 +1445,32 @@ function walk(command, cwd, tree, plain) {
     // output lies under PATHS, so deleting it is a delete under those paths.
     let appended = !!peeled.xargs && !peeled.xargs.repl;
     if (peeled.xargs && src) {
+      countAll();
       const found = src.cmd === 'find' ? findArgs(src.args) : null;
       if (found && DELETERS.test(cmd) && findPrintsPaths(found.expr)) {
         const hit = firstHit(found.paths);
         if (hit) add('critical', `find | xargs ${cmd}`, hit);
       } else if (src.cmd === 'echo') {
-        const items = xargsItems(src.args, peeled.xargs);
+        const items = xargsItems(src.args, peeled.xargs, (n) => tree.spend(n));
         const repl = peeled.xargs.repl;
         appended = false;
-        if (repl && repeatedText(tokens.slice(1), items, repl) > MOST_REPEATED) throw new TooMuchText();
-        tokens = repl
-          ? [tokens[0], ...tokens.slice(1).flatMap(t => t.text.includes(repl)
-            ? items.map(it => ({ text: t.text.split(repl).join(it.text), quoted: t.quoted || it.quoted, unresolvable: t.unresolvable || it.unresolvable }))
-            : [t])]
-          : [...tokens, ...items];
+        if (repl) {
+          tree.spend(repl.length);
+          const split = splitterAt(repl);
+          const templates = tokens.slice(1).map((word) => {
+            tree.spendOn(word);
+            return { word, parts: split(word.text) };
+          });
+          if (repeatedText(templates, items, repl) > MOST_REPEATED) throw new TooMuchText();
+          const filled = ({ word, parts }) => items.map((item) => {
+            tree.spend(word.text.length + (parts.length - 1) * (item.text.length + 1 - repl.length) + WORD_COST);
+            return { text: parts.join(item.text), quoted: word.quoted || item.quoted, unresolvable: word.unresolvable || item.unresolvable };
+          });
+          tokens = [tokens[0], ...templates.flatMap((template) => template.parts.length > 1 ? filled(template) : [template.word])];
+        } else tokens = [...tokens, ...items];
       }
     }
+    spendOnAll(tokens);
 
     const args = tokens.slice(1);
     const { flags, operands } = splitArgs(args);
@@ -1488,6 +1563,7 @@ function walk(command, cwd, tree, plain) {
       // Only destructive if the expression deletes: -delete, or -exec /
       // -execdir / -ok / -okdir running rm, unlink or rmdir (any path to them)
       // with {} among its arguments; without {} it never sees a matched path.
+      spendOnAll(args);
       const { paths, expr } = findArgs(args);
       const deletes = expr.some(t => t.text === '-delete') ||
         findExecs(expr).some(e => DELETERS.test(e.cmd) && e.args.some(a => a.text.includes('{}')));
@@ -1527,9 +1603,8 @@ function walk(command, cwd, tree, plain) {
   return hits;
 }
 
-function collisions(command, cwd, fsx = realFsx) {
+function collisions(command, cwd, fsx = realFsx, places = new Places(fsx, cwd)) {
   if (typeof command !== 'string' || !command.trim()) return [];
-  const places = new Places(fsx, cwd);
   try {
     // Each line is read twice. The plain reading keeps every refusal that the closer
     // one would lose, where a shell or a program reads the line in another way.
@@ -1571,7 +1646,7 @@ function visible(name) {
 // The refusal without its emoji. The shared dispatcher uses it too.
 function formatReason(hit) {
   if (hit.id === TOO_MUCH_TEXT.id) {
-    return '[too-much-text] This line expands to more text than the guard follows, so it cannot tell which files it names. Split it into shorter commands, or type the names out';
+    return '[too-much-text] This line expands to more text than the guard follows, so it cannot tell which files it names. Split it into shorter commands, or pass fewer names to xargs at a time';
   }
   if (hit.unknown) {
     return `[case-collision] ${hit.cmd} acts on '${visible(hit.typed)}' after more changes of folder than this guard follows, so it cannot tell which file that is. Use a full path, or run it as a command of its own`;
@@ -1636,5 +1711,5 @@ if (require.main === module) {
     console.log(guardError(e));
   });
 } else {
-  module.exports = { SAFETY_LEVEL, LEVELS, ASK, preprocess, splitSegments, tokenize, peelWrappers, resolveTarget, analyzeCommand, checkCommand, formatReason, realFsx };
+  module.exports = { SAFETY_LEVEL, LEVELS, ASK, preprocess, splitSegments, tokenize, peelWrappers, resolveTarget, Places, collisions, analyzeCommand, checkCommand, formatReason, realFsx };
 }

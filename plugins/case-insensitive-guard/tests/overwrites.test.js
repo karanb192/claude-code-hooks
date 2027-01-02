@@ -23,7 +23,7 @@ const path = require('node:path');
 const tempFolder = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
 
 const SCRIPT = path.join(__dirname, '../case-insensitive-guard.js');
-const { checkCommand, formatReason, tokenize, splitSegments, LEVELS } = require(SCRIPT);
+const { Places, collisions, checkCommand, formatReason, tokenize, splitSegments, LEVELS } = require(SCRIPT);
 
 const DISK = {
   '/repo': ['README.md', 'other.md', 'Price$.md', 'Content', 'docs', 'src'],
@@ -415,6 +415,8 @@ describe('where the guard stops following a line, its answer is not weaker than 
       `echo readme.md ${items(300)} | xargs -J % rm ${'% '.repeat(300)}`, // rm alone is high, so an ask for critical must not reach it
       `echo ${items(64, 64)} | xargs -J % touch ${'%'.repeat(64)}`,
       `rm ${'{a,b}'.repeat(1001)}`,
+      `echo readme.md ${items(6000)} | xargs rm`,
+      `echo ${items(6000)} | xargs touch`,
     ]) for (const level of ['critical', 'high', 'strict']) for (const asks of ASKS) assert.strictEqual(decide(line, { HOOK_SAFETY_LEVEL: level, ...asks }, dir), 'deny', `${level} ${JSON.stringify(asks)} ${line.slice(0, 60)}`);
     const { hit } = checkCommand(`rm ${'{a,b}'.repeat(1001)}`, '/repo', 'critical', fsx);
     assert.match(formatReason(hit), /^\[too-much-text\] This line expands to more text than the guard follows/);
@@ -449,7 +451,7 @@ it('what xargs would repeat is counted, each place of it, before any of it is ma
   const line = (n, places, size = 30) => `echo ${Array.from({ length: n }, (_, i) => `new${i}`.padEnd(size, 'x')).join(' ')} | xargs -J % ${places}`;
   const refused = (text) => checkCommand(text, '/repo', 'critical', fsx).hit?.id === 'too-much-text';
   for (const cmd of ['rm', 'cp', 'mv', 'tee', 'touch', 'dd']) {
-    for (const passes of [line(20, `${cmd} ${'% '.repeat(20)}`), line(3000, `${cmd} % /repo/docs/new`), line(1, `${cmd} ${'%'.repeat(2000)}`)]) assert.ok(!refused(passes), passes.slice(-80));
+    for (const passes of [line(20, `${cmd} ${'% '.repeat(20)}`), line(1000, `${cmd} % /repo/docs/new`), line(1, `${cmd} ${'%'.repeat(2000)}`)]) assert.ok(!refused(passes), passes.slice(-80));
     // in many words, in one word with more text, and many times in one word
     for (const held of [line(400, `${cmd} ${'% '.repeat(400)}`), line(400, `${cmd} %${'x'.repeat(4000)}`), line(1, `${cmd} ${'%'.repeat(1024)}`, 1024), line(33, `${cmd} ${'%'.repeat(1024)}`)]) assert.ok(refused(held), held.slice(-80));
   }
@@ -460,6 +462,86 @@ it('what xargs would repeat is counted, each place of it, before any of it is ma
   const disk = { ...fsx, realPath: (p) => { asked.push(p.length); return fsx.realPath(p); }, isDirectory: (p) => { asked.push(p.length); return fsx.isDirectory(p); } };
   checkCommand(line(1, `tee ${'%'.repeat(1024)}`, 1024), '/repo', 'strict', disk);
   assert.ok(Math.max(0, ...asked) < 5000, 'no name of a million characters was made');
+});
+
+it('the work of following xargs is counted for the whole line, and past the bound the line is refused', () => {
+  const names = (n, more = '') => `${more}${Array.from({ length: n }, (_, i) => `new${i}`).join(' ')}`;
+  const answer = (line) => { const { hit } = checkCommand(line, '/repo', 'strict', fsx); return hit ? hit.id ?? hit.level : 'pass'; };
+  // The first size of a line that is refused for its work.
+  const edge = (line) => {
+    let low = 1, high = 1 << 17;
+    while (high - low > 1) { const mid = (low + high) >> 1; if (answer(line(mid)) === 'too-much-text') high = mid; else low = mid; }
+    return high;
+  };
+  for (const [id, below, line] of [
+    ['many items', 'pass', (n) => `echo ${names(n)} | xargs rm`],
+    ['many items, one of them wrong', 'high', (n) => `echo ${names(n, 'readme.md ')} | xargs rm`],
+    ['many items into a folder', 'pass', (n) => `echo ${names(n)} | xargs -J % cp % docs`],
+    ['one item and many words', 'high', (n) => `echo readme.md | xargs -J % tee % ${names(n)}`],
+    ['many xargs commands', 'strict', (n) => `${'echo new | xargs touch; '.repeat(n)}touch readme.md`],
+    ['many items in one of many folders', 'pass', (n) => `${Array.from({ length: 60 }, (_, i) => `make || cd /v${i}; `).join('')}echo ${names(n)} | xargs rm`],
+    ['find with many paths', 'critical', (n) => `find ${names(n, 'content ')} | xargs rm`],
+  ]) {
+    const n = edge(line);
+    assert.ok(n > 300 && n < 1 << 17, `${id}: refused from ${n}`);
+    assert.strictEqual(answer(line(n - 1)), below, id);
+    for (const more of [n, n + 1, 2 * n]) assert.strictEqual(answer(line(more)), 'too-much-text', `${id}, ${more}`);
+  }
+});
+
+it('the work counted for xargs is in step with what it reads and writes, whatever grows together', () => {
+  const list = (n, item) => Array.from({ length: n }, (_, i) => item(i)).join(' ');
+  const x = (n) => 'x'.repeat(n);
+  const word = 32; // one more word counts for this much
+  // items, their length, the marker's length, its places in each word, and the words: n of each that is named
+  const line = ({ items = 4, length = 4, marker = 1, places = 1, words = 1 }) => {
+    const text = `echo ${list(items, (i) => `${i}`.padEnd(length, 'i'))} | xargs -J ${x(marker)} cp ${list(words, () => x(marker * places))} docs`;
+    return { text, written: items * words * (length * places + word) };
+  };
+  for (const [id, shape, sizes] of [
+    ['marker and items', (n) => ({ marker: n * 4, items: n }), [50, 200, 800, 1600]],
+    ['marker, twice in a word, and items', (n) => ({ marker: n * 4, items: n, places: 2 }), [50, 200, 800, 1600]], // split anew for each item this is n * n * 8
+    ['places and items', (n) => ({ places: n, items: n }), [10, 30, 60, 120]],
+    ['words and items', (n) => ({ words: n, items: n }), [5, 10, 20, 40]],
+    ['item length and items', (n) => ({ length: n, items: n }), [10, 50, 100, 200]],
+    ['marker, places and items', (n) => ({ marker: n, places: n, items: n }), [10, 20, 40, 60]],
+    ['marker, words and items', (n) => ({ marker: n * 4, words: n, items: n }), [5, 10, 20, 40]],
+    ['item length, words and items', (n) => ({ length: n, words: n, items: n }), [5, 10, 20, 30]],
+  ]) for (const n of sizes) {
+    const { text, written } = line(shape(n)), places = new Places(fsx, '/repo');
+    const hits = collisions(text, '/repo', fsx, places);
+    assert.deepStrictEqual(hits, [], `${id}, ${n}`);
+    const part = places.work / (text.length + written);
+    assert.ok(part > 1 && part < 30, `${id}, ${n}: counted ${places.work} for ${text.length} characters read and ${written} written`);
+  }
+  const places = new Places(fsx, '/repo');
+  collisions('rm a; echo x > b; mv c d', '/repo', fsx, places);
+  assert.strictEqual(places.work, 0, 'nothing is counted without xargs');
+});
+
+it('following xargs takes time that grows in step with the line, whatever grows together', () => {
+  const list = (n, item) => Array.from({ length: n }, (_, i) => item(i)).join('');
+  const x = (n) => 'x'.repeat(n);
+  const cases = {
+    'a long marker, twice in a word, and many items': [2800, (n) => `echo ${list(n, (i) => `i${i} `)} | xargs -J ${x(n * 10)} cp ${x(n * 20)} docs`],
+    'a long marker in each of many words, and many items': [10000, (n) => `echo ${list(n / 50, (i) => `${i} `)} | xargs -J ${x(Math.sqrt(n) * 30)} cp ${list(Math.sqrt(n) / 20, () => `${x(Math.sqrt(n) * 30)} `)} docs`],
+    'a long marker that nearly fits in each of a few words': [4000, (n) => `echo a b | xargs -J ${x(n)}y${x(n)} tee ${`${x(n * 4)} `.repeat(8)}`],
+    'a long marker that differs in its middle': [20000, (n) => `echo a | xargs -J ${x(n / 2)}y${x(n / 2)} cp ${x(n * 2)} docs`],
+    'many places in a word, and many items': [200, (n) => `echo ${list(n, (i) => `${i % 10}${i} `)} | xargs -J % tee ${'%'.repeat(n / 4)}`],
+    'many words, and many items': [60, (n) => `echo ${list(n, (i) => `i${i} `)} | xargs -J % tee ${'% '.repeat(n / 2)}`],
+    'long items, and many of them': [60000, (n) => `echo ${list(Math.sqrt(n), (i) => `${x(Math.sqrt(n))}${i} `)} | xargs -J % tee %`],
+    'many items, many words and many folders': [20, (n) => `${list(n, (i) => `make || cd /repo/f${i}; `)}echo ${list(n, (i) => `i${i} `)} | xargs -J % rm ${'% '.repeat(n / 4)}`],
+    'many items behind many wrappers': [960, (n) => `echo ${list(n, (i) => `i${i} `)} | xargs ${'env '.repeat(n)}rm`],
+  };
+  assertInStep(SCRIPT, (guard, command) => guard.checkCommand(command, '/repo', 'high', {
+    listDir: (p) => p === '/repo' ? ['docs', 'README.md', ...Array.from({ length: 48 }, (_, i) => `f${i}`)] : p === '/' ? ['repo'] : null,
+    pathExists: (p) => /^\/(repo(\/(docs|README\.md|f\d+))?)?$/.test(p), isDirectory: (p) => /^\/(repo(\/(docs|f\d+))?)?$/.test(p),
+    nameIsFree: () => true, isLink: () => false, realPath: (p) => /^\/(repo(\/(docs|README\.md|f\d+))?)?$/.test(p) ? p : null,
+  }).blocked, [
+    ...Object.entries(cases).map(([id, [size, input]]) => ({ id, size, input, verdict: false })),
+    // So large that the long line is past the bound: it has to be refused before the work is done.
+    { id: 'a long marker, twice in a word, and very many items', size: 16000, input: (n) => `echo ${list(n, (i) => `i${i} `)} | xargs -J ${x(n * 4)} tee ${x(n * 8)}` },
+  ]);
 });
 
 it('the words of a brace list are counted before they are made', () => {
