@@ -70,7 +70,7 @@ A test can be lost without a delete. These get the verdict of `rm tests/a.test.j
 
 | Form | Examples |
 |------|----------|
-| A redirect with no command, or with one that prints nothing: `:`, `true`, `cat /dev/null`, `head -c 0`, an `echo` or `printf` of blank text, an empty heredoc, a group or loop of these | `: > tests/a.test.js`, `> tests/a.test.js`, `echo -n > tests/a.test.js` |
+| A redirect with no command, or with one that prints nothing: `:`, `true`, `cat /dev/null`, `head -c 0`, an `echo` or `printf` of empty text, an empty heredoc, a group or loop of these | `: > tests/a.test.js`, `> tests/a.test.js`, `echo -n > tests/a.test.js` |
 | `tee` or `sponge` with an empty input | `: \| tee tests/a.test.js`, `tee tests/a.test.js < /dev/null` |
 | `cp`, `install`, `ln` or `dd` from the null device, and `truncate` or `dd` to a size of zero | `cp /dev/null tests/a.test.js`, `ln -sfn /dev/null tests/a.test.js`, `truncate -s 0 tests/a.test.js` |
 | A sync that deletes in the target, or removes what it read: `rsync --delete` and its variants, `rsync --remove-source-files`, `rclone sync`, `move`, `delete` and `purge`, `aws s3 sync --delete` and `aws s3 mv` | `rsync -a --delete empty/ tests/` |
@@ -78,6 +78,9 @@ A test can be lost without a delete. These get the verdict of `rm tests/a.test.j
 | A compressor that puts a packed file in the place of the test: `gzip`, `bzip2`, `xz` and the like without `-k` or `-c`, `zstd --rm`, `lz4 --rm`, `brotli -j` | `gzip tests/a.test.js` |
 
 - **Writing a test is allowed.** A redirect whose command may print something is not read as emptying: `cat > tests/a.test.js <<'EOF'` with text, `echo "$BODY" > tests/a.test.js`, `cp src/a.js tests/a.test.js`, `npm test > tests/out.txt`. So are appends (`>>`, `tee -a`).
+- **A command is judged for each value the line gives it.** `for src in src/a.js /dev/null; do cat "$src" > tests/a.test.js; done` is refused, because one turn of the loop empties the test. The same holds for a variable that is set in a branch or after `&&`, for a parameter of `sh -c`, and for the items of `xargs` and `parallel` that the line shows. A value the line does not show, such as `$1` or the output of a command, is not taken for empty.
+- Text is empty only when nothing is written but the end of the line. A space, and `%s` or `\n` where nothing reads it as more than text, is content: `echo "%s" > tests/format.txt` is allowed.
+- A program counts as `true`, `test`, `cat` and so on only by that name. `./scripts/test.js > tests/expected.txt` runs a script, and is allowed.
 - Output in a test folder may be emptied, as it may be deleted: `truncate -s 0 tests/out.log`. So may `__init__.py`, `py.typed`, `.gitkeep` and `.keep`, which are made empty on purpose.
 - The same programs are allowed without the option that removes, in a dry run, on other folders and towards another machine: `rsync -a src/ tests/`, `rsync -avn --delete empty/ tests/`, `rsync -a --delete build/ dist/`, `rsync -a --delete tests/ host:app/tests/`, `gzip -k tests/fixtures/a.json`.
 - Any file in a test folder counts, as it does for `rm`. To make a new empty file there, use `touch`.
