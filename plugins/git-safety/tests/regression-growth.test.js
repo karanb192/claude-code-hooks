@@ -44,19 +44,32 @@ const LINES = {
   'cd into folders, each in a group': [2000, (n) => '( cd a ; '.repeat(n) + 'git add b ; ' + ') ; '.repeat(n), 'allowed', ' git push a main', 'push-main'],
 };
 
-// Given to another process as text, so it uses nothing from here. A new line is read a few times more: that
-// is in the first round, which is not measured, and after it the engine has compiled what the line needs.
-const verdictOf = (guard, command, cwd = '/') => {
-  const known = guard.linesRead ??= new Set();
-  for (let more = known.has(command) ? 0 : 8; more > 0; more--) guard.checkCommand(command, 'feature', 'strict', cwd);
-  known.add(command);
-  const r = guard.checkCommand(command, 'feature', 'strict', cwd);
+const verdictOf = (guard, command, cwd = '/') => { const r = guard.checkCommand(command, 'feature', 'strict', cwd); return r.blocked ? r.pattern.id : 'allowed'; };
+// The same for assertInStep, which gives it to another process as text, so it uses nothing from here. One
+// check of these lines takes a few milliseconds or less. A run of the garbage collector takes longer and
+// comes every few checks, in step with the rounds if it happens so. So each measurement is of as many checks
+// as take 10 ms, the same number for the long line and for the short ones. A new line is checked for a while
+// before that: it falls in the first round, which is not measured, and the engine compiles what it needs.
+const measured = (guard, command, cwd = '/') => {
+  const state = guard.measured ??= { known: new Set(), checks: 0, isLong: false };
+  const run = () => guard.checkCommand(command, 'feature', 'strict', cwd);
+  if (!state.known.has(command)) {
+    state.known.add(command);
+    const start = performance.now();
+    let runs = 0;
+    for (let now = start; now < start + 40; runs++) { run(); now = performance.now(); }
+    // The long line of a case comes first.
+    state.isLong = !state.isLong;
+    if (state.isLong) state.checks = Math.min(100, Math.ceil(10 * runs / (performance.now() - start)));
+  }
+  let r;
+  for (let k = 0; k < state.checks; k++) r = run();
   return r.blocked ? r.pattern.id : 'allowed';
 };
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('whatever its words are', () => {
-    assertInStep(SCRIPT, verdictOf, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
+    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
   });
   it('and a target at its end is found', () => {
     for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {
@@ -81,14 +94,14 @@ describe('a long line is answered in time that grows in step with it', () => {
     const down = (n) => 'd/'.repeat(Math.min(n, DEPTH));
 
     it('one deep folder and many calls in it', () => {
-      assertInStep(SCRIPT, verdictOf, [
+      assertInStep(SCRIPT, measured, [
         { id: 'after a cd', input: (n) => `cd ${down(n)} ; ` + 'git add b ; '.repeat(n) },
         { id: 'with -C', input: (n) => `cd ${down(n)} ; ` + 'git -C . commit ; '.repeat(n) },
         { id: 'on the way up', input: (n) => `cd ${down(n)} ; ` + 'cd .. ; git add b ; '.repeat(n) },
       ].map((c) => ({ ...c, size: DEPTH, given: root, verdict: 'allowed' })));
     });
     it('one long list of branches and many checkouts', () => {
-      assertInStep(SCRIPT, verdictOf, [
+      assertInStep(SCRIPT, measured, [
         { id: 'of other names', size: 12000, given: root, verdict: 'allowed', input: (n) => `cd ${repo(n)} ; ` + numbered(n / 4, (i) => `git checkout x${i} ; `) },
       ]);
     });

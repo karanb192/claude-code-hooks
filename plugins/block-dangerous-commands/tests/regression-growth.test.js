@@ -68,13 +68,26 @@ const LINES = {
   'many heredocs piped into a shell': [400, many('<<E ', 'cat ', '| bash'), 'allowed', ' ; rm -r ~', 'rm-home'],
 };
 
-// Given to another process as text, so it uses nothing from here. A new line is read a few times more: that
-// is in the first round, which is not measured, and after it the engine has compiled what the line needs.
-const verdictOf = (guard, command) => {
-  const known = guard.linesRead ??= new Set();
-  for (let more = known.has(command) ? 0 : 8; more > 0; more--) guard.checkCommand(command, 'strict');
-  known.add(command);
-  const r = guard.checkCommand(command, 'strict');
+const verdictOf = (guard, command) => { const r = guard.checkCommand(command, 'strict'); return r.blocked ? r.pattern.id : 'allowed'; };
+// The same for assertInStep, which gives it to another process as text, so it uses nothing from here. One
+// check of these lines takes a few milliseconds or less. A run of the garbage collector takes longer and
+// comes every few checks, in step with the rounds if it happens so. So each measurement is of as many checks
+// as take 10 ms, the same number for the long line and for the short ones. A new line is checked for a while
+// before that: it falls in the first round, which is not measured, and the engine compiles what it needs.
+const measured = (guard, command) => {
+  const state = guard.measured ??= { known: new Set(), checks: 0, isLong: false };
+  const run = () => guard.checkCommand(command, 'strict');
+  if (!state.known.has(command)) {
+    state.known.add(command);
+    const start = performance.now();
+    let runs = 0;
+    for (let now = start; now < start + 40; runs++) { run(); now = performance.now(); }
+    // The long line of a case comes first.
+    state.isLong = !state.isLong;
+    if (state.isLong) state.checks = Math.min(100, Math.ceil(10 * runs / (performance.now() - start)));
+  }
+  let r;
+  for (let k = 0; k < state.checks; k++) r = run();
   return r.blocked ? r.pattern.id : 'allowed';
 };
 // The text of a heredoc is read by the rules and as commands, which can find more.
@@ -83,10 +96,10 @@ const TEXTS = { 'rm and a name': 'allowed', 'git push': 'allowed', 'sudo and a c
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('as a command', () => {
-    assertInStep(SCRIPT, verdictOf, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
+    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
   });
   it('as the text that a shell runs', () => {
-    assertInStep(SCRIPT, verdictOf, Object.entries(TEXTS).map(([id, verdict]) => ({ id, size: LINES[id][0], input: (n) => asText(LINES[id][1](n)), verdict })));
+    assertInStep(SCRIPT, measured, Object.entries(TEXTS).map(([id, verdict]) => ({ id, size: LINES[id][0], input: (n) => asText(LINES[id][1](n)), verdict })));
   });
   it('and a target at its end is found', () => {
     for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {
