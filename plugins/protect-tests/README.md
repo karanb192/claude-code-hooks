@@ -2,7 +2,7 @@
 
 > Stops "fake green": blocks an agent from making a suite pass by deleting, renaming-away, or skip-disabling tests instead of fixing the code.
 
-A `PreToolUse` hook fires before every `Bash`, `Edit`, `MultiEdit`, and `Write` call and denies the ones that remove or disable tests: deleting a test file or test directory (`rm`, `git rm`, `rimraf`, `find -delete` and the other programs listed below), `mv` of a test file to a disabled name (`.bak`, `.disabled`, ...), an edit that introduces a skip/xfail/ignore marker into an existing test (through `Edit`, a whole-file `Write`, or a shell in-place edit or redirect such as `sed -i`, `perl -pi`, `>`, `>>` or `tee`), and (at the `strict` level) writing a brand-new test file that is already skipped. Test paths and skip markers are matched across pytest, unittest, jest/mocha/vitest, Go, JUnit/TestNG, NUnit/MSTest, RSpec, and Rust. A file counts as a test by its folder (`tests/`, `__tests__/`, `spec/`, a .NET `*.Tests/` project), by its name (`*.test.*`, `*_test.*`, `test_*.py`, `*_spec.rb`, `*Test.java`, `*Tests.cs` and the like), and, for skip markers added by an edit, by test definitions in its own text (`#[test]`, `@Test`, `[Test]`, `def test_`), so ignoring a Rust unit test inline in `src/` is caught. Shell operands may be globs: `rm *.test.js` and `rm test_*.py` are deletes of tests when the glob is an operand of the delete itself. It does NOT block writing new, real tests, refactor-renaming a test to another test name, or editing test bodies: only removal and disabling.
+A `PreToolUse` hook fires before every `Bash`, `Edit`, `MultiEdit`, and `Write` call and denies the ones that remove or disable tests: deleting a test file or test directory (`rm`, `git rm`, `rimraf`, `find -delete` and the other programs listed below), emptying it (`: > file`, `cp /dev/null`, `truncate -s 0`) or taking it away while copying or packing (`rsync --delete`, `tar --remove-files`), `mv` of a test file to a disabled name (`.bak`, `.disabled`, ...), an edit that introduces a skip/xfail/ignore marker into an existing test (through `Edit`, a whole-file `Write`, or a shell in-place edit or redirect such as `sed -i`, `perl -pi`, `>`, `>>` or `tee`), and (at the `strict` level) writing a brand-new test file that is already skipped. Test paths and skip markers are matched across pytest, unittest, jest/mocha/vitest, Go, JUnit/TestNG, NUnit/MSTest, RSpec, and Rust. A file counts as a test by its folder (`tests/`, `__tests__/`, `spec/`, a .NET `*.Tests/` project), by its name (`*.test.*`, `*_test.*`, `test_*.py`, `*_spec.rb`, `*Test.java`, `*Tests.cs` and the like), and, for skip markers added by an edit, by test definitions in its own text (`#[test]`, `@Test`, `[Test]`, `def test_`), so ignoring a Rust unit test inline in `src/` is caught. Shell operands may be globs: `rm *.test.js` and `rm test_*.py` are deletes of tests when the glob is an operand of the delete itself. It does NOT block writing new, real tests, refactor-renaming a test to another test name, or editing test bodies: only removal and disabling.
 
 ## Install
 
@@ -32,6 +32,7 @@ Export configuration variables before launching Codex. An ask-mode match becomes
 |------|--------------|-------|---------|
 | `Bash` | `rm` / `unlink` / `shred` / `trash` / `git rm` targets a test file or test directory (`tests/` or a bare `tests`), `find` deletes test files (`-delete`, `-exec rm`), or `mv` / `git mv` moves tests into `/tmp`, `/var/tmp`, `/private/var/tmp`, `$TMPDIR`, `$(mktemp -d)`, `~/.Trash` or `/dev/null` (including `mv -t DIR`) | `critical` | `delete-test` |
 | `Bash` | another program deletes tests, or the delete names them from inside their folder: see [Ways to delete a test](#ways-to-delete-a-test) | `critical` | `delete-test` |
+| `Bash` | a test file is left with no content or linked to the null device, or a sync, archive or compression program removes tests: see [Ways to empty a test or take it away](#ways-to-empty-a-test-or-take-it-away) | `critical` | `delete-test` |
 | `Bash` | the command cannot be followed: it changes into a directory more than 4,096 characters deep, or wraps a command in more than 32 pairs of `( )` (nested subshells or arithmetic; parentheses inside a command's words, such as `$( )`, are not counted there), or holds more than 200 `$( )` inside each other, more than 16 scripts inside scripts (`sh -c`, `eval`, `xargs`), or brace lists and variables that stand for more than 2 million characters of names. It is refused whole, whatever else it holds | `critical` | `too-deep` |
 | `Bash` | `mv` / `git mv` renames a test file to a disabled name (`.bak`, `.backup`, `.old`, `.orig`, `.disabled`, `.off`, `.skip`, `.skipped`, `.ignore`, `.ignored`, `.tmp`, `~`, also as `a.test.js{,.bak}`), renames it from a test name to a name the runner does not collect (`a.test.js` to `a.js`), or renames a test folder to a non-test name | `high` | `rename-test` |
 | `Edit` / `MultiEdit` | the edit adds a skip/xfail/ignore marker to an existing test file, judged on the file as it will be after the edit (so `.skip` inserted right after `it` counts) | `high` | `skip-test` |
@@ -63,6 +64,27 @@ Inside a test folder, `mv` to a temp folder is also a delete, and `mv` to a disa
 - **A `cd` counts only when the shell makes it.** Inside a test folder, `cd ../src; rm old.js` is allowed when `../src` exists, or when the line stops without it (`cd ../src && ...`, `cd ../src || exit 1`, `set -e`). Otherwise the delete may still run in the test folder, and it is judged there too.
 - Output folders above a test folder are output too, so `npx rimraf dist/test` is allowed. `packages/build/tests` is refused, because a package can be called `build`.
 
+### Ways to empty a test or take it away
+
+A test can be lost without a delete. These get the verdict of `rm tests/a.test.js` too, from any folder and through the same wrappers, scripts, loops and spellings:
+
+| Form | Examples |
+|------|----------|
+| A redirect with no command, or with one that prints nothing: `:`, `true`, `cat /dev/null`, `head -c 0`, an `echo` or `printf` of blank text, an empty heredoc, a group or loop of these | `: > tests/a.test.js`, `> tests/a.test.js`, `echo -n > tests/a.test.js` |
+| `tee` or `sponge` with an empty input | `: \| tee tests/a.test.js`, `tee tests/a.test.js < /dev/null` |
+| `cp`, `install`, `ln` or `dd` from the null device, and `truncate` or `dd` to a size of zero | `cp /dev/null tests/a.test.js`, `ln -sfn /dev/null tests/a.test.js`, `truncate -s 0 tests/a.test.js` |
+| A sync that deletes in the target, or removes what it read: `rsync --delete` and its variants, `rsync --remove-source-files`, `rclone sync`, `move`, `delete` and `purge`, `aws s3 sync --delete` and `aws s3 mv` | `rsync -a --delete empty/ tests/` |
+| An archiver that removes what it packs: `tar --remove-files`, `zip -m`, `7z a -sdel`, `rar m` | `tar --remove-files -cf t.tar tests` |
+| A compressor that puts a packed file in the place of the test: `gzip`, `bzip2`, `xz` and the like without `-k` or `-c`, `zstd --rm`, `lz4 --rm`, `brotli -j` | `gzip tests/a.test.js` |
+
+- **Writing a test is allowed.** A redirect whose command may print something is not read as emptying: `cat > tests/a.test.js <<'EOF'` with text, `echo "$BODY" > tests/a.test.js`, `cp src/a.js tests/a.test.js`, `npm test > tests/out.txt`. So are appends (`>>`, `tee -a`).
+- Output in a test folder may be emptied, as it may be deleted: `truncate -s 0 tests/out.log`. So may `__init__.py`, `py.typed`, `.gitkeep` and `.keep`, which are made empty on purpose.
+- The same programs are allowed without the option that removes, in a dry run, on other folders and towards another machine: `rsync -a src/ tests/`, `rsync -avn --delete empty/ tests/`, `rsync -a --delete build/ dist/`, `rsync -a --delete tests/ host:app/tests/`, `gzip -k tests/fixtures/a.json`.
+- Any file in a test folder counts, as it does for `rm`. To make a new empty file there, use `touch`.
+- A file that is emptied and then filled on the same line is refused. Write it with one redirect, or with `cat > file <<'EOF'`.
+
+### A test named next to a delete
+
 A test file name in one command and `rm` or `mv` in another are read as a delete or rename of that test, and the line is refused. There are three exceptions. In all of them a plain line has at most 4,096 characters, only literal words (no variable, substitution, glob or brace list), and no redirect but `2>&1`, `>/dev/null`, `1>/dev/null` and `2>/dev/null`, written without a space:
 
 - **A plain line is judged command by command.** It passes when each of its commands passes on its own: `npx vitest run tests/a.test.js && rm -rf coverage`, `cat tests/a.test.js | grep rm`.
@@ -88,7 +110,7 @@ Anything at or below the active safety level is denied with a reason Claude sees
 
 | Level | Blocks |
 |-------|--------|
-| `critical` | deleting test files or whole test directories (rm / git rm) |
+| `critical` | deleting test files or whole test directories (rm / git rm), emptying a test file, taking tests away while copying or packing |
 | `high` (default) | + renaming a test file to a disabled name, + adding a skip/xfail/ignore marker to an existing test, by any of Edit, Write or a shell edit |
 | `strict` | + writing a whole new test file that is already skipped |
 
