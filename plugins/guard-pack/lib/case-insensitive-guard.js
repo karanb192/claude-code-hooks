@@ -249,33 +249,49 @@ function splitSegments(command, plain = false) {
   return segments;
 }
 
+// A line can stand for far more text than it holds. What would be built is counted
+// first, and past a limit the line is refused as a whole, at every level: a part of it
+// would not show what the rest hits, so no ask setting softens the answer.
+const TOO_MUCH_TEXT = { level: 'critical', id: 'too-much-text', neverAsk: true };
+class TooMuchText extends Error {}
+
 // Expand unquoted brace lists (`{a,b}`, `x{,-old}`) the way the shell does
 // before the command sees them. Sequences (`{1..3}`) are left literal. Returns
 // null past BRACE_LIMIT words: a partial list would leave the rest unchecked.
-const BRACE_LIMIT = 64;
+// The words are counted before any is made.
+const BRACE_LIMIT = 64, MOST_LISTS = 1000;
 function expandBraces(word) {
-  for (let a = 0; a < word.length; a++) {
-    if (word[a] !== '{') continue;
-    let depth = 0, b = -1;
-    const commas = [];
-    for (let k = a; k < word.length; k++) {
-      if (word[k] === '{') depth++;
-      else if (word[k] === '}') { if (--depth === 0) { b = k; break; } }
-      else if (word[k] === ',' && depth === 1) commas.push(k);
+  const lists = new Map(), open = []; // lists: where one starts -> where its commas and its end are
+  let words = 1, found = 0, end = word.length; // from an open brace without an end the word is literal
+  for (let i = 0; i < word.length; i++) {
+    const top = open[open.length - 1];
+    if (word[i] === '{') open.push({ at: i, cuts: [], sum: 0, words: 1 });
+    else if (word[i] === ',' && top) { top.cuts.push(i); top.sum += top.words; top.words = 1; }
+    else if (word[i] === '}' && top) {
+      open.pop();
+      if (top.cuts.length) { lists.set(top.at, [...top.cuts, i]); found++; }
+      const made = top.sum + top.words, outer = open[open.length - 1];
+      if (outer) outer.words = Math.min(outer.words * made, BRACE_LIMIT + 1); else words = Math.min(words * made, BRACE_LIMIT + 1);
     }
-    if (b === -1) return [word];
-    if (!commas.length) continue;
-    const pre = word.slice(0, a), post = word.slice(b + 1), out = [];
-    let from = a + 1;
-    for (const k of [...commas, b]) {
-      const sub = expandBraces(pre + word.slice(from, k) + post);
-      if (!sub || out.length + sub.length > BRACE_LIMIT) return null;
-      out.push(...sub);
-      from = k + 1;
-    }
-    return out;
   }
-  return [word];
+  if (open.length) end = open[0].at;
+  if (found > MOST_LISTS) throw new TooMuchText();
+  if (words > BRACE_LIMIT) return null;
+  const expand = (from, to) => {
+    let made = [''], start = from;
+    for (let i = from; i < to; i++) {
+      const cuts = i < end && lists.get(i);
+      if (!cuts) continue;
+      const before = word.slice(start, i), choices = [];
+      let at = i + 1;
+      for (const cut of cuts) { for (const choice of expand(at, cut)) choices.push(choice); at = cut + 1; }
+      made = made.flatMap((m) => choices.map((choice) => m + before + choice));
+      i = cuts[cuts.length - 1];
+      start = i + 1;
+    }
+    return made.map((m) => m + word.slice(start, to));
+  };
+  return lists.size ? expand(0, word.length) : [word];
 }
 
 // Does a `$` or a backtick in this text start an expansion? A lone `$`
@@ -734,6 +750,19 @@ class Places {
   }
 }
 
+// xargs -I and -J put every item into every place of every word that has the string.
+// How much text does that make, beyond using each item once? Counted, not made.
+function repeatedText(words, items, repl) {
+  const length = items.reduce((n, item) => n + item.text.length, 0);
+  let made = 0, used = 0;
+  for (const { text } of words) {
+    const places = text.split(repl).length - 1;
+    if (!places) continue;
+    made += items.length * (text.length - places * repl.length + (used++ ? WORD_COST : 0)) + places * length;
+  }
+  return used ? made - length : 0;
+}
+
 // Programs that empty, replace or delete a file named on their command line.
 // `arg` and `long`: options that take a value, as in WRAPPERS. `out`: options whose
 // value is a file the program writes; `download`: the ones that hold what was
@@ -759,7 +788,7 @@ function readOptions(args, { arg = '', long = [], exact = false }) {
   const opts = [], operands = [];
   for (let i = 0; i < args.length; i++) {
     const tok = args[i], t = tok.text;
-    if (t === '--') { operands.push(...args.slice(i + 1)); break; }
+    if (t === '--') { for (const after of args.slice(i + 1)) operands.push(after); break; }
     if (!t.startsWith('-') || t === '-') { operands.push(tok); continue; }
     if (t.startsWith('--')) {
       const eq = t.indexOf('=');
@@ -959,6 +988,7 @@ const LEAVES_NAMES = new Set(['echo', 'printf', 'cat', 'true', ':', 'test', '[',
 // `$` is unknown and names of programs count only in lower case.
 const MOST_DIRS = 64, MOST_SHELL_DIRS = 256;
 const MOST_REPEATED = 65536; // characters that xargs -I or -J adds by using its items again
+const WORD_COST = 32; // what one more word counts for, in characters
 const LONGEST_MISSING = 1024; // characters of a folder that is not on the disk
 function walk(command, cwd, tree, plain) {
   const { fsx } = tree, LOST = [tree.lost];
@@ -969,6 +999,7 @@ function walk(command, cwd, tree, plain) {
   let dirStack = null, nearStack = null; // the last pushd: { shell or near, below }, see allOf
   let twoMoves = null; // the line as two moves, read once when it is needed
   const subStack = [], createdDirs = new Set();
+  let madeSomewhere = false; // a mkdir in a folder that is not followed: any path may be the one it made
   let near = shell, nearOk = true, ifSkipped = [], inTest = false;
   const madeDirs = new Set();
   // What the line did to an entry of a folder is kept in a tree of its own, by real path
@@ -1278,7 +1309,7 @@ function walk(command, cwd, tree, plain) {
       const before = near;
       let newShell = afters, newStatus = 'unknown';
       if (afters) {
-        const ex = afters === LOST ? [undefined] : afters.map(a => a.isDirectory ? true : createdDirs.has(a) ? undefined : false);
+        const ex = afters === LOST ? [undefined] : afters.map(a => a.isDirectory ? true : madeSomewhere || createdDirs.has(a) ? undefined : false);
         if (ex.every(v => v === true)) newStatus = 'ok';
         else if (ex.every(v => v === false)) { newShell = shell; newStatus = 'fail'; }
         else newShell = fewShell(union(shell, afters));
@@ -1357,17 +1388,7 @@ function walk(command, cwd, tree, plain) {
         const items = xargsItems(src.args, peeled.xargs);
         const repl = peeled.xargs.repl;
         appended = false;
-        // Every item goes into every word that has the string. What that repeats can grow
-        // with the product of the two, so past a limit the line is refused and not read.
-        const places = repl ? tokens.slice(1).filter(t => t.text.includes(repl)) : [];
-        const repeated = items.length * places.reduce((n, t) => n + t.text.length - repl.length, 0) + Math.max(0, places.length - 1) * items.reduce((n, it) => n + it.text.length, 0);
-        if (repeated > MOST_REPEATED) {
-          add(/^(rm|find|rsync)$/.test(cmd) ? 'critical' : /^(mkdir|touch)$/.test(cmd) ? 'strict' : 'high', cmd, { typed: repl, manyNames: true });
-          names.clear();
-          lastStatus = 'unknown';
-          closeSubshells();
-          continue;
-        }
+        if (repl && repeatedText(tokens.slice(1), items, repl) > MOST_REPEATED) throw new TooMuchText();
         tokens = repl
           ? [tokens[0], ...tokens.slice(1).flatMap(t => t.text.includes(repl)
             ? items.map(it => ({ text: t.text.split(repl).join(it.text), quoted: t.quoted || it.quoted, unresolvable: t.unresolvable || it.unresolvable }))
@@ -1432,6 +1453,7 @@ function walk(command, cwd, tree, plain) {
       if (hit) add('strict', cmd, hit);
       if (cmd === 'mkdir') {
         // Remember what this line creates so a later `cd` into it is tracked.
+        if (dirs === LOST && operands.some(isRelative)) madeSomewhere = true;
         for (const tok of operands) for (const d of dirs) {
           const r = tok.unresolvable ? null : tree.resolve(tok, d);
           if (r) createdDirs.add(r);
@@ -1508,9 +1530,14 @@ function walk(command, cwd, tree, plain) {
 function collisions(command, cwd, fsx = realFsx) {
   if (typeof command !== 'string' || !command.trim()) return [];
   const places = new Places(fsx, cwd);
-  // Each line is read twice. The plain reading keeps every refusal that the closer
-  // one would lose, where a shell or a program reads the line in another way.
-  return [...walk(command, cwd, places, false), ...walk(command, cwd, places, true)];
+  try {
+    // Each line is read twice. The plain reading keeps every refusal that the closer
+    // one would lose, where a shell or a program reads the line in another way.
+    return [...walk(command, cwd, places, false), ...walk(command, cwd, places, true)];
+  } catch (e) {
+    if (e instanceof TooMuchText) return [TOO_MUCH_TEXT];
+    throw e;
+  }
 }
 
 // The first of the hits that `rank` puts lowest.
@@ -1521,11 +1548,13 @@ function analyzeCommand(command, cwd, fsx = realFsx) {
   return firstBy(collisions(command, cwd, fsx), h => LEVELS[h.level]);
 }
 
+const asks = (hit) => ASK[hit.level] === true && !hit.neverAsk;
+
 // A collision that the active level leaves alone does not speak for the rest of
 // the line, and one that only asks does not speak for one that is denied.
 function checkCommand(command, cwd, safetyLevel = SAFETY_LEVEL, fsx = realFsx) {
   const hits = collisions(command, cwd, fsx).filter(h => LEVELS[h.level] <= LEVELS[safetyLevel]);
-  const hit = firstBy(hits, h => LEVELS[h.level] + (ASK[h.level] ? 10 : 0));
+  const hit = firstBy(hits, h => LEVELS[h.level] + (asks(h) ? 10 : 0));
   return hit ? { blocked: true, hit } : { blocked: false };
 }
 
@@ -1541,8 +1570,8 @@ function visible(name) {
 
 // The refusal without its emoji. The shared dispatcher uses it too.
 function formatReason(hit) {
-  if (hit.manyNames) {
-    return `[case-collision] ${hit.cmd} takes more names from xargs than this guard follows, so it cannot tell which files they are. Pass fewer names at a time, or type them in the command itself`;
+  if (hit.id === TOO_MUCH_TEXT.id) {
+    return '[too-much-text] This line expands to more text than the guard follows, so it cannot tell which files it names. Split it into shorter commands, or type the names out';
   }
   if (hit.unknown) {
     return `[case-collision] ${hit.cmd} acts on '${visible(hit.typed)}' after more changes of folder than this guard follows, so it cannot tell which file that is. Use a full path, or run it as a command of its own`;
@@ -1589,9 +1618,9 @@ async function main() {
   if (!result.blocked) return console.log('{}');
 
   const { hit } = result;
-  const shouldAsk = ASK[hit.level] === true;
+  const shouldAsk = asks(hit);
   const decision = shouldAsk ? 'ask' : 'deny';
-  log({ level: shouldAsk ? 'ASK' : 'BLOCKED', id: 'case-collision', priority: hit.level, decision, cmd: tool_input.command, typed: hit.typed, actual: hit.actual, session_id, cwd, permission_mode });
+  log({ level: shouldAsk ? 'ASK' : 'BLOCKED', id: hit.id || 'case-collision', priority: hit.level, decision, cmd: tool_input.command, typed: hit.typed, actual: hit.actual, session_id, cwd, permission_mode });
   return console.log(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',

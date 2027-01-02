@@ -51,7 +51,7 @@ const { GUARDS, failOpen, guardErrorReason } = require('./lib/dispatch');
 const PACK_TOOLS = ['Bash', 'Read', 'Edit', 'MultiEdit', 'Write', 'Agent', 'Task', 'Grep'];
 const ERROR_EMOJIS = { critical: '🚨' };
 // The answer to a line that a guard does not follow to its end. No ask setting softens it.
-const NEVER_ASKED = 'too-much-text';
+const NEVER_ASKED = '[too-much-text]'; // how the reason starts, whatever id the guard goes by
 
 function log(data) {
   try {
@@ -72,7 +72,7 @@ function evaluate(toolName, toolInput, cwd, event) {
       const mod = require(path.join(LIB, `${g.name}.js`));
       const verdict = g.run(mod, toolName, toolInput, cwd, event);
       if (!verdict) continue;
-      const hit = { guard: g.name, emojis: g.emojis, ...verdict, ask: verdict.ask && verdict.id !== NEVER_ASKED };
+      const hit = { guard: g.name, emojis: g.emojis, ...verdict, ask: verdict.ask && !verdict.reason.startsWith(NEVER_ASKED) };
       if (!hit.ask) return hit;
       ask = ask || hit;
     } catch (e) {

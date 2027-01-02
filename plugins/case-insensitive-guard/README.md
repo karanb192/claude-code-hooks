@@ -63,6 +63,13 @@ With `README.md` on disk, each of these overwrites or replaces it, and each is r
 
 Only the name of the file itself is compared here, not the folders on the way to it. What loses nothing passes: `>>`, `tee -a`, `cp -n`, `ln` without `-f`, `cp README.md readme.md` (one file, so `cp` refuses). So does a write to a name that the line itself has just freed (`rm README.md && cp other.md readme.md`), has just given that spelling (`mv README.md readme.md && echo x > readme.md`), or that is in a folder it has just made (`mkdir sub && cd sub && echo x > readme.md`).
 
+### Lines it does not follow to the end
+
+A few limits keep the time for a line in step with its length. Past one of them the answer is a refusal, never a pass:
+
+- A line that stands for far more text than it holds is refused with a `[too-much-text]` reason at every level, and stays denied with any `HOOK_ASK_*` setting. That is `xargs -I` or `-J` when the items that are used again come to more than 65,536 characters (each further word counts for 32), and a word with more than 1,000 brace lists.
+- After more changes of folder than it follows, a relative name could be in any of them, so the command is refused at its own level: a delete past 256 folders the line may be in, a write past 64. The same goes for a folder that is not there and has a path of more than 1,024 characters. A full path, or a command of its own, is judged as always.
+
 ### Renames in two steps
 
 A case-only rename in two steps passes when every name is in single quotes:

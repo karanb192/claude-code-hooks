@@ -30,6 +30,11 @@ const DISK = {
   '/repo/Content': ['README.md', 'sub'], '/repo/Content/sub': ['a.txt'],
   '/repo/docs': ['README.md', 'guide.md'], '/repo/src': ['readme.md', 'index.js'],
 };
+// What the hook answers, in a process of its own.
+const decide = (line, env, cwd) => JSON.parse(spawnSync('node', [SCRIPT], {
+  input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: line }, cwd }), encoding: 'utf8',
+  env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
+}).stdout).hookSpecificOutput?.permissionDecision ?? 'pass';
 function fakeDisk({ foldsCase = true, disk = DISK } = {}) {
   const fold = (p) => foldsCase ? p.toLowerCase() : p;
   const dirs = new Map(Object.keys(disk).map(d => [fold(d), d]));
@@ -216,10 +221,6 @@ describe('the whole line is judged, not only its first collision', () => {
     all('high', ['touch readme.md; rm readme.md', 'touch readme.md && mv other.md readme.md']);
     all('strict', ['mkdir -p content', 'mkdir -p content; ls', 'touch readme.md; rm other.md']);
   });
-  const decide = (line, env, cwd) => JSON.parse(spawnSync('node', [SCRIPT], {
-    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: line }, cwd }), encoding: 'utf8',
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
-  }).stdout).hookSpecificOutput?.permissionDecision ?? 'pass';
   it('a level that asks does not soften one that is denied', { skip: !folds() && 'the temp folder tells case apart' }, () => {
     const d = tempFolder('cig-ask-');
     try {
@@ -393,17 +394,82 @@ it('a name costs the same in a long folder as in a short one', () => {
   const folder = (length) => '/w' + `/${'d'.repeat(15)}`.repeat(Math.ceil(length / 16));
   const grown = (lines, inFolder) => Object.entries(lines).map(([id, line]) => ({ id, size: 4800, input: (n) => { const d = folder(n * 3); return { folder: d, line: line(n, d), inside: inFolder }; } }));
   assertInStep(SCRIPT, judge, [...grown(cases, false), ...grown(inside, true),
+    { id: 'xargs, one word with many places', size: 12000, input: (n) => ({ folder: '/w/d', line: `echo ${'y'.repeat(n)} | xargs -J % tee ${'%'.repeat(n)}`, inside: true }) },
+    { id: 'a word with many brace lists', size: 5000, input: (n) => ({ folder: '/w/d', line: 'rm ' + '{a,b}'.repeat(n), inside: true }) },
+    { id: 'braces in braces', size: 24000, input: (n) => ({ folder: '/w/d', line: `rm ${'{'.repeat(n)}a${'}'.repeat(n)}`, inside: true }) },
     { id: 'xargs, many items in many places', size: 800, input: (n) => ({ folder: '/w/d', line: 'echo ' + list(n, missing) + '| xargs -J % rm ' + '% '.repeat(n), inside: true }) }]);
 });
 
-it('xargs that repeats its names more often than is followed is refused at the level of its command', () => {
-  const line = (n, places) => `echo ${Array.from({ length: n }, (_, i) => `new${i}`).join(' ')} | xargs -J % ${places}`;
-  for (const [level, cmd] of [['critical', 'rm -rf'], ['high', 'cp'], ['high', 'mv'], ['strict', 'touch']]) {
-    all('pass', [line(20, `${cmd} ${'% '.repeat(20)}`), line(3000, `${cmd} % /repo/docs/new`)]);
-    all(level, [line(400, `${cmd} ${'% '.repeat(400)}`), line(400, `${cmd} %${'x'.repeat(4000)}`)]);
+describe('where the guard stops following a line, its answer is not weaker than the rule it stands for', () => {
+  const ASKS = Array.from({ length: 8 }, (_, n) => ({ ...(n & 1 && { HOOK_ASK_CRITICAL: 'true' }), ...(n & 2 && { HOOK_ASK_HIGH: 'true' }), ...(n & 4 && { HOOK_ASK_STRICT: 'true' }) }));
+  const items = (n, pad = 1) => Array.from({ length: n }, (_, i) => `new${i}`.padEnd(pad, 'x')).join(' ');
+  const gone = Array.from({ length: 8 }, (_, i) => `cd gone${i}; `).join('');
+  const many = `${Array.from({ length: 9 }, (_, i) => `make && cd v${i} && make && cd .. && `).join('')}true; `; // each round doubles the folders it may be in
+  const long = `cd ${`${'l'.repeat(200)}/`.repeat(6)}`;
+  let dir;
+  before(() => { dir = tempFolder('cig-limits-'); for (let i = 0; i < 9; i++) fs.mkdirSync(path.join(dir, `v${i}`)); });
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('more text than is followed is a denial at every level, and no ask setting softens it', () => {
+    for (const line of [
+      `echo readme.md ${items(300)} | xargs -J % rm ${'% '.repeat(300)}`, // rm alone is high, so an ask for critical must not reach it
+      `echo ${items(64, 64)} | xargs -J % touch ${'%'.repeat(64)}`,
+      `rm ${'{a,b}'.repeat(1001)}`,
+    ]) for (const level of ['critical', 'high', 'strict']) for (const asks of ASKS) assert.strictEqual(decide(line, { HOOK_SAFETY_LEVEL: level, ...asks }, dir), 'deny', `${level} ${JSON.stringify(asks)} ${line.slice(0, 60)}`);
+    const { hit } = checkCommand(`rm ${'{a,b}'.repeat(1001)}`, '/repo', 'critical', fsx);
+    assert.match(formatReason(hit), /^\[too-much-text\] This line expands to more text than the guard follows/);
+  });
+  it('a folder that is not followed any more has the level of the command, and asks where that level asks', () => {
+    for (const [line, level, setting] of [
+      [`${many}rm -rf new`, 'critical', 'HOOK_ASK_CRITICAL'], [`${many}rm new.md`, 'high', 'HOOK_ASK_HIGH'], [`${many}touch new.md`, 'strict', 'HOOK_ASK_STRICT'],
+      [`${gone}echo x > new.md`, 'high', 'HOOK_ASK_HIGH'], [`${gone}rsync -a --delete a/ new/`, 'critical', 'HOOK_ASK_CRITICAL'], [`${gone}curl --output-dir new -O https://h/new.md`, 'high', 'HOOK_ASK_HIGH'],
+      [`${long}; echo x > new.md`, 'high', 'HOOK_ASK_HIGH'], ['curl --output-dir new -o ../new.md https://h/x', 'high', 'HOOK_ASK_HIGH'],
+    ]) for (const asks of ASKS) assert.strictEqual(decide(line, { HOOK_SAFETY_LEVEL: level, ...asks }, dir), asks[setting] ? 'ask' : 'deny', `${level} ${JSON.stringify(asks)} ${line.slice(-60)}`);
+  });
+  it('a check that fails is a denial that no ask setting softens', () => {
+    for (const asks of ASKS) {
+      const { stdout } = spawnSync(process.execPath, [SCRIPT], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rm a' }, cwd: 7 }), encoding: 'utf8', env: { ...process.env, ...asks } });
+      const answer = JSON.parse(stdout).hookSpecificOutput;
+      assert.strictEqual(answer.permissionDecision, 'deny');
+      assert.match(answer.permissionDecisionReason, /\[guard-error\]/);
+    }
+  });
+  it('a folder that the line made where it is not followed can be entered by its full path', () => {
+    for (const n of [254, 255, 256, 257, 300]) {
+      const before = Array.from({ length: n }, (_, i) => `make || cd /v${i}; `).join('');
+      const disk = fakeDisk({ disk: { ...DISK, ...Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`/v${i}`, []])) } });
+      for (const [level, end] of [['critical', 'rm -rf /repo/content'], ['high', 'rm /repo/readme.md'], ['high', 'rmdir /repo/content']]) {
+        assert.deepStrictEqual(levelsOf(`${before}mkdir x; cd /repo/x && ${end}`, disk), AT[level], `${n} ${end}`);
+      }
+    }
+  });
+});
+
+it('what xargs would repeat is counted, each place of it, before any of it is made', () => {
+  const line = (n, places, size = 30) => `echo ${Array.from({ length: n }, (_, i) => `new${i}`.padEnd(size, 'x')).join(' ')} | xargs -J % ${places}`;
+  const refused = (text) => checkCommand(text, '/repo', 'critical', fsx).hit?.id === 'too-much-text';
+  for (const cmd of ['rm', 'cp', 'mv', 'tee', 'touch', 'dd']) {
+    for (const passes of [line(20, `${cmd} ${'% '.repeat(20)}`), line(3000, `${cmd} % /repo/docs/new`), line(1, `${cmd} ${'%'.repeat(2000)}`)]) assert.ok(!refused(passes), passes.slice(-80));
+    // in many words, in one word with more text, and many times in one word
+    for (const held of [line(400, `${cmd} ${'% '.repeat(400)}`), line(400, `${cmd} %${'x'.repeat(4000)}`), line(1, `${cmd} ${'%'.repeat(1024)}`, 1024), line(33, `${cmd} ${'%'.repeat(1024)}`)]) assert.ok(refused(held), held.slice(-80));
   }
-  const { hit } = checkCommand(line(400, `cp ${'% '.repeat(400)}`), '/repo', 'high', fsx);
-  assert.match(formatReason(hit), /^\[case-collision\] cp takes more names from xargs than this guard follows/);
+  // 64 items of 32 characters: 65,536 more than once each is followed, and one place more is not.
+  assert.ok(!refused(line(64, `tee ${'%'.repeat(33)}`, 32)));
+  assert.ok(refused(line(64, `tee ${'%'.repeat(34)}`, 32)));
+  const asked = [];
+  const disk = { ...fsx, realPath: (p) => { asked.push(p.length); return fsx.realPath(p); }, isDirectory: (p) => { asked.push(p.length); return fsx.isDirectory(p); } };
+  checkCommand(line(1, `tee ${'%'.repeat(1024)}`, 1024), '/repo', 'strict', disk);
+  assert.ok(Math.max(0, ...asked) < 5000, 'no name of a million characters was made');
+});
+
+it('the words of a brace list are counted before they are made', () => {
+  const words = (word) => tokenize(word).map(t => t.unresolvable ? null : t.text);
+  const list = (n) => `{${Array.from({ length: n }, (_, i) => `w${i}`).join(',')}}`;
+  for (const n of [2, 63, 64]) assert.strictEqual(words(list(n)).length, n);
+  for (const word of [list(65), '{a,b}'.repeat(7), `${list(33)}{a,b}`, '{a,b}'.repeat(1000)]) assert.deepStrictEqual(words(word), [null], word.slice(0, 40));
+  assert.deepStrictEqual(words('a{b,c{d,e}f}g{h,}'), ['abgh', 'abg', 'acdfgh', 'acdfg', 'acefgh', 'acefg']);
+  assert.deepStrictEqual(words('{a,b}{c,{d}{e,f'), ['a{c,{d}{e,f', 'b{c,{d}{e,f']);
+  assert.deepStrictEqual(words('{x}{a{b,c}}}'), ['{x}{ab}}', '{x}{ac}}']);
 });
 
 it('splitSegments keeps >| in one command, and the operator before a line break', () => {
