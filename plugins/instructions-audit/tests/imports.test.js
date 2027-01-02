@@ -16,7 +16,7 @@ const path = require('node:path');
 const { assertInStep } = require('../../../tests/growth.js');
 
 const SCRIPT = path.join(__dirname, '../instructions-audit.js');
-const { MAX_FILE_BYTES, MAX_IMPORTS_PER_FILE, MAX_IMPORT_DEPTH } = require(SCRIPT);
+const { scanStartup, MAX_FILES, MAX_FILE_BYTES, MAX_IMPORTS_PER_FILE, MAX_IMPORT_DEPTH, MAX_WORK } = require(SCRIPT);
 const POSIX_ONLY = { skip: process.platform === 'win32' };
 
 const TEMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ia-imports-')));
@@ -114,10 +114,35 @@ describe('an imported file is audited, whatever way the import is written', () =
   it('from the home folder', () => {
     locksOn(project({ 'CLAUDE.md': '**@~/x.md**\n', 'home/x.md': FLAGGED }), 'home/x.md');
   });
+  it('from the folders above and below, whatever comes first', () => {
+    const IMPORTS = ['@../up.md', '**@../up.md**', '@same.md', '**@same.md**', '@../../top.md', '**@../../top.md**'];
+    const files = { 'CLAUDE.md': '@a/b/all.md\n', 'a/up.md': CLEAN, 'a/b/same.md': CLEAN, 'top.md': CLEAN };
+    for (const first of IMPORTS) {
+      for (const second of IMPORTS) {
+        const name = second.replace(/^[*@]+|[*]+$/g, '');
+        locksOn(project({ ...files, 'a/b/all.md': `${first}\n\n${second}\n`, [path.join('a/b', name)]: FLAGGED }), path.join('a/b', name));
+      }
+    }
+  });
   it('in every start-up file, and from a rule', () => {
     for (const file of ['CLAUDE.local.md', 'AGENTS.md', '.claude/CLAUDE.md', '.claude/rules/a.md', 'home/.claude/CLAUDE.md']) {
       const target = path.join(path.dirname(file), 'notes/x.md');
       locksOn(project({ [file]: '[@notes/x.md](x)\n', [target]: FLAGGED }), target);
+    }
+  });
+  it('from a rule to a file that is no rule', () => {
+    for (const write of [(name) => `@${name}`, (name) => `**@${name}**`, (name) => `[@${name}](x)`]) {
+      for (const head of ['', '---\ndescription: x\n---\n', '---\npaths: []\n---\n']) {
+        locksOn(project({ '.claude/rules/a.md': `${head}${write('../../x.md')}\n`, 'x.md': FLAGGED }), 'x.md');
+      }
+      passes(project({ '.claude/rules/a.md': `---\npaths: src\n---\n${write('../../x.md')}\n`, 'x.md': FLAGGED }));
+    }
+  });
+  it(`the limit of ${MAX_FILES} files counts rules and files behind any import`, () => {
+    for (const write of [(name) => `@${name}`, (name) => `**@${name}**`]) {
+      for (const [count, check] of [[MAX_FILES - 2, passes], [MAX_FILES - 1, (root) => assert.match(firstPrompt(root).reason || '', /more than 200/)]]) {
+        check(project({ 'CLAUDE.md': `${write('x.md')}\n`, 'x.md': CLEAN, ...Object.fromEntries(Array.from({ length: count }, (_, i) => [`.claude/rules/r${i}.md`, CLEAN])) }));
+      }
     }
   });
   it(`${MAX_IMPORT_DEPTH} imports deep`, () => {
@@ -201,6 +226,12 @@ describe('an audit that could not read everything is not recorded as done', () =
       const { reason } = send(root, { session_id: 'many' });
       assert.match(reason, /locked this session.*more than 200/);
       assert.ok(!isRecorded(root, 'many'));
+    }
+    // The flagged file comes before the rules, and only the rules are too many.
+    const inProject = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`.claude/rules/r${i}.md`, CLEAN]));
+    for (const write of Object.values(FORMS)) {
+      const root = project({ ...inProject, 'CLAUDE.md': `${write('x.md')}\n`, 'x.md': FLAGGED });
+      assert.match(send(root, { session_id: 'many' }, { HOOK_FAIL_OPEN: 'true' }).reason || '', /locked this session.*more than 200/);
     }
   });
   it('a finding in a file that loads later does not stand for the start-up audit', () => {
@@ -357,15 +388,15 @@ describe('the limits', () => {
     assert.strictEqual(decision, 'block');
     assert.match(reason, /\[guard-error\].*larger than/);
   });
-  it('more ways through links than are looked up block the prompt, also with HOOK_FAIL_OPEN=true', POSIX_ONLY, () => {
-    // Eight folders with links to each other. What is not reached could be a file that loads.
-    const folders = Array.from({ length: 8 }, (_, i) => i);
+  it('more ways through links than can be followed block the prompt, also with HOOK_FAIL_OPEN=true', POSIX_ONLY, () => {
+    // Forty folders with links to each other. What is not reached could be a file that loads.
+    const folders = Array.from({ length: 40 }, (_, i) => i);
     const root = project({
       'CLAUDE.md': '@d0/a.md\n@x.md\n', 'x.md': FLAGGED,
       ...Object.fromEntries(folders.map((i) => [`d${i}/a.md`, folders.map((n) => `@l${n}/a.md\n`).join('')])),
     });
     for (const i of folders) for (const n of folders) fs.symlinkSync(`../d${n}`, path.join(root, `d${i}/l${n}`));
-    for (const settings of [{}, { HOOK_FAIL_OPEN: 'true' }]) assert.match(firstPrompt(root, settings).reason || '', /more than 30000 lookups/);
+    for (const settings of [{}, { HOOK_FAIL_OPEN: 'true' }]) assert.match(firstPrompt(root, settings).reason || '', /too much work to follow/);
   });
   it('a finding beside it still locks the session, also with HOOK_FAIL_OPEN=true', () => {
     const root = project({ 'CLAUDE.md': `${FLAGGED}**@x.md**\n`, 'x.md': 'a'.repeat(MAX_FILE_BYTES + 1) });
@@ -374,6 +405,7 @@ describe('the limits', () => {
 });
 
 describe('the time grows in step with what is read', () => {
+  const TOO_MUCH = 'the @ imports take too much work to follow';
   const repeat = (piece) => (size) => piece.repeat(Math.ceil(size / piece.length));
   const around = (before, piece, behind) => (size) => before + piece.repeat(size) + behind;
 
@@ -443,7 +475,7 @@ describe('the time grows in step with what is read', () => {
       'one long path': [around('@', 'a_', ''), 100000],
       'question marks between paths': [repeat('@x?'), 100000],
       'brackets between paths': [repeat('@x)'), 100000, 2],
-      'folders up and down': [repeat('*@x/../'), 32000, 'the @ imports can be read in too many ways'],
+      'folders up and down': [repeat('*@x/../'), 32000, (size) => (size === 32000 ? TOO_MUCH : 2)],
       'here and here again': [around('@a', '/.', ''), 32000],
       'comments that do not end': [repeat('<!-- '), 200000],
       'comments': [repeat('<!-- @x -->'), 200000, TOO_MANY],
@@ -559,7 +591,7 @@ describe('the time grows in step with what is read', () => {
     };
     assertAnswers(filesRead, [
       { id: 'ways around', input: loop, size: 60, limitMs: 400, wanted: 1 },
-      { id: 'ways between', input: (size) => mesh(size === 32 ? 32 : 2), size: 32, limitMs: 4000, wanted: (size) => (size === 32 ? 'more than 30000 lookups for @ imports' : 3) },
+      { id: 'ways between', input: (size) => mesh(size === 32 ? 32 : 2), size: 32, limitMs: 4000, wanted: (size) => (size === 32 ? TOO_MUCH : 3) },
     ]);
   });
 
@@ -599,6 +631,16 @@ describe('the time grows in step with what is read', () => {
     ]);
   });
 
+  it('with many folders to start from and a long import', POSIX_ONLY, () => {
+    const input = (form) => (size) => withNames(size, {
+      files: { 'd/a.md': `${FORMS[form](`../${'b/'.repeat(size * 50)}x.md`)}\n` }, names: (i) => `q${i}/l/a.md`, links: (i) => [`q${i}/l`, '../d'],
+    });
+    assertAnswers(filesRead, [
+      { id: 'plain', input: input('plain'), size: 1200, wanted: 2 },
+      { id: 'bold', input: input('bold'), size: 1200, wanted: 2 },
+    ]);
+  });
+
   it('with many spellings of a large folder', () => {
     const spelled = (i) => [...'abcdefgh'].map((letter, n) => ((i >> n) & 1 ? letter.toUpperCase() : letter)).join('');
     const input = (size) => project({ 'CLAUDE.md': bold(numbered(size, (i) => `${spelled(i)}/a.md`)), ...Object.fromEntries(numbered(size * 20, (i) => [`abcdefgh/n${i}`, ''])) });
@@ -623,6 +665,57 @@ describe('the time grows in step with what is read', () => {
       { id: 'rules', input: (size) => rules(size, CLEAN), size: 190, wanted: (size) => size },
       { id: 'a file with imports', input: shared, size: 190, wanted: 1 },
     ]);
+  });
+
+  // Each of these can grow in a project. They are names for one folder (aliases in one place, or one in
+  // each of many parents), what a file in it imports, and what there is to find.
+  const SMALL = { aliases: 2, parents: 2, imports: 2, length: 20, files: 1, hardLinks: 1, listing: 2 };
+  const grown = (form, { aliases, parents, imports, length, files, hardLinks, listing }) => {
+    const write = FORMS[form];
+    const inner = 'b/'.repeat(length / 2);
+    const root = project({
+      'CLAUDE.md': bold([...numbered(aliases, (i) => `l${i}/a.md`), ...numbered(parents, (i) => `q${i}/l/a.md`), ...numbered(hardLinks, (i) => `d/h${i}.md`)]),
+      'd/a.md': numbered(Math.max(imports, files * 2), (i) => `${write(`${i % 2 ? '../' : ''}${inner}x${i}.md`)}\n\n`).join(''),
+      ...Object.fromEntries(numbered(files, (i) => [`d/${inner}x${i * 2}.md`, CLEAN])),
+      ...Object.fromEntries(numbered(listing, (i) => [`d/n${i}`, ''])),
+    });
+    for (let i = 0; i < aliases; i++) fs.symlinkSync('d', path.join(root, `l${i}`));
+    for (let i = 0; i < parents; i++) { fs.mkdirSync(path.join(root, `q${i}`)); fs.symlinkSync('../d', path.join(root, `q${i}/l`)); }
+    for (let i = 0; i < hardLinks; i++) fs.linkSync(path.join(root, 'd/a.md'), path.join(root, `d/h${i}.md`));
+    return root;
+  };
+  // What there is to read: the text under each name, and a few characters for each name on the disk.
+  const sizeOf = (folder) => fs.readdirSync(folder, { withFileTypes: true }).reduce((sum, entry) => {
+    const at = path.join(folder, entry.name);
+    return sum + 30 + entry.name.length + (entry.isDirectory() ? sizeOf(at) : entry.isFile() ? fs.statSync(at).size : 0);
+  }, 0);
+  // Two or three of them that grow together may cost what each costs alone, and what there is more to
+  // read. Work that is done for each of one thing and each of another costs far more. The count is the
+  // same on every machine.
+  it('with every two and three of these together, by the count of the work', POSIX_ONLY, () => {
+    const measure = (form, grow) => {
+      const root = grown(form, { ...SMALL, ...Object.fromEntries(grow.map((name) => [name, SMALL[name] * 32])) });
+      const { error, work, kept } = scanStartup(root, path.join(root, 'home'), 'none', path.join(root, 'home'));
+      const size = sizeOf(root);
+      fs.rmSync(root, { recursive: true });
+      assert.ifError(error);
+      return { work, kept, size };
+    };
+    const names = Object.keys(SMALL);
+    for (const form of ['plain', 'bold']) {
+      const small = measure(form, []);
+      const alone = Object.fromEntries(names.map((name) => [name, measure(form, [name])]));
+      const check = (grow) => {
+        const all = measure(form, grow);
+        const allowed = (what, perCharacter) => small[what] + perCharacter * all.size + 2 * grow.reduce((sum, name) => sum + alone[name][what] - small[what], 0);
+        const problem = ['work', 'kept'].map((what) => [what, all[what], allowed(what, what === 'work' ? 20 : 1)]).filter(([, is, most]) => is > most);
+        assert.deepStrictEqual(problem, [], `${form}: ${grow.join(' and ')}`);
+      };
+      names.forEach((one, i) => names.slice(i + 1).forEach((two, k) => {
+        check([one, two]);
+        for (const three of names.slice(i + k + 2)) check([one, two, three]);
+      }));
+    }
   });
 
   it('with the folder of the session', () => {

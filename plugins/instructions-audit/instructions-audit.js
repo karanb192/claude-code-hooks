@@ -432,11 +432,14 @@ const MANAGED_FILES = {
   linux: ['/etc/claude-code/CLAUDE.md'],
   win32: ['C:\\Program Files\\ClaudeCode\\CLAUDE.md'],
 };
-// Looks at paths and folders for the imports in one audit, and steps from one
-// part of a path to the next for each text, besides two for each character.
-// Only files made to be slow come near either.
-const MAX_LOOKUPS = 30000;
-const SPARE_STEPS = 10000;
+// The work that the imports of one audit may take, counted where it is done: a
+// unit for each character of path text that is put together, compared or kept,
+// and LOOK units for each question to the disk. The heaviest project below the
+// limit takes a quarter of a second, and an everyday one reaches a hundredth.
+// The same count bounds the text of the paths that are kept in memory. Only
+// files made to be slow come near it.
+const MAX_WORK = 10000000;
+const LOOK = 300;
 const MAX_NAME = 255;
 // A name can be longer in the text than on the disk: "\ " for a space, and a letter with its accents apart.
 const NAME_SLACK = 4;
@@ -505,10 +508,11 @@ const SLASH = -1;
 const WORD = /(?:[^\s\\]|\\[ [\]])+/y;
 const PATH_START = /[^\s`'"()<>[\]\\]/; // as in importsOf()
 
-function otherImportsOf(content) {
+function otherImportsOf(content, spend = () => {}) {
   // The same word gives the same paths, so each is taken once.
-  const to = { mentions: [], seen: new Set() };
+  const to = { mentions: [], seen: new Set(), spend };
   if (!content.includes('@')) return to.mentions;
+  spend(content.length >> 1);
   const text = content.replace(/\r\n?/g, '\n');
   // Some versions lose count after an escaped emoji, so a piece can start and end anywhere.
   to.anywhere = /\\[\uD800-\uDBFF]/.test(text);
@@ -608,7 +612,7 @@ function withoutComments(line) {
   return out + line.slice(at);
 }
 
-function readLine(line, code, { mentions, seen, anywhere }) {
+function readLine(line, code, { mentions, seen, anywhere, spend }) {
   let inCode = 0;
   // A word is the text from an @ to the next space, or to a backslash that is not a part of it.
   let wordStart = 0;
@@ -616,6 +620,7 @@ function readLine(line, code, { mentions, seen, anywhere }) {
   let word = null;
   for (let at = line.indexOf('@'); at !== -1; at = line.indexOf('@', at + 1)) {
     const before = line[at - 1];
+    spend(10);
     while (inCode < code.length && code[inCode].end <= at) inCode++;
     if (inCode < code.length && code[inCode].start < at && !(code[inCode].isSpaced && /\s/.test(before))) continue;
     const isBehindAddress = at > wordStart && at < wordEnd && /[a-z\d]/i.test(before);
@@ -630,11 +635,16 @@ function readLine(line, code, { mentions, seen, anywhere }) {
     if (!PATH_START.test(line[at + 1] || ' ')) continue;
     if (wordEnd - at <= MAX_NAME) {
       const text = line.slice(at, wordEnd);
+      spend(5 + (text.length >> 3));
       if (seen.has(text)) continue;
       seen.add(text);
     }
-    word ||= stopsIn(line, wordStart, wordEnd, anywhere);
+    if (!word) {
+      spend(wordEnd - wordStart);
+      word = stopsIn(line, wordStart, wordEnd, anywhere);
+    }
     while (word.places[word.next] <= at) word.next++;
+    spend(60);
     mentions.push({ line, start: at + 1, word, next: word.next });
   }
 }
@@ -659,7 +669,7 @@ function stopsIn(line, at, end, anywhere) {
   const isPlain = !/[^\0-\x7f]/.test(line.slice(at, end));
   const lastUp = at + line.slice(at, end).lastIndexOf('..'); // before the word when there is none
   // "/." can be "/../", which makes a path shorter again.
-  return { end, hasOneEnd, isPlain, lastUp, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
+  return { start: at, end, hasOneEnd, isPlain, lastUp, places, bares, next: 0, lastTurn: bares.includes(SLASH) ? at + line.slice(at, end).lastIndexOf('/.') : -1 };
 }
 
 // Some versions make a link of an address, and the text before it ends there.
@@ -673,10 +683,10 @@ function linksIn(text) {
 }
 
 // Follows the paths that a mention can be, the shortest first, one part at a
-// time: into(folder, part) goes a folder further, namesIn() tells what is there
-// or null, and take(folder, part) is for a path that can end in this part. It
-// stops where a longer path leads nowhere, unless a "/../" is still to come.
-function followMention({ line, start, word, next, isInside }, spell, { from, into, namesIn, take }) {
+// time: into(folder, part) goes a folder further, isFolder() tells whether it is
+// there, canGrow() whether a name in it can start with this text, and
+// take(folder, part) is for a path that can end in this part. It stops where a longer path leads nowhere, unless a "/../" is still to come.
+function followMention({ line, start, word, next, isInside }, spell, { from, into, isFolder, canGrow, take, step = () => {} }) {
   let hasSection = false;
   let folder = from;
   let name = start; // where the last part of the path starts
@@ -684,12 +694,13 @@ function followMention({ line, start, word, next, isInside }, spell, { from, int
   for (let n = next; n < word.places.length; n++) {
     const at = word.places[n];
     const bare = word.bares[n];
+    step();
     if (bare === SLASH) {
       const part = spell(line.slice(name, at - 1));
       const outer = folder;
       folder = into(folder, part, name === start && !isInside);
       name = at;
-      if (namesIn(folder)) continue;
+      if (isFolder(folder)) continue;
       take(outer, part); // "@a.md/" is a.md
     } else {
       // With and without the punctuation behind it, which goes before a #section does.
@@ -697,7 +708,7 @@ function followMention({ line, start, word, next, isInside }, spell, { from, int
         if (isName(end)) take(folder, spell(line.slice(name, end)).trimEnd());
       }
       hasSection ||= line[at] === '#';
-      if (isName(at) && namesIn(folder)?.canGrow(line.slice(name, at))) continue;
+      if (isName(at) && canGrow(folder, line.slice(name, at))) continue;
     }
     if (word.lastTurn < name - 1) return;
   }
@@ -710,7 +721,7 @@ function followMention({ line, start, word, next, isInside }, spell, { from, int
 const FIXED = 'fixed';
 const MIXED = 'mixed';
 const STEPS_UP = /(?:\.{1,2}\/)*/y;
-function groupsOf(mentions) {
+function groupsOf(mentions, spend) {
   const groups = new Map();
   for (const mention of mentions) {
     const { line, start, word } = mention;
@@ -719,6 +730,7 @@ function groupsOf(mentions) {
     if (line[start] !== '/' && !line.startsWith('~/', start)) {
       STEPS_UP.lastIndex = start;
       const lead = STEPS_UP.exec(line)[0];
+      spend(20 + 3 * lead.length);
       const inside = start + lead.length;
       if (word.lastUp >= inside) base = MIXED;
       else {
@@ -731,15 +743,19 @@ function groupsOf(mentions) {
     if (!groups.has(base)) groups.set(base, { base, mentions: [], found: new Map() });
     groups.get(base).mentions.push(from);
   }
+  return [...groups.values()];
+}
+
+function byHeight(groups) {
   const height = ({ base }) => (typeof base === 'number' ? base : 0);
-  return [...groups.values()].sort((a, b) => height(a) - height(b));
+  return groups.sort((a, b) => height(a) - height(b));
 }
 
 // The mentions of a group by the names that the first part of their path can
 // be, in plain letters, to tell from the names in a folder which of them lead
 // anywhere. Null when there is more than this to read for it.
 const ANY_NAME = '/';
-function byFirstName(mentions, most) {
+function byFirstName(mentions, most, spend) {
   const index = new Map();
   let count = 0;
   for (const mention of mentions) {
@@ -749,13 +765,14 @@ function byFirstName(mentions, most) {
       const at = word.places[n];
       const bare = word.bares[n];
       const isLast = bare === SLASH || at - start > MAX_NAME * NAME_SLACK;
+      count += at - start + 1;
+      if (count > most) return null;
+      spend(20 + 2 * (at - start));
       for (const end of bare === SLASH ? [at - 1] : [at, bare]) {
         if (end < start) continue;
         const name = withoutBackslashes(line.slice(start, end)).trimEnd();
         names.add(name === '' || name === '.' ? ANY_NAME : plainLetters(name));
       }
-      count += at - start + 1;
-      if (count > most) return null;
       if (isLast) break;
     }
     for (const name of names) {
@@ -766,6 +783,30 @@ function byFirstName(mentions, most) {
   return index;
 }
 
+// The plain imports in the same groups. Each is made as short as it can be
+// once, and not again in every folder it starts from, so none needs MIXED.
+function plainGroupsOf(names, home, spend) {
+  const groups = new Map();
+  for (const name of names) {
+    spend(name.length);
+    const isHome = name.startsWith('~/');
+    let base = FIXED;
+    let rest = isHome ? path.join(home, name.slice(2)) : path.normalize(name);
+    if (isHome || path.isAbsolute(name)) rest = path.resolve(rest);
+    else {
+      base = 0;
+      let at = 0;
+      while (rest.startsWith('..', at) && (at + 2 === rest.length || rest[at + 2] === path.sep)) { base++; at += 3; }
+      rest = rest.slice(at);
+      if (rest.endsWith(path.sep)) rest = rest.slice(0, -1);
+      if (rest === '' || rest === '.') continue; // a folder
+    }
+    if (!groups.has(base)) groups.set(base, { base, paths: [], found: new Map() });
+    groups.get(base).paths.push(rest);
+  }
+  return [...groups.values()];
+}
+
 // How a part of a path is spelled on the disk: without its backslashes, and
 // with each letter and its accents as it is written or as one.
 const withoutBackslashes = (part) => (part.includes('\\') ? part.replace(/\\([ [\]])/g, '$1') : part);
@@ -774,7 +815,7 @@ const spellingsIn = (word) => (word.isPlain ? [withoutBackslashes] : [withoutBac
 
 // The path of a mention that can be read in one way only, as most are.
 function onlyPath({ line, start, word }) {
-  return word.hasOneEnd && word.isPlain && word.end - start <= MAX_NAME ? withoutBackslashes(line.slice(start, word.end)) : null;
+  return word.hasOneEnd && word.isPlain && (word.start === start - 1 || word.end - start <= MAX_NAME) ? withoutBackslashes(line.slice(start, word.end)) : null;
 }
 
 // A rule with a non-empty paths: list in its frontmatter loads only when
@@ -809,33 +850,18 @@ function yamlValue(text) {
   return text.slice(0, end).replace(/^[ \t]+/, '');
 }
 
-// The real path of a folder that is there. Every folder is looked at once,
-// however many files are in it.
-function realFolders() {
-  const known = new Map();
-  return function realFolder(dir) {
-    if (!known.has(dir)) known.set(dir, path.dirname(dir) === dir ? fs.realpathSync(dir) : realFile(dir, realFolder));
-    return known.get(dir);
-  };
-}
-
-function realFile(file, realFolder) {
-  const at = path.join(realFolder(path.dirname(file)), path.basename(file));
-  if (process.platform === 'win32') return fs.realpathSync(at);
-  if (!fs.lstatSync(at).isSymbolicLink()) return at;
-  // As realpathSync() does it, but that looks at every folder on the way again for each link.
-  fs.statSync(at); // throws when it leads nowhere or around in a circle
-  return realFile(path.resolve(path.dirname(at), fs.readlinkSync(at)), realFolder);
-}
-
-// Which file is at a path: an id, or null when nothing is there, or the error.
-function lookAt(file) {
+// What is in a folder, up to a number of entries, paid for while it is read.
+const MAX_LISTED = 20000;
+function entriesOf(dir, spend, most = Infinity) {
+  const folder = fs.opendirSync(dir, { bufferSize: 256 });
   try {
-    const st = fs.statSync(file, { throwIfNoEntry: false, bigint: true });
-    return { id: st ? `${st.dev}:${st.ino || file}` : null }; // some disks do not number their files
-  } catch (e) {
-    return ABSENT.has(e.code) ? { id: null } : { id: null, error: `cannot read ${file} (${e.code || e.message})` };
-  }
+    const entries = [];
+    for (let entry; entries.length < most && (entry = folder.readSync());) {
+      spend(100 + entry.name.length);
+      entries.push(entry);
+    }
+    return entries;
+  } finally { folder.closeSync(); }
 }
 
 // What a folder holds, to tell without a look at the disk that a name is not in
@@ -843,23 +869,26 @@ function lookAt(file) {
 // count, in capitals: has() can be wrong about a name that is missing, never
 // about one that is there, and so can canGrow(), which tells whether a name in
 // the folder can start with this text. Null for a file.
-function listNames(dir, platform) {
-  let list;
+function listNames(dir, platform, spend) {
+  let list = null;
   try {
     if (platform !== 'win32') {
-      const names = fs.readdirSync(dir);
+      const names = entriesOf(dir, spend, MAX_LISTED).map(({ name }) => name);
       fs.accessSync(dir, fs.constants.X_OK);
-      list = names;
+      if (names.length < MAX_LISTED) list = names;
     }
   } catch (e) {
+    if (typeof e.code !== 'string') throw e;
     if (ABSENT.has(e.code)) return null;
   }
-  // Windows, where a file has more names than the one in the list, or a folder
-  // that cannot be read or entered. Then each name is looked up, as for a plain import.
+  // Windows, where a file has more names than the one in the list, a very large
+  // folder, or one that cannot be read or entered. Then each name is looked up,
+  // as for a plain import.
   if (!list) return { has: () => true, canGrow: (text) => text.length <= MAX_NAME * NAME_SLACK };
   const names = new Set();
   const longest = new Map(); // by the first letter, and '' for any
   for (const name of list) {
+    spend(40 + 2 * name.length);
     const plain = plainLetters(name);
     names.add(plain);
     for (const first of [plain.slice(0, 1), '']) longest.set(first, Math.max(longest.get(first) || 0, name.length * NAME_SLACK));
@@ -888,299 +917,506 @@ function startupFiles(...where) {
   return files;
 }
 
-// Returns the files, and the first error when they are not all there are. A
-// file or folder that cannot be audited does not keep the others from it, and
-// neither does a limit for the scan as a whole: then the files found with the
-// plain imports are added. When even those lead to more paths than are looked
-// up, a file can be left out that loads for sure, and the error is final.
-function scanStartup(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME) {
-  const all = scanFiles(cwd, home, platform, configDir, false);
-  if (!all.isCut) return all;
-  const known = new Set(all.files.map(({ real }) => real));
-  const plain = scanFiles(cwd, home, platform, configDir, true);
-  if (plain.isLost) all.error.isFinal = true;
-  return { files: [...all.files, ...plain.files.filter(({ real }) => !known.has(real))], error: all.error };
+const MAX_LINKS = 40; // as on Linux; macOS stops at 32
+// One for every name that is not there: a new error takes longer than the look.
+const MISSING = Object.assign(new Error('no such file or folder'), { code: 'ENOENT' });
+
+// The folders and files on the disk as the audit meets them, each looked at once.
+//
+// A node is a real folder or file, and a place is a folder as it was named: a
+// node and the place above it. Every path from a place leads to the same files
+// as from another name with the same node in the same place, however many links
+// there are, so the first name stands for all of them. Both are trees in
+// which each knows its own part of the path only, so a long path is not kept
+// again for every folder in it or for every name of one.
+function diskTree(spend, keep) {
+  let count = 0;
+  let links = 0; // one inside another
+  const places = new Map();
+  const newNode = (parent, part) => {
+    spend(60);
+    keep(part.length);
+    return { parent, part, number: count++, children: new Map(), isFolder: undefined, asked: 0, state: undefined, names: undefined, entry: undefined, rules: null, place: null };
+  };
+  const newPlace = (parent, part, node) => {
+    const key = `${parent ? parent.number : ''} ${node.number}`;
+    if (!places.has(key)) {
+      keep(part.length);
+      places.set(key, { parent, part, node, number: places.size, children: new Map(), files: new Map(), reached: [new Map(), new Map()], folder: null });
+    }
+    return places.get(key);
+  };
+  const join = (at, part) => (at.endsWith(path.sep) ? at + part : at + path.sep + part);
+  // The path of a node or a place.
+  const pathOf = (it) => {
+    const parts = [];
+    for (let at = it; at; at = at.parent) parts.push(at.part);
+    const root = parts.pop();
+    const text = root + parts.reverse().join(path.sep);
+    spend(2 * text.length);
+    return text;
+  };
+  const roots = new Map();
+  const rootNode = (root) => {
+    if (!roots.has(root)) roots.set(root, newNode(null, root));
+    return roots.get(root);
+  };
+  // The parts of a path below a folder, one after the other.
+  const walk = (from, way, next) => {
+    let at = from;
+    for (let start = 0; start < way.length;) {
+      const end = way.indexOf(path.sep, start);
+      const part = way.slice(start, end === -1 ? way.length : end);
+      if (part) at = next(at, part);
+      start += part.length + 1;
+    }
+    return at;
+  };
+  const splitRoot = (at) => {
+    const root = process.platform === 'win32' ? path.parse(at).root : path.sep;
+    return [root, at.slice(root.length)];
+  };
+  const nodeAt = (at) => {
+    const [root, way] = splitRoot(at);
+    return walk(rootNode(root), way, childNode);
+  };
+  // These throw what the system says when there is no such file or folder. The
+  // text of a link is resolved as realpathSync() does it.
+  const childNode = (node, part) => {
+    spend(5 + part.length);
+    if (!node.children.has(part)) {
+      if (part.length > MAX_NAME * NAME_SLACK) throw Object.assign(new Error('name too long'), { code: 'ENAMETOOLONG' });
+      node.children.set(part, lookFor(node, part));
+    }
+    const child = node.children.get(part);
+    if (child instanceof Error) throw child;
+    return child;
+  };
+  const lookFor = (node, part) => {
+    const folder = pathOf(node);
+    const at = join(folder, part);
+    const depth = links;
+    spend(LOOK + at.length);
+    try {
+      if (process.platform === 'win32') {
+        const real = fs.realpathSync(at);
+        return real === at ? newNode(node, part) : nodeAt(real);
+      }
+      const st = fs.lstatSync(at, { throwIfNoEntry: false });
+      if (!st) return MISSING;
+      if (!st.isSymbolicLink()) return Object.assign(newNode(node, part), { isFolder: st.isDirectory() });
+      if (links >= MAX_LINKS) throw Object.assign(new Error('too many links'), { code: 'ELOOP' });
+      spend(LOOK + 2 * at.length);
+      const to = fs.readlinkSync(at);
+      // The system and the text can disagree where a link goes up again.
+      if (/[^./]\/+(?:\.\/+)*\.\./.test(to)) fs.statSync(at);
+      links++;
+      return nodeAt(path.resolve(folder, to));
+    } catch (e) {
+      if (typeof e.code !== 'string') throw e;
+      return e;
+    } finally { links = depth; }
+  };
+  const childPlace = (place, part) => {
+    spend(5 + part.length);
+    if (!place.children.has(part)) {
+      spend(100);
+      place.children.set(part, newPlace(place, part, childNode(place.node, part)));
+    }
+    return place.children.get(part);
+  };
+  const rootPlace = (root) => newPlace(null, root, rootNode(root));
+  const placeBelow = (place, way) => walk(place, way, childPlace);
+  return {
+    walk, rootPlace, splitRoot, childNode, childPlace, placeBelow, join, pathOf,
+    nodeBelow: (node, way) => walk(node, way, childNode),
+    placeAt: (at) => { const [root, way] = splitRoot(at); return placeBelow(rootPlace(root), way); },
+    placeOfNode: function placeOfNode(node) {
+      spend(5);
+      return (node.place ??= node.parent ? childPlace(placeOfNode(node.parent), node.part) : rootPlace(node.part));
+    },
+    // A folder and the last part of a path below it.
+    split: (place, way) => {
+      const end = way.lastIndexOf(path.sep);
+      return [end === -1 ? place : placeBelow(place, way.slice(0, end)), way.slice(end + 1)];
+    },
+  };
 }
 
-function scanFiles(cwd, home, platform, configDir, plainOnly) {
-  // File contents are read once per real path. A path-scoped rule is read to
-  // classify it but not admitted, so it counts only against the discovery
-  // budget. Import expansion is tracked per place, since two symlinks to one
-  // file resolve relative imports in different places, and a file reached
-  // again by a shorter chain is expanded again from there.
-  const entries = new Map();
+// What is at a path, or null when nothing is, or why nobody can tell.
+function lookAt(file) {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false, bigint: true });
+    return st ? { id: `${st.dev}:${st.ino || file}`, isFolder: st.isDirectory(), isFile: st.isFile(), size: Number(st.size) } : null; // some disks do not number their files
+  } catch (e) {
+    return ABSENT.has(e.code) ? null : { error: e };
+  }
+}
+
+// Returns the files, and the first error when they are not all there are. A
+// file or folder that cannot be audited does not keep the others from it.
+//
+// The plain imports are followed first, and then all of them, with one count of
+// the work. So the files that load for sure are known before the rest can use
+// it up. When they are not, because they alone take too much, the error is final.
+function scanStartup(cwd, home = HOME, platform = process.platform, configDir = CLAUDE_HOME) {
   const files = [];
   let error = null;
   const fail = (message) => { error ||= new Error(message); };
+  let work = 0;
+  const spend = (units) => {
+    work += units;
+    if (work > MAX_WORK) throw new Error('the @ imports take too much work to follow');
+  };
+  // For the text of a path that stays in memory until the audit is done.
+  let kept = 0;
+  const keep = (length) => {
+    kept += length;
+    spend(2 * length);
+  };
+  const disk = diskTree(spend, keep);
+  // What ask() finds on the disk, or null when it is not there.
+  const find = (name, ask) => {
+    try { return ask(); } catch (e) {
+      if (typeof e.code !== 'string') throw e;
+      if (!ABSENT.has(e.code)) fail(`cannot read ${name()} (${e.code})`);
+      return null;
+    }
+  };
+  const stateOf = (node) => {
+    if (node.state === undefined) {
+      const at = disk.pathOf(node);
+      spend(LOOK + at.length);
+      node.state = lookAt(at);
+      if (node.state?.error) fail(`cannot read ${at} (${node.state.error.code || node.state.error.message})`);
+    }
+    return node.state?.id ? node.state : null;
+  };
+
   let reads = 0;
   let readBytes = 0;
-  let total = 0;
-  let lookups = 0;
-  let isLost = false;
-  let steps = 0;
-  let maxSteps = 0;
-  const step = (count) => {
-    steps += count;
-    if (steps > maxSteps) throw new Error('the @ imports can be read in too many ways');
-  };
-  // Each path is looked up once. One that is there costs more looks after that,
-  // and links can give one file any number of paths.
-  const states = new Map();
-  const idOf = (at) => {
-    if (!states.has(at)) {
-      const { id, error: message } = lookAt(at);
-      if (message) fail(message);
-      states.set(at, id);
-      look(id === null ? 1 : 5);
+  // Reads a file once per real path. A path-scoped rule is read to classify it
+  // but not admitted, so it counts only against the discovery budget.
+  const read = (node, file) => {
+    const state = stateOf(node);
+    if (!state || state.isFolder) return null;
+    // A FIFO or device would hang the hook; Claude Code cannot load one as text either.
+    if (!state.isFile) fail(`${file} is not a regular file`);
+    else if (state.size > MAX_FILE_BYTES) fail(`${file} is larger than ${MAX_FILE_BYTES} bytes`);
+    else {
+      if (++reads > MAX_READS) throw new Error(`more than ${MAX_READS} instruction files to classify`);
+      readBytes += state.size;
+      if (readBytes > MAX_READ_BYTES) throw new Error(`instruction files to classify exceed ${MAX_READ_BYTES} bytes`);
+      spend(20 * LOOK);
+      try {
+        return { content: fs.readFileSync(disk.pathOf(node), 'utf8'), isListed: false, isAdmitted: [false, false], expanded: [new Map(), new Map()] };
+      } catch (e) { fail(`cannot read ${file} (${e.code || e.message})`); }
     }
-    return states.get(at);
+    return null;
   };
-  const look = (count) => {
-    lookups += count;
-    isLost = lookups > MAX_LOOKUPS;
-    if (isLost) throw new Error(`more than ${MAX_LOOKUPS} lookups for @ imports`);
-  };
-  const realFolder = realFolders();
-  // A folder as it was named. Every path from it leads to the same files as
-  // from another name with the same real folder in the same place, however many
-  // links there are, so the first name stands for all of them.
-  const named = new Map();
-  const places = new Map();
-  const placeOf = (dir) => {
-    if (!named.has(dir)) {
-      const up = path.dirname(dir);
-      const parent = up === dir ? null : placeOf(up);
-      const real = realFolder(dir);
-      const key = `${parent ? parent.number : ''}\0${real}`;
-      if (!places.has(key)) places.set(key, { at: dir, real, parent, number: places.size });
-      named.set(dir, places.get(key));
+  let pass = 0; // 0 for the plain imports, 1 for all
+  const admitted = [{ files: 0, bytes: 0 }, { files: 0, bytes: 0 }]; // the limits hold for each pass
+  const admit = ({ entry, place, name }, isRule) => {
+    if (entry.isAdmitted[pass]) return true;
+    if (isRule && (entry.isScoped ??= pathScoped(entry.content))) return false;
+    const count = admitted[pass];
+    if (count.files >= MAX_FILES) throw new Error(`more than ${MAX_FILES} start-up instruction files`);
+    count.bytes += Buffer.byteLength(entry.content);
+    if (count.bytes > MAX_TOTAL_BYTES) throw new Error(`start-up instruction files exceed ${MAX_TOTAL_BYTES} bytes`);
+    count.files++;
+    entry.isAdmitted[pass] = true;
+    if (!entry.isListed) {
+      entry.isListed = true;
+      const file = disk.join(disk.pathOf(place), name);
+      keep(file.length);
+      files.push({ file, content: entry.content });
     }
-    return named.get(dir);
+    return true;
   };
-  const listings = new Map();
-  const folders = new Map();
-  const folderAt = (at) => {
-    if (!folders.has(at)) folders.set(at, { at, names: undefined, parts: new Map(), found: new Map() });
-    return folders.get(at);
+
+  // A file below a place: a start-up file, or what an import leads to. Returns
+  // what is known of it, or null when there is no such file or it cannot be audited.
+  const arrive = (place, name, depth, isRule = false) => {
+    spend(20 + name.length);
+    if (!place.files.has(name)) {
+      spend(100);
+      const full = () => disk.join(disk.pathOf(place), name);
+      place.files.set(name, find(full, () => {
+        const [folder, base] = disk.split(place, name);
+        const node = disk.childNode(folder.node, base);
+        if (node.entry === undefined) node.entry = read(node, full());
+        // Claude Code takes the real folder of the file. The one it was named in is audited too.
+        return node.entry && { entry: node.entry, place, name, starts: new Set([folder, disk.placeOfNode(node.parent)]) };
+      }));
+    }
+    const known = place.files.get(name);
+    if (known && admit(known, isRule)) follow(known, depth);
+    return known;
   };
-  const namesIn = (folder) => {
-    if (folder.names === undefined) {
-      folder.names = null;
-      if (idOf(folder.at) === null) step(folder.at.length >> 6);
-      else {
-        // Also once for all the ways to write its name on a disk that does not tell them apart.
-        const real = realFolder(folder.at);
-        const key = `${idOf(folder.at)} ${plainLetters(real)}`;
-        if (!listings.has(key)) listings.set(key, listNames(real, platform));
-        folder.names = listings.get(key);
+  const groupsFor = (entry) => {
+    if (!entry.plain) {
+      let names = [];
+      try { names = importsOf(entry.content); } catch (e) { fail(e.message); }
+      entry.names = new Set(names);
+      entry.plain = byHeight(plainGroupsOf(entry.names, home, spend));
+    }
+    if (pass === 0) return entry.plain;
+    entry.all ??= byHeight([...entry.plain, ...groupsOf(otherImportsOf(entry.content, spend).filter((mention) => !entry.names.has(onlyPath(mention))), spend)]);
+    return entry.all;
+  };
+  // Follows the imports of a file from each place they start from, again when
+  // the file is reached by a shorter chain.
+  const follow = ({ entry, starts }, depth) => {
+    if (depth >= MAX_IMPORT_DEPTH || !groupsFor(entry).length) return;
+    const expanded = entry.expanded[pass];
+    for (const place of starts) {
+      if (expanded.get(place) <= depth) continue;
+      expanded.set(place, depth);
+      for (const [from, name, node] of targetsOf(entry, place, expanded.size > 2)) {
+        // A file without imports is done once it is on the list, from wherever it is named.
+        if (node?.entry?.isAdmitted[pass] && !groupsFor(node.entry).length) continue;
+        const reached = from.reached[pass];
+        spend(10 + name.length);
+        if (reached.get(name) <= depth + 1) continue;
+        reached.set(name, depth + 1);
+        arrive(from, name, depth + 1);
       }
+    }
+  };
+  // What the imports of a file lead to from a place, as a place and the way from
+  // there. Each group is followed once from each real folder it starts in.
+  const targetsOf = (entry, place, isExtra) => {
+    const targets = [];
+    let from = place;
+    let height = 0;
+    for (const group of groupsFor(entry)) {
+      const { base, found } = group;
+      spend(20);
+      for (; height < base && from.parent; height++) { spend(1); from = from.parent; }
+      const isBelow = base !== FIXED && base !== MIXED;
+      const key = isBelow ? from.node : base === MIXED && place;
+      if (!found.has(key)) {
+        const start = isBelow ? from : place;
+        found.set(key, group.paths ? pathsIn(group, start, isBelow) : mentionsIn(entry, group, start, isBelow, isExtra));
+      }
+      for (const target of found.get(key)) {
+        spend(5);
+        targets.push([isBelow ? from : target[2], target[0], target[1]]);
+      }
+    }
+    return targets;
+  };
+  // A whole path as the place it starts at and the way from there.
+  const fromRoot = (at) => {
+    const [root, way] = disk.splitRoot(at);
+    keep(way.length);
+    return [disk.rootPlace(root), way];
+  };
+  const pathsIn = ({ paths }, place, isBelow) => {
+    const there = [];
+    for (const name of paths) {
+      spend(20);
+      const [start, way] = isBelow ? [place, name] : fromRoot(name);
+      const node = find(() => disk.join(disk.pathOf(start), way), () => disk.nodeBelow(start.node, way));
+      if (node) there.push([way, node, start]);
+    }
+    return there;
+  };
+
+  // A folder as the text of a mention names it. Unlike a place it need not be there.
+  const newFolder = (parent, part, place) => {
+    spend(200);
+    keep(part.length);
+    return { parent, part, place, names: undefined, children: new Map(), found: new Map(), spelled: new Map() };
+  };
+  const folderIn = (folder, part) => {
+    spend(3 + part.length);
+    if (part === '' || part === '.') return folder;
+    if (part === '..') return folder.parent || folder;
+    if (!folder.children.has(part)) folder.children.set(part, newFolder(folder, part));
+    return folder.children.get(part);
+  };
+  const folderOf = (place) => {
+    spend(3);
+    if (!place.folder) {
+      place.folder = place.parent ? folderIn(folderOf(place.parent), place.part) : newFolder(null, place.part, place);
+      place.folder.place ??= place;
+    }
+    return place.folder;
+  };
+  const folderAt = (at) => {
+    const [root, way] = fromRoot(path.resolve(at));
+    return disk.walk(folderOf(root), way, folderIn);
+  };
+  const placeIn = (folder) => {
+    if (folder.place === undefined) {
+      folder.place = null;
+      const place = placeIn(folder.parent);
+      if (place && canHave(folder.parent, folder.part)) {
+        folder.place = find(() => disk.pathOf(folder), () => disk.childPlace(place, folder.part));
+      }
+    }
+    return folder.place;
+  };
+  const isFolder = (folder) => {
+    spend(3);
+    const node = placeIn(folder)?.node;
+    return Boolean(node) && (node.isFolder ??= Boolean(stateOf(node)?.isFolder));
+  };
+  // Whether to look for a name in a folder, or for a longer one. The first few
+  // names are not worth a list of what is in it.
+  const isListed = ({ place: { node } }) => node.names !== undefined || node.asked >= 10;
+  const canHave = (folder, part) => {
+    if (!isFolder(folder)) return false;
+    if (isListed(folder)) return Boolean(namesIn(folder)?.has(part));
+    folder.place.node.asked++;
+    return true;
+  };
+  const canGrow = (folder, text) => isFolder(folder) && (!isListed(folder) || Boolean(namesIn(folder)?.canGrow(text)));
+  const listings = new Map();
+  const namesIn = (folder) => {
+    spend(3);
+    if (folder.names === undefined) {
+      const node = placeIn(folder)?.node;
+      if (node && node.names === undefined) {
+        const state = stateOf(node);
+        // Once for all the ways to write its name on a disk that does not tell them apart.
+        const key = state?.isFolder && `${state.id} ${plainLetters(node.part)}`;
+        if (key && !listings.has(key)) {
+          keep(key.length);
+          listings.set(key, listNames(disk.pathOf(node), platform, spend));
+        }
+        node.names = key ? listings.get(key) : null;
+      }
+      folder.names = node ? node.names : null;
     }
     return folder.names;
   };
   const into = (folder, part, isFirst) => {
-    step(1);
     if (isFirst && part === '~') return folderAt(home);
-    if (isFirst && part === '') return folderAt(path.parse(folder.at).root);
-    if (!folder.parts.has(part)) folder.parts.set(part, folderAt(path.resolve(folder.at, part ? part + path.sep : '.')));
-    return folder.parts.get(part);
+    if (isFirst && part === '') return folderAt(path.sep);
+    return folderIn(folder, part);
   };
-  // Returns what is known of the file, or nothing when it cannot be audited.
-  const add = (file, depth = 0, rule = false) => {
-    let real;
-    let st;
-    try {
-      if (!fs.statSync(file, { throwIfNoEntry: false })) return;
-      real = realFile(file, realFolder);
-      st = fs.statSync(real);
-    } catch (e) {
-      if (!ABSENT.has(e.code)) fail(`cannot read ${file} (${e.code || e.message})`);
-      return;
+  const mentionsIn = (entry, group, place, isBelow, isExtra) => {
+    const from = folderOf(place);
+    const found = new Set();
+    const take = (folder, part) => {
+      spend(30 + 3 * part.length);
+      const target = targetIn(folder, part);
+      if (target) found.add(target);
+    };
+    const step = () => spend(2);
+    for (const mention of isExtra && isBelow ? leadingInto(group, from, 4 * entry.content.length) : group.mentions) {
+      for (const spell of spellingsIn(mention.word)) followMention(mention, spell, { from, into, isFolder, canGrow, take, step });
     }
-    if (st.isDirectory()) return;
-    // A FIFO or device would hang the hook; Claude Code cannot load one as text either.
-    if (!st.isFile()) return fail(`${file} is not a regular file`);
-    let entry = entries.get(real);
-    if (!entry) {
-      if (st.size > MAX_FILE_BYTES) return fail(`${file} is larger than ${MAX_FILE_BYTES} bytes`);
-      if (++reads > MAX_READS) throw new Error(`more than ${MAX_READS} instruction files to classify`);
-      readBytes += st.size;
-      if (readBytes > MAX_READ_BYTES) throw new Error(`instruction files to classify exceed ${MAX_READ_BYTES} bytes`);
-      let content;
-      try { content = fs.readFileSync(real, 'utf8'); } catch (e) { return fail(`cannot read ${file} (${e.code || e.message})`); }
-      entry = { content, admitted: false, expanded: new Map() };
-      entries.set(real, entry);
-    }
-    if (rule && !entry.admitted && (entry.scoped ??= pathScoped(entry.content))) return entry;
-    if (!entry.admitted) {
-      if (files.length >= MAX_FILES) throw new Error(`more than ${MAX_FILES} start-up instruction files`);
-      total += Buffer.byteLength(entry.content);
-      if (total > MAX_TOTAL_BYTES) throw new Error(`start-up instruction files exceed ${MAX_TOTAL_BYTES} bytes`);
-      entry.admitted = true;
-      files.push({ file, real, content: entry.content });
-    }
-    if (depth >= MAX_IMPORT_DEPTH) return entry;
-    if (!entry.imports) {
-      try { entry.imports = new Set(importsOf(entry.content)); } catch (e) { fail(e.message); entry.imports = new Set(); }
-      entry.groups = plainOnly ? [] : groupsOf(otherImportsOf(entry.content).filter((mention) => !entry.imports.has(onlyPath(mention))));
-    }
-    if (!entry.imports.size && !entry.groups.length) return entry;
-    // Claude Code takes the real folder of the file. The one it was named in is audited too.
-    for (const place of new Set([placeOf(path.dirname(file)), placeOf(path.dirname(real))])) {
-      if (entry.expanded.get(place) <= depth) continue;
-      if (!entry.expanded.has(place) && entry.expanded.size < 2) maxSteps += 2 * entry.content.length + SPARE_STEPS;
-      entry.expanded.set(place, depth);
-      const targets = targetsOf(entry, place);
-      for (const name of entry.imports) reach(path.resolve(place.at, name.startsWith('~/') ? path.join(home, name.slice(2)) : name), depth + 1);
-      for (const target of targets) reach(target, depth + 1);
-    }
-    return entry;
-  };
-  // The files that the other imports of a file lead to from a place. Each group
-  // is followed once from each folder it starts in. After the first two places
-  // that counts toward the lookups: links can name one file in any number of folders.
-  const targetsOf = (entry, place) => {
-    const targets = [];
-    const isExtra = entry.expanded.size > 2;
-    let from = place;
-    let height = 0;
-    for (const group of entry.groups) {
-      const { base, mentions, found } = group;
-      for (; height < base && from.parent; height++) from = from.parent;
-      const isBelow = base !== FIXED && base !== MIXED;
-      const start = isBelow ? from : place;
-      const key = isBelow ? start.real : base === MIXED && place;
-      const below = isBelow ? start.at + (start.at.endsWith(path.sep) ? '' : path.sep) : '';
-      if (isExtra) look(1);
-      if (!found.has(key)) {
-        let toFollow = mentions;
-        if (isExtra) {
-          toFollow = isBelow ? leadingInto(group, folderAt(start.at), 4 * entry.content.length + SPARE_STEPS) : mentions;
-          look(toFollow.length);
-          maxSteps += 10 * toFollow.length;
-        }
-        const names = new Set();
-        let tries = 0;
-        const take = (folder, part) => {
-          tries++;
-          const target = targetIn(folder, part);
-          if (target?.startsWith(below)) names.add(target.slice(below.length));
-        };
-        for (const mention of toFollow) {
-          for (const spell of spellingsIn(mention.word)) followMention(mention, spell, { from: folderAt(start.at), into, namesIn, take });
-        }
-        found.set(key, names);
-        if (isExtra) look(tries >> 3);
-      }
-      for (const name of found.get(key)) targets.push(below + name);
-    }
-    return targets;
+    return Array.from(found, ({ folder, part, node }) => {
+      const parts = [part];
+      let at = folder;
+      for (; at.parent && !(isBelow && at === from); at = at.parent) parts.push(at.part);
+      const way = parts.reverse().join(path.sep);
+      keep(way.length);
+      return [way, node, isBelow ? place : disk.rootPlace(at.part)];
+    });
   };
   // The mentions of a group that can lead to something in this folder.
   const leadingInto = (group, folder, most) => {
+    if (group.mentions.length < 5) return group.mentions; // less work than a list
     const names = namesIn(folder)?.names;
-    if (group.index === undefined) group.index = byFirstName(group.mentions, most);
+    if (group.index === undefined) group.index = byFirstName(group.mentions, most, spend);
     const { index } = group;
     if (!names || !index) return group.mentions;
     const [few, many] = names.size < index.size ? [names, index] : [index.keys(), names];
+    spend(10 * Math.min(names.size, index.size));
     const leading = new Set(index.get(ANY_NAME));
     for (const name of few) if (many.has(name)) for (const mention of index.get(name)) leading.add(mention);
-    return [...leading];
+    spend(20 * leading.size);
+    return leading;
   };
-  // The file that a path can end in, or null.
+  // The file that a path can end in, as a folder, a name in it and a node, or null.
   const targetIn = (folder, part) => {
     if (!folder.found.has(part)) folder.found.set(part, findIn(folder, part));
     return folder.found.get(part);
   };
-  const sameFile = new Map();
   const findIn = (folder, part) => {
-    if (part === '..') return null;
-    const isItself = part === '' || part === '.';
-    if (isItself ? namesIn(folder) : !namesIn(folder)?.has(part)) return null;
-    const target = isItself ? folder.at : path.join(folder.at, part);
-    const id = idOf(target);
-    if (id === null) return null;
+    if (part === '' || part === '.' || part === '..' || !canHave(folder, part)) return null;
+    const node = find(() => disk.join(disk.pathOf(folder), part), () => disk.childNode(placeIn(folder).node, part));
+    const state = node && stateOf(node);
+    if (!state || state.isFolder) return null;
     // Two spellings of a name can be one file, and then the first stands for both.
-    let parent;
-    try { parent = path.dirname(realFile(target, realFolder)); } catch { return target; } // add() tells why
-    const key = JSON.stringify([id, plainLetters(part), folder.at, parent]);
-    if (!sameFile.has(key)) sameFile.set(key, target);
-    return sameFile.get(key);
+    const key = `${state.id} ${node.parent?.number} ${plainLetters(part)}`;
+    if (!folder.spelled.has(key)) folder.spelled.set(key, { folder, part, node });
+    return folder.spelled.get(key);
   };
-  const reached = new Map();
-  const reach = (at, depth) => {
-    if (reached.get(at) <= depth || idOf(at) === null) return;
-    reached.set(at, depth);
-    add(at, depth);
-  };
+
   // A rules folder is listed once. Under another name only the rules with
   // imports matter again, because those start from there.
-  const ruleFolders = new Map();
-  const rules = (dir) => {
-    let real;
-    try { real = realFolder(dir); } catch (e) {
-      if (!ABSENT.has(e.code)) fail(`cannot read ${dir} (${e.code || e.message})`);
-      return;
-    }
-    const known = ruleFolders.get(real);
-    if (!known) {
-      ruleFolders.set(real, []);
-      listRules(dir, '', 0, ruleFolders.get(real));
-    } else for (const { name, entry } of known) {
-      if (!entry.admitted || (entry.imports && !entry.imports.size && !entry.groups.length)) continue;
-      look(1);
-      add(path.join(dir, name), 0, true);
+  const rules = (parent, name) => {
+    const place = find(() => disk.join(disk.pathOf(parent), name), () => disk.placeBelow(parent, name));
+    if (!place) return;
+    if (!place.node.rules) {
+      place.node.rules = [];
+      listRules(place, '', 0, place.node.rules);
+    } else for (const { name: rule, entry } of place.node.rules) {
+      spend(5);
+      if (entry.isAdmitted[pass] ? groupsFor(entry).length : !entry.isScoped) arrive(place, rule, 0, true);
     }
   };
-  const listRules = (top, below, depth, known) => {
-    const dir = path.join(top, below);
-    let list;
-    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) {
-      if (!ABSENT.has(e.code)) fail(`cannot read ${dir} (${e.code || e.message})`);
-      return;
-    }
+  const listRules = (place, below, depth, known) => {
+    const dir = path.join(disk.pathOf(place.node), below);
+    spend(LOOK + dir.length);
+    const list = find(() => path.join(disk.pathOf(place), below), () => entriesOf(dir, spend)) || [];
     list.sort((a, b) => (a.name < b.name ? -1 : 1));
     for (const e of list) {
+      spend(e.name.length);
       const name = path.join(below, e.name);
       if (e.isDirectory()) {
-        if (depth >= MAX_RULE_DEPTH) fail(`${path.join(top, name)} is more than ${MAX_RULE_DEPTH} directories deep in a rules folder`);
-        else listRules(top, name, depth + 1, known);
+        if (depth >= MAX_RULE_DEPTH) fail(`${path.join(disk.pathOf(place), name)} is more than ${MAX_RULE_DEPTH} directories deep in a rules folder`);
+        else listRules(place, name, depth + 1, known);
       } else if (e.name.endsWith('.md')) {
-        const entry = add(path.join(top, name), 0, true);
-        if (entry) known.push({ name, entry });
+        const file = arrive(place, name, 0, true);
+        if (file) known.push({ name, entry: file.entry });
       }
     }
   };
-  let isCut = false;
-  try {
-    for (const f of MANAGED_FILES[platform] || []) add(f);
-    add(path.join(configDir, 'CLAUDE.md'));
-    rules(path.join(configDir, 'rules'));
+  // The places on the way to a folder, as far as they are there.
+  const placesTo = (at) => {
+    const [root, way] = disk.splitRoot(at);
+    const places = [disk.rootPlace(root)];
+    for (let start = 0; start < way.length;) {
+      const end = way.indexOf(path.sep, start);
+      const part = way.slice(start, end === -1 ? way.length : end);
+      const place = find(() => at.slice(0, root.length + start + part.length), () => disk.childPlace(places.at(-1), part));
+      if (!place) break;
+      places.push(place);
+      start += part.length + 1;
+    }
+    return places;
+  };
+
+  const startUp = (parents, settings) => {
+    for (const f of MANAGED_FILES[platform] || []) arrive(...fromRoot(f), 0);
+    if (settings) {
+      arrive(settings, 'CLAUDE.md', 0);
+      rules(settings, 'rules');
+    }
     // The project files in the working directory and every parent up to, but
     // not including, the filesystem root.
-    for (const d of foldersTo(path.resolve(cwd))) {
-      for (const f of PROJECT_FILES) add(path.join(d, f));
-      rules(path.join(d, '.claude', 'rules'));
+    for (const place of parents) {
+      for (const f of PROJECT_FILES) arrive(place, f, 0);
+      rules(place, path.join('.claude', 'rules'));
     }
-  } catch (e) {
-    fail(e.message);
-    isCut = true;
+  };
+  let start;
+  for (; pass < 2 && work <= MAX_WORK; pass++) {
+    try {
+      start ??= [placesTo(path.resolve(cwd)).slice(1).reverse(), find(() => configDir, () => disk.placeAt(path.resolve(configDir)))];
+      startUp(...start);
+    } catch (e) {
+      fail(e.message);
+      if (pass === 0 && work > MAX_WORK) error.isFinal = true;
+    }
   }
-  return { files, error, isCut, isLost };
-}
-
-// The folders on the way to cwd that are there, the deepest first. It starts at
-// the root, because nothing is in a folder that is missing.
-function foldersTo(cwd) {
-  const { root } = path.parse(cwd);
-  const folders = [];
-  for (let end = root.length; end < cwd.length;) {
-    const next = cwd.indexOf(path.sep, end + 1);
-    const folder = cwd.slice(0, next === -1 ? cwd.length : next);
-    try { if (!fs.statSync(folder, { throwIfNoEntry: false })) break; } catch (e) { if (ABSENT.has(e.code)) break; }
-    folders.push(folder);
-    end = folder.length;
-  }
-  return folders.reverse();
+  return { files, error, work, kept };
 }
 
 // Audit the start-up files once per session. Returns the lock on a finding
@@ -1346,7 +1582,7 @@ if (require.main === module) {
   module.exports = {
     TEXT_PATTERNS, LEVELS, SAFETY_LEVEL, NEGATION_CONTEXT,
     auditContent, formatFindings, sanitizeExcerpt, codepointLabel, flagPath,
-    importsOf, otherImportsOf, followMention, spellingsIn, startupFiles, auditStartup, auditedPath, readFlag, writeFlag, pathScoped,
-    MAX_FILES, MAX_FILE_BYTES, MAX_IMPORT_DEPTH, MAX_IMPORTS_PER_FILE, MAX_RULE_DEPTH,
+    importsOf, otherImportsOf, followMention, spellingsIn, startupFiles, scanStartup, auditStartup, auditedPath, readFlag, writeFlag, pathScoped,
+    MAX_FILES, MAX_FILE_BYTES, MAX_IMPORT_DEPTH, MAX_IMPORTS_PER_FILE, MAX_RULE_DEPTH, MAX_WORK,
   };
 }
