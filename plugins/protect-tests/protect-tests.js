@@ -619,6 +619,7 @@ const GIT_OPTIONS = {
 };
 const OPENS = new Set(['{', 'if', 'while', 'until']);
 const CLOSES = new Set(['}', 'fi', 'done']);
+const HEADS = new Set(['for', 'select', 'case']);
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}', 'coproc']);
 const XARGS = { values: 'adEIJLnPRSs', optional: 'iel', long: { 'arg-file': 'a', delimiter: 'd', 'max-args': 'n', 'max-procs': 'P', 'max-chars': 's', 'max-lines': 'l', replace: 'i', eof: 'e', 'process-slot-var': '=' } };
 const PARALLEL = { values: 'jPnNISa', long: { jobs: 'j', 'max-args': 'n', 'max-procs': 'P', 'arg-file': 'a', colsep: '=', delay: '=', timeout: '=', joblog: '=', retries: '=' } };
@@ -862,6 +863,7 @@ const BRACED_RUN = /[^}\\$`"']+/y;
 const PARAMETER = /\$(?:\{[#!]?(\w+|[@*])(?:\[[@*\w]*\])?|(\w+|[@*#?$!-]))/y;
 const OTHERWISE = /:?[-=]/y;
 const NO_ARGUMENTS = /\(\s*\)/y;
+const ASSIGNMENT = /\w+\+?=/y;
 const runAt = (pattern, text, i) => { pattern.lastIndex = i; return pattern.exec(text); };
 // A word is its text when that is the only name it stands for, or { names, bare }.
 const bareOf = (word) => typeof word === 'string' ? word : word.bare;
@@ -1164,10 +1166,11 @@ function readVerdict(line, cwd, root) {
   };
   // The text of a word with one value for each variable: one that is nothing where
   // there is one. null for a word that holds more than text, quotes and variables.
-  // (?!\w) leaves one way to read a name, so a word that does not fit is given up at once.
-  const SIMPLE = /^(?:[^$`'\\{}]|\$(?:\w+(?!\w)|\{\w+(?:\[[^@*\]$`"']+\])?(?::?-[^{}$`'"\\]*)?\}))*$/;
+  // It stops where the rest does not fit, and (?!\w) leaves one way to read a name.
+  const SIMPLE = /(?:[^$`'\\{}]|\$(?:\w+(?!\w)|\{\w+(?:\[[^@*\]$`"']+\])?(?::?-[^{}$`'"\\]*)?\}))*/y;
   const choose = (bare, state, pick) => {
-    if (!SIMPLE.test(bare)) return null;
+    runAt(SIMPLE, bare, 0);
+    if (SIMPLE.lastIndex < bare.length) return null;
     const chosen = { text: '', used: false, one: true, level: 0, names: [] };
     chosen.text = bare.replace(/"/g, '').replace(/\$(?:(\d)|(\w+)|\{(\w+)(\[[^\]]*\])?(?::?-([^}]*))?\})/g, (_, digit, plain, braced, index, otherwise) => {
       const name = digit ?? plain ?? braced;
@@ -1186,7 +1189,7 @@ function readVerdict(line, cwd, root) {
   // empty counts. Returns when it prints nothing: the level, and the values.
   const tryEach = (words, first, state, io, depth) => {
     let found = null;
-    if (/^(?:for|select|case)$/.test(bareOf(words[first])) || words.length - first < 2) return found;
+    if (HEADS.has(bareOf(words[first])) || words.length - first < 2) return found;
     for (const pick of ['nul', 'empty']) {
       if (!hints[pick]) continue;
       const all = new Map(); // the chosen name -> every name of its word
@@ -1456,8 +1459,33 @@ function readVerdict(line, cwd, root) {
   // own, is in front). Returns feed and, when known, output, nothing (it prints
   // nothing) and calm (it writes no errors).
   const run = (argv, state, io, depth) => {
+    let from = 0; // where the program is, after those that start another one
     for (let starters = 0; starters < MAX_NESTED; starters++) {
-      const program = nameOf(argv[0] || '');
+      const program = nameOf(argv[from] || '');
+      if (Object.hasOwn(STARTERS, program) && program !== 'arch' && !(program === 'command' && /^-[vV]$/.test(argv[from + 1]))) {
+        if (!selves.get(argv[from]) && !state.garbled) state = { ...inner(state), garbled: true };
+        const spec = STARTERS[program];
+        const { given, next } = optionsFrom(argv, from + 1, spec, true);
+        if (!IN_SHELL.has(argv[from])) state = inner(state);
+        const chdir = program === 'env' ? given.get('C') : program === 'sudo' ? given.get('D') : null;
+        if (chdir) state = { ...inner(state), folder: folderAt(resolveIn(state.folder, chdir[0])) };
+        let i = next + (spec.skip || 0);
+        let env = io.env;
+        for (; i < argv.length && (/^\w+=/.test(argv[i]) || (argv[i] === '-' && program === 'env')); i++) {
+          if (env === io.env) env = Object.create(io.env ?? null);
+          env[argv[i].split('=')[0]] = argv[i].slice(argv[i].indexOf('=') + 1);
+        }
+        io = { ...io, env, reports: io.reports || program === 'time' || program === 'nohup' };
+        const script = (program === 'env' && given.get('S')) || (program === 'script' && given.get('c'));
+        if (script || program === 'watch' || (program === 'flock' && argv[i] === '-c')) {
+          runScript([...(script || []), ...(program === 'script' ? [] : argv.slice(program === 'flock' ? i + 1 : i))].join(' '), [], state, depth);
+          return {};
+        }
+        if (i >= argv.length) return {};
+        from = i;
+        continue;
+      }
+      if (from) { argv = argv.slice(from); from = 0; }
       const args = argv.slice(1);
       if (!selves.get(argv[0] || '') && !state.garbled) state = { ...inner(state), garbled: true };
       if (FILE_DELETERS.has(program)) {
@@ -1476,27 +1504,8 @@ function readVerdict(line, cwd, root) {
         });
         (EMPTIES.has(program) ? empties : loses)(io.all === undefined ? names : names.flatMap(n => io.all.get(n) ?? [n]), state.folder, state);
       }
-      if (Object.hasOwn(STARTERS, program)) {
-        if (program === 'command' && /^-[vV]$/.test(args[0])) return { output: args[1] };
-        const spec = STARTERS[program];
-        const words = program === 'arch' ? args.filter((w, k) => w !== '-arch' && args[k - 1] !== '-arch') : args;
-        const { given, rest } = readOptions(words, spec, true);
-        if (!IN_SHELL.has(argv[0])) state = inner(state);
-        const chdir = program === 'env' ? given.get('C') : program === 'sudo' ? given.get('D') : null;
-        if (chdir) state = { ...inner(state), folder: folderAt(resolveIn(state.folder, chdir[0])) };
-        const env = { ...io.env };
-        let i = spec.skip || 0;
-        for (; i < rest.length && (/^\w+=/.test(rest[i]) || (rest[i] === '-' && program === 'env')); i++) env[rest[i].split('=')[0]] = rest[i].slice(rest[i].indexOf('=') + 1);
-        io = { ...io, env, reports: io.reports || program === 'time' || program === 'nohup' };
-        const script = (program === 'env' && given.get('S')) || (program === 'script' && given.get('c'));
-        if (script || program === 'watch' || (program === 'flock' && rest[i] === '-c')) {
-          runScript([...(script || []), ...(program === 'script' ? [] : rest.slice(program === 'flock' ? i + 1 : i))].join(' '), [], state, depth);
-          return {};
-        }
-        argv = rest.slice(i);
-        if (!argv.length) return {};
-        continue;
-      }
+      if (program === 'command') return { output: args[1] }; // command -v
+      if (program === 'arch') { argv = ['setsid', ...args.filter((w, k) => w !== '-arch' && args[k - 1] !== '-arch')]; continue; }
       if (SHELLS.has(program)) {
         if (program === 'cross-env-shell') { runScript(args.join(' '), [], state, depth); return {}; }
         if (program === 'su') { runScript(readOptions(args, { values: 'cgGsw', long: { command: 'c' } }).given.get('c')?.[0] || '', [], state, depth); return {}; }
@@ -1651,9 +1660,16 @@ function readVerdict(line, cwd, root) {
   const read = (text, state, depth) => {
     let i = 0;
     let bodies = -1; // where the text of the last heredoc ends
-    let lastBreak; // the last newline, looked for once: many heredocs can open on a line that has none
     let nested = 0;
 
+    // Where a mark comes next, from i on, or Infinity. Kept until i has passed it: to
+    // look again for each of many heredocs or (( would read the rest of the text each time.
+    const marks = new Map();
+    const next = (mark) => {
+      let at = marks.get(mark);
+      if (at === undefined || at < i) { at = text.indexOf(mark, i); if (at < 0) at = Infinity; marks.set(mark, at); }
+      return at;
+    };
     const nest = (close, from) => {
       if (++nested > MAX_NESTED) throw notFollowed();
       const result = list(close, inner(from));
@@ -1663,8 +1679,8 @@ function readVerdict(line, cwd, root) {
     // (( 1 << 2 )) is no heredoc. Every other (( is read as two groups.
     const shifts = () => {
       if (text[i + 1] !== '(') return false;
-      const end = text.indexOf('))', i);
-      if (end < 0 || !text.slice(i, end).includes('<<')) return false;
+      const end = next('))');
+      if (end === Infinity || next('<<') > end) return false;
       i = end + 2;
       return true;
     };
@@ -1792,9 +1808,8 @@ function readVerdict(line, cwd, root) {
       if (dash) i++;
       while (text[i] === ' ' || text[i] === '\t') i++;
       const mark = word(from);
-      lastBreak ??= text.lastIndexOf('\n');
-      const begin = bodies >= i ? bodies : i > lastBreak ? 0 : text.indexOf('\n', i) + 1;
-      if (!begin) return '';
+      const begin = bodies >= i ? bodies : next('\n') + 1;
+      if (begin === Infinity) return '';
       let at = begin;
       while (at < text.length) {
         const eol = text.indexOf('\n', at);
@@ -1882,7 +1897,7 @@ function readVerdict(line, cwd, root) {
             };
             const turn = (hints.nul || hints.empty) && !muted ? tryEach(words, first, state, io, depth) : null;
             before = command(words, first, state, io, depth);
-            if (program === 'for' || program === 'select' || program === 'case') {
+            if (HEADS.has(program)) {
               opens();
               if (program === 'case') { quiet = calm = false; startBranches(state); } else state.level++;
             } else if (program === 'esac') {
@@ -2014,7 +2029,7 @@ function readVerdict(line, cwd, root) {
   const command = (words, i, state, io, depth) => {
     const start = i;
     let env; // the assignments in front of it
-    for (; i < words.length && bareOf(words[i]).includes('=') && /^\w+\+?=/.test(bareOf(words[i])); i++) {
+    for (; i < words.length && runAt(ASSIGNMENT, bareOf(words[i]), 0); i++) {
       const names = namesOf(words[i]);
       (env ??= {})[names[0].split(/\+?=/)[0]] = names.map(n => n.slice(n.indexOf('=') + 1));
     }
