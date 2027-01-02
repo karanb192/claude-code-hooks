@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * For one line git-safety reads a file of a repository at most once, however
- * many calls, worktrees and links on the line lead to it, and only when its
- * answer is needed. The next line reads the disk again.
+ * For one line git-safety reads a file of a repository at most once under one
+ * path, however many calls and worktrees on the line lead to it, and only when
+ * its answer is needed. The next line reads the disk again. A link gives a file
+ * another path, and what one path answers is never taken for another.
  *
  * Run: node --test plugins/git-safety/tests/regression-file-reads.test.js
  */
@@ -45,8 +46,7 @@ function readsFor(command, cwd = root) {
   const times = new Map();
   const { readFileSync } = fs;
   fs.readFileSync = (file, ...rest) => {
-    const real = fs.realpathSync(file);
-    times.set(real, (times.get(real) || 0) + 1);
+    times.set(file, (times.get(file) || 0) + 1);
     return readFileSync(file, ...rest);
   };
   let verdict;
@@ -81,9 +81,9 @@ describe('the files read for one line', () => {
     readsFor("git -C w1 checkout packed ; git commit -m \"$(cat <<'E'\n)\" ; git -C w2 checkout none ; echo \"\nE\n)\"");
     readsFor('grep "git push origin main" a ; git -C w1 checkout none');
   });
-  it('many links to one repository', { skip: process.platform === 'win32' }, () => {
+  it('many links to one repository, each on its own', { skip: process.platform === 'win32' }, () => {
     for (let i = 0; i < MANY; i++) fs.symlinkSync(path.join(root, 'one'), path.join(root, `l${i}`));
-    assert.deepStrictEqual(readsFor(each((i) => `git -C l${i} checkout none`)).kinds, { HEAD: 1, 'packed-refs': 1 });
+    assert.deepStrictEqual(readsFor(each((i) => `git -C l${i} checkout none ; git -C l${i} checkout packed`)).kinds, { HEAD: MANY, 'packed-refs': MANY });
   });
 });
 

@@ -74,9 +74,14 @@ const verdictOf = (guard, command) => { const r = guard.checkCommand(command, 's
 // comes every few checks, in step with the rounds if it happens so. So each measurement is of as many checks
 // as take 10 ms, the same number for the long line and for the short ones. A new line is checked for a while
 // before that: it falls in the first round, which is not measured, and the engine compiles what it needs.
-const measured = (guard, command) => {
+// Every check has to give the verdict, of the short lines too.
+const measured = (guard, command, verdict) => {
   const state = guard.measured ??= { known: new Set(), checks: 0, isLong: false };
-  const run = () => guard.checkCommand(command, 'strict');
+  const run = () => {
+    const { blocked, pattern } = guard.checkCommand(command, 'strict');
+    const got = blocked ? pattern.id : 'allowed';
+    if (got !== verdict) throw new Error(`gave ${got}, wanted ${verdict}, for ${command.length} characters`);
+  };
   if (!state.known.has(command)) {
     state.known.add(command);
     const start = performance.now();
@@ -86,9 +91,8 @@ const measured = (guard, command) => {
     state.isLong = !state.isLong;
     if (state.isLong) state.checks = Math.min(100, Math.ceil(10 * runs / (performance.now() - start)));
   }
-  let r;
-  for (let k = 0; k < state.checks; k++) r = run();
-  return r.blocked ? r.pattern.id : 'allowed';
+  for (let k = 0; k < state.checks; k++) run();
+  return verdict;
 };
 // The text of a heredoc is read by the rules and as commands, which can find more.
 const asText = (line) => `bash <<'END'\n${line}\nEND`;
@@ -96,10 +100,10 @@ const TEXTS = { 'rm and a name': 'allowed', 'git push': 'allowed', 'sudo and a c
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('as a command', () => {
-    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
+    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict, given: verdict })));
   });
   it('as the text that a shell runs', () => {
-    assertInStep(SCRIPT, measured, Object.entries(TEXTS).map(([id, verdict]) => ({ id, size: LINES[id][0], input: (n) => asText(LINES[id][1](n)), verdict })));
+    assertInStep(SCRIPT, measured, Object.entries(TEXTS).map(([id, verdict]) => ({ id, size: LINES[id][0], input: (n) => asText(LINES[id][1](n)), verdict, given: verdict })));
   });
   it('and a target at its end is found', () => {
     for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {

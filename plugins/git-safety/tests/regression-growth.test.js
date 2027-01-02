@@ -50,9 +50,14 @@ const verdictOf = (guard, command, cwd = '/') => { const r = guard.checkCommand(
 // comes every few checks, in step with the rounds if it happens so. So each measurement is of as many checks
 // as take 10 ms, the same number for the long line and for the short ones. A new line is checked for a while
 // before that: it falls in the first round, which is not measured, and the engine compiles what it needs.
-const measured = (guard, command, cwd = '/') => {
+// Every check has to give the verdict, of the short lines too.
+const measured = (guard, command, { verdict, cwd }) => {
   const state = guard.measured ??= { known: new Set(), checks: 0, isLong: false };
-  const run = () => guard.checkCommand(command, 'feature', 'strict', cwd);
+  const run = () => {
+    const { blocked, pattern } = guard.checkCommand(command, 'feature', 'strict', cwd);
+    const got = blocked ? pattern.id : 'allowed';
+    if (got !== verdict) throw new Error(`gave ${got}, wanted ${verdict}, for ${command.length} characters`);
+  };
   if (!state.known.has(command)) {
     state.known.add(command);
     const start = performance.now();
@@ -62,14 +67,13 @@ const measured = (guard, command, cwd = '/') => {
     state.isLong = !state.isLong;
     if (state.isLong) state.checks = Math.min(100, Math.ceil(10 * runs / (performance.now() - start)));
   }
-  let r;
-  for (let k = 0; k < state.checks; k++) r = run();
-  return r.blocked ? r.pattern.id : 'allowed';
+  for (let k = 0; k < state.checks; k++) run();
+  return verdict;
 };
 
 describe('a long line is answered in time that grows in step with it', () => {
   it('whatever its words are', () => {
-    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict })));
+    assertInStep(SCRIPT, measured, Object.entries(LINES).map(([id, [size, input, verdict]]) => ({ id, size, input, verdict, given: { verdict, cwd: '/' } })));
   });
   it('and a target at its end is found', () => {
     for (const [id, [size, input, verdict, target, rule]] of Object.entries(LINES)) {
@@ -98,11 +102,11 @@ describe('a long line is answered in time that grows in step with it', () => {
         { id: 'after a cd', input: (n) => `cd ${down(n)} ; ` + 'git add b ; '.repeat(n) },
         { id: 'with -C', input: (n) => `cd ${down(n)} ; ` + 'git -C . commit ; '.repeat(n) },
         { id: 'on the way up', input: (n) => `cd ${down(n)} ; ` + 'cd .. ; git add b ; '.repeat(n) },
-      ].map((c) => ({ ...c, size: DEPTH, given: root, verdict: 'allowed' })));
+      ].map((c) => ({ ...c, size: DEPTH, verdict: 'allowed', given: { verdict: 'allowed', cwd: root } })));
     });
     it('one long list of branches and many checkouts', () => {
       assertInStep(SCRIPT, measured, [
-        { id: 'of other names', size: 12000, given: root, verdict: 'allowed', input: (n) => `cd ${repo(n)} ; ` + numbered(n / 4, (i) => `git checkout x${i} ; `) },
+        { id: 'of other names', size: 12000, verdict: 'allowed', given: { verdict: 'allowed', cwd: root }, input: (n) => `cd ${repo(n)} ; ` + numbered(n / 4, (i) => `git checkout x${i} ; `) },
       ]);
     });
   });

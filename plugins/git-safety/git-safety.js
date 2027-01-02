@@ -1773,46 +1773,59 @@ function writesCommit(p, views, branch) {
   return p.sub === 'pull' ? calls.some(w => pullMerges(w, branch)) : !calls.every(w => commitFree(p.sub, w));
 }
 
-// Another repository the command names is not trusted yet (its config can name
-// programs git runs), so its branch is read from files and nothing is run there.
-// Only small regular files are read: a FIFO or device would hang the hook.
+// What the disk answered for the line that is judged. A call to the file system is made once, and the same
+// call, with the very same path, gets the same answer for the rest of the line, an error included. So the
+// line is judged as if every call were made, and no call is made that would not be. checkCommand drops it
+// all with the line: the disk can change before the next one.
 //
-// disk holds what was read for the line that is judged, so that no file is read twice for it, whichever
-// calls, repositories, worktrees and links on it lead there. A file is read when its answer is first
-// needed. checkCommand drops all of it with the line: the disk can change before the next one.
+// starts, above and names hold what follows from such answers alone. left is how much text may still be
+// kept. What does not fit is read again each time, so it changes the work and never an answer.
 let disk = null;
-const newDisk = () => ({ files: new Map(), gitDirs: new Map(), heads: new Map(), commonDirs: new Map(), packed: new Map(), names: new Map(), loose: new Map() });
+const newDisk = () => ({ stats: new Map(), texts: new Map(), left: 1 << 24, starts: new Map(), above: new Map(), names: new Map() });
 function kept(known, key, work) {
   if (!known.has(key)) known.set(key, work(key));
   return known.get(key);
 }
+function answerTo(call, file) {
+  try { return { value: call(file) }; } catch (error) { return { error }; }
+}
+function given({ value, error }) {
+  if (error) throw error;
+  return value;
+}
+const statOnce = (file) => given(kept(disk.stats, file, () => answerTo((f) => fs.statSync(f), file)));
+const fits = (text) => text.length <= disk.left && (disk.left -= text.length) >= 0;
+function readOnce(file) {
+  if (disk.texts.has(file)) return given(disk.texts.get(file));
+  const read = answerTo((f) => fs.readFileSync(f, 'utf8'), file);
+  if (read.error || fits(read.value)) disk.texts.set(file, read);
+  return given(read);
+}
 
+// Another repository the command names is not trusted yet (its config can name
+// programs git runs), so its branch is read from files and nothing is run there.
+// Only small regular files are read: a FIFO or device would hang the hook.
 function readSmall(file, max = 4096) {
   try {
-    const st = fs.statSync(file);
-    return st.isFile() && st.size <= max ? kept(disk.files, realPath(file), () => fs.readFileSync(file, 'utf8')) : null;
+    const st = statOnce(file);
+    return st.isFile() && st.size <= max ? readOnce(file) : null;
   } catch {
     return null;
   }
 }
 
 // The git dir that serves a work directory: a .git directory, or the gitdir:
-// line of a .git file (a linked worktree), in it or the nearest parent. The
-// answer holds for every folder on the way up as well.
-function findGitDir(start) {
-  const known = disk.gitDirs;
-  if (known.has(start)) return known.get(start);
-  let isFolder = false;
-  try { isFolder = fs.statSync(start).isDirectory(); } catch {}
-  if (!isFolder) { known.set(start, null); return null; }
+// line of a .git file (a linked worktree), in it or the nearest parent.
+const findGitDir = (start) => kept(disk.starts, start, () => {
+  try { if (!statOnce(start).isDirectory()) return null; } catch { return null; }
   const passed = [];
   let found = null;
   for (let d = start; ; d = path.dirname(d)) {
-    if (known.has(d)) { found = known.get(d); break; }
+    if (disk.above.has(d)) { found = disk.above.get(d); break; }
     passed.push(d);
     const dotgit = path.join(d, '.git');
     let st = null;
-    try { st = fs.statSync(dotgit); } catch {}
+    try { st = statOnce(dotgit); } catch {}
     if (st && st.isDirectory()) { found = dotgit; break; }
     if (st && st.isFile()) {
       const m = /^gitdir: *(.+?)\s*$/m.exec(readSmall(dotgit) || '');
@@ -1821,32 +1834,35 @@ function findGitDir(start) {
     }
     if (path.dirname(d) === d) break;
   }
-  for (const d of passed) known.set(d, found);
+  for (const d of passed) disk.above.set(d, found);
   return found;
-}
+});
 
 // The branch HEAD names, or '' when it is detached or cannot be read.
 function headBranch(gitDir) {
-  if (!gitDir) return '';
-  return kept(disk.heads, path.join(gitDir, 'HEAD'), (file) => (/^ref: refs\/heads\/(.+?)\s*$/.exec(readSmall(file) || '') || [])[1] || '');
+  const m = gitDir ? /^ref: refs\/heads\/(.+?)\s*$/.exec(readSmall(path.join(gitDir, 'HEAD')) || '') : null;
+  return m ? m[1] : '';
 }
-
-// The names in the packed-refs of a folder, each as the end of its line.
-const packedRefs = (folder) => kept(disk.packed, path.join(folder, 'packed-refs'), (file) => {
-  const text = readSmall(file, 1 << 20) || '';
-  return kept(disk.names, text, () => new Set(text.split('\n').map((l) => l.slice(l.lastIndexOf(' ')))));
-});
 
 // A local branch of that name exists: a loose ref or a packed-refs line, in
 // the git dir or, for a linked worktree, its common dir.
 function hasBranch(gitDir, name) {
   if (!gitDir || !/^[\w./-]+$/.test(name) || /(?:^|\/)\.|\/$/.test(name)) return false;
-  const common = kept(disk.commonDirs, gitDir, () => {
-    const named = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
-    return named ? path.resolve(gitDir, named) : gitDir;
-  });
-  const isLoose = (file) => { try { return fs.statSync(file).isFile(); } catch { return false; } };
-  return [...new Set([gitDir, common])].some((folder) => kept(disk.loose, path.join(folder, 'refs', 'heads', name), isLoose) || packedRefs(folder).has(' refs/heads/' + name));
+  const common = (readSmall(path.join(gitDir, 'commondir')) || '').trim();
+  for (const d of new Set([gitDir, common ? path.resolve(gitDir, common) : gitDir])) {
+    try { if (statOnce(path.join(d, 'refs', 'heads', name)).isFile()) return true; } catch {}
+    const packed = readSmall(path.join(d, 'packed-refs'), 1 << 20) || '';
+    if (namesIn(packed).has(' refs/heads/' + name)) return true;
+  }
+  return false;
+}
+
+// The end of each line of a packed-refs, from its last space on.
+function namesIn(packed) {
+  if (disk.names.has(packed)) return disk.names.get(packed);
+  const names = new Set(packed.split('\n').map((l) => l.slice(l.lastIndexOf(' '))));
+  if (fits(packed)) disk.names.set(packed, names);
+  return names;
 }
 
 // What each of these folders, taken one after the other, leads to from dir, as path.resolve gives it.
