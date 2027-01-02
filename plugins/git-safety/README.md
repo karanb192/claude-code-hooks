@@ -47,6 +47,8 @@ Blocked at the default `high` level:
 
 It shares its command reader with [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command), so quotes, escapes and variables do not change the verdict. `git 'push' origin main` and `g=git; $g push origin main` are refused, and so is `git "push" origin HEAD` while on main. Global options before the subcommand do not hide it either, including values with quotes or escapes inside the word: `git -c user.name="Ada Lovelace" commit`, `git -C my\ repo commit` and `git --attr-source HEAD commit` are read as commits. Quoted commit messages, PR bodies and heredoc text that only mention a command are not matched, so `git commit -m "run gh pr merge after review"` is allowed on a feature branch.
 
+Shells do not agree on where the text of a heredoc ends, so a line with one is also judged [as each shell reads it](../block-dangerous-commands#how-it-reads-a-command). In `git commit -m "$(cat <<'EOF' ...)"`, bash 3.2 (`/bin/bash` on a Mac) can take a `)` in the message for the end of the substitution and run what follows it, so a `git push origin main` in that place is refused. `git commit -F - <<'EOF'` carries any message.
+
 The quoted text given to a search is not matched: `rg 'gh pr merge' .github`, `grep -rn "git commit" docs | head` and `git log --grep="git reset"` are allowed, on `main` too. This holds for `grep`, `egrep`, `fgrep`, `rg`, `git grep`, and for `--grep=<text>`, `-S<text>` and `-G<text>` of `git log`, `git show` and `git diff` with the text in the same word, on a line where nothing can run the text: every word is typed out, the options start no program, and only commands that read stand beside the search. `grep "$(gh pr merge 12)" f`, `grep -h 'gh pr merge 12' f | sh` and `rg --pre sh 'gh pr merge' .` are refused as before, and so is `git log --grep "git reset"`, with the text in a word of its own. [block-dangerous-commands](../block-dangerous-commands#how-it-reads-a-command) has the full list.
 
 ### Heredoc commit messages
@@ -131,6 +133,8 @@ The `SAFETY_LEVEL` constant in the script still exists, but prefer the env var: 
 ## When the guard fails
 
 From 1.2.0, a guard that cannot finish its check refuses the call instead of allowing it. A check that throws is denied with a `[guard-error]` reason. A timeout (10 s) or a missing `node` is blocked by `"onFailure": "block"` on Claude Code v2.1.295 or later; older versions ignore that key and let the call run. On Codex a missing `node` is blocked by the command's `|| exit 2`, but a timeout still lets the call run, because Codex has no setting for it. Set `HOOK_FAIL_OPEN=true` to let the call through when the check throws; [When a guard fails](../../README.md#-when-a-guard-fails) covers the rest of the way back.
+
+A line that expands to far more text than it holds, such as `a=$a$a` many times over, is refused with a `[too-much-text]` reason at every level. That is a decision of the guard and not a failed check, so neither ask mode nor `HOOK_FAIL_OPEN` changes it. Split such a line up.
 
 ## Data & privacy
 
